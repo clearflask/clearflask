@@ -120,7 +120,7 @@ public class VoteResource extends AbstractResource implements VoteApi, VoteAdmin
     public CommentVoteUpdateResponse commentVoteUpdate(String projectId, String ideaId, String commentId, CommentVoteUpdate commentVoteUpdate) {
         String userId = getExtendedPrincipal().flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedUserSessionOpt)
                 .map(UserSession::getUserId).orElseThrow(BadRequestException::new);
-        Project project = projectStore.getProject(projectId, true).orElseThrow(BadRequestException::new);
+        assertIdeaVisible(ideaStore.getIdea(projectId, ideaId).orElseThrow(BadRequestException::new));
 
         VoteValue vote = VoteValue.fromVoteOption(commentVoteUpdate.getVote());
         CommentModel comment = commentStore.voteComment(projectId, ideaId, commentId, userId, vote)
@@ -175,7 +175,7 @@ public class VoteResource extends AbstractResource implements VoteApi, VoteAdmin
         String userId = getExtendedPrincipal().flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedUserSessionOpt)
                 .map(UserSession::getUserId).orElseThrow(BadRequestException::new);
         Project project = projectStore.getProject(projectId, true).orElseThrow(BadRequestException::new);
-        IdeaModel idea = ideaStore.getIdea(projectId, ideaId).orElseThrow(BadRequestException::new);
+        IdeaModel idea = assertIdeaVisible(ideaStore.getIdea(projectId, ideaId).orElseThrow(BadRequestException::new));
 
         if (!Strings.isNullOrEmpty(idea.getMergedToPostId())) {
             throw new ApiException(Response.Status.BAD_REQUEST, "Cannot change a merged post");

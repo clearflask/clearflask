@@ -3,10 +3,13 @@
 package com.smotana.clearflask.web.resource;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.smotana.clearflask.api.model.IdeaVisibility;
+import com.smotana.clearflask.store.IdeaStore.IdeaModel;
 import com.smotana.clearflask.store.UserStore.UserSession;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext.ExtendedPrincipal;
+import com.smotana.clearflask.web.security.Role;
 import com.smotana.clearflask.web.security.Sanitizer;
 import lombok.extern.slf4j.Slf4j;
 
@@ -63,5 +66,22 @@ public abstract class AbstractResource {
             log.warn("User {} attempted to act on user {}", sessionUserId, userId);
             throw new ApiException(Response.Status.FORBIDDEN, "Cannot act on behalf of another user");
         }
+    }
+
+    protected boolean isProjectModOrAdmin() {
+        return securityContext.isUserInRole(Role.PROJECT_ADMIN)
+                || securityContext.isUserInRole(Role.PROJECT_MODERATOR);
+    }
+
+    /**
+     * Private posts are visible only to project admins and moderators. Every user-facing endpoint that acts on a
+     * post by id must call this before touching or returning the post, so that private posts behave as if they
+     * do not exist for everyone else.
+     */
+    protected IdeaModel assertIdeaVisible(IdeaModel idea) {
+        if (IdeaVisibility.PRIVATE.equals(idea.getVisibility()) && !isProjectModOrAdmin()) {
+            throw new ApiException(Response.Status.NOT_FOUND, "Post not found");
+        }
+        return idea;
     }
 }

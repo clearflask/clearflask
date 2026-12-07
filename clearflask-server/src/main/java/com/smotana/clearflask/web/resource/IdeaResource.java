@@ -379,6 +379,8 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         if (idea == null || parentIdea == null) {
             throw new ApiException(Response.Status.BAD_REQUEST, "Does not exist");
         }
+        assertIdeaVisible(idea);
+        assertIdeaVisible(parentIdea);
         boolean isUserMergeable = project.getCategory(idea.getCategoryId())
                 .flatMap(c -> Optional.ofNullable(c.getUserMergeableCategoryIds()))
                 .stream()
@@ -488,14 +490,8 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         sanitizer.content(ideaUpdate.getDescription());
 
         // Filter out private posts for non-admin users before allowing update
-        IdeaModel existingIdea = ideaStore.getIdea(projectId, ideaId)
-                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Idea not found"));
-        if (IdeaVisibility.PRIVATE.equals(existingIdea.getVisibility())) {
-            if (!securityContext.isUserInRole(Role.PROJECT_ADMIN)
-                    && !securityContext.isUserInRole(Role.PROJECT_MODERATOR)) {
-                throw new ApiException(Response.Status.NOT_FOUND, "Idea not found");
-            }
-        }
+        assertIdeaVisible(ideaStore.getIdea(projectId, ideaId)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Idea not found")));
 
         return ideaStore.updateIdea(projectId, ideaId, ideaUpdate)
                 .getIdea()
@@ -591,6 +587,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     @Limit(requiredPermits = 1)
     @Override
     public void ideaDelete(String projectId, String ideaId) {
+        ideaStore.getIdea(projectId, ideaId).ifPresent(this::assertIdeaVisible);
         ideaStore.deleteIdea(projectId, ideaId, false);
         commentStore.deleteCommentsForIdea(projectId, ideaId);
 
