@@ -441,6 +441,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         ImmutableList<IdeaModel> ideaModels = searchResponse.getIdeaIds().stream()
                 .map(ideasById::get)
                 .filter(Objects::nonNull)
+                .filter(idea -> !IdeaVisibility.PRIVATE.equals(idea.getVisibility()))
                 .collect(ImmutableList.toImmutableList());
 
         return new IdeaWithVoteSearchResponse(

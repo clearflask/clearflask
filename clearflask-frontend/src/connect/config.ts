@@ -3,7 +3,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import selfHostDeafaultConfigFile from '../connect.config.selfhost.json';
+import selfHostDefaultConfigFile from '../connect.config.selfhost.json';
 
 const configFile = '/opt/clearflask/connect.config.json';
 
@@ -61,7 +61,7 @@ if (process.env.ENV === 'production'
         fs.mkdirSync(path.dirname(configFile), { recursive: true });
         fs.writeFileSync(
           configFile,
-          JSON.stringify(selfHostDeafaultConfigFile, null, 4));
+          JSON.stringify(selfHostDefaultConfigFile, null, 4));
         console.log('Config file does not exist, creating it');
       } else {
         console.log('Failed reading config file', err.code);
@@ -110,6 +110,13 @@ if (process.env.ENV === 'production'
       (connectConfig as any)[key] = value;
     }
   });
+
+  if ((process.env.ENV === 'selfhost' || process.env.ENV === 'platform')
+    && (!connectConfig.connectToken?.trim()
+      || connectConfig.connectToken === 'EMPTY'
+      || connectConfig.connectToken === selfHostDefaultConfigFile.connectToken)) {
+    throw new Error('Set CLEARFLASK_CONNECT_TOKEN to the same generated value on Connect and the server');
+  }
 } else {
   connectConfig = {
     ...connectConfig,

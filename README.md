@@ -316,6 +316,12 @@ are generated automatically into `server/config-selfhost.cfg`. Installs created 
 share publicly-known default secrets: check your server logs for a `SECURITY:` warning and regenerate any
 flagged values using the commands in the config file comments.
 
+When upgrading an older Compose installation, use the current Compose file and add
+`CLEARFLASK_CONNECT_TOKEN` to its `.env` file. Preserve other settings in that file.
+Both containers require the same generated token. If your deployment supplies
+configuration directly, set `AuthenticationFilter$Config.connectToken` (with its
+full Java package name) on the server and `connectToken` in Connect's JSON config.
+
 #### Configuration via environment variables
 
 Instead of editing the configuration files, common settings can be set with environment variables on the

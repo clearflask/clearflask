@@ -12,6 +12,7 @@ import httpp from 'http-proxy';
 import https, {ServerOptions} from 'https';
 import i18nextMiddleware from 'i18next-http-middleware';
 import MapExpire from 'map-expire/MapExpire';
+import {Socket} from 'net';
 import path from 'path';
 import process from 'process';
 import serveStatic from 'serve-static';
@@ -39,6 +40,7 @@ const urlsSkipCache = new Set([
   '/asset-manifest.json',
 ]);
 const apiBasePathWs = connectConfig.apiBasePath.replace(/[a-z]+:\/\//i, 'ws://');
+const connectTokenHeader = 'x-cf-connect-token';
 
 function createApiProxy() {
   const serverHttpp = httpp.createProxyServer({
@@ -70,7 +72,16 @@ function createApiProxy() {
     }));
   });
 
-  return serverHttpp;
+  return {
+    web: (req: http.IncomingMessage, res: http.ServerResponse) => {
+      delete req.headers[connectTokenHeader];
+      serverHttpp.web(req, res, { target: connectConfig.apiBasePath });
+    },
+    ws: (req: http.IncomingMessage, socket: Socket, head: Buffer) => {
+      delete req.headers[connectTokenHeader];
+      serverHttpp.ws(req, socket, head, { ws: true, target: apiBasePathWs });
+    },
+  };
 }
 
 const cacheReplaceAndSend = {};
@@ -129,7 +140,7 @@ const sniCallback: ServerOptions['SNICallback'] = async (servername, callback) =
         .certGetOrCreateConnect(
           { domain: servername },
           undefined,
-          { 'x-cf-connect-token': connectConfig.connectToken });
+          { [connectTokenHeader]: connectConfig.connectToken });
       console.log('Found cert for servername', servername);
     } catch (response: any) {
       // A 404 is the backend's normal answer for "no project owns this domain":
@@ -166,11 +177,9 @@ const sniCallback: ServerOptions['SNICallback'] = async (servername, callback) =
   callback(null, secureContext);
 }
 
-function addHealthRoute(server, serverApi) {
+function addHealthRoute(server: express.Express, serverApi: ReturnType<typeof createApiProxy>) {
   server.get('/api/health', function (req, res) {
-    serverApi.web(req, res, {
-      target: connectConfig.apiBasePath,
-    });
+    serverApi.web(req, res);
   });
 }
 
@@ -183,7 +192,7 @@ function addAcmeRoute(server) {
         .certChallengeHttpGetConnect(
           { key },
           undefined,
-          { 'x-cf-connect-token': connectConfig.connectToken });
+          { [connectTokenHeader]: connectConfig.connectToken });
       console.log('Challenge found for key', key);
       res.status(200);
       res.send(challenge.result);
@@ -230,7 +239,7 @@ function securityHeaders(req, res, next) {
   next();
 }
 
-function createApp(serverApi) {
+function createApp(serverApi: ReturnType<typeof createApiProxy>) {
   const serverApp = express();
   const reactRender = reactRenderer();
 
@@ -300,7 +309,7 @@ function createApp(serverApi) {
         doIndex = !!(await ServerConnect.get().dispatch().robotsConnect({
           slug: req.hostname,
         }, undefined, {
-          'x-cf-connect-token': connectConfig.connectToken,
+          [connectTokenHeader]: connectConfig.connectToken,
         })).index;
       } catch (er) {
         console.log('Failed to check robots connect for slug', req.hostname, er);
@@ -334,9 +343,7 @@ function createApp(serverApi) {
   }));
 
   serverApp.all(/^\/api\/./, function (req, res) {
-    serverApi.web(req, res, {
-      target: connectConfig.apiBasePath,
-    });
+    serverApi.web(req, res);
   });
 
   serverApp.use(
@@ -520,10 +527,7 @@ if (!connectConfig.disableAutoFetchCertificate) {
 
     // WebSockets
     serverHttpx.on('upgrade', function (req, socket, head) {
-      serverApi.ws(req, socket, head, {
-        ws: true,
-        target: apiBasePathWs,
-      });
+      serverApi.ws(req, socket, head);
     });
 
     // Servers

@@ -74,11 +74,22 @@ public class SecretsGuardTest {
 
     @Test
     public void rejectsPlaceholderConnectTokenInProduction() {
+        for (Environment env : Environment.values()) {
+            if (env.isProduction()) {
+                assertInvalidConnectToken(env, CONNECT_TOKEN_PLACEHOLDER);
+            }
+        }
+    }
+
+    @Test
+    public void rejectsMissingOrBlankConnectTokenInSelfHost() {
+        assertInvalidConnectToken(Environment.PRODUCTION_SELF_HOST, null);
+        assertInvalidConnectToken(Environment.PRODUCTION_SELF_HOST, " ");
+    }
+
+    private void assertInvalidConnectToken(Environment env, String token) {
         IllegalStateException ex = assertThrows(IllegalStateException.class, () -> new SecretsGuard(
-                Environment.PRODUCTION_AWS,
-                sso("real"),
-                auth(CONNECT_TOKEN_PLACEHOLDER),
-                userStore(new byte[]{9, 9, 9})));
+                env, sso("real"), auth(token), userStore(new byte[]{9, 9, 9})));
         assertContains(ex.getMessage(), "AuthenticationFilter.connectToken");
     }
 

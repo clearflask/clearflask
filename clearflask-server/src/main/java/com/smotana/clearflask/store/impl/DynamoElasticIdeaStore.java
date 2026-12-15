@@ -1224,6 +1224,9 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
     static class IdeaSearchKey {
         String projectId;
         IdeaSearchAdmin ideaSearchAdmin;
+        boolean useAccurateCursor;
+        boolean excludePrivate;
+        ImmutableSet<String> hiddenStatusIds;
         Optional<String> cursorOpt;
     }
 
@@ -1248,7 +1251,8 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                 && cursorOpt.isEmpty()
                 && ideaSearchAdmin.getFundedByMeAndActive() != Boolean.TRUE
                 && ideaSearchAdmin.getSearchText() == null;
-        IdeaSearchKey key = new IdeaSearchKey(projectId, ideaSearchAdmin, cursorOpt);
+        IdeaSearchKey key = new IdeaSearchKey(
+                projectId, ideaSearchAdmin, useAccurateCursor, excludePrivate, hiddenStatusIds, cursorOpt);
         if (useCache) {
             SearchResponse cachedResponse = ideaSearchCache.getIfPresent(key);
             if (cachedResponse != null) {

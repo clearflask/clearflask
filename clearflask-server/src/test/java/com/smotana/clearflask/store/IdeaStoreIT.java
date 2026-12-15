@@ -27,6 +27,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
+import java.lang.ref.Reference;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
@@ -790,13 +791,22 @@ public class IdeaStoreIT extends AbstractIT {
         assertFalse("Should NOT include private ideas", topSearch.getIdeaIds().contains("private1"));
         assertFalse("Should NOT include private ideas", topSearch.getIdeaIds().contains("private2"));
 
-        // Admin search - should see all ideas
-        IdeaStore.SearchResponse adminSearch = store.searchIdeas(
+        IdeaSearchAdmin search = IdeaSearchAdmin.builder().sortBy(IdeaSearchAdmin.SortByEnum.TRENDING).build();
+        IdeaStore.SearchResponse adminSearch = store.searchIdeas(projectId, search, false, Optional.empty());
+        assertEquals(ImmutableSet.of("public1", "private1", "public2", "private2"),
+                ImmutableSet.copyOf(adminSearch.getIdeaIds()));
+
+        IdeaStore.SearchResponse publicSearch = store.searchIdeas(
                 projectId,
-                IdeaSearchAdmin.builder().build(),
-                false, // excludePrivate = false
-                ImmutableSet.of(), // no hidden status filtering
-                Optional.empty());
-        assertEquals("Admin should see all 4 ideas", 4, adminSearch.getIdeaIds().size());
+                IdeaSearch.builder().sortBy(IdeaSearch.SortByEnum.TRENDING).build(),
+                Optional.empty(), ImmutableSet.of(), Optional.empty());
+        assertEquals(ImmutableSet.of("public1", "public2"), ImmutableSet.copyOf(publicSearch.getIdeaIds()));
+
+        IdeaStore.SearchResponse hiddenStatusSearch = store.searchIdeas(
+                projectId, search, true, ImmutableSet.of("status1"), Optional.empty());
+        assertEquals(ImmutableList.of("public2"), hiddenStatusSearch.getIdeaIds());
+        // Keep both weakly cached results alive during the searches above.
+        Reference.reachabilityFence(adminSearch);
+        Reference.reachabilityFence(publicSearch);
     }
 }
