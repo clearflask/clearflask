@@ -2,6 +2,29 @@ apiVersion: v1
 entries:
   clearflask:
   - apiVersion: v2
+    appVersion: 2.7.6
+    created: "2026-12-15T16:08:13.893856182Z"
+    description: Open-source feedback management platform (alternative to Canny/UserVoice)
+    digest: 8cac743ac8b753f7342d594985597969868f72e20522e73e000224d503bd1916
+    home: https://clearflask.com
+    keywords:
+    - clearflask
+    - feedback
+    - roadmap
+    - feature-requests
+    - customer-feedback
+    - user-feedback
+    maintainers:
+    - email: matus@smotana.com
+      name: Matus Faro
+    name: clearflask
+    sources:
+    - https://github.com/clearflask/clearflask
+    type: application
+    urls:
+    - https://github.com/clearflask/clearflask/releases/download/2.7.6/clearflask-2.7.6.tgz
+    version: 2.7.6
+  - apiVersion: v2
     appVersion: 2.7.5
     created: "2026-12-07T13:57:40.624675424Z"
     description: Open-source feedback management platform (alternative to Canny/UserVoice)
@@ -347,6 +370,30 @@ entries:
     - https://github.com/clearflask/clearflask/releases/download/clearflask-0.1.1/clearflask-0.1.1.tgz
     version: 0.1.1
   clearflask-dependencies:
+  - apiVersion: v2
+    appVersion: "1.0"
+    created: "2026-12-15T16:08:13.894324554Z"
+    description: Optional infrastructure dependencies for ClearFlask (MySQL, LocalStack,
+      ElasticSearch)
+    digest: 7e8abad10ddeafd9730b0d4c6ab928e12733807da1f279012f4e9cb12d0a9949
+    home: https://clearflask.com
+    keywords:
+    - clearflask
+    - mysql
+    - localstack
+    - elasticsearch
+    - dynamodb
+    - s3
+    maintainers:
+    - email: matus@smotana.com
+      name: Matus Faro
+    name: clearflask-dependencies
+    sources:
+    - https://github.com/clearflask/clearflask
+    type: application
+    urls:
+    - https://github.com/clearflask/clearflask/releases/download/2.7.6/clearflask-dependencies-2.7.6.tgz
+    version: 2.7.6
   - apiVersion: v2
     appVersion: "1.0"
     created: "2026-12-07T13:57:40.625067645Z"
@@ -707,4 +754,4 @@ entries:
     urls:
     - https://github.com/clearflask/clearflask/releases/download/clearflask-dependencies-0.1.1/clearflask-dependencies-0.1.1.tgz
     version: 0.1.1
-generated: "2026-12-07T13:57:40.622961755Z"
+generated: "2026-12-15T16:08:13.891866028Z"
