@@ -287,7 +287,8 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                 oauthResult = Optional.of(new OAuthUtil.OAuthResult(
                         codeParsed.get("guid"),
                         Optional.ofNullable(codeParsed.get("name")),
-                        Optional.ofNullable(codeParsed.get("email"))));
+                        Optional.ofNullable(codeParsed.get("email")),
+                        false));
             } else {
                 String tokenUrl;
                 String userProfileUrl;
@@ -803,6 +804,9 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
             if (!env.isSelfHostLike()) {
                 throw new ApiException(Response.Status.BAD_REQUEST, "License key can only be applied in self-hosted environment");
             }
+            if (!canManageLicense()) {
+                throw new ApiException(Response.Status.FORBIDDEN, "Only the instance super admin can manage the license");
+            }
             if (accountUpdateAdmin.getApplyLicenseKey().isEmpty()) {
                 remoteLicenseStore.clearLicense();
             } else {
@@ -822,6 +826,13 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
             account = accountStore.setWeeklyDigestOptOut(account.getAccountId(), ImmutableSet.copyOf(accountUpdateAdmin.getDigestOptOutForProjectIds()));
         }
         return account.toAccountAdmin(intercomUtil, chatwootUtil, planStore, cfSso, superAdminPredicate);
+    }
+
+    /** The license belongs to the whole instance, not to whichever account happens to be signed up on it. */
+    private boolean canManageLicense() {
+        return getExtendedPrincipal()
+                .flatMap(ExtendedPrincipal::getAuthenticatedSuperAccountIdOpt)
+                .isPresent();
     }
 
     @PermitAll
@@ -1359,7 +1370,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         }
 
         String appliedLicenseKey = null;
-        if (env.isSelfHostLike()) {
+        if (env.isSelfHostLike() && canManageLicense()) {
             appliedLicenseKey = remoteLicenseStore.getLicense().orElse(null);
         }
 

@@ -2,12 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.util;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Charsets;
+import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.gson.Gson;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonIOException;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonSyntaxException;
 import com.jayway.jsonpath.JsonPathException;
@@ -23,16 +26,22 @@ import org.apache.http.impl.client.CloseableHttpClient;
 import org.apache.http.message.BasicNameValuePair;
 
 import java.io.IOException;
+import java.net.URI;
 import java.util.Optional;
+import java.util.regex.Pattern;
 
 @Slf4j
 public class OAuthUtil {
+
+    private static final Pattern VERIFIED_FILTER_PATTERN = Pattern.compile("@\\.(verified|email_verified|verified_email)\\s*==\\s*true\\b");
 
     @Value
     public static class OAuthResult {
         String guid;
         Optional<String> nameOpt;
         Optional<String> emailOpt;
+        /** Whether the provider vouches that the user owns the email, false if unknown */
+        boolean emailVerified;
     }
 
     public static Optional<OAuthResult> fetch(
@@ -143,7 +152,9 @@ public class OAuthUtil {
                 }
                 Optional<String> nameOpt = nameJsonPathOpt.flatMap(jsonPath -> JsonPathUtil.findFirstAsString(jsonPath, profileResponse));
                 Optional<String> emailOpt = emailJsonPathOpt.flatMap(jsonPath -> JsonPathUtil.findFirstAsString(jsonPath, emailResponse));
-                return Optional.of(new OAuthResult(guidOpt.get(), nameOpt, emailOpt));
+                boolean emailVerified = emailOpt.isPresent()
+                        && isEmailVerified(emailUrlOpt.orElse(userProfileUrl), emailJsonPathOpt.get(), emailResponse);
+                return Optional.of(new OAuthResult(guidOpt.get(), nameOpt, emailOpt, emailVerified));
             } catch (JsonPathException ex) {
                 log.debug("OAuth provider failed parsing profile, projectId {} url {}",
                         projectId, reqProfile.getURI(), ex);
@@ -154,6 +165,58 @@ public class OAuthUtil {
                     projectId, ex);
             return Optional.empty();
         }
+    }
+
+    /**
+     * Whether the email extracted from the response is one the provider confirmed the user owns. Several providers
+     * return whatever address the user or their directory admin typed in, so anything not recognized is unverified.
+     */
+    @VisibleForTesting
+    static boolean isEmailVerified(String emailSourceUrl, String emailJsonPath, String emailResponse) {
+        // The path itself only selects verified emails, e.g. GitHub
+        if (VERIFIED_FILTER_PATTERN.matcher(emailJsonPath).find()) {
+            return true;
+        }
+
+        String host;
+        JsonObject json;
+        try {
+            host = Strings.nullToEmpty(URI.create(emailSourceUrl.trim()).getHost()).toLowerCase();
+            JsonElement element = JsonParser.parseString(emailResponse);
+            if (!element.isJsonObject()) {
+                return false;
+            }
+            json = element.getAsJsonObject();
+        } catch (IllegalArgumentException | JsonParseException ex) {
+            return false;
+        }
+
+        // Twitch documents this field as the user's verified email and leaves it out otherwise
+        if ("api.twitch.tv".equals(host)) {
+            return "data[0].email".equals(emailJsonPath);
+        }
+
+        // The claims below describe the top level email only
+        if (!"email".equals(emailJsonPath) && !"$.email".equals(emailJsonPath)) {
+            return false;
+        }
+        if (isTrue(json.get("email_verified")) || isTrue(json.get("verified_email"))) {
+            return true;
+        }
+        switch (host) {
+            case "discord.com":
+            case "discordapp.com":
+                return isTrue(json.get("verified"));
+            case "gitlab.com":
+                return json.has("confirmed_at") && !json.get("confirmed_at").isJsonNull();
+            default:
+                return false;
+        }
+    }
+
+    private static boolean isTrue(JsonElement element) {
+        // Some OpenID providers send the claim as a string
+        return element != null && element.isJsonPrimitive() && "true".equals(element.getAsString());
     }
 
     /**

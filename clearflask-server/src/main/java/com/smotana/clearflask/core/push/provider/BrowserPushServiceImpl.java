@@ -14,6 +14,8 @@ import com.kik.config.ice.annotations.NoDefaultValue;
 import com.smotana.clearflask.api.model.UserUpdate;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.util.LogUtil;
+import com.smotana.clearflask.util.OutboundUrlGuard;
+import com.smotana.clearflask.web.ApiException;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.NonNull;
@@ -22,6 +24,9 @@ import lombok.extern.slf4j.Slf4j;
 import nl.martijndwars.webpush.*;
 import org.apache.http.Header;
 import org.apache.http.HttpResponse;
+import org.apache.http.client.methods.CloseableHttpResponse;
+import org.apache.http.client.methods.HttpPost;
+import org.apache.http.impl.client.CloseableHttpClient;
 import org.bouncycastle.jce.provider.BouncyCastleProvider;
 import org.jose4j.lang.JoseException;
 import rx.Observable;
@@ -32,7 +37,6 @@ import java.net.URL;
 import java.security.*;
 import java.security.spec.InvalidKeySpecException;
 import java.util.Optional;
-import java.util.concurrent.ExecutionException;
 import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkState;
@@ -88,6 +92,8 @@ public class BrowserPushServiceImpl implements BrowserPushService {
     private Gson gson;
     @Inject
     private UserStore userStore;
+    @Inject
+    private OutboundUrlGuard outboundUrlGuard;
 
     private final PushService pushService = new PushService();
 
@@ -145,9 +151,20 @@ public class BrowserPushServiceImpl implements BrowserPushService {
         } catch (JsonSyntaxException ex) {
             throw new RuntimeException("Cannot parse browser subscription: " + browserPush.getSubscription(), ex);
         }
-        HttpResponse response;
+        // The endpoint comes from the user's browser, or from whoever is pretending to be one
         try {
-            response = pushService.send(Notification.builder()
+            outboundUrlGuard.validate(subscription.endpoint, "Push endpoint");
+        } catch (ApiException ex) {
+            log.info("Push endpoint rejected, removing subscription for projectId {} userId {}: {}",
+                    browserPush.getProjectId(), browserPush.getUserId(), ex.getMessage());
+            userStore.updateUser(browserPush.getProjectId(), browserPush.getUserId(),
+                    UserUpdate.builder().browserPushToken("").build());
+            return;
+        }
+
+        HttpPost request;
+        try {
+            request = pushService.preparePost(Notification.builder()
                     .endpoint(subscription.endpoint)
                     .userPublicKey(subscription.keys.p256dh)
                     .userAuth(subscription.keys.auth)
@@ -159,12 +176,21 @@ public class BrowserPushServiceImpl implements BrowserPushService {
                                     .body(browserPush.getBody())
                                     .build())
                             .build()))
-                    .build());
-        } catch (InterruptedException | ExecutionException | GeneralSecurityException | IOException |
-                 JoseException ex) {
+                    .build(), Encoding.AESGCM);
+        } catch (GeneralSecurityException | IOException | JoseException ex) {
             throw new RuntimeException("Cannot parse public key for subscription: " + browserPush.getSubscription(), ex);
         }
 
+        try (CloseableHttpClient client = outboundUrlGuard.newClientBuilder().build();
+             CloseableHttpResponse response = client.execute(request)) {
+            handleResponse(browserPush, subscription, response);
+        } catch (IOException ex) {
+            throw new RuntimeException("Failed to send browser push for projectId " + browserPush.getProjectId()
+                    + " userId " + browserPush.getUserId(), ex);
+        }
+    }
+
+    private void handleResponse(BrowserPush browserPush, Subscription subscription, HttpResponse response) {
         switch (response.getStatusLine().getStatusCode()) {
             case 201:
                 break;

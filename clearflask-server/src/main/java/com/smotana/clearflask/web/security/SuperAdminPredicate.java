@@ -8,6 +8,7 @@ import com.google.inject.Module;
 import com.google.inject.Singleton;
 import com.kik.config.ice.ConfigSystem;
 import com.kik.config.ice.annotations.DefaultValue;
+import com.smotana.clearflask.util.EmailUtil;
 import lombok.extern.slf4j.Slf4j;
 import rx.Observable;
 import rx.functions.Action1;
@@ -42,7 +43,9 @@ public class SuperAdminPredicate {
     }
 
     public boolean isEmailSuperAdmin(String email) {
-        return superAdminEmailPredicate.test(email);
+        return email != null
+                && !EmailUtil.hasWhitespaceOrControl(email)
+                && superAdminEmailPredicate.test(email);
     }
 
     public static Module module() {

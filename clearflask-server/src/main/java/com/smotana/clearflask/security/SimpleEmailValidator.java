@@ -5,6 +5,7 @@ package com.smotana.clearflask.security;
 import com.google.inject.AbstractModule;
 import com.google.inject.Module;
 import com.google.inject.Singleton;
+import com.smotana.clearflask.util.EmailUtil;
 import com.smotana.clearflask.web.ApiException;
 import lombok.extern.slf4j.Slf4j;
 
@@ -31,6 +32,9 @@ public class SimpleEmailValidator implements EmailValidator {
     }
 
     public boolean checkValidInternal(String email) {
+        if (email == null || EmailUtil.hasWhitespaceOrControl(email)) {
+            return false;
+        }
         try {
             new InternetAddress(email).validate();
             return true;

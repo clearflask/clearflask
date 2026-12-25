@@ -14,6 +14,7 @@ import com.google.inject.Singleton;
 import com.kik.config.ice.ConfigSystem;
 import com.kik.config.ice.annotations.DefaultValue;
 import com.smotana.clearflask.store.ContentStore;
+import com.smotana.clearflask.util.EmailUtil;
 import com.smotana.clearflask.util.LogUtil;
 import com.smotana.clearflask.web.ApiException;
 import lombok.extern.slf4j.Slf4j;
@@ -92,7 +93,7 @@ public class Sanitizer {
 
     @Inject
     private void setup() {
-        subdomainPredicate = Pattern.compile(SUBDOMAIN_REGEX).asPredicate();
+        subdomainPredicate = Pattern.compile(SUBDOMAIN_REGEX).asMatchPredicate();
         richHtmlPolicyFactory = new HtmlPolicyBuilder()
                 .allowAttributes("class").matching(Pattern.compile("ql-indent-[0-9]")).onElements("li")
                 .allowAttributes("class").matching(false, "ql-syntax").onElements("pre")
@@ -127,6 +128,9 @@ public class Sanitizer {
             new InternetAddress(email).validate();
         } catch (AddressException ex) {
             throw new ApiException(BAD_REQUEST, "Invalid email format", ex);
+        }
+        if (EmailUtil.hasWhitespaceOrControl(email)) {
+            throw new ApiException(BAD_REQUEST, "Invalid email format");
         }
     }
 

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2019-2026 Matus Faro <matus@smotana.com>
 // SPDX-License-Identifier: Apache-2.0
 import * as assert from 'assert';
-import { isBanned, isHostNotFound, isProbePath, normalizeIp, recordHostNotFound, recordStrike } from './banlist';
+import { getBanClient, isBanned, isHostNotFound, isProbePath, isStrikeable, normalizeIp, recordHostNotFound, recordStrike } from './banlist';
 
 // Tests share module state via the Maps inside banlist.ts. Each test below
 // uses a distinct subnet so it can't be polluted by a previous test.
@@ -118,6 +118,59 @@ run('unique targets: repeats do not count but new targets still accumulate to a 
   assert.strictEqual(isBanned('10.10.8.1'), false);
   for (let i = 0; i < 19; i++) recordStrike('10.10.8.1', `scan${i}.example.com/`);
   assert.strictEqual(isBanned('10.10.8.1'), true);
+});
+
+run('behind a proxy: a banned client does not lock out other clients of the same proxy', () => {
+  for (let i = 0; i < 20; i++) recordStrike('10.10.20.1', `t${i}/`, '203.0.113.5');
+  assert.strictEqual(isBanned('10.10.20.1', '203.0.113.5'), true);
+  assert.strictEqual(isBanned('10.10.20.1', '203.0.113.99'), true); // same /24
+  assert.strictEqual(isBanned('10.10.20.1', '198.51.100.7'), false);
+  assert.strictEqual(isBanned('10.10.20.1'), false);
+});
+
+run('direct connections ignore the forwarded address', () => {
+  assert.deepStrictEqual(getBanClient('::ffff:203.0.113.5', '1.2.3.4'), { ip: '203.0.113.5' });
+  assert.deepStrictEqual(getBanClient('203.0.113.5', '1.2.3.4', '1'), { ip: '203.0.113.5' });
+  assert.deepStrictEqual(getBanClient('203.0.113.5', undefined, ''), { ip: '203.0.113.5' });
+  assert.deepStrictEqual(getBanClient('2001:db8::1', '1.2.3.4'), { ip: '2001:db8::1' });
+  assert.strictEqual(getBanClient(undefined, '1.2.3.4'), undefined);
+});
+
+run('proxied connections use the forwarded address, or nothing if there is none', () => {
+  for (const proxy of ['10.0.0.2', '172.17.0.1', '192.168.1.1', '127.0.0.1', '::1', 'fd00::2']) {
+    assert.deepStrictEqual(getBanClient(proxy, '1.2.3.4'), { ip: proxy, forwardedFor: '1.2.3.4' });
+    assert.strictEqual(getBanClient(proxy, undefined), undefined);
+  }
+  assert.deepStrictEqual(getBanClient('203.0.113.5', '1.2.3.4', '2'), { ip: '203.0.113.5', forwardedFor: '1.2.3.4' });
+  assert.deepStrictEqual(getBanClient('172.32.0.1', '1.2.3.4'), { ip: '172.32.0.1' });
+});
+
+run('a made up forwarded address cannot ban the real client at that address', () => {
+  for (let i = 0; i < 20; i++) recordStrike('10.10.21.1', `t${i}/`, '10.10.22.1');
+  assert.strictEqual(isBanned('10.10.21.1', '10.10.22.1'), true);
+  assert.strictEqual(isBanned('10.10.22.1'), false);
+});
+
+run('strikes: direct visits and clients without fetch metadata count', () => {
+  assert.strictEqual(isStrikeable({ accept: 'text/html' }), true);
+  assert.strictEqual(isStrikeable({ accept: 'text/html,*/*', 'sec-fetch-dest': 'document', 'sec-fetch-site': 'none' }), true);
+  assert.strictEqual(isStrikeable({ accept: 'text/html', 'sec-fetch-dest': 'document', 'sec-fetch-site': 'same-origin' }), true);
+});
+
+run('strikes: pages loaded by another site do not count', () => {
+  assert.strictEqual(isStrikeable({ accept: 'image/png' }), false);
+  assert.strictEqual(isStrikeable({}), false);
+  assert.strictEqual(isStrikeable({ accept: 'text/html', 'sec-fetch-dest': 'iframe', 'sec-fetch-site': 'cross-site' }), false);
+  assert.strictEqual(isStrikeable({ accept: 'text/html', 'sec-fetch-dest': 'iframe', 'sec-fetch-site': 'same-origin' }), false);
+  assert.strictEqual(isStrikeable({ accept: 'text/html', 'sec-fetch-dest': 'document', 'sec-fetch-site': 'cross-site' }), false);
+  // Another customer's portal is same-site, not same-origin
+  assert.strictEqual(isStrikeable({ accept: 'text/html', 'sec-fetch-dest': 'document', 'sec-fetch-site': 'same-site' }), false);
+});
+
+run('made up forwarded addresses do not grow memory without bound or stop bans', () => {
+  for (let i = 0; i < 12000; i++) recordStrike('10.10.23.1', 't/', `fake-${i}`);
+  for (let i = 0; i < 20; i++) recordStrike('10.10.24.1', `t${i}/`);
+  assert.strictEqual(isBanned('10.10.24.1'), true);
 });
 
 run('host-not-found cache: unseen host is not cached', () => {

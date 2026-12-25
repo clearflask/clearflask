@@ -24,7 +24,7 @@ import connectConfig from './config';
 import httpx from './httpx';
 import reactRenderer, {replaceParentDomain} from './renderer';
 import ServerConnect from './serverConnect';
-import {isBanned, isHostNotFound, isProbePath, normalizeIp, recordHostNotFound, recordStrike} from './banlist';
+import {getBanClient, isBanned, isHostNotFound, isProbePath, isStrikeable, recordHostNotFound, recordStrike} from './banlist';
 
 Sentry.init({
   dsn: "https://600460a790e34b3e884ebe25ed26944d@o934836.ingest.sentry.io/5884409",
@@ -244,8 +244,8 @@ function createApp(serverApi: ReturnType<typeof createApiProxy>) {
   const reactRender = reactRenderer();
 
   serverApp.use((req, res, next) => {
-    const ip = normalizeIp(req.socket.remoteAddress);
-    if (ip && isBanned(ip)) {
+    const client = getBanClient(req.socket.remoteAddress, req.get('x-forwarded-for'), process.env.CLEARFLASK_TRUSTED_PROXY_COUNT);
+    if (client && isBanned(client.ip, client.forwardedFor)) {
       res.status(429).set('Retry-After', '3600').send('Too Many Requests');
       return;
     }
@@ -254,13 +254,10 @@ function createApp(serverApi: ReturnType<typeof createApiProxy>) {
     // domain is being onboarded, before its project is reachable.
     const isExemptPath = req.path.startsWith('/api/') || req.path.startsWith('/.well-known/');
     if (isSubdomain && !isExemptPath) {
-      // Only count strikes on top-level page navigations (Accept: text/html),
-      // not on /api/ requests, embedded assets, or favicon hits — otherwise an
-      // attacker could ban innocent visitors by embedding <img src="https://x.clearflask.com/y.png">.
-      const acceptsHtml = (req.headers.accept || '').includes('text/html');
+      const strikeable = isStrikeable(req.headers);
       res.on('finish', () => {
         if (res.statusCode !== 404) return;
-        if (ip && acceptsHtml) recordStrike(ip, req.hostname + req.path);
+        if (client && strikeable) recordStrike(client.ip, req.hostname + req.path, client.forwardedFor);
         // A 404 on the root path means no project answers for this hostname —
         // safe to short-circuit the whole host, since every path 404s anyway.
         if (req.path === '/') recordHostNotFound(req.hostname);

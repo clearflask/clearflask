@@ -773,12 +773,18 @@ class BillingPage extends Component<Props & ConnectProps & WithStyles<typeof sty
                     >Apply</SubmitButton>
                   </DialogActions>
                 </Dialog>
-                <div className={this.props.classes.sectionButtons}>
-                  <Button
-                    disabled={this.state.isSubmitting}
-                    onClick={() => this.setState({ showLicenseDialog: true })}
-                  >{!this.props.accountBilling?.appliedLicenseKey ? 'Add License' : 'Change License'}</Button>
-                </div>
+                {ServerAdmin.get().isSuperAdminLoggedIn() ? (
+                  <div className={this.props.classes.sectionButtons}>
+                    <Button
+                      disabled={this.state.isSubmitting}
+                      onClick={() => this.setState({ showLicenseDialog: true })}
+                    >{!this.props.accountBilling?.appliedLicenseKey ? 'Add License' : 'Change License'}</Button>
+                  </div>
+                ) : (
+                  <Typography color="textSecondary" className={this.props.classes.sectionSpacing}>
+                    The license is managed by the super admin of this instance.
+                  </Typography>
+                )}
               </>
             )}
             {showPlanChange && (

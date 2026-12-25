@@ -119,7 +119,7 @@ public class DynamoCertStore implements CertStore {
         if (dnsStore == null) {
             throw new ApiException(Response.Status.NOT_IMPLEMENTED);
         }
-        if (!allowedHostPredicate.test(host)) {
+        if (!isHostAllowed(host)) {
             throw new BadRequestException("Host not allowed for DNS challenge: " + host);
         }
         return dnsStore.getTxtRecord(host);
@@ -130,7 +130,7 @@ public class DynamoCertStore implements CertStore {
         if (dnsStore == null) {
             throw new ApiException(Response.Status.NOT_IMPLEMENTED);
         }
-        if (!allowedHostPredicate.test(host)) {
+        if (!isHostAllowed(host)) {
             throw new BadRequestException("Host not allowed for DNS challenge: " + host);
         }
         dnsStore.upsertTxtRecord(host, value);
@@ -141,10 +141,16 @@ public class DynamoCertStore implements CertStore {
         if (dnsStore == null) {
             throw new ApiException(Response.Status.NOT_IMPLEMENTED);
         }
-        if (!allowedHostPredicate.test(host)) {
+        if (!isHostAllowed(host)) {
             throw new BadRequestException("Host not allowed for DNS challenge: " + host);
         }
         dnsStore.deleteTxtRecord(host, value);
+    }
+
+    private boolean isHostAllowed(String host) {
+        // A regex $ also matches in front of a trailing line break
+        return host.chars().noneMatch(c -> Character.isWhitespace(c) || Character.isISOControl(c))
+                && allowedHostPredicate.test(host);
     }
 
     @Extern

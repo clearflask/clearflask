@@ -18,6 +18,7 @@ import com.kik.config.ice.ConfigSystem;
 import com.kik.config.ice.annotations.DefaultValue;
 import com.smotana.clearflask.core.ManagedService;
 import com.smotana.clearflask.util.Extern;
+import com.smotana.clearflask.util.EmailUtil;
 import com.smotana.clearflask.util.LogUtil;
 import com.smotana.clearflask.web.ApiException;
 import lombok.Value;
@@ -77,6 +78,9 @@ public class CheckMailOrgEmailValidator extends ManagedService implements EmailV
     @Extern
     @Override
     public void assertValid(String email) throws ApiException {
+        if (email == null || EmailUtil.hasWhitespaceOrControl(email)) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Email is invalid! Please contact support if this is a mistake");
+        }
         if (!config.enabled()) {
             return;
         }
@@ -107,6 +111,9 @@ public class CheckMailOrgEmailValidator extends ManagedService implements EmailV
     @Extern
     @Override
     public EmailValidResult checkValid(String email) {
+        if (email == null || EmailUtil.hasWhitespaceOrControl(email)) {
+            return EmailValidResult.INVALID;
+        }
         if (!config.enabled()) {
             return EmailValidResult.VALID;
         }

@@ -98,6 +98,7 @@ import java.util.*;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
@@ -1304,6 +1305,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
         String guid;
         Optional<String> emailOpt;
         Optional<String> nameOpt;
+        Optional<Boolean> emailVerifiedOpt;
         try {
             guid = claims.get("guid", String.class);
             if (guid == null) {
@@ -1314,6 +1316,8 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             }
             emailOpt = Optional.ofNullable(claims.get("email", String.class));
             nameOpt = Optional.ofNullable(claims.get("name", String.class));
+            emailVerifiedOpt = Optional.ofNullable(claims.get("email_verified"))
+                    .map(emailVerified -> "true".equals(emailVerified.toString()));
         } catch (RequiredTypeException ex) {
             if (LogUtil.rateLimitAllowLog("ssoCreateOrGet-invalid-type")) {
                 log.warn("Invalid type in token (length {})", token.length(), ex);
@@ -1321,7 +1325,17 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             return Optional.empty();
         }
 
-        UserModel userModel = createOrGet(projectId, guid, emailOpt, nameOpt, false);
+        // The project vouches for its own users, so an email links to an existing user by default. Moderators can
+        // see and change everything on the portal, linking to one needs an explicit claim that the email is verified.
+        Optional<UserModel> userModelOpt = createOrGet(projectId, guid, () -> emailOpt, () -> nameOpt, false,
+                existingUser -> emailVerifiedOpt.orElse(existingUser.getIsMod() != Boolean.TRUE));
+        if (userModelOpt.isEmpty()) {
+            if (LogUtil.rateLimitAllowLog("ssoCreateOrGet-email-link-refused")) {
+                log.warn("SSO token refused, email belongs to an existing user and is not verified, projectId {}", projectId);
+            }
+            return Optional.empty();
+        }
+        UserModel userModel = userModelOpt.get();
 
         if (userModel.getAuthTokenValidityStart() != null
                 && claims.getIssuedAt() != null
@@ -1355,9 +1369,12 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                 .map(result -> createOrGet(
                         projectId,
                         result.getGuid(),
-                        result.getEmailOpt(),
-                        result.getNameOpt(),
-                        false));
+                        result::getEmailOpt,
+                        result::getNameOpt,
+                        false,
+                        existingUser -> result.isEmailVerified())
+                        .orElseThrow(() -> new ApiException(Response.Status.CONFLICT,
+                                "User with your email already exists, please sign in using your email instead")));
     }
 
     @Extern
@@ -1368,10 +1385,22 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
 
     @Override
     public UserModel createOrGet(String projectId, String guid, Supplier<Optional<String>> emailOptSupplier, Supplier<Optional<String>> nameOptSupplier, boolean isMod) {
+        return createOrGet(projectId, guid, emailOptSupplier, nameOptSupplier, isMod, existingUser -> true)
+                .orElseThrow();
+    }
+
+    /**
+     * @param canLinkByEmail Whether a user that exists under the same email, but not under this guid, may be taken over
+     *                       by it. Empty is returned if not.
+     */
+    private Optional<UserModel> createOrGet(String projectId, String guid, Supplier<Optional<String>> emailOptSupplier, Supplier<Optional<String>> nameOptSupplier, boolean isMod, Predicate<UserModel> canLinkByEmail) {
         Optional<UserModel> userOpt = getUserByIdentifier(projectId, IdentifierType.GUID, guid);
         Optional<String> emailOpt = emailOptSupplier.get();
         if (!userOpt.isPresent() && emailOpt.isPresent()) {
             userOpt = getUserByIdentifier(projectId, IdentifierType.EMAIL, emailOpt.get());
+            if (userOpt.isPresent() && !canLinkByEmail.test(userOpt.get())) {
+                return Optional.empty();
+            }
 
             // A user already exists that was created a different way other than SSO, OAuth, ...
             // So let's associate that user with this GUID
@@ -1437,7 +1466,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                     ImmutableSet.of()))
                     .getUser());
         }
-        return userOpt.get();
+        return userOpt;
     }
 
     @Override

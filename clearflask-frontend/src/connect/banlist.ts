@@ -111,8 +111,45 @@ function ipv6Prefix64(raw: string): string | undefined {
   return prefix.map(h => h.replace(/^0+(?=.)/, '')).join(':');
 }
 
-export function isBanned(ip: string): boolean {
+const PRIVATE_IP = /^(10\.|127\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|::1$|f[cd][0-9a-f]{2}:|fe[89ab][0-9a-f]:)/i;
+
+// Who a strike or ban applies to, or undefined if visitors cannot be told apart.
+// Behind a reverse proxy the socket address is shared by every visitor, so one
+// scanner would lock all of them out. The forwarded address is only considered
+// when there is a proxy: on a direct connection it is whatever the client made up
+// and a scanner could change it on every request to avoid a ban.
+// trustedProxyCount includes Connect itself, same as for the server.
+export function getBanClient(remoteAddress: string | undefined, forwardedFor: string | undefined, trustedProxyCount?: string):
+  { ip: string, forwardedFor?: string } | undefined {
+  const ip = normalizeIp(remoteAddress);
+  if (!ip) return undefined;
+  if (!PRIVATE_IP.test(ip) && !(Number(trustedProxyCount) > 1)) return { ip };
+  return forwardedFor ? { ip, forwardedFor } : undefined;
+}
+
+// A forwarded address narrows the ban but never replaces the socket address, so a
+// client that makes one up can only affect its own bucket.
+function toClientKey(ip: string, forwardedFor?: string): string {
   const key = toKey(ip);
+  if (!forwardedFor) return key;
+  const hops = forwardedFor.slice(0, 200).split(',').map(hop => toKey(normalizeIp(hop.trim()) || ''));
+  return `${key} via ${hops.join(',')}`;
+}
+
+// Only count a 404 against a visitor that went to the page themselves. A third
+// party site can load dead links in iframes or popups to get its visitors
+// banned; browsers label those requests and page scripts cannot change it.
+// Scanners rarely send these headers and are counted.
+export function isStrikeable(headers: { [name: string]: string | string[] | undefined }): boolean {
+  if (!String(headers['accept'] || '').includes('text/html')) return false;
+  const dest = headers['sec-fetch-dest'];
+  if (dest !== undefined && dest !== 'document') return false;
+  const site = headers['sec-fetch-site'];
+  return site === undefined || site === 'none' || site === 'same-origin';
+}
+
+export function isBanned(ip: string, forwardedFor?: string): boolean {
+  const key = toClientKey(ip, forwardedFor);
   const unbanAt = bans.get(key);
   if (unbanAt === undefined) return false;
   if (Date.now() >= unbanAt) {
@@ -122,8 +159,8 @@ export function isBanned(ip: string): boolean {
   return true;
 }
 
-export function recordStrike(ip: string, target: string): void {
-  const key = toKey(ip);
+export function recordStrike(ip: string, target: string, forwardedFor?: string): void {
+  const key = toClientKey(ip, forwardedFor);
   const now = Date.now();
   const targets = strikes.get(key) || new Map<string, number>();
   for (const [t, firstSeen] of targets) {
@@ -134,6 +171,7 @@ export function recordStrike(ip: string, target: string): void {
   if (targets.size >= THRESHOLD) {
     const unbanAt = now + BAN_DURATION_MS;
     bans.set(key, unbanAt);
+    evictOldest(bans);
     strikes.delete(key);
     console.log(`[banlist] Banned ${key} until ${new Date(unbanAt).toISOString()} (${targets.size} unique 404 targets in ${Math.round(WINDOW_MS / 60000)}m)`);
     return;
@@ -149,5 +187,17 @@ export function recordStrike(ip: string, target: string): void {
       }
       if (now - newest >= WINDOW_MS) strikes.delete(k);
     }
+    evictOldest(strikes);
+  }
+}
+
+// Keys include a client-supplied header, so expiry alone does not bound the maps.
+// Dropping a tenth at a time keeps the cost of a flood of made up keys low.
+function evictOldest(map: Map<string, unknown>): void {
+  if (map.size <= MAX_TRACKED_KEYS) return;
+  let excess = map.size - Math.floor(MAX_TRACKED_KEYS * 0.9);
+  for (const k of map.keys()) {
+    if (excess-- <= 0) break;
+    map.delete(k);
   }
 }

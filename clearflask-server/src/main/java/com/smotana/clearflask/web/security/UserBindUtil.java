@@ -79,7 +79,9 @@ public class UserBindUtil {
         // account holder following the dashboard's portal link may already have an anonymous session on the portal
         // and would otherwise stay anonymous.
         if (authTokenOpt.isPresent()) {
-            Optional<UserModel> tokenUserOpt = userStore.verifyToken(authTokenOpt.get());
+            Optional<UserModel> tokenUserOpt = userStore.verifyToken(authTokenOpt.get())
+                    // All projects share the signing key, a token is only good for the project it was issued for
+                    .filter(tokenUser -> projectId.equals(tokenUser.getProjectId()));
             if (tokenUserOpt.isPresent()
                     && (!userOpt.isPresent() || !userOpt.get().getUserId().equals(tokenUserOpt.get().getUserId()))) {
                 userOpt = tokenUserOpt;
