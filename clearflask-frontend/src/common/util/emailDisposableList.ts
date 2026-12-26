@@ -3138,7 +3138,6 @@ const disaposableEmailList: Array<string> = [
   "xents.com",
   "xjoi.com",
   "xl.cx",
-  "xmail.com",
   "xmaily.com",
   "xn--9kq967o.com",
   "xn--d-bga.net",
