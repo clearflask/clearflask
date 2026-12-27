@@ -188,7 +188,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
 
         return new ConfigBindSlugResult(
                 project.getProjectId(),
-                project.getVersionedConfig(),
+                signImages(project.getVersionedConfig()),
                 null);
     }
 
@@ -210,7 +210,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                 userBindOpt.flatMap(ub -> Optional.ofNullable(Strings.emptyToNull(ub.getBrowserPushToken()))));
 
         return new UserBindResponse(loggedInUserOpt
-                .map(loggedInUser -> loggedInUser.toUserMeWithBalance(project.getIntercomEmailToIdentityFun()))
+                .map(loggedInUser -> loggedInUser.toUserMeWithBalance(project.getIntercomEmailToIdentityFun(), sanitizer))
                 .orElse(null));
     }
 
@@ -246,9 +246,9 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
 
         return new ConfigAndUserBindSlugResult(
                 project.getProjectId(),
-                project.getVersionedConfig(),
+                signImages(project.getVersionedConfig()),
                 null,
-                loggedInUserOpt.map(loggedInUser -> loggedInUser.toUserMeWithBalance(project.getIntercomEmailToIdentityFun()))
+                loggedInUserOpt.map(loggedInUser -> loggedInUser.toUserMeWithBalance(project.getIntercomEmailToIdentityFun(), sanitizer))
                         .orElse(null));
     }
 
@@ -260,7 +260,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         if (!projectOpt.isPresent()) {
             throw new ApiException(Response.Status.NOT_FOUND, "Project not found");
         }
-        return projectOpt.get().getVersionedConfigAdmin();
+        return signImages(projectOpt.get().getVersionedConfigAdmin());
     }
 
     @RolesAllowed({Role.ADMINISTRATOR})
@@ -284,7 +284,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         ImmutableMap<String, ConfigAndBindAllResultByProjectId> byProjectId = projects.stream().collect(ImmutableMap.toImmutableMap(
                 Project::getProjectId,
                 project -> new ConfigAndBindAllResultByProjectId(
-                        project.getVersionedConfigAdmin(),
+                        signImages(project.getVersionedConfigAdmin()),
                         Optional.ofNullable(headers.getCookies().get(USER_AUTH_COOKIE_NAME_PREFIX + project.getProjectId()))
                                 .flatMap(cookie -> AuthenticationFilter.authenticateUserCookie(userStore, cookie))
                                 .map(UserStore.UserSession::getUserId)
@@ -296,7 +296,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                                     authCookie.setAuthCookie(request, response, USER_AUTH_COOKIE_NAME_PREFIX + project.getProjectId(), session.getSessionId(), session.getTtlInEpochSec());
                                     return user;
                                 })
-                                .toUserMeWithBalance(project.getIntercomEmailToIdentityFun()),
+                                .toUserMeWithBalance(project.getIntercomEmailToIdentityFun(), sanitizer),
                         account.getExternalProjectIds().contains(project.getProjectId()))));
 
         return new ConfigAndBindAllResult(byProjectId);
@@ -365,7 +365,35 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                 Optional.of(project.getVersionedConfigAdmin().getConfig()),
                 configAdmin);
 
-        return versionedConfigAdmin;
+        return signImages(versionedConfigAdmin);
+    }
+
+    private VersionedConfig signImages(VersionedConfig versionedConfig) {
+        com.smotana.clearflask.api.model.Config config = versionedConfig.getConfig();
+        return versionedConfig.toBuilder()
+                .config(config.toBuilder()
+                        .layout(signImages(config.getProjectId(), config.getLayout()))
+                        .build())
+                .build();
+    }
+
+    private VersionedConfigAdmin signImages(VersionedConfigAdmin versionedConfigAdmin) {
+        ConfigAdmin configAdmin = versionedConfigAdmin.getConfig();
+        return versionedConfigAdmin.toBuilder()
+                .config(configAdmin.toBuilder()
+                        .layout(signImages(configAdmin.getProjectId(), configAdmin.getLayout()))
+                        .build())
+                .build();
+    }
+
+    private Layout signImages(String projectId, Layout layout) {
+        return layout.toBuilder()
+                .pages(layout.getPages().stream()
+                        .map(page -> page.toBuilder()
+                                .description(sanitizer.signImages(projectId, page.getDescription()))
+                                .build())
+                        .collect(ImmutableList.toImmutableList()))
+                .build();
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE})
@@ -562,7 +590,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         return new NewProjectResult(
                 projectId,
                 project.getVersionedConfigAdmin(),
-                accountUser.toUserMeWithBalance(project.getIntercomEmailToIdentityFun()));
+                accountUser.toUserMeWithBalance(project.getIntercomEmailToIdentityFun(), sanitizer));
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN})

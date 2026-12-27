@@ -32,6 +32,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import static javax.ws.rs.core.Response.Status.BAD_REQUEST;
@@ -93,6 +94,7 @@ public class Sanitizer {
      */
     private static final String SUBDOMAIN_REGEX = "^[a-z0-9](?:[a-z0-9\\-]*[a-z0-9])?$";
     private static final long SEARCH_TEXT_MAX_LENGTH = 200;
+    private static final Pattern IMG_SRC_PATTERN = Pattern.compile("(<img\\s(?:[^<>]*\\s)?src=\")([^\"]+)");
     private static final Pattern IS_NUMERIC_PATTERN = Pattern.compile("^[0-9]+$");
 
     private Predicate<String> subdomainPredicate;
@@ -347,6 +349,30 @@ public class Sanitizer {
             return Optional.empty();
         }
         return contentStore.signUrl(projectId, coverImg);
+    }
+
+    /**
+     * Profile pictures are stored with the signature they were uploaded with, which expires.
+     * Pictures not hosted by us are left as is.
+     */
+    public String signPicUrl(String projectId, String picUrl) {
+        if (Strings.isNullOrEmpty(picUrl)) {
+            return picUrl;
+        }
+        return contentStore.signUrl(projectId, picUrl).orElse(picUrl);
+    }
+
+    /**
+     * Signs uploaded images in otherwise untouched, unsanitized HTML.
+     */
+    public String signImages(String projectId, String html) {
+        if (Strings.isNullOrEmpty(html)) {
+            return html;
+        }
+        return IMG_SRC_PATTERN.matcher(html).replaceAll(match -> Matcher.quoteReplacement(contentStore
+                .signUrl(projectId, match.group(2).replace("&amp;", "&"))
+                .map(signedUrl -> match.group(1) + signedUrl.replace("&", "&amp;"))
+                .orElseGet(match::group)));
     }
 
     public String richHtmlToPlaintext(String html) {

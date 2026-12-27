@@ -11,6 +11,7 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.smotana.clearflask.api.model.*;
 import com.smotana.clearflask.util.IdUtil;
 import com.smotana.clearflask.web.ApiException;
+import com.smotana.clearflask.web.security.Sanitizer;
 import io.dataspray.singletable.DynamoTable;
 import lombok.*;
 
@@ -262,14 +263,14 @@ public interface UserStore {
                     .orElse(userId);
         }
 
-        public UserMe toUserMe(Function<String, String> intercomEmailToIdentity) {
+        public UserMe toUserMe(Function<String, String> intercomEmailToIdentity, Sanitizer sanitizer) {
             return new UserMe(
                     getUserId(),
                     getName(),
                     getIsMod(),
                     getCreated(),
                     getPic(),
-                    getPicUrl(),
+                    sanitizer.signPicUrl(getProjectId(), getPicUrl()),
                     getSsoGuid() != null ? true : null,
                     getEmail(),
                     getEmailVerified(),
@@ -282,14 +283,14 @@ public interface UserStore {
                     getSubscribedCategoryIds().asList());
         }
 
-        public UserMeWithBalance toUserMeWithBalance(Function<String, String> intercomEmailToIdentity) {
+        public UserMeWithBalance toUserMeWithBalance(Function<String, String> intercomEmailToIdentity, Sanitizer sanitizer) {
             return new UserMeWithBalance(
                     getUserId(),
                     getName(),
                     getIsMod(),
                     getCreated(),
                     getPic(),
-                    getPicUrl(),
+                    sanitizer.signPicUrl(getProjectId(), getPicUrl()),
                     getSsoGuid() != null ? true : null,
                     getEmail(),
                     getEmailVerified(),
@@ -303,14 +304,14 @@ public interface UserStore {
                     getBalance());
         }
 
-        public UserAdmin toUserAdmin(Function<String, String> intercomEmailToIdentity) {
+        public UserAdmin toUserAdmin(Function<String, String> intercomEmailToIdentity, Sanitizer sanitizer) {
             return new UserAdmin(
                     getUserId(),
                     getName(),
                     getIsMod(),
                     getCreated(),
                     getPic(),
-                    getPicUrl(),
+                    sanitizer.signPicUrl(getProjectId(), getPicUrl()),
                     getSsoGuid() != null ? true : null,
                     getEmail(),
                     getEmailVerified(),
@@ -324,14 +325,14 @@ public interface UserStore {
                     getBalance());
         }
 
-        public User toUser() {
+        public User toUser(Sanitizer sanitizer) {
             return new User(
                     getUserId(),
                     getName(),
                     getIsMod(),
                     getCreated(),
                     getPic(),
-                    getPicUrl());
+                    sanitizer.signPicUrl(getProjectId(), getPicUrl()));
         }
 
         public Balance toBalance() {

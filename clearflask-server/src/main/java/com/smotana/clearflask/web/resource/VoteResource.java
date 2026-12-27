@@ -92,7 +92,7 @@ public class VoteResource extends AbstractResource implements VoteApi, VoteAdmin
                 ? userStore.getUser(projectId, userId).get()
                 : userStore.updateSubscription(projectId, userId, categoryId, subscribe == Boolean.TRUE);
 
-        return user.toUserMe(project.getIntercomEmailToIdentityFun());
+        return user.toUserMe(project.getIntercomEmailToIdentityFun(), sanitizer);
     }
 
     @RolesAllowed({Role.PROJECT_USER})
@@ -313,7 +313,7 @@ public class VoteResource extends AbstractResource implements VoteApi, VoteAdmin
 
         return new IdeaVoteUpdateAdminResponse(
                 idea.toIdea(sanitizer),
-                voter.toUserAdmin(project.getIntercomEmailToIdentityFun()));
+                voter.toUserAdmin(project.getIntercomEmailToIdentityFun(), sanitizer));
     }
 
     public static Module module() {

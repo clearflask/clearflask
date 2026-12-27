@@ -166,7 +166,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         return new UserBindResponse(loggedInUserOpt
-                .map(loggedInUser -> loggedInUser.toUserMeWithBalance(project.getIntercomEmailToIdentityFun()))
+                .map(loggedInUser -> loggedInUser.toUserMeWithBalance(project.getIntercomEmailToIdentityFun(), sanitizer))
                 .orElse(null));
     }
 
@@ -330,7 +330,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
                     Optional.of("signup-credit"));
         }
 
-        return new UserCreateResponse(null, null, user.toUserMeWithBalance(project.getIntercomEmailToIdentityFun()));
+        return new UserCreateResponse(null, null, user.toUserMeWithBalance(project.getIntercomEmailToIdentityFun(), sanitizer));
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE})
@@ -386,7 +386,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         }
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
-        return user.toUserAdmin(project.getIntercomEmailToIdentityFun());
+        return user.toUserAdmin(project.getIntercomEmailToIdentityFun(), sanitizer);
     }
 
     @RolesAllowed({Role.PROJECT_USER})
@@ -403,7 +403,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
     public User userGet(String projectId, String userId) {
         return userStore.getUser(projectId, userId)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "User not found"))
-                .toUser();
+                .toUser(sanitizer);
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE, Role.PROJECT_MODERATOR_ACTIVE})
@@ -482,7 +482,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
 
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
-        return user.toUserMeWithBalance(project.getIntercomEmailToIdentityFun());
+        return user.toUserMeWithBalance(project.getIntercomEmailToIdentityFun(), sanitizer);
     }
 
     @PermitAll
@@ -538,7 +538,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
 
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
-        return user.toUserMe(project.getIntercomEmailToIdentityFun());
+        return user.toUserMe(project.getIntercomEmailToIdentityFun(), sanitizer);
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE, Role.PROJECT_MODERATOR_ACTIVE})
@@ -566,7 +566,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         return userStore.updateUser(projectId, userId, userUpdateAdmin)
                 .getUser()
-                .toUserAdmin(project.getIntercomEmailToIdentityFun());
+                .toUserAdmin(project.getIntercomEmailToIdentityFun(), sanitizer);
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN, Role.PROJECT_MODERATOR})
@@ -577,7 +577,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         return userStore.getUser(projectId, userId)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "User not found"))
-                .toUserAdmin(project.getIntercomEmailToIdentityFun());
+                .toUserAdmin(project.getIntercomEmailToIdentityFun(), sanitizer);
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN})
@@ -614,7 +614,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
                 searchUsersResponse.getUserIds().stream()
                         .map(usersById::get)
                         .filter(Objects::nonNull)
-                        .map(loggedInUser -> loggedInUser.toUserAdmin(project.getIntercomEmailToIdentityFun()))
+                        .map(loggedInUser -> loggedInUser.toUserAdmin(project.getIntercomEmailToIdentityFun(), sanitizer))
                         .collect(ImmutableList.toImmutableList()),
                 new Hits(
                         searchUsersResponse.getTotalHits(),

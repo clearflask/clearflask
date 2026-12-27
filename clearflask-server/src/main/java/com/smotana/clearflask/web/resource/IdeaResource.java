@@ -580,7 +580,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         return new IdeaVotersAdminResponse(
                 votesBatch.getCursorOpt().orElse(null),
                 usersBatch.values().stream()
-                        .map(user -> user.toUserAdmin(project.getIntercomEmailToIdentityFun()))
+                        .map(user -> user.toUserAdmin(project.getIntercomEmailToIdentityFun(), sanitizer))
                         .collect(ImmutableList.toImmutableList()));
     }
 
