@@ -171,7 +171,8 @@ class Main extends Component<Props> {
     const showProject = !showSite;
     const showDashboard = isParentDomain || isSelfHost;
 
-    if (showSite || showDashboard) {
+    // Self-hosted portals share the domain with the dashboard and ask for consent themselves
+    if (showSite || (showDashboard && !isSelfHost)) {
       trackingImplicitConsent();
     }
 
