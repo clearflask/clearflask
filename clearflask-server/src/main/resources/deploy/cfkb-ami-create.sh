@@ -8,7 +8,7 @@ set -ex
 sudo mkdir -p /opt/clearflask
 
 sudo yum install -y mc telnet
-sudo yum install -y java-11-amazon-corretto
+sudo yum install -y java-17-amazon-corretto
 
 sudo amazon-linux-extras install -y tomcat8.5
 
