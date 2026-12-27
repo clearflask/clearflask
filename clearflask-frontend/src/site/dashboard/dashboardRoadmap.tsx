@@ -99,6 +99,7 @@ export async function renderRoadmap(this: Dashboard, context: DashboardPageConte
       search: {
         filterCategoryIds: [this.state.roadmap.categoryAndIndex.category.categoryId],
         filterStatusIds: [status.statusId],
+        sortBy: Admin.IdeaSearchSortByEnum.DragAndDrop,
       },
     }, breakStackWithName, tourAnchor);
   }
