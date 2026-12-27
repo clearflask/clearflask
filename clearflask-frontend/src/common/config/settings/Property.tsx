@@ -57,7 +57,9 @@ class Property extends Component<Props & WithTranslation<'app'>, State> {
   readonly colorRef = React.createRef<HTMLDivElement>();
   readonly richEditorImageUploadRef = React.createRef<RichEditorImageUpload>();
   unsubscribe?: () => void;
-  propSet;
+  isWritePending = false;
+  propSet: (value: any) => void;
+  setDebounced?: any;
 
   constructor(props) {
     super(props);
@@ -66,18 +68,45 @@ class Property extends Component<Props & WithTranslation<'app'>, State> {
       value: props.prop.value,
     };
     if (!!props.setImmediately) {
-      this.propSet = props.prop.set;
+      this.propSet = value => this.props.prop.set(value as never);
     } else {
-      const setDebounced = debounce(props.prop.set, DemoUpdateDelay);
+      this.setDebounced = debounce(value => {
+        this.isWritePending = false;
+        this.props.prop.set(value as never);
+      }, DemoUpdateDelay);
       this.propSet = value => {
+        this.isWritePending = true;
         this.setState({ value });
-        setDebounced(value);
+        this.setDebounced(value);
       };
     }
   }
 
   componentDidMount() {
-    this.unsubscribe = this.props.prop.subscribe(this.forceUpdate.bind(this));
+    this.unsubscribe = this.props.prop.subscribe(this.onPropUpdate);
+  }
+
+  componentDidUpdate(prevProps: Props) {
+    const prevProp = prevProps.prop;
+    if (prevProp === this.props.prop) return;
+    this.unsubscribe && this.unsubscribe();
+    this.unsubscribe = this.props.prop.subscribe(this.onPropUpdate);
+    if (this.isWritePending && prevProp.pathStr !== this.props.prop.pathStr) {
+      // Typed for the previous property, do not write it into this one
+      this.setDebounced.cancel();
+      this.isWritePending = false;
+      prevProp.set(this.state.value as never);
+    }
+    this.onPropUpdate();
+  }
+
+  /** Value may be changed elsewhere, unless it is about to be overwritten by what is being typed here */
+  onPropUpdate = () => {
+    if (this.isWritePending) {
+      this.forceUpdate();
+    } else {
+      this.setState({ value: this.props.prop.value });
+    }
   }
 
   componentWillUnmount() {
@@ -226,8 +255,10 @@ class Property extends Component<Props & WithTranslation<'app'>, State> {
               id={prop.pathStr}
               label={!this.props.bare && name}
               {...({ iAgreeInputIsSanitized: true })}
-              value={translatedValue || this.state.value || ''}
-              onChange={e => this.propSet(e.target.value as never)}
+              value={translatedValue || (this.state.value ?? '')}
+              onChange={e => this.propSet(prop.type === ConfigEditor.PropertyType.String
+                ? e.target.value
+                : (e.target.value === '' ? undefined : Number(e.target.value)))}
               error={!!prop.errorMsg}
               placeholder={prop.placeholder !== undefined ? (prop.placeholder + '') : undefined}
               helperText={prop.errorMsg || (!this.props.bare && description)}
@@ -586,7 +617,13 @@ class Property extends Component<Props & WithTranslation<'app'>, State> {
                 value: o!.id,
                 color: o!.color,
               });
-            })
+            });
+          if (prop.type === ConfigEditor.PropertyType.LinkMulti) {
+            const optionIds = new Set(options.map(o => o.value));
+            [...(this.state.value as Set<string>)]
+              .filter(id => !optionIds.has(id))
+              .forEach(id => values.push({ label: 'Unavailable', value: id }));
+          }
         }
         propertySetter = (
           <SelectionPicker

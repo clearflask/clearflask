@@ -3,7 +3,7 @@
 import { cloneDeep } from 'lodash';
 import { ConfigAdmin } from '../../api/admin/models/ConfigAdmin';
 import Schema from '../../api/schema/schema.json';
-import stringToSlug from '../util/slugger';
+import stringToSlug, { stringToUniqueSlug } from '../util/slugger';
 import randomUuid from '../util/uuid';
 
 /**
@@ -82,6 +82,8 @@ export interface xCfProp {
     path: Path;
     skipFirst?: number;
   };
+  /** StringProperty only. Show an error if another item of the same list has the same value. */
+  uniqueInList?: boolean;
   /** BooleanProperty only.
    * Treat false value as undefined.
    * Useful if you only need two states but don't want to waste space
@@ -564,6 +566,14 @@ export class EditorImpl implements Editor {
     }
   }
 
+  /** Given a property of an item in a list, get values of the same property of all other items */
+  getOtherValuesInList(path: Path): Set<any> {
+    const list = this.getValue(path.slice(0, -2));
+    return new Set((Array.isArray(list) ? list : [])
+      .filter((_, index) => index !== path[path.length - 2])
+      .map(item => item?.[path[path.length - 1]]));
+  }
+
   sortPagesProps(l: Page | PageGroup | Property, r: Page | PageGroup | Property): number {
     // id subtype needs to initialize first in case a subsequent link points to itself
     return (l['subType'] === 'id' ? -1 : (l.order !== undefined ? l.order : l.name))
@@ -685,7 +695,7 @@ export class EditorImpl implements Editor {
     return items;
   }
 
-  filterPath(path: Path, filterPath: Path, filterIdPropName: string, currPath: Path, subscribe: (p: PageGroupType | Property) => void, filterShowAllIfNone: boolean = false): Path[] {
+  filterPath(path: Path, filterPath: Path, filterIdPropName: string, currPath: Path, subscribe: (p: PageGroupType | Property, isOutdated?: () => boolean) => void, filterShowAllIfNone: boolean = false): Path[] {
     const variableIndex = path.indexOf('<$>');
     if (variableIndex === -1) return [path];
 
@@ -704,6 +714,8 @@ export class EditorImpl implements Editor {
           .map(childProp => childProp.value as string));
       }
     } else if (filterTarget.type === PropertyType.Link || filterTarget.type === PropertyType.String) {
+      const filterValue = filterTarget.value;
+      subscribe(filterTarget, () => filterTarget.value !== filterValue);
       if (filterTarget.value !== undefined) {
         filterIds = new Set([filterTarget.value]);
       }
@@ -762,10 +774,15 @@ export class EditorImpl implements Editor {
       targets.push(target);
     };
     const unsubscribes: (() => void)[] = [];
-    const subscribe = p => unsubscribes.push(p.subscribe(() => {
+    const subscribe = (p, isOutdated?: () => boolean) => unsubscribes.push(p.subscribe(() => {
       linkProp.cachedOptions = undefined;
-      linkProp.validateValue(linkProp.value as any)
       unsubscribes.forEach(u => u());
+      if (isOutdated?.() && linkProp.value !== undefined && this.getValue(linkProp.path) !== undefined) {
+        // Previous selection belongs to what was filtered before
+        linkProp.set(undefined as any);
+        return;
+      }
+      linkProp.validateValue(linkProp.value as any)
       this.notify(localSubscribers);
     }));
     if (linkProp.linkPath.includes('<$>')) {
@@ -1306,7 +1323,7 @@ export class EditorImpl implements Editor {
         } else if (propSchema[OpenApiTags.PropLink]) {
           const xPropLink = propSchema[OpenApiTags.PropLink] as xCfPropLink;
           property = {
-            defaultValue: xProp?.defaultValue !== undefined ? xProp.defaultValue : (isRequired ? [...xPropLink.linkPath, 0] : undefined),
+            defaultValue: xProp?.defaultValue !== undefined ? xProp.defaultValue : undefined,
             ...xPropLink,
             ...base,
             type: PropertyType.Link,
@@ -1315,6 +1332,12 @@ export class EditorImpl implements Editor {
             set: (val: string | undefined): void => {
               (property as LinkProperty).cachedOptions = undefined;
               setFun(val);
+            },
+            setDefault: (): void => {
+              const targetPath = this.expandRelativePath(xPropLink.linkPath, path);
+              property.set(property.defaultValue !== undefined || !isRequired || targetPath.includes('<$>')
+                ? property.defaultValue
+                : this.getValue(targetPath)?.[0]?.[xPropLink.idPropName]);
             },
             create: (name: string): void => {
               if (xPropLink.linkPath.includes('<$>')) {
@@ -1354,6 +1377,7 @@ export class EditorImpl implements Editor {
                 // is fully initialized to prevent a stack overflow
                 setTimeout(() => {
                   const linkProperty = property as LinkProperty;
+                  if (linkProperty.value !== val) return;
                   const newErrorMsg = linkProperty.getOptions().find(o => o.id === val) === undefined
                     ? "Invalid reference"
                     : undefined;
@@ -1386,16 +1410,18 @@ export class EditorImpl implements Editor {
               const prevVal = (property as StringProperty).value;
               setFun(val);
               setTimeout(() => {
-                const slugProp = this.getProperty(this.expandRelativePath(xProp.slugAutoComplete!.path, path));
+                const slugPath = this.expandRelativePath(xProp.slugAutoComplete!.path, path);
+                const slugProp = this.getProperty(slugPath);
                 if (xProp.slugAutoComplete!.skipFirst !== undefined
                   && path[xProp.slugAutoComplete!.skipFirst] === 0) {
                   return;
                 }
-                const prevSlugName = stringToSlug(prevVal);
+                const otherSlugs = this.getOtherValuesInList(slugPath);
+                const fallback = `page-${Number(slugPath[slugPath.length - 2]) + 1}`;
                 // Only update slug if it hasn't been changed already manually
-                if (slugProp.value === prevSlugName) {
-                  const slugName = stringToSlug(val);
-                  slugProp.set(slugName as never);
+                if (slugProp.value === stringToSlug(prevVal)
+                  || slugProp.value === stringToUniqueSlug(prevVal, fallback, otherSlugs)) {
+                  slugProp.set(stringToUniqueSlug(val, fallback, otherSlugs) as never);
                 }
               }, 1);
             };
@@ -1421,6 +1447,8 @@ export class EditorImpl implements Editor {
                 property.errorMsg = `Must be at least ${stringProperty.minLength} characters`;
               } else if (stringProperty.maxLength !== undefined && val.length > stringProperty.maxLength) {
                 property.errorMsg = `Must be at most ${stringProperty.maxLength} characters`;
+              } else if (xProp?.uniqueInList && this.getOtherValuesInList(path).has(val)) {
+                property.errorMsg = 'Already used by another entry';
               } else {
                 property.errorMsg = undefined;
               }
@@ -1435,11 +1463,13 @@ export class EditorImpl implements Editor {
           ...base,
           type: propSchema.type,
           value: value,
+          minimum: propSchema.minimum,
+          maximum: propSchema.maximum,
           validateValue: (val: number | undefined): void => {
             const numericProperty = property as IntegerProperty | NumberProperty;
             if (val === undefined) {
               validateRequiredFun(val);
-            } else if (property.type === PropertyType.Integer && val % 1 > 0) {
+            } else if (property.type === PropertyType.Integer && val % 1 !== 0) {
               property.errorMsg = `Must be a whole number`;
             } else if (numericProperty.minimum !== undefined && val < numericProperty.minimum) {
               property.errorMsg = `Must be a minimum of ${numericProperty.minimum}`;
@@ -1555,14 +1585,11 @@ export class EditorImpl implements Editor {
                   // potentially itself, do this later after property
                   // is fully initialized to prevent a stack overflow
                   setTimeout(() => {
-                    const options = linkMultiProperty.getOptions();
-                    var newErrorMsg: string | undefined = undefined;
-                    for (let valItem in val) {
-                      if (options.find(o => o.id === valItem) === undefined) {
-                        newErrorMsg = "Option no longer exists";
-                        break;
-                      }
-                    }
+                    if (linkMultiProperty.value !== val) return;
+                    const optionIds = new Set(linkMultiProperty.getOptions().map(o => o.id));
+                    const newErrorMsg = [...val].some(id => !optionIds.has(id))
+                      ? "Option no longer exists"
+                      : undefined;
                     if (newErrorMsg !== property.errorMsg) {
                       property.errorMsg = newErrorMsg;
                       this.notify(localSubscribers);
