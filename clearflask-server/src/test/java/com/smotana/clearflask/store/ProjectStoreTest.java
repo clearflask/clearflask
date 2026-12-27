@@ -4,6 +4,7 @@ package com.smotana.clearflask.store;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import com.google.gson.Gson;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
@@ -12,6 +13,8 @@ import com.kik.config.ice.ConfigSystem;
 import com.smotana.clearflask.api.model.Category;
 import com.smotana.clearflask.api.model.ConfigAdmin;
 import com.smotana.clearflask.api.model.EmailSignup;
+import com.smotana.clearflask.api.model.Expressing;
+import com.smotana.clearflask.api.model.Expression;
 import com.smotana.clearflask.api.model.Onboarding;
 import com.smotana.clearflask.api.model.Users;
 import com.smotana.clearflask.api.model.IdeaStatus;
@@ -36,7 +39,10 @@ import org.junit.Test;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 import static org.junit.Assert.*;
 import static org.mockito.Mockito.*;
@@ -52,6 +58,8 @@ public class ProjectStoreTest extends AbstractTest {
     private SingleTable singleTable;
     @Inject
     private DnsStubSanitizer sanitizer;
+    @Inject
+    private Gson gson;
 
     @Override
     protected void configure() {
@@ -190,6 +198,77 @@ public class ProjectStoreTest extends AbstractTest {
 
     private static IdeaStatus status(String statusId, Boolean disablePublicDisplay) {
         return new IdeaStatus(statusId, statusId, null, "#bbddaa", false, false, false, false, false, disablePublicDisplay);
+    }
+
+    @Test(timeout = 10_000L)
+    public void configThatCannotBeLoadedIsNotSaved() throws Exception {
+        VersionedConfigAdmin valid = ModelUtil.createEmptyConfig("valid");
+        store.createProject("account", "valid", valid);
+        Category category = valid.getConfig().getContent().getCategories().get(0).toBuilder().categoryId("a").build();
+        Expression expression = new Expression("👀", "👀", 1d);
+        for (List<Category> categories : ImmutableList.of(
+                ImmutableList.of(category, category),
+                ImmutableList.of(category.toBuilder().workflow(new Workflow(null, ImmutableList.of(status("s", null), status("s", null)))).build()),
+                ImmutableList.of(category.toBuilder().support(category.getSupport().toBuilder()
+                        .express(new Expressing(false, ImmutableList.of(expression, expression))).build()).build()),
+                ImmutableList.of(category.toBuilder().categoryId("a".repeat(256)).build()))) {
+            assertBadRequest(() -> store.updateConfig("valid", Optional.empty(), withCategories(valid, categories), false));
+            assertBadRequest(() -> store.createProject("account", "invalid", withCategories(ModelUtil.createEmptyConfig("invalid"), categories)));
+        }
+        assertEquals(Optional.of(valid), store.getProject("valid", false).map(Project::getVersionedConfigAdmin));
+        assertEquals(Optional.empty(), store.getProject("invalid", false));
+        assertEquals(Optional.empty(), store.getProjectBySlug("invalid", false));
+        // Same ids in different categories are fine
+        store.updateConfig("valid", Optional.empty(), withCategories(valid, ImmutableList.of(
+                category.toBuilder().workflow(new Workflow(null, ImmutableList.of(status("s", null)))).build(),
+                category.toBuilder().categoryId("b").workflow(new Workflow(null, ImmutableList.of(status("s", null)))).build())), false);
+    }
+
+    @Test(timeout = 10_000L)
+    public void storedBrokenConfigDoesNotAffectOtherProjects() throws Exception {
+        for (String projectId : ImmutableList.of("ok", "duplicate", "broken")) {
+            store.createProject("account", projectId, ModelUtil.createEmptyConfig(projectId));
+        }
+        VersionedConfigAdmin config = ModelUtil.createEmptyConfig("duplicate");
+        Category category = config.getConfig().getContent().getCategories().get(0).toBuilder().categoryId("a").build();
+        setStoredConfig("duplicate", gson.toJson(withCategories(config, ImmutableList.of(
+                category.toBuilder().name("first").workflow(new Workflow(null, ImmutableList.of(status("s", true), status("s", null)))).build(),
+                category.toBuilder().name("second").build())).getConfig()));
+        setStoredConfig("broken", "{}");
+
+        Project duplicate = store.getProject("duplicate", false).get();
+        assertEquals("first", duplicate.getCategory("a").get().getName());
+        assertTrue(duplicate.isStatusHidden("a", "s"));
+
+        assertEquals(ImmutableSet.of("ok", "duplicate"), store.getProjects(ImmutableSet.of("ok", "duplicate", "broken"), false).stream()
+                .map(Project::getProjectId).collect(ImmutableSet.toImmutableSet()));
+        Set<String> listed = new HashSet<>();
+        store.listAllProjects(project -> listed.add(project.getProjectId()));
+        assertEquals(ImmutableSet.of("ok", "duplicate"), listed);
+
+        store.updateConfig("duplicate", Optional.empty(), config, false);
+        assertEquals(Optional.of(config), store.getProject("duplicate", false).map(Project::getVersionedConfigAdmin));
+    }
+
+    @Test(timeout = 10_000L)
+    public void tooLongHostnameIsNotLookedUp() throws Exception {
+        assertEquals(Optional.empty(), store.getProjectBySlug("a".repeat(3_000), false));
+    }
+
+    private void setStoredConfig(String projectId, String configJson) {
+        TableSchema<ProjectStore.ProjectModel> schema = singleTable.parseTableSchema(ProjectStore.ProjectModel.class);
+        ProjectStore.ProjectModel model = schema.fromItem(schema.table().getItem(schema.primaryKey(java.util.Map.of("projectId", projectId))));
+        schema.table().putItem(schema.toItem(model.toBuilder().configJson(configJson).build()));
+    }
+
+    private static VersionedConfigAdmin withCategories(VersionedConfigAdmin config, List<Category> categories) {
+        return config.toBuilder().config(config.getConfig().toBuilder()
+                .content(config.getConfig().getContent().toBuilder().categories(categories).build())
+                .build()).build();
+    }
+
+    private static void assertBadRequest(org.junit.function.ThrowingRunnable runnable) {
+        assertEquals(400, assertThrows(ApiException.class, runnable).getStatus().getStatusCode());
     }
 
     @Test(timeout = 10_000L)

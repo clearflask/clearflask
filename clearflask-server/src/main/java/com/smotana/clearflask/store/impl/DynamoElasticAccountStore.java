@@ -160,6 +160,7 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
     protected void serviceStart() throws Exception {
         accountCache = CacheBuilder.newBuilder()
                 .expireAfterWrite(config.configCacheExpireAfterWrite())
+                .maximumSize(10_000)
                 .build();
 
         accountSchema = singleTable.parseTableSchema(Account.class);

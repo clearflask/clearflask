@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.store.impl;
 
+import com.amazonaws.SdkBaseException;
 import com.amazonaws.services.dynamodbv2.AmazonDynamoDB;
 import com.amazonaws.services.dynamodbv2.document.*;
 import com.amazonaws.services.dynamodbv2.document.spec.*;
@@ -45,6 +46,8 @@ import javax.ws.rs.core.Response;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -65,6 +68,8 @@ import static com.smotana.clearflask.util.ProjectUpgraderImpl.PROJECT_VERSION_LA
 @Singleton
 public class DynamoProjectStore implements ProjectStore {
 
+    /** Including a trailing dot */
+    private static final int HOSTNAME_MAX_LENGTH = 254;
     private static final String SLUG_TAKEN_MESSAGE = "Slug is already taken, please choose another.";
     private static final String PROJECT_MODIFIED_MESSAGE = "Project was modified by someone else while you were editing. Cannot merge changes.";
 
@@ -167,9 +172,11 @@ public class DynamoProjectStore implements ProjectStore {
     private void setup() {
         slugCache = CacheBuilder.newBuilder()
                 .expireAfterWrite(config.slugCacheExpireAfterWrite())
+                .maximumSize(10_000)
                 .build();
         projectCache = CacheBuilder.newBuilder()
                 .expireAfterWrite(config.configCacheExpireAfterWrite())
+                .maximumSize(10_000)
                 .build();
 
         projectSchema = singleTable.parseTableSchema(ProjectModel.class);
@@ -185,6 +192,9 @@ public class DynamoProjectStore implements ProjectStore {
     @Extern
     @Override
     public Optional<Project> getProjectBySlug(String slugRaw, boolean useCache) {
+        if (slugRaw.length() > HOSTNAME_MAX_LENGTH) {
+            return Optional.empty();
+        }
         // A trailing dot and letter case do not change which host a hostname refers to
         String slug = (slugRaw.endsWith(".") ? slugRaw.substring(0, slugRaw.length() - 1) : slugRaw).toLowerCase(Locale.ROOT);
         Optional<String> subdomainOpt = slug.endsWith("." + configApp.domain())
@@ -376,7 +386,8 @@ public class DynamoProjectStore implements ProjectStore {
                                         .map(projectId -> projectSchema.primaryKey(Map.of("projectId", projectId)))
                                         .toArray(PrimaryKey[]::new)))))
                 .map(projectSchema::fromItem)
-                .map(this::getProjectWithUpgrade)
+                .map(this::getProjectIfLoadable)
+                .flatMap(Optional::stream)
                 .collect(ImmutableSet.toImmutableSet());
         projects.forEach(project -> projectCache.put(project.getProjectId(), Optional.of(project)));
         return projects;
@@ -392,7 +403,8 @@ public class DynamoProjectStore implements ProjectStore {
                     DYNAMO_READ_BATCH_MAX_SIZE);
             cursorOpt = result.getCursorOpt();
             result.getItems().stream()
-                    .map(this::getProjectWithUpgrade)
+                    .map(this::getProjectIfLoadable)
+                    .flatMap(Optional::stream)
                     .forEach(consumer);
         } while (cursorOpt.isPresent());
     }
@@ -404,7 +416,8 @@ public class DynamoProjectStore implements ProjectStore {
                 cursorOpt,
                 pageSize);
         ImmutableList<Project> projects = shardPageResult.getItems().stream()
-                .map(this::getProjectWithUpgrade)
+                .map(this::getProjectIfLoadable)
+                .flatMap(Optional::stream)
                 .collect(ImmutableList.toImmutableList());
         if (populateCache) {
             projectCache.putAll(projects.stream()
@@ -428,7 +441,55 @@ public class DynamoProjectStore implements ProjectStore {
     }
 
     @Override
+    public void validateConfig(ConfigAdmin configAdmin) {
+        try {
+            Set<String> categoryIds = new HashSet<>();
+            configAdmin.getContent().getCategories().forEach(category -> {
+                assertUniqueId("category", category.getCategoryId(), categoryIds);
+                Set<String> statusIds = new HashSet<>();
+                category.getWorkflow().getStatuses().forEach(status -> assertUniqueId("status", status.getStatusId(), statusIds));
+                Optional.ofNullable(category.getTagging())
+                        .map(Tagging::getTags)
+                        .ifPresent(tags -> tags.forEach(tag -> sanitizer.id(tag.getTagId())));
+                Set<String> expressions = new HashSet<>();
+                Optional.ofNullable(category.getSupport().getExpress())
+                        .map(Expressing::getLimitEmojiSet)
+                        .ifPresent(limitEmojiSet -> limitEmojiSet
+                                .forEach(expression -> assertUniqueId("expression", expression.getDisplay(), expressions)));
+            });
+            String configJson = gson.toJson(configAdmin);
+            configSchemaUpgrader.upgrade(configJson);
+            new ProjectImpl(new ProjectModel(
+                    "validate",
+                    ImmutableSet.of(),
+                    configAdmin.getProjectId(),
+                    "validate",
+                    configAdmin.getSchemaVersion(),
+                    ImmutableSet.of(),
+                    configJson,
+                    PROJECT_VERSION_LATEST,
+                    null,
+                    null));
+        } catch (ApiException ex) {
+            throw ex;
+        } catch (RuntimeException ex) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Project configuration is invalid", ex);
+        }
+    }
+
+    private void assertUniqueId(String name, String id, Set<String> seenIds) {
+        if (id == null) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Project configuration has a " + name + " without an ID");
+        }
+        sanitizer.id(id);
+        if (!seenIds.add(id)) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Project configuration has more than one " + name + " '" + id + "'");
+        }
+    }
+
+    @Override
     public Project createProject(String accountId, String projectId, VersionedConfigAdmin versionedConfigAdmin) {
+        validateConfig(versionedConfigAdmin.getConfig());
         String subdomain = versionedConfigAdmin.getConfig().getSlug();
         Optional<String> domainOpt = Optional.ofNullable(Strings.emptyToNull(versionedConfigAdmin.getConfig().getDomain()));
         ProjectModel projectModel = new ProjectModel(
@@ -470,6 +531,7 @@ public class DynamoProjectStore implements ProjectStore {
 
     @Override
     public void updateConfig(String projectId, Optional<String> previousVersionOpt, VersionedConfigAdmin versionedConfigAdmin, boolean isSuperAdmin) {
+        validateConfig(versionedConfigAdmin.getConfig());
         Project project = getProject(projectId, false)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
 
@@ -902,6 +964,22 @@ public class DynamoProjectStore implements ProjectStore {
                 listenerParts[2]));
     }
 
+    /**
+     * For loading many projects at once, one that is broken must not take the rest down with it.
+     */
+    private Optional<Project> getProjectIfLoadable(ProjectModel projectModel) {
+        try {
+            return Optional.of(getProjectWithUpgrade(projectModel));
+        } catch (SdkBaseException ex) {
+            throw ex;
+        } catch (RuntimeException ex) {
+            if (LogUtil.rateLimitAllowLog("projectStore-notLoadable-" + projectModel.getProjectId())) {
+                log.error("Skipping project {}, failed to load", projectModel.getProjectId(), ex);
+            }
+            return Optional.empty();
+        }
+    }
+
     private Project getProjectWithUpgrade(ProjectModel projectModel) {
         // Upgrade config schema if necessary
         Optional<String> configUpgradedOpt = configSchemaUpgrader.upgrade(projectModel.getConfigJson());
@@ -969,21 +1047,24 @@ public class DynamoProjectStore implements ProjectStore {
                             category -> category.getSupport().getExpress().getLimitEmojiSet().stream()
                                     .collect(ImmutableMap.toImmutableMap(
                                             Expression::getDisplay,
-                                            Expression::getWeight))));
+                                            Expression::getWeight,
+                                            this::keepFirstDuplicate)),
+                            this::keepFirstDuplicate));
             this.categories = this.versionedConfig.getConfig().getContent().getCategories().stream()
                     .collect(ImmutableMap.toImmutableMap(
                             Category::getCategoryId,
-                            c -> c));
+                            c -> c,
+                            this::keepFirstDuplicate));
 
-            ImmutableMap.Builder<String, IdeaStatus> statusesBuilder = ImmutableMap.builder();
+            Map<String, IdeaStatus> statusesByKey = new LinkedHashMap<>();
             this.versionedConfig.getConfig().getContent().getCategories().forEach(category ->
                     category.getWorkflow().getStatuses().forEach(status ->
-                            statusesBuilder.put(
+                            statusesByKey.putIfAbsent(
                                     getStatusLookupKey(
                                             category.getCategoryId(),
                                             status.getStatusId()),
                                     status)));
-            this.statuses = statusesBuilder.build();
+            this.statuses = ImmutableMap.copyOf(statusesByKey);
             this.intercomEmailToIdentityFun = Optional.ofNullable(Strings.emptyToNull(this.versionedConfigAdmin.getConfig().getIntercomIdentityVerificationSecret()))
                     .map(intercomUtil::getEmailToIdentityFun)
                     .orElse((email) -> null);
@@ -995,6 +1076,16 @@ public class DynamoProjectStore implements ProjectStore {
                     .collect(Collectors.groupingBy(
                             l -> webhookListenerSearchKey(l.getResourceType(), l.getEventType()),
                             Collectors.mapping(l -> l, ImmutableSet.toImmutableSet()))));
+        }
+
+        /**
+         * Duplicate ids can no longer be saved, but a config saved in the past has to load for it to be corrected.
+         */
+        private <T> T keepFirstDuplicate(T first, T duplicate) {
+            if (LogUtil.rateLimitAllowLog("projectStore-duplicateId-" + projectId)) {
+                log.warn("Project {} config has duplicate ids, ignoring all but the first", projectId);
+            }
+            return first;
         }
 
         @Override
