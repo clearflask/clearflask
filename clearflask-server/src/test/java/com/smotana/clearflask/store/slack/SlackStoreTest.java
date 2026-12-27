@@ -272,6 +272,14 @@ public class SlackStoreTest extends AbstractTest {
         verify(ideaStore).updateIdea(eq("p"), eq(postId), any(IdeaUpdateAdmin.class), any());
         store.slackMessageDeleted(project, delete);
         verify(ideaStore).deleteIdea("p", postId, true);
+        verify(commentStore).deleteCommentsForIdea("p", postId);
+
+        // Comments of a merged post are part of the parent post
+        IdeaModel merged = idea(postId, null).toBuilder().mergedToPostId("parent").build();
+        when(ideaStore.getIdea("p", postId)).thenReturn(Optional.of(merged));
+        store.slackMessageDeleted(project, delete);
+        verify(ideaStore, times(2)).deleteIdea("p", postId, true);
+        verify(commentStore, times(1)).deleteCommentsForIdea(anyString(), anyString());
     }
 
     @Test(timeout = 20_000L)

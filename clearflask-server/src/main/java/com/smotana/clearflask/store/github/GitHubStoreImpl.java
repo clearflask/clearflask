@@ -513,7 +513,14 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                 break;
             case "deleted":
                 try {
+                    boolean isMerged = ideaStore.getIdea(project.getProjectId(), ideaId)
+                            .map(IdeaModel::getMergedToPostId)
+                            .isPresent();
                     ideaStore.deleteIdea(project.getProjectId(), ideaId, true);
+                    if (!isMerged) {
+                        // Otherwise comments are part of the discussion of the parent post
+                        commentStore.deleteCommentsForIdea(project.getProjectId(), ideaId);
+                    }
                     billing.recordUsage(Billing.UsageType.POST_DELETED, project.getAccountId(), project.getProjectId());
                 } catch (ConditionalCheckFailedException ex) {
                     // Issue was probably created before integration was setup and doesn't exist

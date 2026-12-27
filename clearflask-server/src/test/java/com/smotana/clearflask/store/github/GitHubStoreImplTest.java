@@ -10,6 +10,7 @@ import com.smotana.clearflask.api.model.Category;
 import com.smotana.clearflask.api.model.GitHubStatusSync;
 import com.smotana.clearflask.api.model.IdeaStatus;
 import com.smotana.clearflask.api.model.IdeaVisibility;
+import com.smotana.clearflask.billing.Billing;
 import com.smotana.clearflask.store.CommentStore;
 import com.smotana.clearflask.store.CommentStore.CommentModel;
 import com.smotana.clearflask.store.IdeaStore;
@@ -75,6 +76,7 @@ public class GitHubStoreImplTest {
         inject("ideaStore", ideaStore);
         inject("commentStore", commentStore);
         inject("userStore", userStore);
+        inject("billing", mock(Billing.class));
         inject("markdownAndQuillUtil", markdown);
         inject("sanitizer", mock(Sanitizer.class));
         inject("colorUtil", new ColorUtil());
@@ -189,6 +191,19 @@ public class GitHubStoreImplTest {
         when(ideaStore.isImportedIdeaDeleted(PROJECT_ID, POST_ID)).thenReturn(false);
         openedEvent();
         verify(ideaStore).createIdeaAndUpvote(any());
+    }
+
+    @Test
+    public void deletedIssueTakesCommentsAlong() throws Exception {
+        // Comments of a merged post are part of the parent post
+        when(ideaStore.getIdea(PROJECT_ID, POST_ID)).thenReturn(Optional.of(post(null).toBuilder().mergedToPostId("parent").build()));
+        issueEvent("deleted");
+        verify(ideaStore).deleteIdea(PROJECT_ID, POST_ID, true);
+        verify(commentStore, never()).deleteCommentsForIdea(any(), any());
+
+        when(ideaStore.getIdea(PROJECT_ID, POST_ID)).thenReturn(Optional.of(post(null)));
+        issueEvent("deleted");
+        verify(commentStore).deleteCommentsForIdea(PROJECT_ID, POST_ID);
     }
 
     @Test
@@ -325,7 +340,11 @@ public class GitHubStoreImplTest {
     }
 
     private void openedEvent() throws Exception {
-        String payload = "{\"action\":\"opened\",\"repository\":{\"id\":1},"
+        issueEvent("opened");
+    }
+
+    private void issueEvent(String action) throws Exception {
+        String payload = "{\"action\":\"" + action + "\",\"repository\":{\"id\":1},"
                 + "\"issue\":{\"number\":7,\"id\":70,\"title\":\"title\",\"body\":\"text\",\"html_url\":\"https://github.com/o/r/issues/7\",\"user\":{\"id\":9,\"login\":\"author\"}}}";
         store.ghIssueEvent(project, GitHub.offline().parseEventPayload(new StringReader(payload), GHEventPayload.Issue.class));
     }

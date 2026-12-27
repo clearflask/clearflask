@@ -869,7 +869,15 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                 return;
             }
             try {
-                ideaStore.deleteIdea(project.getProjectId(), msgMappingOpt.get().getPostId(), true);
+                String postId = msgMappingOpt.get().getPostId();
+                boolean isMerged = ideaStore.getIdea(project.getProjectId(), postId)
+                        .map(IdeaModel::getMergedToPostId)
+                        .isPresent();
+                ideaStore.deleteIdea(project.getProjectId(), postId, true);
+                if (!isMerged) {
+                    // Otherwise comments are part of the discussion of the parent post
+                    commentStore.deleteCommentsForIdea(project.getProjectId(), postId);
+                }
                 billing.recordUsage(Billing.UsageType.POST_DELETED,
                         projectStore.getProject(project.getProjectId(), false).map(p -> p.getAccountId()).orElse("unknown"),
                         project.getProjectId());

@@ -177,6 +177,20 @@ public class JiraStoreTest extends AbstractTest {
     }
 
     @Test(timeout = 20_000L)
+    public void deletedIssueTakesCommentsAlong() {
+        IdeaModel idea = MockModelUtil.getRandomIdea().toBuilder().projectId(PROJECT_ID).ideaId(IDEA_ID).build();
+        when(ideaStore.getIdea(PROJECT_ID, IDEA_ID)).thenReturn(Optional.of(idea.toBuilder().mergedToPostId("parent").build()));
+        issueEvent("jira:issue_deleted", null);
+        verify(ideaStore, never()).deleteIdea(anyString(), anyString(), anyBoolean());
+        verify(commentStore, never()).deleteCommentsForIdea(anyString(), anyString());
+
+        when(ideaStore.getIdea(PROJECT_ID, IDEA_ID)).thenReturn(Optional.of(idea));
+        issueEvent("jira:issue_deleted", null);
+        verify(ideaStore).deleteIdea(PROJECT_ID, IDEA_ID, false);
+        verify(commentStore).deleteCommentsForIdea(PROJECT_ID, IDEA_ID);
+    }
+
+    @Test(timeout = 20_000L)
     public void mirroredPostIsHiddenOnceIssueIsRestricted() {
         post(null);
         issueEvent("jira:issue_updated", "{\"id\":\"3\"}");
