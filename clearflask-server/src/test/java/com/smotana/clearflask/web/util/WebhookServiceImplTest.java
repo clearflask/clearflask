@@ -117,6 +117,22 @@ public class WebhookServiceImplTest {
         other.get(5, TimeUnit.SECONDS);
     }
 
+    @Test(timeout = 10_000L)
+    public void newListenersAreRefusedWhenDisabled() {
+        service.assertEnabled();
+        when(config.enabled()).thenReturn(false);
+        assertEquals(400, assertThrows(ApiException.class, service::assertEnabled).getStatus().getStatusCode());
+    }
+
+    @Test(timeout = 10_000L)
+    public void cookiesAreNotShared() throws Exception {
+        service.serviceStop();
+        HttpClientBuilder builder = spy(HttpClientBuilder.create());
+        when(outboundUrlGuard.newClientBuilder()).thenReturn(builder);
+        service.serviceStart();
+        verify(builder).disableCookieManagement();
+    }
+
     @Test(timeout = 30_000L)
     public void slowProjectDoesNotBlockOthers() throws Exception {
         service.serviceStop();
