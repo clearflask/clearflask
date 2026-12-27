@@ -19,6 +19,8 @@ import com.smotana.clearflask.util.ProjectUtil;
 import com.smotana.clearflask.web.Application;
 import lombok.extern.slf4j.Slf4j;
 
+import java.util.Optional;
+
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.smotana.clearflask.core.push.NotificationServiceImpl.AUTH_TOKEN_PARAM_NAME;
 
@@ -45,7 +47,7 @@ public class OnEmailChanged {
     @Inject
     private ProjectUtil projectUtil;
 
-    public Email email(ConfigAdmin configAdmin, UserModel user, String oldEmail, String link, String authToken) {
+    public Email email(ConfigAdmin configAdmin, UserModel user, String oldEmail, String link, Optional<String> authTokenOpt) {
         checkArgument(!Strings.isNullOrEmpty(oldEmail));
 
         String subject = config.subjectTemplate();
@@ -54,8 +56,9 @@ public class OnEmailChanged {
         String projectName = emailTemplates.nameForEmail(projectUtil.getProjectName(configAdmin));
         subject = emailTemplates.render(subject, ImmutableMap.of("__project_name__", projectName));
 
-        link += "?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
-        String unsubscribeLink = "https://" + ProjectStore.Project.getHostname(configAdmin, configApp) + "/account?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
+        String authParam = authTokenOpt.map(authToken -> "?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken).orElse("");
+        link += authParam;
+        String unsubscribeLink = "https://" + ProjectStore.Project.getHostname(configAdmin, configApp) + "/account" + authParam;
         String templateHtml = emailTemplates.render(emailTemplates.getNotificationTemplateHtml().replace("__CONTENT__", content), ImmutableMap.<String, String>builder()
                 .put("__project_name__", emailTemplates.escapeHtml(projectName))
                 .put("__BUTTON_TEXT__", "Account settings")

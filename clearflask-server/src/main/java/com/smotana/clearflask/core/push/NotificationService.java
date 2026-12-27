@@ -46,7 +46,8 @@ public interface NotificationService {
 
     void onTeammateInvite(InvitationModel invitation);
 
-    void onEmailChanged(ConfigAdmin configAdmin, UserModel user, String oldEmail);
+    /** @param canRecover Whether the previous address receives a link to sign back in */
+    void onEmailChanged(ConfigAdmin configAdmin, UserModel user, String oldEmail, boolean canRecover, boolean newEmailVerified);
 
     void onEmailVerify(ConfigAdmin configAdmin, String email, String token);
 

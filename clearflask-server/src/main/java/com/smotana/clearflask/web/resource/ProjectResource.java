@@ -213,7 +213,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                 userBindOpt.flatMap(ub -> Optional.ofNullable(Strings.emptyToNull(ub.getBrowserPushToken()))));
 
         return new UserBindResponse(loggedInUserOpt
-                .map(loggedInUser -> loggedInUser.toUserMeWithBalance(project.getIntercomEmailToIdentityFun()))
+                .map(loggedInUser -> loggedInUser.toUserMeWithBalance(project.getIntercomEmailToIdentityFun(), sanitizer))
                 .orElse(null));
     }
 
@@ -251,7 +251,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                 project.getProjectId(),
                 project.getVersionedConfig(),
                 null,
-                loggedInUserOpt.map(loggedInUser -> loggedInUser.toUserMeWithBalance(project.getIntercomEmailToIdentityFun()))
+                loggedInUserOpt.map(loggedInUser -> loggedInUser.toUserMeWithBalance(project.getIntercomEmailToIdentityFun(), sanitizer))
                         .orElse(null));
     }
 
@@ -301,7 +301,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                                     authCookie.setAuthCookie(request, response, USER_AUTH_COOKIE_NAME_PREFIX + project.getProjectId(), session.getSessionId(), session.getTtlInEpochSec());
                                     return user;
                                 })
-                                .toUserMeWithBalance(project.getIntercomEmailToIdentityFun()),
+                                .toUserMeWithBalance(project.getIntercomEmailToIdentityFun(), sanitizer),
                         account.getExternalProjectIds().contains(project.getProjectId()))));
 
         return new ConfigAndBindAllResult(byProjectId);
@@ -613,7 +613,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         return new NewProjectResult(
                 projectId,
                 project.getVersionedConfigAdmin(),
-                accountUser.toUserMeWithBalance(project.getIntercomEmailToIdentityFun()));
+                accountUser.toUserMeWithBalance(project.getIntercomEmailToIdentityFun(), sanitizer));
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN})

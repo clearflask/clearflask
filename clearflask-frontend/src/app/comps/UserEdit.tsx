@@ -16,10 +16,12 @@ import { connect } from 'react-redux';
 import * as Admin from '../../api/admin';
 import * as Client from '../../api/client';
 import { ReduxState, Server, Status } from '../../api/server';
+import ServerAdmin from '../../api/serverAdmin';
 import AvatarDisplay from '../../common/AvatarDisplay';
 import { DisplayUserName } from '../../common/UserDisplay';
 import CreditView from '../../common/config/CreditView';
 import WebNotification, { Status as WebNotificationStatus } from '../../common/notification/webNotification';
+import { saltHashPassword } from '../../common/util/auth';
 import { WithMediaQuery, withMediaQuery } from '../../common/util/MediaQuery';
 import { truncateWithElipsis } from '../../common/util/stringUtil';
 import LoadingPage from '../LoadingPage';
@@ -138,6 +140,8 @@ interface State {
   deleteDialogOpen?: boolean;
   displayName?: string;
   email?: string;
+  /** New email that a verification code was sent to */
+  emailVerificationFor?: string;
   emailVerification?: string;
   password?: string;
   revealPassword?: boolean;
@@ -161,6 +165,7 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
 
     const isMe = !!this.props.loggedInUser && this.props.loggedInUser.userId === userId;
     const isModOrAdminLoggedIn = this.props.server.isModOrAdminLoggedIn();
+    const isAdminLoggedIn = ServerAdmin.get().isAdminLoggedIn();
 
     var content;
     if (!userId) {
@@ -333,7 +338,7 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
             <Grid container alignItems='center' className={this.props.classes.item}>
               <Grid item xs={12} sm={6}><Typography>{this.props.t('email')}</Typography></Grid>
               <Grid item xs={12} sm={6} className={this.props.classes.itemControls}>
-                {!!user.isExternal ? (
+                {!!user.isExternal || (!isMe && !isAdminLoggedIn) ? (
                   <Tooltip title={this.props.t('cannot-be-changed')} placement='top-start'>
                     <Typography>{user.email || this.props.t('none')}</Typography>
                   </Tooltip>
@@ -342,18 +347,9 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
                     <TextField
                       id='email'
                       value={(this.state.email === undefined ? user.email : this.state.email) || ''}
-                      onChange={e => this.setState({ email: e.target.value, emailVerification: undefined })}
+                      onChange={e => this.setState({ email: e.target.value })}
                       autoFocus={!!this.state.createdUserId}
                     />
-                    {this.state.emailVerification !== undefined && (
-                      <TextField
-                        id='email-verification'
-                        label='Code'
-                        value={this.state.emailVerification}
-                        onChange={e => this.setState({ emailVerification: e.target.value })}
-                        autoFocus
-                      />
-                    )}
                     <Button aria-label={this.props.t('save')} color='primary' style={{
                       visibility:
                         !this.state.email
@@ -365,7 +361,7 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
                         || this.state.email === user.email) {
                         return;
                       }
-                      if (isModOrAdminLoggedIn) {
+                      if (isModOrAdminLoggedIn && !isMe) {
                         const newUserAdmin = await (await this.props.server.dispatchAdmin()).userUpdateAdmin({
                           projectId: this.props.server.getProjectId(),
                           userId: userId!,
@@ -373,29 +369,42 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
                         });
                         this.setState({ email: undefined, userAdmin: newUserAdmin });
                       } else {
-                        try {
-                          await (await this.props.server.dispatch()).userUpdate({
-                            projectId: this.props.server.getProjectId(),
-                            userId: userId!,
-                            userUpdate: {
-                              email: this.state.email,
-                              emailVerification: this.state.emailVerification?.trim() || undefined,
-                            },
-                          });
-                        } catch (response) {
-                          // A code was sent to the new email
-                          if ((response as Response | undefined)?.status !== 428) throw response;
-                          this.setState({ emailVerification: '' });
-                          return;
+                        const email = this.state.email;
+                        const userUpdated = await (await this.props.server.dispatch()).userUpdate({
+                          projectId: this.props.server.getProjectId(),
+                          userId: userId!,
+                          userUpdate: {
+                            email,
+                            emailVerification: (this.state.emailVerificationFor === email && this.state.emailVerification?.trim()) || undefined,
+                          },
+                        });
+                        if (userUpdated.email !== email) {
+                          // Project requires the new email to be verified first
+                          this.setState({ emailVerificationFor: email, emailVerification: undefined });
+                        } else {
+                          this.setState({ email: undefined, emailVerificationFor: undefined, emailVerification: undefined });
                         }
-                        this.setState({ email: undefined, emailVerification: undefined });
                       }
                     }}>{this.props.t('save')}</Button>
                   </>
                 )}
               </Grid>
             </Grid>
-            {!user.isExternal && (
+            {!!this.state.emailVerificationFor && this.state.emailVerificationFor === this.state.email && (
+              <Grid container alignItems='center' className={this.props.classes.item}>
+                <Grid item xs={12} sm={6}><Typography>Verify your email</Typography></Grid>
+                <Grid item xs={12} sm={6} className={this.props.classes.itemControls}>
+                  <TextField
+                    id='emailVerification'
+                    value={this.state.emailVerification || ''}
+                    onChange={e => this.setState({ emailVerification: e.target.value.trim() })}
+                    helperText='Enter the code we sent to your new email and save it again'
+                    autoFocus
+                  />
+                </Grid>
+              </Grid>
+            )}
+            {!user.isExternal && (isMe || isAdminLoggedIn) && (
               <Grid container alignItems='center' className={this.props.classes.item}>
                 <Grid item xs={12} sm={6}><Typography>{this.props.t('password-0')}</Typography></Grid>
                 <Grid item xs={12} sm={6} className={this.props.classes.itemControls}>
@@ -429,18 +438,18 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
                       || !user) {
                       return;
                     }
-                    if (isModOrAdminLoggedIn) {
+                    if (isModOrAdminLoggedIn && !isMe) {
                       const newUserAdmin = await (await this.props.server.dispatchAdmin()).userUpdateAdmin({
                         projectId: this.props.server.getProjectId(),
                         userId: userId!,
-                        userUpdateAdmin: { password: this.state.password },
+                        userUpdateAdmin: { password: saltHashPassword(this.state.password) },
                       });
                       this.setState({ password: undefined, userAdmin: newUserAdmin });
                     } else {
                       await (await this.props.server.dispatch()).userUpdate({
                         projectId: this.props.server.getProjectId(),
                         userId: userId!,
-                        userUpdate: { password: this.state.password },
+                        userUpdate: { password: saltHashPassword(this.state.password) },
                       });
                       this.setState({ password: undefined });
                     }
@@ -536,6 +545,7 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
                         <Switch
                           color='default'
                           checked={!!user.isMod}
+                          disabled={!isAdminLoggedIn}
                           onChange={async (e, checked) => {
                             const dispatcher = await this.props.server.dispatchAdmin();
                             const newUserAdmin = await dispatcher.userUpdateAdmin({

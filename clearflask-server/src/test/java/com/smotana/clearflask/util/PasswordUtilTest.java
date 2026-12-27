@@ -4,6 +4,7 @@ package com.smotana.clearflask.util;
 
 import org.junit.Test;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
@@ -40,6 +41,28 @@ public class PasswordUtilTest {
         assertTrue(passwordUtil.verify(PasswordUtil.Type.ACCOUNT, "pw", "me@example.com", legacy));
         assertFalse(passwordUtil.verify(PasswordUtil.Type.ACCOUNT, "wrong", "me@example.com", legacy));
         assertTrue(passwordUtil.needsRehash(legacy));
+    }
+
+    @Test(timeout = 5_000L)
+    public void storedParametersCannotDictateWork() {
+        for (String iterations : new String[]{"2147483647", "1000001", "0", "-1"}) {
+            assertFalse(passwordUtil.verify(PasswordUtil.Type.USER, "pw", "id", "$pbkdf2-sha512$" + iterations + "$AAAA$AAAA"));
+        }
+        assertFalse(passwordUtil.verify(PasswordUtil.Type.USER, "pw", "id", "$pbkdf2-sha512$1000$$AAAA"));
+    }
+
+    @Test
+    public void passwordsStoredAsTypedStillVerifyAndAreFlaggedForRehash() {
+        // Pin the client digest, it must match saltHashPassword in auth.ts
+        String clientHash = PasswordUtil.clientHashPassword("typed");
+        assertEquals("WP7kmMSTB7zZgL1/q1uachemBFJ3t2H5JA+253qd1lyYtUPIXjVLe6tqgvAE//I0yyccIMMuJ6a20KY5ISyGwg==", clientHash);
+        assertTrue(passwordUtil.verify(PasswordUtil.Type.USER, clientHash, "user", "typed"));
+        assertTrue(passwordUtil.needsRehash("typed"));
+        assertFalse(passwordUtil.verify(PasswordUtil.Type.USER, "typed", "user", "typed"));
+        assertFalse(passwordUtil.verify(PasswordUtil.Type.ACCOUNT, clientHash, "user", "typed"));
+
+        String legacy = PasswordUtil.legacySaltHashPassword(PasswordUtil.Type.USER, "pw", "user");
+        assertFalse(passwordUtil.verify(PasswordUtil.Type.USER, PasswordUtil.clientHashPassword(legacy), "user", legacy));
     }
 
     @Test

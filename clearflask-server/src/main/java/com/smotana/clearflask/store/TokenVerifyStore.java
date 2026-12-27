@@ -8,11 +8,15 @@ import lombok.Builder;
 import lombok.NonNull;
 import lombok.Value;
 
+import java.time.Duration;
+
 import static io.dataspray.singletable.TableType.Primary;
 
 public interface TokenVerifyStore {
 
     Token createToken(String... targetIdParts);
+
+    Token createTokenWithExpiry(Duration expiry, String... targetIdParts);
 
     boolean useToken(String tokenStr, String... targetIdParts);
 

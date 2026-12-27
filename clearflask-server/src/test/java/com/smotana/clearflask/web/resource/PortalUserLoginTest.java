@@ -164,16 +164,16 @@ public class PortalUserLoginTest {
         assertEquals(Response.Status.BAD_REQUEST, assertUpdateRefused("new@example.com", null));
         assertEquals(Response.Status.BAD_REQUEST, assertUpdateRefused("", null));
         verifyNoInteractions(notificationService);
-
-        when(tokenVerifyStore.tryAcquireRecoveryEmail(newEmail)).thenReturn(true, false);
-        assertEquals(Response.Status.PRECONDITION_REQUIRED, assertUpdateRefused(newEmail, null));
-        assertEquals(Response.Status.PRECONDITION_REQUIRED, assertUpdateRefused(newEmail, null));
-        verify(notificationService, times(1)).onEmailVerify(any(), eq(newEmail), any());
-
         assertEquals(Response.Status.BAD_REQUEST, assertUpdateRefused(newEmail, "wrong"));
         verify(userStore, never()).updateUser(any(), any(), any(), anyBoolean());
 
-        when(tokenVerifyStore.useToken("code", "userUpdateEmailVerify", PROJECT_ID, "user", newEmail)).thenReturn(true);
+        when(tokenVerifyStore.tryAcquireRecoveryEmail(newEmail)).thenReturn(true, false);
+        updateEmail(newEmail, null);
+        updateEmail(newEmail, null);
+        verify(notificationService, times(1)).onEmailVerify(any(), eq(newEmail), any());
+        verify(userStore, times(2)).updateUser(eq(PROJECT_ID), eq("user"), argThat((UserUpdate update) -> update.getEmail() == null), eq(false));
+
+        when(tokenVerifyStore.useToken("code", "userUpdateEmailVerify/" + PROJECT_ID + "/user/" + newEmail)).thenReturn(true);
         updateEmail(newEmail, "code");
         verify(userStore).updateUser(eq(PROJECT_ID), eq("user"), any(), eq(true));
     }

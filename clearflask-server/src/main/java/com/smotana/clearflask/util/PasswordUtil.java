@@ -30,8 +30,13 @@ public class PasswordUtil {
     private static final String PBKDF2_ALGORITHM = "PBKDF2WithHmacSHA512";
     private static final String PBKDF2_PREFIX = "$pbkdf2-sha512$";
     private static final int PBKDF2_ITERATIONS = 210_000;
+    /** Far above any count written by this class; a stored value must not dictate how much work a login does. */
+    private static final int PBKDF2_ITERATIONS_MAX = 1_000_000;
     private static final int PBKDF2_SALT_BYTES = 16;
     private static final int PBKDF2_HASH_BITS = 512;
+
+    /** Base64 of a SHA-512 */
+    private static final int LEGACY_HASH_LENGTH = 88;
 
     private static final SecureRandom RANDOM = new SecureRandom();
 
@@ -74,9 +79,18 @@ public class PasswordUtil {
             return false;
         }
         if (!storedHash.startsWith(PBKDF2_PREFIX)) {
-            return MessageDigest.isEqual(
+            if (MessageDigest.isEqual(
                     storedHash.getBytes(Charsets.UTF_8),
-                    legacySaltHashPassword(type, pass, id).getBytes(Charsets.UTF_8));
+                    legacySaltHashPassword(type, pass, id).getBytes(Charsets.UTF_8))) {
+                return true;
+            }
+            // Portal password changes used to store the password exactly as typed, while clients log in with its digest.
+            // Anything shaped like a legacy hash is excluded, otherwise a leaked hash would itself be a password.
+            return type == Type.USER
+                    && storedHash.length() != LEGACY_HASH_LENGTH
+                    && MessageDigest.isEqual(
+                    pass.getBytes(Charsets.UTF_8),
+                    clientHashPassword(storedHash).getBytes(Charsets.UTF_8));
         }
         String[] parts = storedHash.substring(PBKDF2_PREFIX.length()).split("\\$");
         if (parts.length != 3) {
@@ -92,6 +106,10 @@ public class PasswordUtil {
             expected = Base64.getDecoder().decode(parts[2]);
         } catch (IllegalArgumentException ex) {
             log.warn("Malformed password hash for type {}", type, ex);
+            return false;
+        }
+        if (iterations < 1 || iterations > PBKDF2_ITERATIONS_MAX || salt.length == 0) {
+            log.warn("Password hash with unacceptable parameters for type {}, iterations {}", type, iterations);
             return false;
         }
         return MessageDigest.isEqual(expected, pbkdf2(type, pass, id, salt, iterations));
@@ -124,6 +142,11 @@ public class PasswordUtil {
         } catch (NoSuchAlgorithmException | InvalidKeySpecException ex) {
             throw new IllegalStateException("Cannot hash password", ex);
         }
+    }
+
+    /** If changed, also change saltHashPassword in auth.ts */
+    static String clientHashPassword(String pass) {
+        return Base64.getEncoder().encodeToString(Hashing.sha512().hashString(pass + ":salt:775DFB51571649109DEB70F423AF2B86:salt:", Charsets.UTF_8).asBytes());
     }
 
     /**

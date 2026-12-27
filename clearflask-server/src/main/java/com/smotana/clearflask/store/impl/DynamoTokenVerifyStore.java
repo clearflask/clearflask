@@ -71,9 +71,14 @@ public class DynamoTokenVerifyStore implements TokenVerifyStore {
     @Extern
     @Override
     public Token createToken(String... targetIdParts) {
+        return createTokenWithExpiry(config.tokenExpiry(), targetIdParts);
+    }
+
+    @Override
+    public Token createTokenWithExpiry(Duration tokenExpiry, String... targetIdParts) {
         String targetId = String.join("-", targetIdParts);
         String plaintextToken = genTokenPlaintext();
-        long expiry = Instant.now().plus(config.tokenExpiry()).getEpochSecond();
+        long expiry = Instant.now().plus(tokenExpiry).getEpochSecond();
 
         Token stored = new Token(targetId, hashToken(plaintextToken), expiry);
         tokenSchema.table().putItem(new PutItemSpec()

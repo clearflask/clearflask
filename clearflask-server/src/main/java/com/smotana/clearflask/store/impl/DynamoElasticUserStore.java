@@ -99,6 +99,7 @@ import java.io.IOException;
 import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ThreadLocalRandom;
@@ -179,7 +180,6 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
     }
 
     private static final String USER_INDEX = "user";
-    private static final String TOKEN_NON_REVOCABLE_ISSUED_AT_CLAIM = "nria";
     private static final Duration SSO_TOKEN_REUSE_GRACE = Duration.ofMinutes(5);
     /** Tokens are parsed before they are authenticated, legitimate ones are far below this. */
     private static final int MAX_TOKEN_LENGTH = 16 * 1024;
@@ -454,8 +454,28 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                                 "projectId", projectId,
                                 "type", type.getType(),
                                 "identifierHash", type.isHashed() ? hashIdentifier(identifier) : identifier))))))
-                .map(identifierUser -> getUser(projectId, identifierUser.getUserId())
-                        .orElseThrow(() -> new IllegalStateException("IdentifierUser entry exists but User doesn't for type " + type.getType() + " identifier " + identifier)));
+                .flatMap(identifierUser -> {
+                    Optional<UserModel> userOpt = getUser(projectId, identifierUser.getUserId());
+                    if (userOpt.isEmpty()) {
+                        log.warn("Removing identifier of type {} for non-existent user, projectId {} userId {}",
+                                type.getType(), projectId, identifierUser.getUserId());
+                        deleteDanglingIdentifier(identifierUser);
+                    }
+                    return userOpt;
+                });
+    }
+
+    /** Leftover from an incomplete user deletion, it would prevent the same person from signing up again. */
+    private void deleteDanglingIdentifier(IdentifierUser identifierUser) {
+        try {
+            identifierToUserIdSchema.table().deleteItem(new DeleteItemSpec()
+                    .withPrimaryKey(identifierToUserIdSchema.primaryKey(identifierUser))
+                    .withConditionExpression("#userId = :userId")
+                    .withNameMap(Map.of("#userId", "userId"))
+                    .withValueMap(Map.of(":userId", identifierUser.getUserId())));
+        } catch (ConditionalCheckFailedException ex) {
+            log.debug("Identifier already belongs to someone else, projectId {}", identifierUser.getProjectId());
+        }
     }
 
     @Override
@@ -714,7 +734,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
 
     @Override
     public UserAndIndexingFuture updateUser(String projectId, String userId, UserUpdateAdmin updatesAdmin) {
-        return updateUser(projectId, userId, updatesAdmin, null, null, null, false);
+        return updateUser(projectId, userId, updatesAdmin, false, null, null, null);
     }
 
     @FunctionalInterface
@@ -728,7 +748,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
     }
 
     @Override
-    public UserAndIndexingFuture updateUser(String projectId, String userId, UserUpdate updates, boolean emailVerified) {
+    public UserAndIndexingFuture updateUser(String projectId, String userId, UserUpdate updates, boolean newEmailVerified) {
         return updateUser(projectId, userId, new UserUpdateAdmin(
                         updates.getName(),
                         updates.getEmail(),
@@ -741,20 +761,20 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                         null,
                         updates.getPic(),
                         updates.getPicUrl()),
+                newEmailVerified,
                 updates.getIosPushToken(),
                 updates.getAndroidPushToken(),
-                updates.getBrowserPushToken(),
-                emailVerified);
+                updates.getBrowserPushToken());
     }
 
     private UserAndIndexingFuture updateUser(
             String projectId,
             String userId,
             UserUpdateAdmin updates,
+            boolean newEmailVerified,
             String iosPushToken,
             String androidPushToken,
-            String browserPushToken,
-            boolean emailVerified) {
+            String browserPushToken) {
         UserModel user = getUser(projectId, userId).get();
         if (!Strings.isNullOrEmpty(updates.getPassword()) && !Strings.isNullOrEmpty(user.getSsoGuid())) {
             throw new ApiException(Response.Status.BAD_REQUEST, "Cannot change password when using Single Sign-On");
@@ -806,7 +826,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             mysqlUpdates.setName(updates.getName());
             userUpdatedBuilder.name(updates.getName());
         }
-        if (updates.getEmail() != null) {
+        if (updates.getEmail() != null && !updates.getEmail().equals(Strings.nullToEmpty(user.getEmail()))) {
             updateAuthTokenValidityStart = true;
             nameMap.put("#email", "email");
             if (updates.getEmail().isEmpty()) {
@@ -817,13 +837,9 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             }
             nameMap.put("#emailLastUpdated", "emailLastUpdated");
             Instant emailLastUpdated;
-            if (emailVerified) {
+            if (newEmailVerified) {
                 emailLastUpdated = null;
                 removeUpdates.add("#emailLastUpdated");
-                nameMap.put("#emailVerified", "emailVerified");
-                valMap.put(":emailVerified", userSchema.toAttrValue("emailVerified", true));
-                setUpdates.add("#emailVerified = :emailVerified");
-                userUpdatedBuilder.emailVerified(true);
             } else {
                 emailLastUpdated = Instant.now();
                 valMap.put(":emailLastUpdated", userSchema.toAttrValue("emailLastUpdated", emailLastUpdated));
@@ -832,6 +848,17 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             indexUpdates.put("email", updates.getEmail());
             mysqlUpdates.setEmail(updates.getEmail());
             updateIdentifier.apply(IdentifierType.EMAIL, user.getEmail(), updates.getEmail());
+            // Whatever was proven applied to the previous email only
+            nameMap.put("#emailVerified", "emailVerified");
+            // With a guid an unset flag means unknown rather than unverified
+            if (newEmailVerified || !Strings.isNullOrEmpty(user.getSsoGuid())) {
+                valMap.put(":emailVerified", userSchema.toAttrValue("emailVerified", newEmailVerified));
+                setUpdates.add("#emailVerified = :emailVerified");
+                userUpdatedBuilder.emailVerified(newEmailVerified);
+            } else {
+                removeUpdates.add("#emailVerified");
+                userUpdatedBuilder.emailVerified(null);
+            }
             userUpdatedBuilder.email(updates.getEmail())
                     .emailLastUpdated(emailLastUpdated);
         }
@@ -936,7 +963,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             // Nothing to update
             return new UserAndIndexingFuture(user, Futures.immediateFuture(null));
         }
-        log.trace("updateUser with expression: {} {} {}", updateExpression, nameMap, valMap);
+        log.trace("updateUser with expression: {} {}", updateExpression, nameMap);
 
         Update update = new Update()
                 .withTableName(userSchema.tableName())
@@ -1212,13 +1239,10 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
         if (users.isEmpty()) {
             return Futures.immediateFuture(null);
         }
-        singleTable.retryUnprocessed(dynamoDoc.batchWriteItem(new TableWriteItems(userSchema.tableName()).withPrimaryKeysToDelete(users.stream()
-                .map(userModel -> userSchema.primaryKey(Map.of(
-                        "projectId", projectId,
-                        "userId", userModel.getUserId())))
-                .toArray(PrimaryKey[]::new))));
+        users.forEach(user -> revokeSessions(projectId, user.getUserId(), Optional.empty()));
 
-        PrimaryKey[] identifiersToDelete = users.stream()
+        // User rows go last so that a failure half way can be retried
+        batchDelete(identifierToUserIdSchema.tableName(), users.stream()
                 .map(this::getUserIdentifiers)
                 .map(ImmutableMap::entrySet)
                 .flatMap(Collection::stream)
@@ -1226,18 +1250,19 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                         "projectId", projectId,
                         "type", e.getKey().getType(),
                         "identifierHash", e.getKey().isHashed() ? hashIdentifier(e.getValue()) : e.getValue())))
-                .toArray(PrimaryKey[]::new);
-        if (identifiersToDelete.length > 0) {
-            singleTable.retryUnprocessed(dynamoDoc.batchWriteItem(new TableWriteItems(identifierToUserIdSchema.tableName()).withPrimaryKeysToDelete(identifiersToDelete)));
-        }
+                .collect(ImmutableList.toImmutableList()));
+        batchDelete(userSchema.tableName(), users.stream()
+                .map(user -> userSchema.primaryKey(Map.of(
+                        "projectId", projectId,
+                        "userId", user.getUserId())))
+                .collect(ImmutableList.toImmutableList()));
 
         updateUserCountForProject(projectId, -users.stream()
                 .filter(user -> user.getIsTracked() == Boolean.TRUE)
                 .count());
 
-        users.stream()
-                .map(UserModel::getUserId)
-                .forEach(userId -> revokeSessions(projectId, userId, Optional.empty()));
+        // Again for a login that happened while deleting
+        users.forEach(user -> revokeSessions(projectId, user.getUserId(), Optional.empty()));
 
         SettableFuture<Void> indexingFuture = SettableFuture.create();
         SearchEngine searchEngine = projectStore.getSearchEngineForProject(projectId);
@@ -1268,28 +1293,17 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
         return indexingFuture;
     }
 
+    private void batchDelete(String tableName, List<PrimaryKey> primaryKeys) {
+        Iterables.partition(primaryKeys, DYNAMO_WRITE_BATCH_MAX_SIZE).forEach(batch ->
+                singleTable.retryUnprocessed(dynamoDoc.batchWriteItem(new TableWriteItems(tableName)
+                        .withPrimaryKeysToDelete(batch.toArray(PrimaryKey[]::new)))));
+    }
+
     @Override
     public String createToken(String projectId, String userId, Duration ttl) {
         return createToken(ImmutableMap.of(
                 "pid", projectId,
                 "uid", userId), ttl);
-    }
-
-    @Override
-    public String createToken(String projectId, String userId, Duration ttl, boolean revocable) {
-        if (revocable) {
-            return createToken(projectId, userId, ttl);
-        }
-        Instant now = Instant.now();
-        return Jwts.builder()
-                .setExpiration(new Date(now.plus(ttl).toEpochMilli()))
-                .addClaims(ImmutableMap.of(
-                        "pid", projectId,
-                        "uid", userId,
-                        TOKEN_NON_REVOCABLE_ISSUED_AT_CLAIM, now.toEpochMilli()))
-                .signWith(config.tokenSignerPrivKey(), MoreConfigValueConverters.TOKEN_ALGO)
-                .compressWith(new GzipCompressionCodec())
-                .compact();
     }
 
     @Override
@@ -1372,18 +1386,6 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                 && claims.getIssuedAt() != null
                 && userOpt.get().getAuthTokenValidityStart().isAfter(claims.getIssuedAt().toInstant())) {
             log.debug("Token is created prior to revocation {}, projectId {} userId {}",
-                    userOpt.get().getAuthTokenValidityStart(), projectId, userId);
-            return Optional.empty();
-        }
-
-        // These let the previous owner of a changed email back in. That ends once someone proves they own the new one,
-        // see confirmEmail and createOrGet.
-        Long nonRevocableIssuedAt = claims.get(TOKEN_NON_REVOCABLE_ISSUED_AT_CLAIM, Long.class);
-        if (nonRevocableIssuedAt != null
-                && userOpt.get().getAuthTokenValidityStart() != null
-                && userOpt.get().getEmailLastUpdated() == null
-                && userOpt.get().getAuthTokenValidityStart().toEpochMilli() > nonRevocableIssuedAt) {
-            log.debug("Token is created prior to email being claimed {}, projectId {} userId {}",
                     userOpt.get().getAuthTokenValidityStart(), projectId, userId);
             return Optional.empty();
         }

@@ -7,6 +7,7 @@ import com.smotana.clearflask.api.model.NotificationMethods;
 import com.smotana.clearflask.api.model.Onboarding;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.ProjectStore.Project;
+import com.smotana.clearflask.store.TokenVerifyStore;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.store.UserStore.UserModel;
 import com.smotana.clearflask.store.UserStore.UserSession;
@@ -31,6 +32,7 @@ public class UserBindUtilTest {
     private final ProjectStore projectStore = mock(ProjectStore.class);
     private final AuthCookie authCookie = mock(AuthCookie.class);
     private boolean secure = true;
+    private final TokenVerifyStore tokenVerifyStore = mock(TokenVerifyStore.class);
 
     @Test
     public void authTokenOnlySignsInToItsOwnProject() throws Exception {
@@ -159,8 +161,63 @@ public class UserBindUtilTest {
         assertEquals(Optional.of(user), bind("mine", Optional.empty(), Optional.empty(), Optional.of("push")));
     }
 
+    @Test
+    public void emailChangeRecoverySignsInOnce() throws Exception {
+        UserModel user = mock(UserModel.class);
+        when(user.getProjectId()).thenReturn("mine");
+        when(user.getUserId()).thenReturn("john-doe-1");
+        when(userStore.getUser("mine", "john-doe-1")).thenReturn(Optional.of(user));
+        when(userStore.createSession(any(), anyLong(), anyBoolean())).thenReturn(new UserSession("session", "mine", "john-doe-1", 1L, null));
+        when(tokenVerifyStore.createTokenWithExpiry(any(Duration.class), anyString()))
+                .thenReturn(new TokenVerifyStore.Token("target", "se-cr_et", 1L));
+        when(tokenVerifyStore.useToken("se-cr_et", "userEmailChangeRecovery/mine/john-doe-1")).thenReturn(true, false);
+        String authToken = EmailChangeRecovery.createAuthToken(tokenVerifyStore, "mine", "john-doe-1", true, Duration.ofDays(7));
+
+        assertEquals(Optional.empty(), bind("other", authToken));
+        assertEquals(Optional.of(user), bind("mine", authToken));
+        assertEquals(Optional.empty(), bind("mine", authToken));
+        assertEquals(Optional.empty(), bind("mine", "emailchange.garbage"));
+        verify(userStore, never()).verifyToken(any());
+    }
+
+    @Test
+    public void emailChangeRecoveryIsRefusedOnceLinkedToProvider() throws Exception {
+        UserModel user = mock(UserModel.class);
+        when(user.getProjectId()).thenReturn("mine");
+        when(user.getUserId()).thenReturn("user");
+        when(user.getSsoGuid()).thenReturn("guid");
+        when(userStore.getUser("mine", "user")).thenReturn(Optional.of(user));
+        when(tokenVerifyStore.useToken("token", "userEmailChangeRecovery/mine/user")).thenReturn(true);
+
+        assertEquals(Optional.empty(), bind("mine", "emailchange.user.token"));
+        verify(userStore, never()).createSession(any(), anyLong(), anyBoolean());
+    }
+
+    @Test
+    public void emailChangeRecoveryIsRefusedOnceNewEmailIsProven() throws Exception {
+        UserModel user = mock(UserModel.class);
+        when(user.getProjectId()).thenReturn("mine");
+        when(user.getUserId()).thenReturn("user");
+        when(userStore.getUser("mine", "user")).thenReturn(Optional.of(user));
+        when(userStore.createSession(any(), anyLong(), anyBoolean())).thenReturn(session("hnew", "mine"));
+        when(tokenVerifyStore.createTokenWithExpiry(any(), eq("userEmailChangeRecovery/mine/u.user"))).thenReturn(new TokenVerifyStore.Token("target", "token", 1L));
+        when(tokenVerifyStore.useToken("token", "userEmailChangeRecovery/mine/user")).thenReturn(true);
+        when(tokenVerifyStore.useToken("token", "userEmailChangeRecovery/mine/u.user")).thenReturn(true);
+        String unverified = EmailChangeRecovery.createAuthToken(tokenVerifyStore, "mine", "user", false, Duration.ofDays(7));
+
+        assertEquals(Optional.of(user), bind("mine", unverified));
+        when(user.hasProvenEmail()).thenReturn(true);
+        assertEquals(Optional.empty(), bind("mine", unverified));
+        // Verified by whoever changed it
+        assertEquals(Optional.of(user), bind("mine", "emailchange.user.token"));
+    }
+
     private Optional<UserModel> bind(String projectId) throws Exception {
-        return bind(projectId, Optional.empty(), Optional.of("token"));
+        return bind(projectId, "token");
+    }
+
+    private Optional<UserModel> bind(String projectId, String authToken) throws Exception {
+        return bind(projectId, Optional.empty(), Optional.of(authToken));
     }
 
     private Optional<UserModel> bind(String projectId, Optional<UserSession> sessionOpt, Optional<String> authTokenOpt) throws Exception {
@@ -178,6 +235,7 @@ public class UserBindUtilTest {
         inject(bind, "userStore", userStore);
         inject(bind, "projectStore", projectStore);
         inject(bind, "authCookie", authCookie);
+        inject(bind, "tokenVerifyStore", tokenVerifyStore);
         return bind.userBind(mock(HttpServletRequest.class), mock(HttpServletResponse.class), projectId,
                 sessionOpt.map(session -> new ExtendedPrincipal("user", "127.0.0.1", Optional.empty(), Optional.empty(),
                         Optional.of(session), Optional.empty(), Optional.empty())),

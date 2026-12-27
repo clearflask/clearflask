@@ -5,6 +5,11 @@ package com.smotana.clearflask.store;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import com.amazonaws.services.dynamodbv2.document.spec.DeleteItemSpec;
+import com.google.common.collect.ImmutableList;
+import com.smotana.clearflask.web.security.Sanitizer;
+import io.dataspray.singletable.SingleTable;
+import io.dataspray.singletable.TableSchema;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.AbstractModule;
@@ -77,6 +82,8 @@ public class UserEmailLinkTest extends AbstractTest {
     private UserStore store;
     @Inject
     private ProjectStore projectStore;
+    @Inject
+    private SingleTable singleTable;
 
     private final String projectId = IdUtil.randomId();
 
@@ -480,10 +487,178 @@ public class UserEmailLinkTest extends AbstractTest {
         }
     }
 
+    @Test(timeout = 20_000L)
+    public void linkingByIntegrationKeepsAccessButVouchesForNothing() {
+        UserModel existing = createUser(false);
+        UserSession session = createSession(existing);
+        UserModel linked = store.createOrGet(projectId, "github-1", Optional.of(EMAIL), Optional.empty(), false);
+        assertEquals(existing.getUserId(), linked.getUserId());
+        assertNull(intercomIdentity(linked));
+        assertEquals(Optional.of(session), store.getSession(session.getSessionId()));
+    }
+
+    @Test(timeout = 20_000L)
+    public void linkingRemovesPreviousLoginOfUserWithUnprovenEmail() {
+        for (Boolean emailVerified : new Boolean[]{false, null}) {
+            String suffix = "-" + emailVerified;
+            String email = "victim" + suffix + "@example.com";
+            UserModel existing = createUser("victim", email, "previous" + suffix, emailVerified);
+            UserSession session = createSession(existing);
+            // Integrations must not hide the guid that has to be removed
+            assertEquals(existing, store.createOrGet(projectId, "github" + suffix, Optional.of(email), Optional.empty(), false));
+
+            assertEquals(existing.getUserId(), sso("guid" + suffix, email, null).get().getUserId());
+
+            assertEquals(Optional.empty(), store.getSession(session.getSessionId()));
+            assertEquals(Optional.empty(), store.getUserByIdentifier(projectId, IdentifierType.GUID, "previous" + suffix));
+            assertEquals(Optional.empty(), sso("previous" + suffix, email, false));
+            assertEquals(existing.getUserId(), sso("guid" + suffix, email, null).get().getUserId());
+            // Can still be linked again by a login that proves the email
+            assertEquals(existing.getUserId(), sso("previous" + suffix, email, true).get().getUserId());
+            assertEquals(existing.getUserId(), sso("guid" + suffix, email, null).get().getUserId());
+        }
+    }
+
+    @Test(timeout = 20_000L)
+    public void linkingKeepsPreviousLoginOfUserWithProvenEmail() {
+        UserModel existing = createUser("victim", EMAIL, "previous", true);
+        sso("guid", EMAIL, null);
+        assertEquals(existing.getUserId(), sso("previous", EMAIL, false).get().getUserId());
+    }
+
+    @Test(timeout = 20_000L)
+    public void linkingKeepsAccountOfProject() {
+        ProjectStore.Project project = mock(ProjectStore.Project.class);
+        when(project.isAdmin("account")).thenReturn(true);
+        when(projectStore.getProject(projectId, true)).thenReturn(Optional.of(project));
+        UserModel existing = createUser("teammate", EMAIL, "account", null);
+        sso("guid", EMAIL, true);
+        assertEquals(existing.getUserId(), store.getUserByIdentifier(projectId, IdentifierType.GUID, "account").get().getUserId());
+    }
+
+    @Test(timeout = 20_000L)
+    public void firstLoginResetsAccessWhenLinkedWithoutLogin() {
+        UserModel existing = createUser(false);
+        store.updateUser(projectId, existing.getUserId(), UserUpdate.builder().browserPushToken("push").password("hash").build());
+        UserSession session = createSession(existing);
+        store.createOrGet(projectId, "guid", Optional.of(EMAIL), Optional.empty(), false);
+        // Neither of these prove the email
+        sso("guid", EMAIL, false);
+        sso("guid", "other@example.com", true);
+        assertEquals(Optional.of(session), store.getSession(session.getSessionId()));
+
+        UserModel loggedIn = sso("guid", EMAIL, null).get();
+
+        assertEquals(existing.getUserId(), loggedIn.getUserId());
+        assertNull(loggedIn.getEmailVerified());
+        assertNull(loggedIn.getPassword());
+        assertEquals(loggedIn, store.getUser(projectId, existing.getUserId()).get());
+        assertEquals(Optional.empty(), store.getSession(session.getSessionId()));
+        assertEquals(Optional.empty(), store.getUserByIdentifier(projectId, IdentifierType.BROWSER_PUSH, "push"));
+
+        // Only the first time
+        UserSession ownSession = createSession(loggedIn);
+        sso("guid", EMAIL, null);
+        assertEquals(Optional.of(ownSession), store.getSession(ownSession.getSessionId()));
+    }
+
+    @Test(timeout = 20_000L)
+    public void loginKeepsAccessOfUserFromBeforeEmailWasTracked() {
+        UserModel legacy = createUser("legacy", EMAIL, "guid", null);
+        UserSession session = createSession(legacy);
+        assertTrue(sso("guid", EMAIL, null).isPresent());
+        assertEquals(Optional.of(session), store.getSession(session.getSessionId()));
+    }
+
+    @Test(timeout = 20_000L)
+    public void ssoTokenThatLinkedRemainsUsable() {
+        createUser(false);
+        Instant issuedAt = Instant.now().minusSeconds(60);
+        assertTrue(sso("guid", EMAIL, null, issuedAt).isPresent());
+        assertTrue(sso("guid", EMAIL, null, issuedAt).isPresent());
+    }
+
+    @Test(timeout = 20_000L)
+    public void intercomIdentityOnlyForVerifiedEmail() {
+        assertEquals("hash", intercomIdentity(sso("vouched", "a@example.com", null).get()));
+        assertEquals("hash", intercomIdentity(sso("verified", "b@example.com", true).get()));
+        assertNull(intercomIdentity(sso("unverified", "c@example.com", false).get()));
+        // Verified later
+        assertEquals("hash", intercomIdentity(sso("unverified", "c@example.com", true).get()));
+        // Never downgraded by a later login
+        assertEquals("hash", intercomIdentity(sso("unverified", "c@example.com", false).get()));
+
+        // User created before the flag was tracked for logins
+        UserModel legacy = createUser("legacy", "d@example.com", "legacy", null);
+        assertEquals("hash", intercomIdentity(legacy));
+        assertEquals("hash", intercomIdentity(sso("legacy", "other@example.com", false).get()));
+        store.updateUser(projectId, legacy.getUserId(), UserUpdateAdmin.builder().email("e@example.com").build());
+        assertNull(intercomIdentity(store.getUser(projectId, legacy.getUserId()).get()));
+
+        createUser("legacy2", "f@example.com", "legacy2", null);
+        assertNull(intercomIdentity(sso("legacy2", "f@example.com", false).get()));
+    }
+
+    @Test(timeout = 20_000L)
+    public void emailChangeClearsVerified() {
+        UserModel user = createUser("user", EMAIL, null, true);
+        assertEquals(Boolean.TRUE, store.updateUser(projectId, user.getUserId(), UserUpdate.builder().name("new").email(EMAIL).build()).getUser().getEmailVerified());
+
+        UserModel changed = store.updateUser(projectId, user.getUserId(), UserUpdate.builder().email("ceo@example.com").build()).getUser();
+        assertNull(changed.getEmailVerified());
+        assertNull(intercomIdentity(changed));
+        assertNull(store.getUser(projectId, user.getUserId()).get().getEmailVerified());
+
+        store.updateUser(projectId, user.getUserId(), UserUpdate.builder().email("mine@example.com").build(), true);
+        assertEquals(Boolean.TRUE, store.getUser(projectId, user.getUserId()).get().getEmailVerified());
+
+        store.updateUser(projectId, user.getUserId(), UserUpdateAdmin.builder().email("admin@example.com").build());
+        assertNull(store.getUser(projectId, user.getUserId()).get().getEmailVerified());
+    }
+
+    @Test(timeout = 20_000L)
+    public void deletesManyUsersWithSeveralIdentifiers() {
+        ImmutableList.Builder<String> userIds = ImmutableList.builder();
+        ImmutableList.Builder<UserSession> sessions = ImmutableList.builder();
+        for (int i = 0; i < 30; i++) {
+            UserModel user = createUser("user" + i, "user" + i + "@example.com", "guid" + i, null);
+            userIds.add(user.getUserId());
+            sessions.add(createSession(user));
+        }
+        store.deleteUsers(projectId, userIds.build());
+        userIds.build().forEach(userId -> assertEquals(Optional.empty(), store.getUser(projectId, userId)));
+        sessions.build().forEach(session -> assertEquals(Optional.empty(), store.getSession(session.getSessionId())));
+        // Same person can sign up again
+        createUser("again", "user29@example.com", "guid29", null);
+    }
+
+    @Test(timeout = 20_000L)
+    public void leftoverIdentifierIsRemoved() {
+        UserModel user = createUser(false);
+        TableSchema<UserModel> userSchema = singleTable.parseTableSchema(UserModel.class);
+        userSchema.table().deleteItem(new DeleteItemSpec().withPrimaryKey(userSchema.primaryKey(user)));
+
+        assertEquals(Optional.empty(), store.getUserByIdentifier(projectId, IdentifierType.EMAIL, EMAIL));
+        createUser(false);
+    }
+
     @Test
     public void sessionIsMarkedOnlyForHostCookies() {
         assertTrue(store.genUserSessionId(true).startsWith(UserStore.HOST_COOKIE_SESSION_ID_PREFIX));
         assertTrue(store.genUserSessionId(false).matches("[a-f0-9]{32}"));
+    }
+
+    private UserSession createSession(UserModel user) {
+        return store.createSession(user, Instant.now().plusSeconds(3600).getEpochSecond(), true);
+    }
+
+    private String intercomIdentity(UserModel user) {
+        return user.toUserMe(email -> "hash", mock(Sanitizer.class)).getIntercomIdentity();
+    }
+
+    private UserModel createUser(String name, String email, String guid, Boolean emailVerified) {
+        return store.createUser(createUserModel(false, email).toBuilder()
+                .name(name).ssoGuid(guid).emailVerified(emailVerified).build()).getUser();
     }
 
     private void assertIdentityRevoked(String guid) {

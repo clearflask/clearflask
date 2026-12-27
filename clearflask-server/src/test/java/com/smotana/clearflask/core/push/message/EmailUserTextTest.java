@@ -192,7 +192,7 @@ public class EmailUserTextTest extends AbstractTest {
                 emailVerify.email(configAdmin, "user@example.test", "code"),
                 emailLogin.email(configAdmin, "user@example.test", "code", LINK, AUTH_TOKEN),
                 onModInvite.email(configAdmin, user, LINK, AUTH_TOKEN),
-                onEmailChanged.email(configAdmin, user, "old@example.test", LINK, AUTH_TOKEN),
+                onEmailChanged.email(configAdmin, user, "old@example.test", LINK, Optional.of(AUTH_TOKEN)),
                 onPostCreatedOnBehalfOf.email(configAdmin, user, idea("title"), LINK, AUTH_TOKEN),
                 onPostCreated.email(new NotifySubscribers("title", "body"), configAdmin, user, LINK, AUTH_TOKEN),
                 onTeammateInvite.email(invitation, LINK))) {

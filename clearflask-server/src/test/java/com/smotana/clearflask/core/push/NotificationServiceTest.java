@@ -54,6 +54,7 @@ import org.junit.Test;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.Security;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
@@ -80,6 +81,8 @@ public class NotificationServiceTest extends AbstractTest {
     @Inject
     private UserStore mockUserStore;
     @Inject
+    private TokenVerifyStore mockTokenVerifyStore;
+    @Inject
     private IdeaStore mockIdeaStore;
     @Inject
     private ProjectStore mockProjectStore;
@@ -96,6 +99,7 @@ public class NotificationServiceTest extends AbstractTest {
 
         bindMock(VoteStore.class);
         bindMock(UserStore.class);
+        bindMock(TokenVerifyStore.class);
         bindMock(ContentStore.class);
         bindMock(IdeaStore.class);
         bindMock(PlanStore.class);
@@ -459,12 +463,14 @@ public class NotificationServiceTest extends AbstractTest {
                 .emailNotify(true)
                 .build();
         when(this.mockUserStore.getUser(any(), any())).thenReturn(Optional.of(user));
-        when(this.mockUserStore.createToken(any(), any(), any())).thenReturn("myAuthToken");
+        when(this.mockTokenVerifyStore.createTokenWithExpiry(any(Duration.class), any()))
+                .thenReturn(new TokenVerifyStore.Token("target", "myRecoveryToken", 1L));
 
         service.onEmailChanged(
                 versionedConfigAdmin.getConfig(),
                 user,
-                "oldEmail@email.com");
+                "oldEmail@email.com",
+                true, true);
 
         Email email = mockEmailService.sent.take();
         log.info("email {}", email);
@@ -472,6 +478,28 @@ public class NotificationServiceTest extends AbstractTest {
         assertFalse(email.getSubject(), email.getSubject().contains("__"));
         assertFalse(email.getContentHtml(), email.getContentHtml().contains("__"));
         assertFalse(email.getContentText(), email.getContentText().contains("__"));
+        assertTrue(email.getContentText(), email.getContentText().contains("authToken=emailchange." + user.getUserId() + ".myRecoveryToken"));
+
+        service.onEmailChanged(versionedConfigAdmin.getConfig(), user, "oldEmail@email.com", false, false);
+
+        email = mockEmailService.sent.take();
+        assertEquals("oldEmail@email.com", email.getToAddress());
+        assertFalse(email.getContentHtml(), email.getContentHtml().contains("authToken"));
+        assertFalse(email.getContentText(), email.getContentText().contains("authToken"));
+        assertTrue(email.getContentText(), email.getContentText().contains("/account"));
+        verify(this.mockTokenVerifyStore, times(1)).createTokenWithExpiry(any(Duration.class), any());
+    }
+
+    @Test(timeout = 10_000L)
+    public void testOnEmailLogin() throws Exception {
+        VersionedConfigAdmin versionedConfigAdmin = ModelUtil.createEmptyConfig("myProject");
+        UserModel user = MockModelUtil.getRandomUser().toBuilder().email("user@email.com").build();
+        when(this.mockUserStore.createEmailToken(any(), any())).thenReturn("myAuthToken");
+
+        service.onEmailLogin(versionedConfigAdmin.getConfig(), user, "myCode");
+
+        assertNotNull(mockEmailService.sent.take());
+        verify(this.mockUserStore).createEmailToken(user, Duration.ofMinutes(15));
     }
 
     @Test(timeout = 10_000L)
