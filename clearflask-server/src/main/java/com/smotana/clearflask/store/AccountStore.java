@@ -88,7 +88,10 @@ public interface AccountStore {
 
     Account updatePassword(String accountId, String password, Optional<String> sessionToLeaveOpt);
 
-    /** Updates the verified credentials and invalidates the account's outstanding reset links. */
+    /**
+     * Updates the verified credentials and invalidates the account's outstanding reset links. Also drops the API key of
+     * an account with an unverified email, since someone other than the owner of the mailbox may have set it.
+     */
     Optional<Account> resetPassword(Account expectedAccount, String passwordHash);
 
     /** Replaces the stored hash without touching sessions; for upgrading the hash scheme after a successful login. */
@@ -98,6 +101,7 @@ public interface AccountStore {
 
     Account updateApiKey(String accountId, String apiKey);
 
+    /** Also drops an API key set while the email was unverified, since someone else may have set it. */
     Account verifyEmail(String accountId, String expectedEmail);
 
     Optional<Account> claimEmailVerificationSend(String accountId, String expectedEmail, long now, long next);

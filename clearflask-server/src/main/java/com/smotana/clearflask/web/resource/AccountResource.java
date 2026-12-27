@@ -1101,6 +1101,10 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         ownerOld = accountStore.removeProject(ownerOld.getAccountId(), project.getProjectId()).getAccount();
         project = projectStore.changeOwner(project.getProjectId(), ownerNew.getAccountId());
         ownerNew = accountStore.addProject(ownerNew.getAccountId(), project.getProjectId()).getAccount();
+
+        if (!project.getModel().getAdminsAccountIds().contains(ownerOld.getAccountId())) {
+            projectResource.removePortalModerator(project.getProjectId(), ownerOld.getAccountId());
+        }
     }
 
     @RolesAllowed({Role.ADMINISTRATOR})
@@ -1115,10 +1119,6 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
             invoiceId = UUID.fromString(invoiceIdStr);
         } catch (IllegalArgumentException ex) {
             throw new ApiException(Response.Status.BAD_REQUEST, "Invalid invoice number", ex);
-
-        if (!project.getModel().getAdminsAccountIds().contains(ownerOld.getAccountId())) {
-            projectResource.removePortalModerator(project.getProjectId(), ownerOld.getAccountId());
-        }
         }
         boolean isSuperAdmin = getExtendedPrincipal()
                 .flatMap(ExtendedPrincipal::getAuthenticatedSuperAccountIdOpt)
@@ -1645,7 +1645,8 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                 .emailVerificationRequired(adminEmailVerification.requiresVerification(account))
                 .emailVerificationMode(AccountAdmin.EmailVerificationModeEnum.valueOf(adminEmailVerification.mode().name().toUpperCase(java.util.Locale.ROOT)));
         if (Boolean.FALSE.equals(account.getEmailVerified())) {
-            builder.cfJwt("").isSuperAdmin(false);
+            // These all vouch for ownership of the email address
+            builder.cfJwt("").isSuperAdmin(false).intercomIdentity(null).chatwootIdentity(null);
             if (adminEmailVerification.requiresVerification(account)) builder.apiKey(null);
         }
         return builder.build();
@@ -1672,9 +1673,14 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
     @Override
     public AccountAdmin accountVerifyEmailAdmin(AccountVerifyEmailAdmin verification) {
         if (verification == null) throw new ApiException(Response.Status.BAD_REQUEST, "Verification token is required.");
-        Account account = adminEmailVerification.verify(verificationAccount(), verification.getToken());
+        Account accountBefore = verificationAccount();
+        AccountStore.AccountSession session = getExtendedPrincipal().flatMap(ExtendedPrincipal::getAccountSessionOpt).get();
+        Account account = adminEmailVerification.verify(accountBefore, verification.getToken());
+        if (Boolean.FALSE.equals(accountBefore.getEmailVerified())) {
+            // Other sessions predate proof of who owns the email address
+            accountStore.revokeSessions(account.getAccountId(), session.getSessionId());
+        }
         if (superAdminPredicate.isEmailSuperAdmin(account.getEmail())) {
-            AccountStore.AccountSession session = getExtendedPrincipal().flatMap(ExtendedPrincipal::getAccountSessionOpt).get();
             authCookie.setAuthCookie(request, response, SUPER_ADMIN_AUTH_COOKIE_NAME, session.getSessionId(), session.getTtlInEpochSec());
         }
         return toAccountAdmin(account);
