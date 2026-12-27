@@ -873,7 +873,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         UserModel user = getCfUserFromSlackUser(project.getProjectId(), event.getUserId());
 
         // Parse message: first line is title, rest is description
-        String[] parts = parseSlackMessage(event.getText());
+        String[] parts = SlackMessageText.toTitleAndDescription(event.getText());
         String title = parts[0];
         String description = parts[1];
 
@@ -1011,7 +1011,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                 user.getPicUrl(),
                 Instant.now(),
                 null,
-                markdownAndQuillUtil.markdownToQuill(project.getProjectId(), "slack-new-comment", commentId, slackMrkdwnToMarkdown(event.getText())),
+                markdownAndQuillUtil.markdownToQuill(project.getProjectId(), "slack-new-comment", commentId, SlackMessageText.toMarkdown(event.getText())),
                 0,
                 0)).map(Function.identity());
 
@@ -1036,7 +1036,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
             if (!isPostSyncedFromSlack(project, event, msgMappingOpt.get())) {
                 return;
             }
-            String[] parts = parseSlackMessage(event.getText());
+            String[] parts = SlackMessageText.toTitleAndDescription(event.getText());
             try {
                 ideaStore.updateIdea(project.getProjectId(), msgMappingOpt.get().getPostId(),
                         com.smotana.clearflask.api.model.IdeaUpdateAdmin.builder()
@@ -1067,7 +1067,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                                     .content(markdownAndQuillUtil.markdownToQuill(
                                             project.getProjectId(), "slack-edit-comment",
                                             commentMappingOpt.get().getCommentId(),
-                                            slackMrkdwnToMarkdown(event.getText())))
+                                            SlackMessageText.toMarkdown(event.getText())))
                                     .build());
                 } catch (Exception e) {
                     log.warn("Failed to update comment from Slack edit", e);
@@ -1719,77 +1719,6 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                 null, // formerModGuid
                 true // importedOnly
         ));
-    }
-
-    /**
-     * Parse a Slack message into title and description.
-     * First line (or first sentence) becomes title, rest becomes description.
-     */
-    private String[] parseSlackMessage(String text) {
-        if (Strings.isNullOrEmpty(text)) {
-            return new String[]{"Untitled", ""};
-        }
-
-        // Convert Slack mrkdwn to markdown first
-        String markdown = slackMrkdwnToMarkdown(text);
-
-        // Split by newline
-        int newlineIndex = markdown.indexOf('\n');
-        if (newlineIndex > 0 && newlineIndex < 200) {
-            String title = markdown.substring(0, newlineIndex).trim();
-            String description = markdown.substring(newlineIndex + 1).trim();
-            return new String[]{title, description};
-        }
-
-        // If no newline, use first sentence or first 100 chars
-        int periodIndex = markdown.indexOf(". ");
-        if (periodIndex > 0 && periodIndex < 200) {
-            String title = markdown.substring(0, periodIndex + 1).trim();
-            String description = markdown.substring(periodIndex + 2).trim();
-            return new String[]{title, description};
-        }
-
-        // Use entire text as title if short enough
-        if (markdown.length() <= 200) {
-            return new String[]{markdown, ""};
-        }
-
-        // Truncate for title
-        return new String[]{markdown.substring(0, 200) + "...", markdown};
-    }
-
-    /**
-     * Convert Slack mrkdwn format to standard Markdown.
-     */
-    private String slackMrkdwnToMarkdown(String mrkdwn) {
-        if (Strings.isNullOrEmpty(mrkdwn)) {
-            return "";
-        }
-
-        String result = mrkdwn;
-
-        // Convert bold: *text* → **text**
-        result = result.replaceAll("\\*([^*]+)\\*", "**$1**");
-
-        // Convert italic: _text_ → *text*
-        result = result.replaceAll("_([^_]+)_", "*$1*");
-
-        // Convert strikethrough: ~text~ → ~~text~~
-        result = result.replaceAll("~([^~]+)~", "~~$1~~");
-
-        // Convert links: <url|text> → [text](url)
-        result = result.replaceAll("<(https?://[^|>]+)\\|([^>]+)>", "[$2]($1)");
-
-        // Convert bare links: <url> → url
-        result = result.replaceAll("<(https?://[^>]+)>", "$1");
-
-        // Convert user mentions: <@U123> → @user
-        result = result.replaceAll("<@([A-Z0-9]+)>", "@$1");
-
-        // Convert channel mentions: <#C123|channel> → #channel
-        result = result.replaceAll("<#[A-Z0-9]+\\|([^>]+)>", "#$1");
-
-        return result;
     }
 
     private String formatPostForSlack(Project project, IdeaModel idea, UserModel author) {
