@@ -5,10 +5,13 @@ package com.smotana.clearflask.logging;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.pattern.Converter;
 import org.apache.commons.lang.StringEscapeUtils;
+import org.apache.commons.lang.StringUtils;
 
 import static ch.qos.logback.core.CoreConstants.LINE_SEPARATOR;
 
 public class HTMLLayout extends ch.qos.logback.classic.html.HTMLLayout {
+    private static final int MAX_FIELD_LENGTH = 10_000;
+
     @Override
     public String doLayout(ILoggingEvent event) {
         StringBuilder buf = new StringBuilder();
@@ -54,7 +57,7 @@ public class HTMLLayout extends ch.qos.logback.classic.html.HTMLLayout {
         // c.write(buf, event);
         // Need to escape and wrap in <pre></pre>
         buf.append("<pre>");
-        buf.append(StringEscapeUtils.escapeHtml(c.convert(event)));
+        buf.append(StringEscapeUtils.escapeHtml(StringUtils.abbreviate(c.convert(event), MAX_FIELD_LENGTH)));
         buf.append("</pre>");
         buf.append("</td>");
         buf.append(LINE_SEPARATOR);
