@@ -222,11 +222,8 @@ public class WeeklyDigestServiceRunTest extends AbstractTest {
                 })));
         when(notificationStore.notificationList(any(), any(), any())).thenAnswer(call -> {
             int page = call.<Optional<String>>getArgument(2).map(Integer::parseInt).orElse(0);
-            NotificationModel notification = mock(NotificationModel.class);
-            when(notification.getCreated()).thenReturn(pageTime(page));
-            when(notification.getDescription()).thenReturn("notification" + page);
-            when(notification.getLinkPath()).thenReturn("/account");
-            return new NotificationListResponse(ImmutableList.of(notification), Optional.of(String.valueOf(page + 1)));
+            return new NotificationListResponse(ImmutableList.of(notification("notification" + page, pageTime(page))),
+                    page == 3 ? Optional.empty() : Optional.of(String.valueOf(page + 1)));
         });
         when(ideaStore.searchIdeas(any(), any(IdeaSearchAdmin.class), anyBoolean(), any())).thenAnswer(call -> {
             int page = call.<Optional<String>>getArgument(3).map(Integer::parseInt).orElse(0);
@@ -244,6 +241,50 @@ public class WeeklyDigestServiceRunTest extends AbstractTest {
         assertEquals(25, sections.get(1).getItems().size());
         assertEquals("1-0", sections.get(2).getItems().get(0).getText());
         assertEquals("https://portal.example/user/1-0", sections.get(2).getItems().get(0).getLink());
+        // Paging stops early which would leave scrolls open
+        verify(userStore, never()).searchUsers(any(), any(), eq(true), any(), any());
+        verify(ideaStore, never()).searchIdeas(any(), any(IdeaSearchAdmin.class), eq(true), any());
+    }
+
+    @Test(timeout = 10_000L)
+    public void findsNotificationsInAnyOrder() throws Exception {
+        project("project", "a");
+        Account a = account("a", SubscriptionStatus.ACTIVE, ImmutableSet.of("project"), ImmutableSet.of());
+        accounts(a);
+        ImmutableList<NotificationModel> notifications = ImmutableList.of(
+                notification("old", start.minusSeconds(60)),
+                notification("first", duringWeek),
+                notification("new", afterWeek),
+                notification("last", duringWeek.plusSeconds(120)),
+                notification("older", start.minusSeconds(120)),
+                notification("middle", duringWeek.plusSeconds(60)));
+        when(notificationStore.notificationList(any(), any(), any())).thenAnswer(call -> {
+            int page = call.<Optional<String>>getArgument(2).map(Integer::parseInt).orElse(0);
+            return new NotificationListResponse(ImmutableList.of(notifications.get(page)),
+                    page == 5 ? Optional.empty() : Optional.of(String.valueOf(page + 1)));
+        });
+
+        service.processAll();
+
+        DigestSection section = digest(a).getProjects().get(0).getSections().get(0);
+        assertEquals("Missed notifications", section.getSectionName());
+        assertEquals(ImmutableList.of("last", "middle", "first"),
+                section.getItems().stream().map(DigestItem::getText).collect(ImmutableList.toImmutableList()));
+    }
+
+    @Test(timeout = 10_000L)
+    public void showsThatNotAllNotificationsWereRead() throws Exception {
+        project("project", "a");
+        Account a = account("a", SubscriptionStatus.ACTIVE, ImmutableSet.of("project"), ImmutableSet.of());
+        accounts(a);
+        NotificationModel old = notification("old", start.minusSeconds(60));
+        NotificationModel missed = notification("missed", duringWeek);
+        when(notificationStore.notificationList(any(), any(), any())).thenAnswer(call -> new NotificationListResponse(
+                ImmutableList.of(call.<Optional<String>>getArgument(2).isEmpty() ? missed : old), Optional.of("next")));
+
+        service.processAll();
+
+        assertEquals("Missed notifications (1+)", digest(a).getProjects().get(0).getSections().get(0).getSectionName());
     }
 
     @Test(timeout = 10_000L)
@@ -265,6 +306,14 @@ public class WeeklyDigestServiceRunTest extends AbstractTest {
 
     private Instant pageTime(int page) {
         return page == 0 ? afterWeek : page <= 2 ? duringWeek : start.minusSeconds(60);
+    }
+
+    private static NotificationModel notification(String description, Instant created) {
+        NotificationModel notification = mock(NotificationModel.class);
+        when(notification.getCreated()).thenReturn(created);
+        when(notification.getDescription()).thenReturn(description);
+        when(notification.getLinkPath()).thenReturn("/account");
+        return notification;
     }
 
     private IdeaModel idea(String id) {

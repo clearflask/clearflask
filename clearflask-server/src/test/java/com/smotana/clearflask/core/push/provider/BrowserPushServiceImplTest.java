@@ -22,6 +22,7 @@ import org.slf4j.LoggerFactory;
 import javax.ws.rs.core.Response;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -60,10 +61,10 @@ public class BrowserPushServiceImplTest {
     }
 
     @Test
-    public void failuresDoNotLogSubscriptionOrLoginLink() throws Exception {
+    public void failuresDoNotLogSubscription() throws Exception {
         String subscriptionJson = "{\"endpoint\":\"https://push.example/secret-endpoint\",\"keys\":{\"p256dh\":\"secret-key\",\"auth\":\"secret-auth\"}}";
         BrowserPushService.BrowserPush push = new BrowserPushService.BrowserPush(
-                subscriptionJson, "title", "body", "project", "user", "https://portal.example/post?authToken=secret-token");
+                subscriptionJson, "title", "body", "project", "user", "https://portal.example/post/idea");
         assertFalse(push.toString(), push.toString().contains("secret"));
 
         BrowserPushServiceImpl service = new BrowserPushServiceImpl();
@@ -93,11 +94,19 @@ public class BrowserPushServiceImplTest {
     @Test
     public void payloadHasTheLinkToOpen() {
         BrowserPushServiceImpl.Payload payload = BrowserPushServiceImpl.payload(new BrowserPushService.BrowserPush(
-                "{}", "title", "body", "project", "user", "https://portal.example/post?authToken=secret-token"));
+                "{}", "title", "body", "project", "user", "https://portal.example/post/idea"));
         // Read by sw.js
-        assertEquals("https://portal.example/post?authToken=secret-token", new Gson().toJsonTree(payload).getAsJsonObject()
+        assertEquals("https://portal.example/post/idea", new Gson().toJsonTree(payload).getAsJsonObject()
                 .getAsJsonObject("notificationOptions").getAsJsonObject("data").get("url").getAsString());
-        assertFalse(payload.toString(), payload.toString().contains("secret"));
+    }
+
+    @Test
+    public void payloadFitsPushServiceLimit() {
+        for (String character : new String[]{"\u6f22", "\u0416", "<", "\u0001"}) {
+            String json = new Gson().toJson(BrowserPushServiceImpl.payload(new BrowserPushService.BrowserPush(
+                    "{}", character.repeat(5000), character.repeat(5000), "project", "user", "https://portal.example/post/idea")));
+            assertTrue(json.getBytes(StandardCharsets.UTF_8).length < 3500);
+        }
     }
 
     @Test

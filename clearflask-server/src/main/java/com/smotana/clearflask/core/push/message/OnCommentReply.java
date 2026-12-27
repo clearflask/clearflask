@@ -106,7 +106,7 @@ public class OnCommentReply {
         );
     }
 
-    public BrowserPush browserPush(UserModel user, AuthorType userAuthorType, UserModel sender, IdeaModel idea, CommentModel comment, String link, String authToken) {
+    public BrowserPush browserPush(UserModel user, AuthorType userAuthorType, UserModel sender, IdeaModel idea, CommentModel comment, String link) {
         checkArgument(!Strings.isNullOrEmpty(user.getBrowserPushToken()));
 
         String subject = shortSubject(userAuthorType, sender, idea);
@@ -119,7 +119,7 @@ public class OnCommentReply {
                 content,
                 idea.getProjectId(),
                 user.getUserId(),
-                link + "?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken
+                link
         );
     }
 

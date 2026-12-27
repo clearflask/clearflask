@@ -92,7 +92,7 @@ public class OnPostCreatedOnBehalfOf {
         );
     }
 
-    public BrowserPush browserPush(ConfigAdmin configAdmin, UserModel author, IdeaModel idea, String link, String authToken) {
+    public BrowserPush browserPush(ConfigAdmin configAdmin, UserModel author, IdeaModel idea, String link) {
         checkArgument(!Strings.isNullOrEmpty(author.getBrowserPushToken()));
 
         String subject = replaceTemplateVariables(config.subjectTemplate(), configAdmin, idea, TITLE_LENGTH_BROWSER_PUSH);
@@ -104,7 +104,7 @@ public class OnPostCreatedOnBehalfOf {
                 content,
                 configAdmin.getProjectId(),
                 author.getUserId(),
-                link + "?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken
+                link
         );
     }
 

@@ -94,7 +94,7 @@ public class OnCreditChange {
         );
     }
 
-    public BrowserPush browserPush(ConfigAdmin configAdmin, UserModel user, TransactionModel transaction, String link, String authToken) {
+    public BrowserPush browserPush(ConfigAdmin configAdmin, UserModel user, TransactionModel transaction, String link) {
         checkArgument(!Strings.isNullOrEmpty(user.getBrowserPushToken()));
 
         ImmutableMap<String, String> values = values(configAdmin, transaction, false);
@@ -107,7 +107,7 @@ public class OnCreditChange {
                 content,
                 transaction.getProjectId(),
                 user.getUserId(),
-                link + "?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken
+                link
         );
     }
 

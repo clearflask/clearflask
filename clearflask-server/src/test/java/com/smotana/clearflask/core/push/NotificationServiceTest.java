@@ -9,6 +9,7 @@ import com.google.common.collect.ImmutableCollection;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Maps;
 import com.google.common.util.concurrent.ControllableSleepingStopwatch;
 import com.google.common.util.concurrent.GuavaRateLimiters;
 import com.google.common.util.concurrent.Uninterruptibles;
@@ -42,6 +43,7 @@ import com.smotana.clearflask.store.NotificationStore.NotificationModel;
 import com.smotana.clearflask.store.UserStore.UserModel;
 import com.smotana.clearflask.store.VoteStore.ExpressModel;
 import com.smotana.clearflask.store.VoteStore.FundModel;
+import com.smotana.clearflask.store.VoteStore.FundModel;
 import com.smotana.clearflask.store.VoteStore.TransactionModel;
 import com.smotana.clearflask.store.VoteStore.VoteModel;
 import com.smotana.clearflask.testutil.AbstractTest;
@@ -66,10 +68,13 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static com.smotana.clearflask.testutil.HtmlUtil.textToSimpleHtml;
 import static nl.martijndwars.webpush.Utils.ALGORITHM;
@@ -470,8 +475,8 @@ public class NotificationServiceTest extends AbstractTest {
         assertNotNull(push);
         assertFalse(push.getTitle(), push.getTitle().contains("__"));
         assertFalse(push.getBody(), push.getBody().contains("__"));
-        assertEquals("https://" + versionedConfigAdmin.getConfig().getSlug() + ".localhost:8080/account?authToken=myAuthToken", push.getUrl());
-        assertTrue(email.getContentText(), email.getContentText().contains(push.getUrl()));
+        assertEquals("https://" + versionedConfigAdmin.getConfig().getSlug() + ".localhost:8080/account", push.getUrl());
+        assertTrue(email.getContentText(), email.getContentText().contains(push.getUrl() + "?authToken=myAuthToken"));
         assertNotNull(inApp);
         assertFalse(inApp.getDescription(), inApp.getDescription().contains("__"));
     }
@@ -945,6 +950,9 @@ public class NotificationServiceTest extends AbstractTest {
                 ExpressModel.builder().projectId(projectId).userId("voter").targetId(idea.getIdeaId()).expressions(ImmutableSet.of()).build(),
                 ExpressModel.builder().projectId(projectId).userId("reacted").targetId(idea.getIdeaId()).expressions(ImmutableSet.of()).build()), Optional.empty()));
 
+        when(this.mockVoteStore.fundListByTarget(any(), any(), any())).thenReturn(new VoteStore.ListResponse<>(ImmutableList.of(
+                FundModel.builder().projectId(projectId).userId("funder").targetId(idea.getIdeaId()).fundAmount(1L).build()), Optional.empty()));
+
         // Author did not vote
         service.onStatusOrResponseChanged(config, idea, true, false, Optional.empty());
         assertTrue(mockEmailService.sent.peek().getContentText().contains("A post you created"));
@@ -954,9 +962,23 @@ public class NotificationServiceTest extends AbstractTest {
         assertSentTo(ImmutableSet.of());
 
         // Each user is only notified once
-        service.onStatusOrResponseChanged(config, idea.toBuilder().votersCount(2L).expressions(ImmutableMap.of("x", 2L)).build(),
+        service.onStatusOrResponseChanged(config, idea.toBuilder().fundersCount(1L).votersCount(2L).expressions(ImmutableMap.of("x", 2L)).build(),
                 true, false, Optional.empty());
-        assertSentTo(ImmutableSet.of("author", "voter", "reacted"));
+        Map<String, String> actionByEmail = Maps.newHashMap();
+        for (Email email : mockEmailService.sent) {
+            Matcher matcher = Pattern.compile("A post you ([a-z ]+),").matcher(email.getContentText());
+            assertTrue(email.getContentText(), matcher.find());
+            actionByEmail.put(email.getToAddress(), matcher.group(1));
+        }
+        assertEquals(ImmutableMap.of(
+                recipient(projectId, "author", null, null).getEmail(), "created",
+                recipient(projectId, "funder", null, null).getEmail(), "funded",
+                recipient(projectId, "voter", null, null).getEmail(), "voted on",
+                recipient(projectId, "reacted", null, null).getEmail(), "reacted to"), actionByEmail);
+        for (BrowserPush push : mockBrowserPushService.sent) {
+            assertFalse(push.getUrl(), push.getUrl().contains("authToken"));
+        }
+        assertSentTo(ImmutableSet.of("author", "funder", "voter", "reacted"));
     }
 
     @Test(timeout = 10_000L)

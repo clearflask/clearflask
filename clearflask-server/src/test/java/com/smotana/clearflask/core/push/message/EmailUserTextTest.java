@@ -246,7 +246,7 @@ public class EmailUserTextTest extends AbstractTest {
         assertTrue(email.getContentHtml(), email.getContentHtml().contains("Hi &lt;all&gt;,<br><br>Version 2 is out.<br>Read more<br><br>Update from"));
         when(user.getBrowserPushToken()).thenReturn("token");
         when(user.getUserId()).thenReturn("user");
-        assertEquals("Hi <all>,\n\nVersion 2 is out.\nRead more", onPostCreated.browserPush(notify, configAdmin, user, LINK, AUTH_TOKEN).getBody());
+        assertEquals("Hi <all>,\n\nVersion 2 is out.\nRead more", onPostCreated.browserPush(notify, configAdmin, user, LINK).getBody());
 
         String response = onStatusOrResponseChange.email(user, idea("title"), configAdmin, SubscriptionAction.VOTED, LINK,
                 Optional.empty(), Optional.of("First\nsecond"), AUTH_TOKEN).getContentText();

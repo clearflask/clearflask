@@ -27,7 +27,7 @@ const click = (listener: (event: any) => void, data: any) => {
 
 test('clicking a notification opens its link', async () => {
   const { listeners, clients, self } = loadServiceWorker();
-  const url = 'https://portal.example/post/abc?authToken=token';
+  const url = 'https://portal.example/post/abc';
   const payload = { notificationTitle: 'title', notificationOptions: { body: 'body', data: { url } } };
   let shown;
   listeners['push']({ data: { json: () => payload }, waitUntil: promise => { shown = promise; } });

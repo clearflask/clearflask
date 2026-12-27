@@ -20,10 +20,10 @@ import com.smotana.clearflask.web.ApiException;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.NonNull;
-import lombok.ToString;
 import lombok.Value;
 import lombok.extern.slf4j.Slf4j;
 import nl.martijndwars.webpush.*;
+import org.apache.commons.lang.StringUtils;
 import org.apache.http.Header;
 import org.apache.http.HttpResponse;
 import org.apache.http.client.methods.CloseableHttpResponse;
@@ -97,11 +97,13 @@ public class BrowserPushServiceImpl implements BrowserPushService {
         @Value
         @AllArgsConstructor
         public static class Data {
-            /** Contains a login token */
-            @ToString.Exclude
             private final String url;
         }
     }
+
+    /** Push services accept about 4KB, a character may take up to 6 bytes as JSON */
+    private static final int TITLE_MAX_LENGTH = 100;
+    private static final int BODY_MAX_LENGTH = 300;
 
     @Inject
     private Config config;
@@ -208,10 +210,10 @@ public class BrowserPushServiceImpl implements BrowserPushService {
     @VisibleForTesting
     static Payload payload(BrowserPush browserPush) {
         return Payload.builder()
-                .notificationTitle(browserPush.getTitle())
+                .notificationTitle(StringUtils.abbreviate(browserPush.getTitle(), TITLE_MAX_LENGTH))
                 .notificationOptions(Payload.Options.builder()
                         .silent(true)
-                        .body(browserPush.getBody())
+                        .body(StringUtils.abbreviate(browserPush.getBody(), BODY_MAX_LENGTH))
                         .data(new Payload.Data(browserPush.getUrl()))
                         .build())
                 .build();

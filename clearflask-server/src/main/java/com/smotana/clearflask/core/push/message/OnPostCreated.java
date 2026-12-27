@@ -69,7 +69,7 @@ public class OnPostCreated {
         );
     }
 
-    public BrowserPush browserPush(NotifySubscribers notifySubscribers, ConfigAdmin configAdmin, UserModel user, String link, String authToken) {
+    public BrowserPush browserPush(NotifySubscribers notifySubscribers, ConfigAdmin configAdmin, UserModel user, String link) {
         checkArgument(!Strings.isNullOrEmpty(user.getBrowserPushToken()));
 
         String subject = emailTemplates.sanitize(notifySubscribers.getTitle());
@@ -81,7 +81,7 @@ public class OnPostCreated {
                 content,
                 configAdmin.getProjectId(),
                 user.getUserId(),
-                link + "?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken
+                link
         );
     }
 

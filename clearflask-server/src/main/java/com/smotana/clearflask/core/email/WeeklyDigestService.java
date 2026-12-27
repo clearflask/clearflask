@@ -10,6 +10,7 @@ import com.google.common.cache.LoadingCache;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Lists;
 import com.google.common.util.concurrent.*;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
@@ -33,6 +34,7 @@ import com.smotana.clearflask.store.*;
 import com.smotana.clearflask.store.AccountStore.Account;
 import com.smotana.clearflask.store.AccountStore.SearchAccountsResponse;
 import com.smotana.clearflask.store.IdeaStore.IdeaModel;
+import com.smotana.clearflask.store.NotificationStore.NotificationModel;
 import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.dynamo.DefaultDynamoDbProvider;
 import com.smotana.clearflask.store.dynamo.EmbeddedDynamoDbProvider;
@@ -50,6 +52,7 @@ import org.jetbrains.annotations.NotNull;
 import java.time.*;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -446,7 +449,8 @@ public class WeeklyDigestService extends ManagedService {
         SectionBuilder section = new SectionBuilder(digestRun, title);
         Optional<String> cursorOpt = Optional.empty();
         do {
-            IdeaStore.SearchResponse response = ideaStore.searchIdeas(project.getProjectId(), search, true, cursorOpt);
+            // An accurate cursor would leave a scroll open in ElasticSearch as paging stops early
+            IdeaStore.SearchResponse response = ideaStore.searchIdeas(project.getProjectId(), search, false, cursorOpt);
             cursorOpt = response.getCursorOpt();
             ImmutableMap<String, IdeaModel> ideas = ideaStore.getIdeas(project.getProjectId(), response.getIdeaIds());
             response.getIdeaIds().stream()
@@ -463,7 +467,7 @@ public class WeeklyDigestService extends ManagedService {
         SectionBuilder section = new SectionBuilder(digestRun, title);
         Optional<String> cursorOpt = Optional.empty();
         do {
-            UserStore.SearchUsersResponse response = userStore.searchUsers(project.getProjectId(), search, true, cursorOpt, Optional.empty());
+            UserStore.SearchUsersResponse response = userStore.searchUsers(project.getProjectId(), search, false, cursorOpt, Optional.empty());
             cursorOpt = response.getCursorOpt();
             ImmutableMap<String, UserModel> users = userStore.getUsers(project.getProjectId(), response.getUserIds());
             response.getUserIds().stream()
@@ -479,19 +483,24 @@ public class WeeklyDigestService extends ManagedService {
 
     private Optional<DigestSection> processSectionNotifications(DigestRun digestRun, Project project, UserModel adminUser) {
         SectionBuilder section = new SectionBuilder(digestRun, "Missed notifications");
+        // Pages are not in order of time, notification ids are not chronological
+        List<NotificationModel> notifications = Lists.newArrayList();
         Optional<String> cursorOpt = Optional.empty();
         do {
             NotificationStore.NotificationListResponse response = notificationStore.notificationList(
                     project.getProjectId(), adminUser.getUserId(), cursorOpt);
             cursorOpt = response.getCursorOpt();
-            response.getNotifications().forEach(notification -> section.add(notification.getCreated(), () -> new DigestItem(
-                    notification.getDescription(),
-                    project.getLink() + notification.getLinkPath())));
+            notifications.addAll(response.getNotifications());
         } while (section.hasNextPage(cursorOpt));
+        notifications.stream()
+                .sorted(Comparator.comparing(NotificationModel::getCreated).reversed())
+                .forEach(notification -> section.add(notification.getCreated(), () -> new DigestItem(
+                        notification.getDescription(),
+                        project.getLink() + notification.getLinkPath())));
         return section.build();
     }
 
-    /** Collects what was created during the week from pages sorted by newest first */
+    /** Collects what was created during the week, to be added by newest first */
     @RequiredArgsConstructor
     private static class SectionBuilder {
         private final DigestRun digestRun;
@@ -520,10 +529,13 @@ public class WeeklyDigestService extends ManagedService {
             if (total == 0) {
                 return Optional.empty();
             }
-            return Optional.of(new DigestSection(
-                    total <= SECTION_MAX_ITEMS ? title
-                            : title + " (" + SECTION_MAX_ITEMS + " of " + total + (isCutShort ? "+" : "") + ")",
-                    items.build()));
+            String count = "";
+            if (total > SECTION_MAX_ITEMS) {
+                count = " (" + SECTION_MAX_ITEMS + " of " + total + (isCutShort ? "+" : "") + ")";
+            } else if (isCutShort) {
+                count = " (" + total + "+)";
+            }
+            return Optional.of(new DigestSection(title + count, items.build()));
         }
     }
 
