@@ -16,12 +16,14 @@ jest.mock('../index-ssr', () => ({ renderIndexSsr: props => mockRenderIndexSsr(p
 const RAW_HTML = '<html><head><title>x</title><script defer="defer" src="https://clearflask.com/main.js"></script></head><body></body></html>';
 const previousEnv = process.env.ENV;
 let publicPath: string;
+const publicPaths: string[] = [];
 
 beforeEach(() => {
   jest.resetModules();
   jest.useFakeTimers();
   jest.spyOn(console, 'warn').mockImplementation(() => { });
   publicPath = fs.mkdtempSync(path.join(os.tmpdir(), 'connect-'));
+  publicPaths.push(publicPath);
   fs.writeFileSync(path.join(publicPath, 'index.html'), RAW_HTML);
   fs.writeFileSync(path.join(publicPath, 'loadable-stats.json'), JSON.stringify({
     namedChunkGroups: { main: { assets: [], chunks: [], childAssets: {} } }, chunks: [], publicPath: '/', assetsByChunkName: {},
@@ -32,9 +34,13 @@ afterEach(() => {
   jest.useRealTimers();
   jest.restoreAllMocks();
   process.env.ENV = previousEnv;
-  fs.readdirSync(publicPath).forEach(file => fs.unlinkSync(path.join(publicPath, file)));
-  fs.rmdirSync(publicPath);
 });
+
+// Not after each test, as the renderer may still be reading
+afterAll(() => publicPaths.forEach(dir => {
+  fs.readdirSync(dir).forEach(file => fs.unlinkSync(path.join(dir, file)));
+  fs.rmdirSync(dir);
+}));
 
 const requestOverCapacity = async (env: string, parentDomain: string) => {
   process.env.ENV = env;
@@ -75,6 +81,34 @@ test.each<[string, () => string]>([
     });
     expect(added.length).toBeGreaterThan(0);
     expect(claimed.size).toBe(added.length);
+  } finally {
+    mockRenderIndexSsr = mockPileUp;
+  }
+});
+
+test('user content that looks like a template placeholder is left as is', async () => {
+  jest.useRealTimers();
+  jest.spyOn(console, 'info').mockImplementation(() => { });
+  mockRenderIndexSsr = ({ renderResult, storesState }) => {
+    renderResult.title = '%SCRIPT_TAGS% $& | Project';
+    renderResult.extractor.getScriptTags = () => '<script src="/main.js"></script>';
+    storesState.serverStores = { project: { getState: () => ({ name: '%I18N_INIT_LNG%' }) } };
+    return '<img alt="%STORE_CONTENT%">';
+  };
+  try {
+    process.env.ENV = 'selfhost';
+    Object.assign(require('./config').default, { publicPath, parentDomain: 'example.com' });
+    fs.writeFileSync(path.join(publicPath, 'index.html'), '<html><head><title>x</title><link id="favicon"></head><body><div id="mainScreen"></div></body></html>');
+    const req = { app: { settings: {} }, protocol: 'http', headers: { host: 'example.com' }, socket: { remoteAddress: '127.0.0.1' }, path: '/', url: '/', i18n: { language: 'en', services: { resourceStore: { data: {} } } } };
+    const html = await new Promise<string>((resolve, reject) => {
+      const res: any = { locals: {}, header: jest.fn(), status: jest.fn(), writeHead: jest.fn(), end: resolve };
+      require('./renderer').default()(req, res, reject);
+    });
+    expect(html).toContain('<title>%SCRIPT_TAGS% $&amp; | Project</title>');
+    expect(html).toContain('<img alt="%STORE_CONTENT%">');
+    expect(html.split('<script src="/main.js"></script>')).toHaveLength(2);
+    expect(html.split('id="__SSR_STORE_INITIAL_STATE__"')).toHaveLength(2);
+    expect(html.split('id="__SSR_I18N_INIT_LNG__"')).toHaveLength(2);
   } finally {
     mockRenderIndexSsr = mockPileUp;
   }

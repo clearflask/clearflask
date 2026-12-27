@@ -37,6 +37,7 @@ const PH_MAIN_SCREEN = '%MAIN_SCREEN%';
 const PH_STORE_CONTENT = '%STORE_CONTENT%';
 const PH_I18N_INIT_LNG = '%I18N_INIT_LNG%';
 const PH_I18N_INIT_STORE = '%I18N_INIT_STORE%';
+const PLACEHOLDERS = /%(?:CLIENT_GLOBALS|FAVICON_URL|PAGE_TITLE|LINK_TAGS|STYLE_TAGS|MUI_STYLE_TAGS|SCRIPT_TAGS|MAIN_SCREEN|STORE_CONTENT|I18N_INIT_LNG|I18N_INIT_STORE)%/g;
 
 export const getParentDomainUrl = () => {
   return `${connectConfig.forceRedirectHttpToHttps ? 'https' : 'http'}://${connectConfig.parentDomain}`;
@@ -202,30 +203,8 @@ export default function render(): Handler {
         return;
       }
 
-      var html = await indexHtmlPromise;
-
-      html = html.replace(PH_CLIENT_GLOBALS, getClientGlobalsScripts);
-
-      // Favicon
-      // Title and favicon come from project config and post titles, i.e. from
-      // users, so they are entity-encoded before landing in the markup. The
-      // function replacers keep String.replace from interpreting `$` patterns
-      // inside user content.
-      html = html.replace(PH_FAVICON_URL, () => he.escape(renderResult.faviconUrl || `${getParentDomainUrl()}/favicon.ico`));
-
-      // Page title
-      html = html.replace(PH_PAGE_TITLE, () => he.escape(renderResult.title));
-
-      // JS, CSS
-      html = html.replace(PH_LINK_TAGS, renderResult.extractor.getLinkTags());
-      html = html.replace(PH_STYLE_TAGS, renderResult.extractor.getStyleTags());
-      html = html.replace(PH_SCRIPT_TAGS, renderResult.extractor.getScriptTags());
-      html = html.replace(PH_MUI_STYLE_TAGS, () => renderResult.muiSheets.toString());
-
-      // Add rendered html
-      html = html.replace(PH_MAIN_SCREEN, () => renderResult.renderedScreen);
-
       // Add populated stores
+      let storeContent = '';
       if (storesState.serverAdminStore !== undefined || storesState.serverStores !== undefined) {
         const storesStateSerializable: StoresStateSerializable = {
           serverAdminStore: storesState.serverAdminStore?.getState(),
@@ -233,14 +212,11 @@ export default function render(): Handler {
         };
         !!storesState.serverStores && Object.entries(storesState.serverStores)
           .forEach(([id, store]) => storesStateSerializable.serverStores![id] = store.getState());
-        html = html.replace(PH_STORE_CONTENT, () => htmlDataCreate('__SSR_STORE_INITIAL_STATE__', storesStateSerializable));
-      } else {
-        html = html.replace(PH_STORE_CONTENT, '');
+        storeContent = htmlDataCreate('__SSR_STORE_INITIAL_STATE__', storesStateSerializable);
       }
 
       // I18N initial language and in-memory store
       const lng = i18n.language;
-      html = html.replace(PH_I18N_INIT_LNG, htmlDataCreate('__SSR_I18N_INIT_LNG__', lng));
       const i18nStore: Resource = { [lng]: {} };
       // reportNamespaces only exists once something rendered has actually asked
       // for a translation; a page that renders none leaves it undefined.
@@ -251,7 +227,26 @@ export default function render(): Handler {
           i18nStore[l][ns] = i18n.services.resourceStore.data[l]?.[ns];
         });
       });
-      html = html.replace(PH_I18N_INIT_STORE, () => htmlDataCreate('__SSR_I18N_INIT_STORE__', i18nStore));
+
+      const values: { [placeholder: string]: string } = {
+        [PH_CLIENT_GLOBALS]: getClientGlobalsScripts(),
+        // Title and favicon come from project config and post titles, i.e. from
+        // users, so they are entity-encoded before landing in the markup.
+        [PH_FAVICON_URL]: he.escape(renderResult.faviconUrl || `${getParentDomainUrl()}/favicon.ico`),
+        [PH_PAGE_TITLE]: he.escape(renderResult.title),
+        // JS, CSS
+        [PH_LINK_TAGS]: renderResult.extractor.getLinkTags(),
+        [PH_STYLE_TAGS]: renderResult.extractor.getStyleTags(),
+        [PH_SCRIPT_TAGS]: renderResult.extractor.getScriptTags(),
+        [PH_MUI_STYLE_TAGS]: renderResult.muiSheets.toString(),
+        [PH_MAIN_SCREEN]: renderResult.renderedScreen,
+        [PH_STORE_CONTENT]: storeContent,
+        [PH_I18N_INIT_LNG]: htmlDataCreate('__SSR_I18N_INIT_LNG__', lng),
+        [PH_I18N_INIT_STORE]: htmlDataCreate('__SSR_I18N_INIT_STORE__', i18nStore),
+      };
+      // In a single pass, as user content may itself contain a placeholder. The
+      // function replacer keeps String.replace from interpreting `$` patterns.
+      const html = (await indexHtmlPromise).replace(PLACEHOLDERS, placeholder => values[placeholder]);
 
       const cacheControl = hostCacheControl(req.headers,
         renderResult.maxAge !== undefined ? 'public, max-age=' + renderResult.maxAge : undefined);
