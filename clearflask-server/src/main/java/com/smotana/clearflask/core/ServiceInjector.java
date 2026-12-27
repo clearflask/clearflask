@@ -129,6 +129,7 @@ import com.smotana.clearflask.util.MustacheProvider;
 import com.smotana.clearflask.util.ProjectUpgraderImpl;
 import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.filter.ApiExceptionMapperFilter;
+import com.smotana.clearflask.web.filter.RequestBodyLimitFilter;
 import com.smotana.clearflask.web.filter.UmbrellaFilterProvider;
 import com.smotana.clearflask.web.resource.AccountResource;
 import com.smotana.clearflask.web.resource.CommentResource;
@@ -416,6 +417,7 @@ public enum ServiceInjector {
 
                 // Other
                 install(ApiExceptionMapperFilter.module());
+                install(RequestBodyLimitFilter.module());
                 install(ClearFlaskSso.module());
                 install(ClearFlaskCreditSync.module());
                 install(AuthCookieImpl.module());
