@@ -1,5 +1,6 @@
 ## SPDX-FileCopyrightText: 2019-2022 Matus Faro <matus@smotana.com>
 ## SPDX-License-Identifier: Apache-2.0
+# Debug and dependency ports are unauthenticated, publish them on loopback only.
 services:
   clearflask-connect:
     image: 'clearflask/clearflask-connect:latest'
@@ -29,12 +30,12 @@ services:
       - ./server/logging-dev.properties:/usr/local/tomcat/conf/logging.properties
       - ./server/config-local.cfg:/opt/clearflask/config-local.cfg
     ports:
-      - 8080:8080
+      - 127.0.0.1:8080:8080
       # JMX
-      - 9950:9950
-      - 9951:9951
+      - 127.0.0.1:9950:9950
+      - 127.0.0.1:9951:9951
       # Remote debugging
-      - 9999:9999
+      - 127.0.0.1:9999:9999
   nginx:
     image: nginx
     depends_on:
@@ -50,7 +51,7 @@ services:
     depends_on:
       - mysql-db
     ports:
-      - 8082:8080
+      - 127.0.0.1:8082:8080
     environment:
       - KILLBILL_DAO_URL=jdbc:mysql://mysql-db:3306/killbill
       - KILLBILL_DAO_USER=root
@@ -72,7 +73,7 @@ services:
       - killbill-engine
       - mysql-db
     ports:
-      - 8081:8080
+      - 127.0.0.1:8081:8080
     environment:
       - KAUI_CONFIG_DAO_URL=jdbc:mysql://mysql-db:3306/killbill
       - KAUI_CONFIG_DAO_USER=root
@@ -89,7 +90,7 @@ services:
     volumes:
       - ./killbill-db:/docker-entrypoint-initdb.d
     ports:
-      - 3306:3306
+      - 127.0.0.1:3306:3306
     environment:
       - MYSQL_ROOT_PASSWORD=killbill
   elasticsearch:
@@ -97,7 +98,7 @@ services:
       - with-elasticsearch
     image: docker.elastic.co/elasticsearch/elasticsearch:7.10.0
     ports:
-      - 9200:9200
+      - 127.0.0.1:9200:9200
     environment:
       - ES_JAVA_OPTS=-Xms2g -Xmx2g
       - discovery.type=single-node
@@ -109,17 +110,16 @@ services:
     depends_on:
       - elasticsearch
     ports:
-      - 5601:5601
+      - 127.0.0.1:5601:5601
     environment:
       - ELASTICSEARCH_URL=http://elasticsearch:9200
       - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
   localstack:
     image: localstack/localstack:0.14.3
-    privileged: true
     ports:
-      - 4566:4566
-      - 4571:4571
-      - 4582:8080
+      - 127.0.0.1:4566:4566
+      - 127.0.0.1:4571:4571
+      - 127.0.0.1:4582:8080
     environment:
       - DEFAULT_REGION=us-east-1
       - LOCALSTACK_HOSTNAME=localhost
