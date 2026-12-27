@@ -116,6 +116,18 @@ public class LapsedLicenseConfigTest {
         verify(projects, never()).updateConfig(any(), any(), any(), anyBoolean(), any());
     }
 
+    @Test
+    public void newProjectRequiresAccessToLinkedJira() throws Exception {
+        when(projects.genProjectId(any())).thenReturn(PROJECT_ID);
+        when(owner.getAccountId()).thenReturn("owner");
+        JiraStore jira = mock(JiraStore.class);
+        inject("jiraStore", jira);
+        doThrow(new ApiException(Response.Status.BAD_REQUEST)).when(jira).setupConfigJiraIntegration("owner", Optional.empty(), CONFIG);
+        assertThrows(ApiException.class, () -> resource.projectCreateAdmin(CONFIG));
+        verify(jira).setupConfigJiraIntegration("owner", Optional.empty(), CONFIG);
+        verify(projects, never()).createProject(any(), any(), any());
+    }
+
     private static void injectMocks(Object target) throws Exception {
         for (Field field : target.getClass().getDeclaredFields()) {
             if (field.isAnnotationPresent(Inject.class) && !Modifier.isFinal(field.getType().getModifiers())) {

@@ -44,6 +44,7 @@ import com.smotana.clearflask.store.elastic.ElasticScript;
 import com.smotana.clearflask.store.elastic.ElasticUtil;
 import com.smotana.clearflask.store.elastic.ElasticUtil.ConfigSearch;
 import com.smotana.clearflask.store.mysql.*;
+import com.smotana.clearflask.store.mysql.MysqlUtil;
 import com.smotana.clearflask.store.mysql.MysqlUtil.Join;
 import com.smotana.clearflask.store.mysql.model.JooqRoutines;
 import com.smotana.clearflask.store.mysql.model.tables.JooqIdea;
@@ -511,7 +512,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         JooqIdeaRecord ideaRecord = JooqIdea.IDEA.newRecord();
         ideaRecord.setProjectid(idea.getProjectId());
         ideaRecord.setPostid(idea.getIdeaId());
-        ideaRecord.setAuthoruserid(idea.getAuthorUserId());
+        ideaRecord.setAuthoruserid(MysqlUtil.toAuthorUserId(idea.getAuthorUserId()));
         ideaRecord.setAuthorname(idea.getAuthorName());
         ideaRecord.setAuthorismod(idea.getAuthorIsMod());
         ideaRecord.setCreated(idea.getCreated());
@@ -1288,9 +1289,9 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
 
         if (!Strings.isNullOrEmpty(ideaSearchAdmin.getFilterAuthorId())) {
             if (ideaSearchAdmin.getInvertAuthorId() == Boolean.TRUE) {
-                conditions.add(JooqIdea.IDEA.AUTHORUSERID.ne(ideaSearchAdmin.getFilterAuthorId()));
+                conditions.add(JooqIdea.IDEA.AUTHORUSERID.ne(MysqlUtil.toAuthorUserId(ideaSearchAdmin.getFilterAuthorId())));
             } else {
-                conditions.add(JooqIdea.IDEA.AUTHORUSERID.eq(ideaSearchAdmin.getFilterAuthorId()));
+                conditions.add(JooqIdea.IDEA.AUTHORUSERID.eq(MysqlUtil.toAuthorUserId(ideaSearchAdmin.getFilterAuthorId())));
             }
         }
 

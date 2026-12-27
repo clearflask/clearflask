@@ -753,6 +753,10 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                 account.getAccountId(),
                 Optional.empty(),
                 configAdmin);
+        jiraStore.setupConfigJiraIntegration(
+                account.getAccountId(),
+                Optional.empty(),
+                configAdmin);
 
         Project project = projectStore.createProject(account.getAccountId(), projectId, new VersionedConfigAdmin(configAdmin, "new"));
         try {

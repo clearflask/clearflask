@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.store.mysql;
 
+import com.google.common.base.Charsets;
 import com.google.common.collect.ImmutableList;
+import com.google.common.hash.Hashing;
 import com.google.common.primitives.Ints;
 import com.google.inject.Module;
 import com.google.inject.*;
@@ -39,6 +41,8 @@ import java.util.concurrent.CompletionStage;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import static com.smotana.clearflask.store.mysql.DefaultMysqlProvider.ID_MAX_LENGTH;
+
 @Slf4j
 @Singleton
 public class MysqlUtil {
@@ -49,6 +53,12 @@ public class MysqlUtil {
     private ServerSecret serverSecretCursor;
 
     private final Pattern similarTextExtractor = Pattern.compile("(\\w{2,})");
+
+    /** Fits a user ID into the column holding the author of a post or comment. Longer ones came from imported content. */
+    public static String toAuthorUserId(String userId) {
+        return userId == null || userId.length() <= ID_MAX_LENGTH
+                ? userId : Hashing.sha256().hashString(userId, Charsets.UTF_8).toString().substring(0, ID_MAX_LENGTH);
+    }
 
     @SafeVarargs
     public final Condition similarToCondition(String text, TableField<?, String>... fields) {

@@ -24,6 +24,7 @@ import com.smotana.clearflask.store.ContentStore;
 import com.smotana.clearflask.store.IdeaStore;
 import com.smotana.clearflask.store.IdeaStore.IdeaModel;
 import com.smotana.clearflask.store.JiraStore;
+import com.smotana.clearflask.store.JiraStore.JiraWebhook;
 import com.smotana.clearflask.store.MockModelUtil;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.ProjectStore.Project;
@@ -40,6 +41,7 @@ import com.smotana.clearflask.store.jira.JiraClientProvider.JiraComment;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraForbiddenException;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraIssue;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraItemInfo;
+import com.smotana.clearflask.store.jira.JiraClientProvider.JiraRejectedException;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraUnauthorizedException;
 import com.smotana.clearflask.store.jira.JiraClientProvider.OAuthTokens;
 import com.smotana.clearflask.store.mysql.DefaultMysqlProvider;
@@ -47,6 +49,8 @@ import com.smotana.clearflask.testutil.AbstractTest;
 import com.smotana.clearflask.util.ModelUtil;
 import com.smotana.clearflask.web.resource.JiraResource;
 import com.smotana.clearflask.web.security.Sanitizer;
+import io.dataspray.singletable.SingleTable;
+import io.dataspray.singletable.TableSchema;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
@@ -101,6 +105,8 @@ public class JiraStoreTest extends AbstractTest {
     private ContentStore contentStore;
     @Inject
     private Gson gson;
+    @Inject
+    private SingleTable singleTable;
 
     private final JiraApiClient client = mock(JiraApiClient.class);
     private final Project project = mock(Project.class);
@@ -140,6 +146,8 @@ public class JiraStoreTest extends AbstractTest {
         when(project.getAccountId()).thenReturn("account");
         when(project.getVersionedConfigAdmin()).thenReturn(new VersionedConfigAdmin(config, "v"));
         when(project.getModel()).thenReturn(projectModel);
+        when(project.isAdmin("account")).thenReturn(true);
+        when(project.isAdmin("teammate")).thenReturn(true);
         when(projectModel.getAdminsAccountIds()).thenReturn(ImmutableSet.of("teammate"));
         when(project.getStatus(anyString(), anyString())).thenReturn(Optional.empty());
         for (String statusId : new String[]{"open", "planned", "done"}) {
@@ -478,6 +486,7 @@ public class JiraStoreTest extends AbstractTest {
     @Test(timeout = 20_000L)
     public void authorizationOfTeammateIsUsed() throws Exception {
         authorize("teammate");
+        registeredBy("teammate", "CF");
         when(client.addComment(anyString(), anyString(), anyString())).thenReturn(JiraComment.builder().id("1").self("self").build());
         IdeaModel idea = MockModelUtil.getRandomIdea().toBuilder().projectId(PROJECT_ID).ideaId("jira-A_B2-1-cloud").visibility(null).build();
         CommentModel comment = MockModelUtil.getRandomComment().toBuilder().content("<div>a</div><div>b</div>").build();
@@ -488,9 +497,55 @@ public class JiraStoreTest extends AbstractTest {
                 .collect(Collectors.joining(","));
         verify(client).addComment("A_B2-1", "{\"version\":1,\"type\":\"doc\",\"content\":[" + paragraphs + "]}", PROJECT_ID);
 
-        // Removed from the project
-        when(projectModel.getAdminsAccountIds()).thenReturn(ImmutableSet.of());
+        // Connected another Jira project
+        registeredBy("teammate", "SEC");
         assertFalse(store.cfCommentCreatedAsync(project, idea, comment, user).get(5, TimeUnit.SECONDS).isPresent());
+
+        // Removed from the project
+        registeredBy("teammate", "CF");
+        when(project.isAdmin("teammate")).thenReturn(false);
+        assertFalse(store.cfCommentCreatedAsync(project, idea, comment, user).get(5, TimeUnit.SECONDS).isPresent());
+        verify(client, times(1)).addComment(anyString(), anyString(), anyString());
+    }
+
+    @Test(timeout = 20_000L)
+    public void authorizationOfTeammateIsNotUsedForUnverifiedLink() throws Exception {
+        authorize("teammate");
+        IdeaModel idea = MockModelUtil.getRandomIdea().toBuilder().projectId(PROJECT_ID).ideaId("post").categoryId("category").build();
+        assertFalse(store.cfPostCreatedAsync(project, idea, MockModelUtil.getRandomUser()).get(5, TimeUnit.SECONDS).isPresent());
+        verify(client, never()).createIssue(any());
+    }
+
+    @Test(timeout = 20_000L)
+    public void ownerIsUsedIfTeammateLostAccess() throws Exception {
+        authorize("teammate");
+        JiraApiClient clientOwner = mock(JiraApiClient.class);
+        when(jiraClientProvider.exchangeAuthorizationCode(anyString(), anyString())).thenReturn(OAuthTokens.builder()
+                .accessToken("owner").expiresIn(3600).build());
+        when(jiraClientProvider.getAccessibleResources("owner")).thenReturn(ImmutableList.of(
+                JiraCloudInstance.builder().id(CLOUD_ID).url("url").name("site").build()));
+        when(clientOwner.getProjects()).thenReturn(ImmutableList.of());
+        when(jiraClientProvider.getClient(CLOUD_ID, "owner")).thenReturn(new JiraClient(clientOwner, () -> true));
+        store.getProjectsForUser("account", "code");
+        registeredBy("teammate", "CF");
+
+        when(clientOwner.createIssue(any())).thenReturn(JiraIssue.builder().id("1").key("CF-1").self("self").build());
+        IdeaModel idea = MockModelUtil.getRandomIdea().toBuilder().projectId(PROJECT_ID).ideaId("post").categoryId("category").build();
+        for (IOException ex : new IOException[]{new JiraForbiddenException("forbidden"), new JiraRejectedException("not found")}) {
+            doThrow(ex).when(client).createIssue(any());
+            assertTrue(store.cfPostCreatedAsync(project, idea, MockModelUtil.getRandomUser()).get(5, TimeUnit.SECONDS).isPresent());
+        }
+        verify(clientOwner, times(2)).createIssue(any());
+
+        // May have been created
+        doThrow(new IOException("timeout")).when(client).createIssue(any());
+        assertFalse(store.cfPostCreatedAsync(project, idea, MockModelUtil.getRandomUser()).get(5, TimeUnit.SECONDS).isPresent());
+        verify(clientOwner, times(2)).createIssue(any());
+
+        // Refreshing fails for now
+        doThrow(new JiraUnauthorizedException("expired")).when(client).createIssue(any());
+        doThrow(new IOException("unavailable")).when(jiraClientProvider).refreshAccessToken("refresh");
+        assertTrue(store.cfPostCreatedAsync(project, idea, MockModelUtil.getRandomUser()).get(5, TimeUnit.SECONDS).isPresent());
     }
 
     @Test(timeout = 20_000L)
@@ -537,6 +592,11 @@ public class JiraStoreTest extends AbstractTest {
         ArgumentCaptor<String> userId = ArgumentCaptor.forClass(String.class);
         verify(userStore).getUser(eq(PROJECT_ID), userId.capture());
         assertTrue(userId.getValue(), userId.getValue().length() <= DefaultMysqlProvider.ID_MAX_LENGTH);
+    }
+
+    private void registeredBy(String accountId, String projectKey) {
+        TableSchema<JiraWebhook> schema = singleTable.parseTableSchema(JiraWebhook.class);
+        schema.table().putItem(schema.toItem(new JiraWebhook(PROJECT_ID, CLOUD_ID, "1", projectKey, true, accountId, null, null)));
     }
 
     private void authorize() throws Exception {

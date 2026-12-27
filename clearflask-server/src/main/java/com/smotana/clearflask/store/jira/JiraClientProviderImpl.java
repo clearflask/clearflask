@@ -306,8 +306,12 @@ public class JiraClientProviderImpl implements JiraClientProvider {
                     return new JiraUnauthorizedException(message);
                 case 403:
                     return new JiraForbiddenException(message);
-                default:
+                case 408:
+                case 429:
                     return new IOException(message);
+                default:
+                    return statusCode >= 400 && statusCode < 500
+                            ? new JiraRejectedException(message) : new IOException(message);
             }
         }
 
@@ -647,9 +651,10 @@ public class JiraClientProviderImpl implements JiraClientProvider {
                 }
                 if (webhookIdElement == null) {
                     log.error("Webhook response missing both 'createdWebhookId' and 'id' fields. Response: {}", gson.toJson(webhook));
-                    throw new IOException(webhook.has("errors")
-                            ? "Webhook rejected: " + gson.toJson(webhook.get("errors"))
-                            : "Webhook response missing webhook ID field");
+                    if (webhook.has("errors")) {
+                        throw new JiraRejectedException("Webhook rejected: " + gson.toJson(webhook.get("errors")));
+                    }
+                    throw new IOException("Webhook response missing webhook ID field");
                 }
 
                 return JiraWebhookRegistration.builder()

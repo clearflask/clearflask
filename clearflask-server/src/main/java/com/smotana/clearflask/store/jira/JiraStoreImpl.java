@@ -6,7 +6,9 @@ import com.amazonaws.services.dynamodbv2.AmazonDynamoDB;
 import com.amazonaws.services.dynamodbv2.document.DynamoDB;
 import com.amazonaws.services.dynamodbv2.document.RangeKeyCondition;
 import com.amazonaws.services.dynamodbv2.document.spec.GetItemSpec;
+import com.amazonaws.services.dynamodbv2.document.spec.PutItemSpec;
 import com.amazonaws.services.dynamodbv2.document.spec.QuerySpec;
+import com.amazonaws.services.dynamodbv2.model.ConditionalCheckFailedException;
 import com.google.common.base.Charsets;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
@@ -22,6 +24,7 @@ import com.google.common.util.concurrent.ListeningExecutorService;
 import com.google.common.util.concurrent.MoreExecutors;
 import com.google.common.util.concurrent.Striped;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
+import com.google.common.util.concurrent.Uninterruptibles;
 import com.google.gson.Gson;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
@@ -61,6 +64,7 @@ import com.smotana.clearflask.store.jira.JiraClientProvider.JiraIssueType;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraItemInfo;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraProject;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraCloudInstance;
+import com.smotana.clearflask.store.jira.JiraClientProvider.JiraRejectedException;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraTransition;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraUnauthorizedException;
 import com.smotana.clearflask.store.jira.JiraClientProvider.OAuthTokens;
@@ -111,6 +115,8 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
     private static final Duration WEBHOOK_RENEW_BEFORE_EXPIRY = Duration.ofDays(15);
     private static final Duration WEBHOOK_RENEW_INTERVAL = Duration.ofDays(1);
     private static final long ACCESS_TOKEN_REFRESH_BEFORE_EXPIRY_SEC = 300;
+    private static final int REFRESHED_ELSEWHERE_MAX_ATTEMPTS = 4;
+    private static final Duration REFRESHED_ELSEWHERE_RETRY_DELAY = Duration.ofMillis(500L);
 
     public interface Config {
         @DefaultValue("true")
@@ -393,13 +399,19 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
             try {
                 refreshedTokens = jiraClientProvider.refreshAccessToken(auth.getRefreshToken());
             } catch (JiraUnauthorizedException ex) {
-                // May have been used by another server in the meantime
-                currentOpt = getAuthorization(auth.getAccountId(), auth.getCloudId());
-                if (currentOpt.isPresent() && !currentOpt.get().getAccessToken().equals(auth.getAccessToken())) {
-                    return currentOpt.get();
+                // May have been used by another server, which is about to store the new tokens
+                for (int attempt = 1; ; attempt++) {
+                    currentOpt = getAuthorization(auth.getAccountId(), auth.getCloudId());
+                    if (currentOpt.isPresent() && !currentOpt.get().getAccessToken().equals(auth.getAccessToken())) {
+                        return currentOpt.get();
+                    }
+                    if (attempt >= REFRESHED_ELSEWHERE_MAX_ATTEMPTS) {
+                        break;
+                    }
+                    Uninterruptibles.sleepUninterruptibly(REFRESHED_ELSEWHERE_RETRY_DELAY);
                 }
-                getAuthorizationsOfSameGrant(auth).forEach(other -> jiraAuthorizationSchema.table()
-                        .putItem(jiraAuthorizationSchema.toItem(other.toBuilder().refreshToken(null).build())));
+                getAuthorizationsOfSameGrant(auth).forEach(other -> replaceAuthorization(auth,
+                        other.toBuilder().refreshToken(null).build()));
                 throw ex;
             }
 
@@ -412,10 +424,23 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
                             .accessTokenExpiryEpochSec(now + refreshedTokens.getExpiresIn())
                             .build())
                     .collect(ImmutableMap.toImmutableMap(JiraAuthorization::getCloudId, Function.identity(), (a, b) -> a));
-            updated.values().forEach(other -> jiraAuthorizationSchema.table().putItem(jiraAuthorizationSchema.toItem(other)));
+            updated.values().forEach(other -> replaceAuthorization(auth, other));
             return updated.get(auth.getCloudId());
         } finally {
             lock.unlock();
+        }
+    }
+
+    /** Does nothing if the stored tokens were replaced in the meantime, by another server or by authorizing again */
+    private void replaceAuthorization(JiraAuthorization previous, JiraAuthorization auth) {
+        try {
+            jiraAuthorizationSchema.table().putItem(new PutItemSpec()
+                    .withItem(jiraAuthorizationSchema.toItem(auth))
+                    .withConditionExpression("#accessToken = :accessToken")
+                    .withNameMap(Map.of("#accessToken", "accessToken"))
+                    .withValueMap(Map.of(":accessToken", previous.getAccessToken())));
+        } catch (ConditionalCheckFailedException ex) {
+            log.debug("Jira authorization of account {} cloudId {} was replaced in the meantime", auth.getAccountId(), auth.getCloudId());
         }
     }
 
@@ -431,7 +456,7 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
                         .spliterator(), false)
                 .flatMap(p -> StreamSupport.stream(p.spliterator(), false))
                 .map(jiraAuthorizationSchema::fromItem)
-                .filter(other -> auth.getRefreshToken().equals(other.getRefreshToken()))
+                .filter(other -> auth.getAccessToken().equals(other.getAccessToken()))
                 .collect(ImmutableList.toImmutableList());
     }
 
@@ -439,38 +464,60 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
         T call(JiraClient client) throws IOException;
     }
 
+    /** The access token was rejected and could not be refreshed for now, so nothing was changed */
+    private static class RefreshFailedException extends IOException {
+        RefreshFailedException(IOException cause) {
+            super("Failed to refresh Jira authorization", cause);
+        }
+    }
+
     /**
      * Any admin of the project may have connected Jira, not only its owner.
      *
-     * @param call May be called again if the authorization is found to be unusable
+     * @param call May be called again if the authorization is found to be unusable or to lack access
      * @return Empty if no one has a usable authorization
      */
-    private <T> Optional<T> callAuthorized(Project project, String cloudId, JiraCall<T> call) throws IOException {
-        for (String accountId : getAuthorizingAccountIds(project, getWebhook(project.getProjectId(), cloudId))) {
-            Optional<T> resultOpt = callAuthorized(accountId, cloudId, call);
-            if (resultOpt.isPresent()) {
-                return resultOpt;
+    private <T> Optional<T> callAuthorized(Project project, com.smotana.clearflask.api.model.Jira jira, JiraCall<T> call) throws IOException {
+        IOException failure = null;
+        for (String accountId : getAuthorizingAccountIds(project, jira, getWebhook(project.getProjectId(), jira.getCloudId()))) {
+            try {
+                Optional<T> resultOpt = callAuthorized(accountId, jira.getCloudId(), call);
+                if (resultOpt.isPresent()) {
+                    return resultOpt;
+                }
+            } catch (JiraRejectedException | RefreshFailedException ex) {
+                log.info("Jira authorization of account {} did not work for project {}: {}", accountId, project.getProjectId(), ex.getMessage());
+                // Missing access is reported only if it is the reason for every account
+                if (failure == null || !(ex instanceof JiraUnauthorizedException)) {
+                    failure = ex;
+                }
             }
+        }
+        if (failure != null) {
+            throw failure;
         }
         log.warn("No usable Jira authorization found for project {}", project.getProjectId());
         return Optional.empty();
     }
 
-    /** Whoever connected Jira is first, unless no longer a member of the project */
-    private ImmutableSet<String> getAuthorizingAccountIds(Project project, Optional<JiraWebhook> webhookOpt) {
-        ImmutableSet<String> memberAccountIds = ImmutableSet.<String>builder()
-                .add(project.getAccountId())
-                .addAll(project.getModel().getAdminsAccountIds())
-                .build();
+    /**
+     * Whoever connected this link to Jira, unless no longer a member of the project, and the owner. Never other members,
+     * as the link may have been chosen by someone without access to this Jira project.
+     */
+    private ImmutableSet<String> getAuthorizingAccountIds(Project project, com.smotana.clearflask.api.model.Jira jira, Optional<JiraWebhook> webhookOpt) {
         return ImmutableSet.<String>builder()
-                .addAll(webhookOpt.map(JiraWebhook::getAccountId).filter(memberAccountIds::contains).stream().iterator())
-                .addAll(memberAccountIds)
+                .addAll(webhookOpt
+                        .filter(webhook -> webhook.getJiraProjectKey().equals(jira.getProjectKey()))
+                        .map(JiraWebhook::getAccountId)
+                        .filter(project::isAdmin)
+                        .stream().iterator())
+                .add(project.getAccountId())
                 .build();
     }
 
     /**
      * @return Empty if the account has no usable authorization
-     * @throws JiraForbiddenException If the account has no access
+     * @throws JiraRejectedException If the account has no access or the request is not acceptable
      */
     private <T> Optional<T> callAuthorized(String accountId, String cloudId, JiraCall<T> call) throws IOException {
         Optional<JiraAuthorization> authOpt = getAuthorizationWithRefresh(accountId, cloudId);
@@ -488,7 +535,14 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
             }
         }
         try {
-            JiraAuthorization auth = refreshAuthorization(authOpt.get());
+            JiraAuthorization auth;
+            try {
+                auth = refreshAuthorization(authOpt.get());
+            } catch (JiraUnauthorizedException ex) {
+                throw ex;
+            } catch (IOException ex) {
+                throw new RefreshFailedException(ex);
+            }
             return Optional.of(call.call(jiraClientProvider.getClient(cloudId, auth.getAccessToken())));
         } catch (JiraForbiddenException ex) {
             throw ex;
@@ -557,10 +611,94 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
         if (Strings.isNullOrEmpty(configJiraResource.webhookSecret())) {
             throw new ApiException(Response.Status.SERVICE_UNAVAILABLE, "Jira integration is not configured: webhook secret is missing");
         }
+        Optional<JiraWebhook> previousOpt = getWebhook(projectId, jira.getCloudId());
+        boolean isPreviousRemoved = false;
+        IOException failure = null;
+        for (String accountId : accountIds) {
+            try {
+                Optional<JiraWebhook> webhookOpt;
+                try {
+                    webhookOpt = registerRemoteWebhook(projectId, jira.getCloudId(), jira.getProjectKey(), accountId);
+                } catch (JiraUnauthorizedException ex) {
+                    throw ex;
+                } catch (JiraRejectedException ex) {
+                    // Jira limits how many webhooks a user can have, the replaced one may have to make room first
+                    if (isPreviousRemoved
+                            || previousOpt.isEmpty()
+                            || (previousOpt.get().getAccountId() != null && !previousOpt.get().getAccountId().equals(accountId))
+                            || !removeRemoteWebhook(previousOpt.get(), Optional.of(accountId))) {
+                        throw ex;
+                    }
+                    isPreviousRemoved = true;
+                    webhookOpt = registerRemoteWebhook(projectId, jira.getCloudId(), jira.getProjectKey(), accountId);
+                }
+                if (webhookOpt.isEmpty()) {
+                    continue;
+                }
+                putWebhook(webhookOpt.get());
+                log.info("Registered Jira webhook for project {} with cloudId {} projectKey {}",
+                        projectId, jira.getCloudId(), jira.getProjectKey());
+
+                // Otherwise it would deliver every event a second time
+                if (previousOpt.isPresent() && !isPreviousRemoved && !removeRemoteWebhook(previousOpt.get(), Optional.of(accountId))) {
+                    log.warn("Replaced Jira webhook {} of project {} cloudId {} could not be removed, it stays in Jira for now",
+                            previousOpt.get().getWebhookId(), projectId, jira.getCloudId());
+                }
+                return true;
+            } catch (JiraRejectedException | RefreshFailedException ex) {
+                failure = ex;
+            } catch (IOException ex) {
+                failure = ex;
+                break;
+            }
+        }
+        if (isPreviousRemoved) {
+            restoreWebhook(previousOpt.get());
+        }
+        if (failure != null) {
+            throw failure;
+        }
+        return false;
+    }
+
+    /** The link stays as it was if replacing its webhook failed */
+    private void restoreWebhook(JiraWebhook webhook) {
+        try {
+            if (webhook.getTtlInEpochSec() != null) {
+                // Belongs to a link that was removed before
+                dynamoDoc.getTable(jiraWebhookSchema.tableName())
+                        .deleteItem(jiraWebhookSchema.primaryKey(ImmutableMap.of(
+                                "projectId", webhook.getProjectId(),
+                                "cloudId", webhook.getCloudId())));
+                return;
+            }
+            if (webhook.getAccountId() != null) {
+                Optional<JiraWebhook> restoredOpt = registerRemoteWebhook(webhook.getProjectId(), webhook.getCloudId(),
+                        webhook.getJiraProjectKey(), webhook.getAccountId());
+                if (restoredOpt.isPresent()) {
+                    putWebhook(restoredOpt.get());
+                    return;
+                }
+            }
+        } catch (IOException ex) {
+            log.warn("Failed to restore Jira webhook of project {} cloudId {}", webhook.getProjectId(), webhook.getCloudId(), ex);
+        }
+        // Registered again with the next renewal
+        putWebhook(webhook.toBuilder().expiryEpochSec(0L).build());
+    }
+
+    private void putWebhook(JiraWebhook webhook) {
+        dynamoDoc.getTable(jiraWebhookSchema.tableName()).putItem(jiraWebhookSchema.toItem(webhook));
+    }
+
+    /**
+     * @return Empty if the account has no usable authorization
+     */
+    private Optional<JiraWebhook> registerRemoteWebhook(String projectId, String cloudId, String jiraProjectKey, String accountId) throws IOException {
         RegisterWebhookRequest request = RegisterWebhookRequest.builder()
                 .url("https://" + configApp.domain() + "/api/v1/webhook/jira/project/"
-                        + projectId + "/cloud/" + jira.getCloudId()
-                        + "?token=" + JiraResource.webhookToken(configJiraResource.webhookSecret(), projectId, jira.getCloudId()))
+                        + projectId + "/cloud/" + cloudId
+                        + "?token=" + JiraResource.webhookToken(configJiraResource.webhookSecret(), projectId, cloudId))
                 .events(ImmutableList.of(
                         "jira:issue_created",
                         "jira:issue_updated",
@@ -569,38 +707,20 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
                         "comment_updated",
                         "comment_deleted"))
                 // Quoted as the key may be a reserved word
-                .filters(ImmutableList.of("project = \"" + jira.getProjectKey().replace("\\", "\\\\").replace("\"", "\\\"") + "\""))
+                .filters(ImmutableList.of("project = \"" + jiraProjectKey.replace("\\", "\\\\").replace("\"", "\\\"") + "\""))
                 .name("ClearFlask-" + projectId)
                 .build();
 
-        Optional<JiraWebhook> webhookPreviousOpt = getWebhook(projectId, jira.getCloudId());
-        for (String accountId : accountIds) {
-            Optional<String> webhookIdOpt = callAuthorized(accountId, jira.getCloudId(),
-                    client -> client.getApiClient().registerWebhook(request).getId());
-            if (webhookIdOpt.isEmpty()) {
-                continue;
-            }
-            dynamoDoc.getTable(jiraWebhookSchema.tableName())
-                    .putItem(jiraWebhookSchema.toItem(JiraWebhook.builder()
-                            .projectId(projectId)
-                            .cloudId(jira.getCloudId())
-                            .webhookId(webhookIdOpt.get())
-                            .jiraProjectKey(jira.getProjectKey())
-                            .hasToken(true)
-                            .accountId(accountId)
-                            .expiryEpochSec(Instant.now().plus(WEBHOOK_LIFETIME).getEpochSecond())
-                            .build()));
-            log.info("Registered Jira webhook for project {} with cloudId {} projectKey {}",
-                    projectId, jira.getCloudId(), jira.getProjectKey());
-
-            // Otherwise it would deliver every event a second time
-            if (webhookPreviousOpt.isPresent() && !removeRemoteWebhook(webhookPreviousOpt.get(), Optional.of(accountId))) {
-                log.warn("Replaced Jira webhook {} of project {} cloudId {} could not be removed, it stays in Jira for now",
-                        webhookPreviousOpt.get().getWebhookId(), projectId, jira.getCloudId());
-            }
-            return true;
-        }
-        return false;
+        return callAuthorized(accountId, cloudId, client -> client.getApiClient().registerWebhook(request).getId())
+                .map(webhookId -> JiraWebhook.builder()
+                        .projectId(projectId)
+                        .cloudId(cloudId)
+                        .webhookId(webhookId)
+                        .jiraProjectKey(jiraProjectKey)
+                        .hasToken(true)
+                        .accountId(accountId)
+                        .expiryEpochSec(Instant.now().plus(WEBHOOK_LIFETIME).getEpochSecond())
+                        .build());
     }
 
     private void renewWebhooksSafely() {
@@ -623,9 +743,33 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
     }
 
     @Override
-    public void renewWebhooksAsync(ImmutableSet<String> projectIds) {
-        executor.submit(() -> projectIds.forEach(projectId ->
-                projectStore.getProject(projectId, true).ifPresent(this::renewWebhookSafely)));
+    public void renewWebhooksAsync(String accountId, ImmutableSet<String> projectIds, Optional<String> chosenProjectIdOpt) {
+        executor.submit(() -> {
+            chosenProjectIdOpt.ifPresent(projectId -> takeOverWebhookSafely(accountId, projectId));
+            projectIds.forEach(projectId ->
+                    projectStore.getProject(projectId, true).ifPresent(this::renewWebhookSafely));
+        });
+    }
+
+    private void takeOverWebhookSafely(String accountId, String projectId) {
+        try {
+            Optional<Project> projectOpt = projectStore.getProject(projectId, false)
+                    .filter(project -> project.isAdmin(accountId));
+            com.smotana.clearflask.api.model.Jira jira = projectOpt
+                    .map(project -> project.getVersionedConfigAdmin().getConfig().getJira())
+                    .orElse(null);
+            if (jira == null) {
+                return;
+            }
+            // Without a webhook, it is not known whether whoever chose this link had access to the Jira project
+            Optional<JiraWebhook> webhookOpt = getWebhook(projectId, jira.getCloudId())
+                    .filter(webhook -> webhook.getJiraProjectKey().equals(jira.getProjectKey()));
+            if (webhookOpt.isPresent() && !accountId.equals(webhookOpt.get().getAccountId())) {
+                registerWebhook(projectId, jira, ImmutableSet.of(accountId));
+            }
+        } catch (Exception ex) {
+            log.warn("Failed to use Jira authorization of account {} for project {}", accountId, projectId, ex);
+        }
     }
 
     private void renewWebhookSafely(Project project) {
@@ -641,13 +785,15 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
     }
 
     /**
-     * Extends the webhook before Jira drops it. Registers another one if it is missing, was dropped already or was
-     * registered before per-project tokens existed, as its events would arrive unauthenticated.
+     * Extends the webhook before Jira drops it. Registers another one if it is missing, was dropped already, is for
+     * another Jira project or was registered before per-project tokens existed, as its events would arrive
+     * unauthenticated.
      */
     @SneakyThrows(IOException.class)
     private void renewWebhook(Project project, com.smotana.clearflask.api.model.Jira jira) {
         Optional<JiraWebhook> webhookOpt = getWebhook(project.getProjectId(), jira.getCloudId());
         long expiresIn = webhookOpt
+                .filter(webhook -> webhook.getJiraProjectKey().equals(jira.getProjectKey()))
                 .filter(webhook -> Boolean.TRUE.equals(webhook.getHasToken()))
                 .filter(webhook -> webhook.getTtlInEpochSec() == null)
                 .map(JiraWebhook::getExpiryEpochSec)
@@ -657,18 +803,22 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
             return;
         }
 
-        ImmutableSet<String> accountIds = getAuthorizingAccountIds(project, webhookOpt);
+        ImmutableSet<String> accountIds = getAuthorizingAccountIds(project, jira, webhookOpt);
         // Jira ignores webhooks registered by someone else
         if (expiresIn > 0L && webhookOpt.map(JiraWebhook::getAccountId).filter(accountIds::contains).isPresent()) {
-            boolean isExtended = callAuthorized(webhookOpt.get().getAccountId(), jira.getCloudId(), client -> {
-                client.getApiClient().refreshWebhook(webhookOpt.get().getWebhookId());
-                return true;
-            }).isPresent();
+            boolean isExtended = false;
+            try {
+                isExtended = callAuthorized(webhookOpt.get().getAccountId(), jira.getCloudId(), client -> {
+                    client.getApiClient().refreshWebhook(webhookOpt.get().getWebhookId());
+                    return true;
+                }).isPresent();
+            } catch (JiraRejectedException ex) {
+                log.info("Jira webhook of project {} cannot be extended, registering another", project.getProjectId(), ex);
+            }
             if (isExtended) {
-                dynamoDoc.getTable(jiraWebhookSchema.tableName())
-                        .putItem(jiraWebhookSchema.toItem(webhookOpt.get().toBuilder()
-                                .expiryEpochSec(Instant.now().plus(WEBHOOK_LIFETIME).getEpochSecond())
-                                .build()));
+                putWebhook(webhookOpt.get().toBuilder()
+                        .expiryEpochSec(Instant.now().plus(WEBHOOK_LIFETIME).getEpochSecond())
+                        .build());
                 return;
             }
         }
@@ -1179,7 +1329,7 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
             ItemInfoFetcher fetcher) throws IOException {
         for (int attempt = 1; ; attempt++) {
             try {
-                return callAuthorized(project, jiraConfig.getCloudId(), client -> {
+                return callAuthorized(project, jiraConfig, client -> {
                     if (!client.getRateLimiter().tryAcquire()) {
                         throw new IOException("Jira rate limit hit");
                     }
@@ -1330,7 +1480,7 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
 
         return executor.submit(() -> {
             try {
-                return callAuthorized(project, jiraConfig.getCloudId(), client ->
+                return callAuthorized(project, jiraConfig, client ->
                         createIssue(client, project, jiraConfig, idea)).orElse(Optional.empty());
             } catch (IOException e) {
                 log.warn("Failed to create Jira issue for post {}", idea.getIdeaId(), e);
@@ -1420,7 +1570,7 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
 
         return executor.submit(() -> {
             try {
-                return callAuthorized(project, jiraConfig.getCloudId(), client ->
+                return callAuthorized(project, jiraConfig, client ->
                         createComment(client, project, jiraRefOpt.get(), idea, comment, user)).orElse(Optional.empty());
             } catch (IOException e) {
                 log.warn("Failed to create Jira comment for ClearFlask comment {}", comment.getCommentId(), e);
@@ -1487,7 +1637,7 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
 
         return executor.submit(() -> {
             try {
-                return callAuthorized(project, jiraConfig.getCloudId(), client ->
+                return callAuthorized(project, jiraConfig, client ->
                         syncStatusAndOrResponse(client, project, jiraConfig, jiraRefOpt.get(), idea, shouldSyncStatus, shouldSyncResponse)).orElse(Optional.empty());
             } catch (IOException e) {
                 log.warn("Failed to sync status/response to Jira for idea {}", idea.getIdeaId(), e);

@@ -14,6 +14,7 @@ import com.smotana.clearflask.store.jira.JiraClientProvider.CreateIssueRequest;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraApiClient;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraForbiddenException;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraItemInfo;
+import com.smotana.clearflask.store.jira.JiraClientProvider.JiraRejectedException;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraUnauthorizedException;
 import com.smotana.clearflask.store.jira.JiraClientProvider.RegisterWebhookRequest;
 import com.smotana.clearflask.testutil.AbstractTest;
@@ -118,10 +119,15 @@ public class JiraClientProviderTest extends AbstractTest {
             respond(status, "{}");
             assertEquals(status == 403, assertThrows(JiraUnauthorizedException.class, () -> client.getIssueInfo("CF-1")) instanceof JiraForbiddenException);
         }
-        for (int status : new int[]{404, 429, 500}) {
+        for (int status : new int[]{400, 404, 429, 500}) {
             respond(status, "{}");
-            assertFalse(assertThrows(IOException.class, () -> client.getIssueInfo("CF-1")) instanceof JiraUnauthorizedException);
+            IOException ex = assertThrows(IOException.class, () -> client.getIssueInfo("CF-1"));
+            assertFalse(ex instanceof JiraUnauthorizedException);
+            assertEquals(status < 429, ex instanceof JiraRejectedException);
         }
+        respond("{\"webhookRegistrationResult\":[{\"errors\":[\"limit\"]}]}");
+        assertThrows(JiraRejectedException.class, () -> client.registerWebhook(RegisterWebhookRequest.builder()
+                .url("url").events(ImmutableList.of()).build()));
     }
 
     @Test(timeout = 20_000L)

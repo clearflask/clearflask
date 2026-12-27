@@ -626,6 +626,7 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
                 nextCursorOpt = searchResponseWithCursor.getCursorOpt();
             } else {
                 Optional<Condition> conditionFilterAuthorIdOpt = Optional.ofNullable(Strings.emptyToNull(commentSearchAdmin.getFilterAuthorId()))
+                        .map(MysqlUtil::toAuthorUserId)
                         .map(JooqComment.COMMENT.AUTHORUSERID::eq);
 
                 Optional<Condition> conditionSearchTextOpt = Optional.ofNullable(Strings.emptyToNull(commentSearchAdmin.getSearchText()))
@@ -1224,7 +1225,7 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
                 comment.getCommentId(),
                 (long) comment.getLevel(),
                 comment.getChildCommentCount(),
-                comment.getAuthorUserId(),
+                MysqlUtil.toAuthorUserId(comment.getAuthorUserId()),
                 comment.getAuthorName(),
                 comment.getAuthorIsMod(),
                 comment.getCreated(),

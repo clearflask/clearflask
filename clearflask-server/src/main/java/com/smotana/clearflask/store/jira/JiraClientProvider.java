@@ -191,8 +191,15 @@ public interface JiraClientProvider {
         String updated;
     }
 
+    /** Jira refused to do this without having changed anything. */
+    class JiraRejectedException extends IOException {
+        public JiraRejectedException(String message) {
+            super(message);
+        }
+    }
+
     /** The authorization is expired, revoked or lacks access, so that retrying does not help. */
-    class JiraUnauthorizedException extends IOException {
+    class JiraUnauthorizedException extends JiraRejectedException {
         public JiraUnauthorizedException(String message) {
             super(message);
         }

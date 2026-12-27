@@ -87,9 +87,14 @@ public interface JiraStore {
     void removeIntegrationWebhook(String projectId, String cloudId, String jiraProjectKey);
 
     /**
-     * Restores or extends webhooks of the given projects where needed. Projects not linked with Jira are ignored.
+     * Restores or extends webhooks of the given projects where needed, after the account authorized again. Projects not
+     * linked with Jira are ignored.
+     *
+     * @param accountId          Account that authorized again
+     * @param projectIds         Projects of the account
+     * @param chosenProjectIdOpt Project whose link shall use the authorization of this account from now on
      */
-    void renewWebhooksAsync(ImmutableSet<String> projectIds);
+    void renewWebhooksAsync(String accountId, ImmutableSet<String> projectIds, Optional<String> chosenProjectIdOpt);
 
     // ==================== Jira → ClearFlask (webhook handlers) ====================
 
@@ -262,7 +267,10 @@ public interface JiraStore {
          */
         Boolean hasToken;
 
-        /** Account whose authorization registered the webhook, null for webhooks registered before this was stored. */
+        /**
+         * Account whose authorization registered the webhook, null for webhooks registered before this was stored. It
+         * thereby agreed to its authorization being used for this link.
+         */
         String accountId;
 
         /**

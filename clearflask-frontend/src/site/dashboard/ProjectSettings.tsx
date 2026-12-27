@@ -4190,7 +4190,7 @@ export const ProjectSettingsJira = (props: {
 
     setIsLoadingProjects(true);
     return ServerAdmin.get().dispatchAdmin()
-      .then(d => d.jiraGetProjectsAdmin({ code }))
+      .then(d => d.jiraGetProjectsAdmin({ code, projectId: props.project.projectId }))
       .then(result => {
         setProjects(result.projects);
         setIsLoadingProjects(false);
