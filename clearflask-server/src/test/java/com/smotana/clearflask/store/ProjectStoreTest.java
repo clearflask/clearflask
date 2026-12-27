@@ -516,6 +516,44 @@ public class ProjectStoreTest extends AbstractTest {
     }
 
     @Test(timeout = 10_000L)
+    public void testDeletedDomainWithoutSlugNeedsProof() throws Exception {
+        String domain = "feedback.example.com";
+        TableSchema<ProjectStore.SlugModel> slugSchema = singleTable.parseTableSchema(ProjectStore.SlugModel.class);
+        for (String projectId : new String[]{"project", "project2"}) {
+            store.createProject("account-" + projectId, projectId, config(projectId, projectId, null, "v1"));
+            sanitizer.txtRecords = ImmutableSet.of(Sanitizer.domainOwnershipValue(domain, "account-" + projectId));
+            store.updateConfig(projectId, Optional.empty(), config(projectId, projectId, domain, "v2"), false);
+            sanitizer.txtRecords = ImmutableSet.of();
+            slugSchema.table().deleteItem(slugSchema.primaryKey(java.util.Map.of("slug", domain)));
+            store.getProjectBySlug(domain, false);
+        }
+
+        // A later owner that is already on record is not replaced
+        TableSchema<ProjectStore.ReleasedDomainModel> releasedSchema = singleTable.parseTableSchema(ProjectStore.ReleasedDomainModel.class);
+        store.deleteProject("project2");
+        store.deleteProject("project");
+        assertEquals("account-project2", releasedSchema.fromItem(releasedSchema.table().getItem(
+                releasedSchema.primaryKey(java.util.Map.of("domain", domain)))).getAccountId());
+
+        assertEquals(400, assertThrows(ApiException.class, () -> store.createProject("other", "other", config("other", "other", domain, "v1")))
+                .getStatus().getStatusCode());
+        store.createProject("account-project2", "project3", config("project3", "project3", domain, "v1"));
+        assertResolves("project3", domain);
+    }
+
+    @Test(timeout = 10_000L)
+    public void testDeletionDoesNotRecordDomainHeldByAnotherProject() throws Exception {
+        String domain = "feedback.example.com";
+        store.createProject("account", "project", config("project", "foo", domain, "v1"));
+        TableSchema<ProjectStore.SlugModel> slugSchema = singleTable.parseTableSchema(ProjectStore.SlugModel.class);
+        slugSchema.table().putItem(slugSchema.toItem(new ProjectStore.SlugModel(domain, "other", null, null, null)));
+        store.deleteProject("project");
+        TableSchema<ProjectStore.ReleasedDomainModel> releasedSchema = singleTable.parseTableSchema(ProjectStore.ReleasedDomainModel.class);
+        assertNull(releasedSchema.table().getItem(releasedSchema.primaryKey(java.util.Map.of("domain", domain))));
+        assertEquals("other", getSlugRow(domain).getProjectId());
+    }
+
+    @Test(timeout = 10_000L)
     public void testDomainWithLeftoverKeypairNeedsProof() throws Exception {
         String domain = "feedback.example.com";
         TableSchema<CertStore.KeypairModel> keypairSchema = singleTable.parseTableSchema(CertStore.KeypairModel.class);

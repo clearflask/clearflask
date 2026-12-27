@@ -908,7 +908,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
             return Futures.immediateFuture(Optional.empty());
         }
 
-        if (isPrivate(idea)) {
+        if (!ideaStore.isContentSyncedOutward(project, idea)) {
             return Futures.immediateFuture(Optional.empty());
         }
 
@@ -1007,7 +1007,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
             return Futures.immediateFuture(Optional.empty());
         }
 
-        if (isPrivate(idea)) {
+        if (!ideaStore.isContentSyncedOutward(project, idea)) {
             return Futures.immediateFuture(Optional.empty());
         }
 
@@ -1106,7 +1106,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
             return Futures.immediateFuture(Optional.empty());
         }
 
-        if (isPrivate(idea)) {
+        if (!ideaStore.isContentSyncedOutward(project, idea)) {
             return Futures.immediateFuture(Optional.empty());
         }
 
@@ -1215,7 +1215,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
             return Futures.immediateFuture(Optional.empty());
         }
 
-        if (isPrivate(idea)) {
+        if (!ideaStore.isContentSyncedOutward(project, idea)) {
             return Futures.immediateFuture(Optional.empty());
         }
 
@@ -1300,7 +1300,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
             return Futures.immediateFuture(Optional.empty());
         }
 
-        if (isPrivate(idea)) {
+        if (!ideaStore.isContentSyncedOutward(project, idea)) {
             return Futures.immediateFuture(Optional.empty());
         }
 
@@ -1416,12 +1416,8 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
     /** Members of a linked channel are not necessarily moderators, so Private posts are not synced in either direction. */
     private boolean isPostVisible(Project project, String postId) {
         return ideaStore.getIdea(project.getProjectId(), postId)
-                .filter(idea -> !isPrivate(idea))
+                .filter(ideaStore::isSyncedOutward)
                 .isPresent();
-    }
-
-    private boolean isPrivate(IdeaModel idea) {
-        return !ideaStore.isSyncedOutward(idea);
     }
 
     private String genDeterministicPostIdForSlackMessage(String channelId, String messageTs) {

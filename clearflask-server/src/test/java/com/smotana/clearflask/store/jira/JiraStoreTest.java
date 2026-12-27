@@ -128,6 +128,7 @@ public class JiraStoreTest extends AbstractTest {
         when(ideaStore.updateIdea(anyString(), anyString(), any(IdeaUpdateAdmin.class), any())).thenReturn(mock(IdeaStore.IdeaAndIndexingFuture.class));
         when(commentStore.createCommentAndUpvoteIfNotExists(any())).thenReturn(Optional.of(mock(CommentStore.CommentAndIndexingFuture.class)));
         when(ideaStore.isSyncedOutward(any())).thenCallRealMethod();
+        when(ideaStore.isContentSyncedOutward(any(), any())).thenCallRealMethod();
         when(commentStore.updateCommentIfNotDeleted(anyString(), anyString(), anyString(), any(), any())).thenReturn(Optional.of(mock(CommentStore.CommentAndIndexingFuture.class)));
         when(commentStore.getComment(anyString(), anyString(), anyString())).thenReturn(Optional.empty());
 

@@ -1063,7 +1063,7 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
             log.debug("Jira integration not enabled in config");
             return Futures.immediateFuture(Optional.empty());
         }
-        if (!ideaStore.isSyncedOutward(idea)) {
+        if (!ideaStore.isContentSyncedOutward(project, idea)) {
             return Futures.immediateFuture(Optional.empty());
         }
 
@@ -1168,7 +1168,7 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
         if (!config.enabled()) {
             return Futures.immediateFuture(Optional.empty());
         }
-        if (!ideaStore.isSyncedOutward(idea)) {
+        if (!ideaStore.isContentSyncedOutward(project, idea)) {
             return Futures.immediateFuture(Optional.empty());
         }
 
@@ -1257,7 +1257,9 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
                 && jiraConfig.getStatusSync() != null
                 && jiraConfig.getStatusSync().getStatusMap() != null
                 && !jiraConfig.getStatusSync().getStatusMap().isEmpty();
-        boolean shouldSyncResponse = responseChanged && Boolean.TRUE.equals(jiraConfig.getResponseSync());
+        boolean shouldSyncResponse = responseChanged
+                && Boolean.TRUE.equals(jiraConfig.getResponseSync())
+                && ideaStore.isContentSyncedOutward(project, idea);
 
         if (!shouldSyncStatus && !shouldSyncResponse) {
             return Futures.immediateFuture(Optional.empty());

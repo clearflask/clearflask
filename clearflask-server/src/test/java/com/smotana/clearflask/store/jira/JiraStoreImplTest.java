@@ -40,6 +40,7 @@ public class JiraStoreImplTest {
         inject("executor", executor);
         when(project.getProjectId()).thenReturn("project");
         when(ideaStore.isSyncedOutward(any())).thenCallRealMethod();
+        when(ideaStore.isContentSyncedOutward(any(), any())).thenCallRealMethod();
         com.smotana.clearflask.api.model.Jira jira = mock(com.smotana.clearflask.api.model.Jira.class);
         when(jira.getCloudId()).thenReturn("cloud");
         when(jira.getCommentSync()).thenReturn(true);
@@ -72,6 +73,24 @@ public class JiraStoreImplTest {
         assertEquals(Optional.empty(), store.cfCommentCreatedAsync(project, post, MockModelUtil.getRandomComment(), MockModelUtil.getRandomUser()).get());
         assertEquals(Optional.empty(), store.cfStatusAndOrResponseChangedAsync(project, post, false, true).get());
         verifyNoInteractions(executor);
+    }
+
+    @Test
+    public void contentOfPostWithHiddenStatusIsNotSyncedOutward() throws Exception {
+        IdeaModel imported = MockModelUtil.getRandomIdea().toBuilder().ideaId("jira-AB-1-cloud").visibility(null).categoryId("category").statusId("hidden").build();
+        when(project.isStatusHidden("category", "hidden")).thenReturn(true);
+        assertEquals(Optional.empty(), store.cfCommentCreatedAsync(project, imported, MockModelUtil.getRandomComment(), MockModelUtil.getRandomUser()).get());
+        assertEquals(Optional.empty(), store.cfStatusAndOrResponseChangedAsync(project, imported, false, true).get());
+        assertEquals(Optional.empty(), store.cfPostCreatedAsync(project, imported.toBuilder().ideaId("post").build(), MockModelUtil.getRandomUser()).get());
+        verifyNoInteractions(executor);
+
+        // The issue still follows the status
+        com.smotana.clearflask.api.model.JiraStatusSync statusSync = mock(com.smotana.clearflask.api.model.JiraStatusSync.class);
+        when(statusSync.getStatusMap()).thenReturn(java.util.Map.of("hidden", "Done"));
+        com.smotana.clearflask.api.model.Jira jira = project.getVersionedConfigAdmin().getConfig().getJira();
+        when(jira.getStatusSync()).thenReturn(statusSync);
+        store.cfStatusAndOrResponseChangedAsync(project, imported, true, false);
+        verify(executor).submit(any(Callable.class));
     }
 
     private void inject(String name, Object value) throws Exception {

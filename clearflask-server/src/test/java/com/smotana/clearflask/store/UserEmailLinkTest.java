@@ -7,6 +7,7 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.amazonaws.services.dynamodbv2.document.spec.DeleteItemSpec;
 import com.google.common.collect.ImmutableList;
+import com.smotana.clearflask.web.security.ProjectAccess;
 import com.smotana.clearflask.web.security.Sanitizer;
 import io.dataspray.singletable.SingleTable;
 import io.dataspray.singletable.TableSchema;
@@ -19,6 +20,7 @@ import com.google.inject.util.Modules;
 import com.kik.config.ice.ConfigSystem;
 import com.smotana.clearflask.api.model.NotificationMethods;
 import com.smotana.clearflask.api.model.NotificationMethodsOauth;
+import com.smotana.clearflask.api.model.Onboarding;
 import com.smotana.clearflask.api.model.SsoSignup;
 import com.smotana.clearflask.api.model.UserUpdate;
 import com.smotana.clearflask.api.model.UserUpdateAdmin;
@@ -54,6 +56,7 @@ import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.Date;
@@ -437,7 +440,7 @@ public class UserEmailLinkTest extends AbstractTest {
     }
 
     @Test(timeout = 20_000L)
-    public void linkingEvictsWhoeverUsedTheAccountBefore() {
+    public void linkingEvictsWhoeverUsedTheAccountBefore() throws Exception {
         for (String method : new String[]{"sso", "account", "claim"}) {
             String email = method + "@example.com";
             UserModel existing = store.createUser(createUserModel(false, method + "-before@example.com").toBuilder()
@@ -445,6 +448,8 @@ public class UserEmailLinkTest extends AbstractTest {
             existing = store.updateUser(projectId, existing.getUserId(), UserUpdate.builder().email(email).build()).getUser();
             String sessionId = store.createSession(existing, Instant.now().plusSeconds(3600).getEpochSecond(), true).getSessionId();
             String token = store.createToken(projectId, existing.getUserId(), Duration.ofDays(1));
+            // Tokens are issued in whole seconds
+            Thread.sleep(1_000L);
 
             UserModel linked;
             if ("sso".equals(method)) {
@@ -690,6 +695,59 @@ public class UserEmailLinkTest extends AbstractTest {
         assertFalse(untracked.toBuilder().ssoGuid("gh-12").emailVerified(true).build().isImportedAuthorOnly());
         assertFalse(untracked.toBuilder().ssoGuid("gh-12").isMod(true).build().isImportedAuthorOnly());
         assertFalse(untracked.toBuilder().ssoGuid("gh-12").importedOnly(false).build().isImportedAuthorOnly());
+    }
+
+    @Test(timeout = 20_000L)
+    public void tokenIssuedByLoginThatLinkedIsValid() {
+        for (int i = 0; i < 5; i++) {
+            String email = "teammate" + i + "@example.com";
+            UserModel existing = createUser("name", email, null, null);
+            UserModel linked = accountLogin("account" + i, email, null);
+            assertEquals(existing.getUserId(), linked.getUserId());
+            assertNotNull(linked.getAuthTokenValidityStart());
+            assertTrue(store.verifyToken(store.createToken(projectId, linked.getUserId(), Duration.ofDays(1))).isPresent());
+        }
+    }
+
+    @Test(timeout = 20_000L)
+    public void linkingDoesNotShortenEarlierRevocation() {
+        Instant revokedUntil = Instant.now().plusSeconds(100).truncatedTo(ChronoUnit.MILLIS);
+        store.createUser(createUserModel(false, EMAIL).toBuilder().authTokenValidityStart(revokedUntil).build());
+        assertEquals(revokedUntil, accountLogin("account", EMAIL, null).getAuthTokenValidityStart());
+    }
+
+    @Test(timeout = 20_000L)
+    public void signingInRestoresGuidReplacedByImport() {
+        ProjectStore.Project project = mock(ProjectStore.Project.class, RETURNS_DEEP_STUBS);
+        Onboarding onboarding = project.getVersionedConfigAdmin().getConfig().getUsers().getOnboarding();
+        when(onboarding.getVisibility()).thenReturn(Onboarding.VisibilityEnum.PRIVATE);
+        NotificationMethods ssoOnly = mock(NotificationMethods.class);
+        when(onboarding.getNotificationMethods()).thenReturn(ssoOnly);
+        when(project.getModel().getAccessRestrictedAt()).thenReturn(Instant.now().plusSeconds(60));
+
+        TableSchema<UserModel> userSchema = singleTable.parseTableSchema(UserModel.class);
+        for (Boolean emailVerified : new Boolean[]{null, false, true}) {
+            for (Boolean importedOnly : new Boolean[]{null, false}) {
+                String suffix = "-" + emailVerified + "-" + importedOnly;
+                String email = "member" + suffix + "@example.com";
+                UserModel member = createUser("member", email, "guid" + suffix, emailVerified);
+                userSchema.table().putItem(userSchema.toItem(member.toBuilder().ssoGuid("gh-1").importedOnly(importedOnly).build()));
+
+                assertEquals(member.getUserId(), sso("guid" + suffix, email, null).get().getUserId());
+
+                assertEquals("guid" + suffix, reload(member).getSsoGuid());
+                assertEquals(false, reload(member).getImportedOnly());
+                assertTrue(ProjectAccess.isAdmitted(project, reload(member)));
+            }
+        }
+    }
+
+    @Test(timeout = 20_000L)
+    public void importDoesNotRestoreGuid() {
+        UserModel author = importUser("gh-1", EMAIL, false);
+        assertEquals(author.getUserId(), importUser("gh-1", EMAIL, false).getUserId());
+        assertEquals("gh-1", reload(author).getSsoGuid());
+        assertTrue(reload(author).isImportedAuthorOnly());
     }
 
     @Test

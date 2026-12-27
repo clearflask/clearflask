@@ -7,6 +7,7 @@ import com.google.common.collect.*;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.smotana.clearflask.api.model.*;
 import com.smotana.clearflask.api.model.IdeaVisibility;
+import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.UserStore.UserModel;
 import com.smotana.clearflask.store.VoteStore.TransactionModel;
 import com.smotana.clearflask.store.VoteStore.VoteValue;
@@ -22,6 +23,7 @@ import java.util.Optional;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 import static io.dataspray.singletable.TableType.Gsi;
 import static io.dataspray.singletable.TableType.Primary;
@@ -130,10 +132,22 @@ public interface IdeaStore {
      * parent, so it is as private as the parent.
      */
     default boolean isSyncedOutward(IdeaModel idea) {
-        return idea.getVisibility() != IdeaVisibility.PRIVATE
+        return isSyncedOutward(idea, post -> post.getVisibility() != IdeaVisibility.PRIVATE);
+    }
+
+    /**
+     * Same for the content of a post, which must not leave the portal either while its status is hidden from public view.
+     */
+    default boolean isContentSyncedOutward(Project project, IdeaModel idea) {
+        return isSyncedOutward(idea, post -> post.getVisibility() != IdeaVisibility.PRIVATE
+                && !project.isStatusHidden(post.getCategoryId(), post.getStatusId()));
+    }
+
+    private boolean isSyncedOutward(IdeaModel idea, Predicate<IdeaModel> isPublic) {
+        return isPublic.test(idea)
                 && (Strings.isNullOrEmpty(idea.getMergedToPostId())
                 || getIdea(idea.getProjectId(), idea.getMergedToPostId())
-                .map(parentIdea -> parentIdea.getVisibility() != IdeaVisibility.PRIVATE)
+                .map(isPublic::test)
                 .orElse(true));
     }
 

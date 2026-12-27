@@ -93,6 +93,7 @@ public class GitHubStoreImplTest {
         when(repository.getIssue(7)).thenReturn(issue);
 
         when(ideaStore.isSyncedOutward(any())).thenCallRealMethod();
+        when(ideaStore.isContentSyncedOutward(any(), any())).thenCallRealMethod();
         when(ideaStore.extractGitHubIssueFromIdeaId(POST_ID)).thenReturn(Optional.of(new IdeaStore.GitHubIssueMetadata(7, 70, 1)));
         when(ideaStore.genDeterministicIdeaIdForGithubIssue(anyLong(), anyLong(), anyLong())).thenReturn(POST_ID);
         when(ideaStore.genDeterministicIdeaIdForGithubRelease(anyLong(), anyLong())).thenReturn(RELEASE_ID);
@@ -244,6 +245,35 @@ public class GitHubStoreImplTest {
         verify(issue, never()).addLabels(any(GHLabel.class));
         verifyOnlyLabelRemoved(previous);
         verify(issue).close();
+    }
+
+    @Test
+    public void contentOfPostWithHiddenStatusIsNotSyncedOutward() throws Exception {
+        GHLabel previous = label(1, "Planned");
+        when(issue.getLabels()).thenReturn(ImmutableList.of(previous));
+        when(issue.getState()).thenReturn(GHIssueState.OPEN);
+        setupStatus(true);
+        when(project.isStatusHidden(any(), any())).thenCallRealMethod();
+        IdeaModel post = post(null).toBuilder().statusId("current").response("response").responseAuthorName("staff").build();
+
+        assertEquals(Optional.empty(), store.cfCommentCreatedAsync(project, post, MockModelUtil.getRandomComment(), MockModelUtil.getRandomUser()).get());
+        assertEquals(Optional.empty(), store.cfStatusAndOrResponseChangedAsync(project, post, false, true).get());
+        verifyNoInteractions(clientProvider);
+
+        // The issue still follows the status
+        assertEquals(Optional.empty(), store.cfStatusAndOrResponseChangedAsync(project, post, true, true).get().get().getResponseCommentOpt());
+        verify(issue, never()).comment(any());
+        verifyOnlyLabelRemoved(previous);
+        verify(issue).close();
+    }
+
+    @Test
+    public void postMergedIntoPostWithHiddenStatusIsNotSyncedOutward() throws Exception {
+        IdeaModel post = post(null).toBuilder().statusId("open").mergedToPostId("parent").build();
+        when(ideaStore.getIdea(PROJECT_ID, "parent")).thenReturn(Optional.of(post(null).toBuilder().categoryId("category").statusId("hidden").build()));
+        when(project.isStatusHidden("category", "hidden")).thenReturn(true);
+        assertEquals(Optional.empty(), store.cfCommentCreatedAsync(project, post, MockModelUtil.getRandomComment(), MockModelUtil.getRandomUser()).get());
+        verifyNoInteractions(clientProvider);
     }
 
     @Test

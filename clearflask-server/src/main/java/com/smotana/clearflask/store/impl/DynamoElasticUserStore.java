@@ -1617,6 +1617,9 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
      */
     private Optional<UserModel> createOrGet(String projectId, String guid, Supplier<Optional<String>> emailOptSupplier, Supplier<Optional<String>> nameOptSupplier, boolean isMod, Predicate<UserModel> canLinkByEmail, @Nullable Boolean emailVerified, Optional<AtomicBoolean> signInAccessReset, boolean isImport) {
         Optional<UserModel> userOpt = getUserByIdentifier(projectId, IdentifierType.GUID, guid);
+        if (signInAccessReset.isPresent() && userOpt.isPresent() && isGuidReplacedByImport(userOpt.get(), guid)) {
+            userOpt = Optional.of(restoreSignInGuid(userOpt.get(), guid));
+        }
         if (!isImport && userOpt.isPresent() && userOpt.get().isImportedAuthorOnly()) {
             admitImportedUser(projectId, userOpt.get().getUserId());
         }
@@ -1689,6 +1692,38 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
         return userOpt;
     }
 
+    private static boolean isGuidReplacedByImport(UserModel user, String guid) {
+        return !Strings.isNullOrEmpty(user.getSsoGuid())
+                && !user.getSsoGuid().equals(guid)
+                && IMPORTED_SSO_GUID_PATTERN.matcher(user.getSsoGuid()).matches();
+    }
+
+    /**
+     * Imports used to replace the guid of an existing member. Only the one used to sign in vouches for the user, see
+     * {@link com.smotana.clearflask.web.security.ProjectAccess}.
+     */
+    private UserModel restoreSignInGuid(UserModel user, String guid) {
+        try {
+            return userSchema.fromItem(userSchema.table().updateItem(new UpdateItemSpec()
+                            .withPrimaryKey(userSchema.primaryKey(user))
+                            .withConditionExpression("#ssoGuid = :ssoGuidOld")
+                            .withUpdateExpression("SET #ssoGuid = :ssoGuid, #importedOnly = :importedOnly")
+                            .withNameMap(new NameMap()
+                                    .with("#ssoGuid", "ssoGuid")
+                                    .with("#importedOnly", "importedOnly"))
+                            .withValueMap(new ValueMap()
+                                    .withString(":ssoGuidOld", user.getSsoGuid())
+                                    .withString(":ssoGuid", guid)
+                                    .withBoolean(":importedOnly", false))
+                            .withReturnValues(ReturnValue.ALL_NEW))
+                    .getItem());
+        } catch (ConditionalCheckFailedException ex) {
+            log.debug("User guid changed during login, projectId {} userId {}", user.getProjectId(), user.getUserId());
+            return getUser(user.getProjectId(), user.getUserId(), true)
+                    .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "User not found", ex));
+        }
+    }
+
     /** @param isGuidOfUser Whether the guid already identifies this user, false if it is yet unknown */
     private UserModel linkGuid(UserModel user, String guid, boolean isGuidOfUser, @Nullable Boolean emailVerified, Optional<AtomicBoolean> signInAccessReset, boolean isImport) {
         ImmutableList.Builder<TransactWriteItem> transactionsBuilder = ImmutableList.builder();
@@ -1745,7 +1780,10 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             removeUpdates.add("#emailLastUpdated");
         }
         if (isAccessReset) {
-            resetUnprovenAccess(nameMap, valMap, setUpdates, removeUpdates);
+            // Tokens are issued in whole seconds, the ones issued as part of this login must stay valid
+            Instant loginAt = Instant.now().truncatedTo(ChronoUnit.SECONDS);
+            resetUnprovenAccess(user.getAuthTokenValidityStart() != null && user.getAuthTokenValidityStart().isAfter(loginAt)
+                    ? user.getAuthTokenValidityStart() : loginAt, nameMap, valMap, setUpdates, removeUpdates);
             transactionsBuilder.addAll(revokeUnprovenIdentity(user, Optional.of(guid)));
             // Before linking, as linking happens only once and must not succeed if this fails
             revokeSessions(user.getProjectId(), user.getUserId(), Optional.empty());
@@ -1848,7 +1886,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             valMap.put(":importedOnly", userSchema.toAttrValue("importedOnly", true));
             setUpdates.add("#importedOnly = :importedOnly");
         }
-        resetUnprovenAccess(nameMap, valMap, setUpdates, removeUpdates);
+        resetUnprovenAccess(Instant.now(), nameMap, valMap, setUpdates, removeUpdates);
         if (!revokeIdentity.isEmpty()) {
             removeUpdates.add("#ssoGuid");
         }
@@ -1884,9 +1922,9 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
     }
 
     /** Whoever used the user before may not own the email, so nothing they could sign in with may keep working. */
-    private void resetUnprovenAccess(Map<String, String> nameMap, Map<String, AttributeValue> valMap, List<String> setUpdates, List<String> removeUpdates) {
+    private void resetUnprovenAccess(Instant authTokenValidityStart, Map<String, String> nameMap, Map<String, AttributeValue> valMap, List<String> setUpdates, List<String> removeUpdates) {
         nameMap.put("#authTokenValidityStart", "authTokenValidityStart");
-        valMap.put(":authTokenValidityStart", userSchema.toAttrValue("authTokenValidityStart", Instant.now()));
+        valMap.put(":authTokenValidityStart", userSchema.toAttrValue("authTokenValidityStart", authTokenValidityStart));
         setUpdates.add("#authTokenValidityStart = :authTokenValidityStart");
         for (String attribute : new String[]{"password", "iosPushToken", "androidPushToken", "browserPushToken"}) {
             nameMap.put("#" + attribute, attribute);

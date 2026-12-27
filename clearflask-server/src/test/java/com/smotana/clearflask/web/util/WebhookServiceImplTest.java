@@ -175,6 +175,55 @@ public class WebhookServiceImplTest {
         }
     }
 
+    @Test(timeout = 30_000L)
+    public void projectsSharingAHostAreDeliveredAtOnce() throws Exception {
+        int projects = 6;
+        service.serviceStop();
+        when(config.maxThreads()).thenReturn(projects);
+        when(config.queueSize()).thenReturn(100);
+        service.serviceStart();
+        // Responds only once all requests are open
+        CountDownLatch open = new CountDownLatch(projects);
+        try (ServerSocket server = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+            Thread serverThread = new Thread(() -> {
+                try {
+                    while (true) {
+                        Socket socket = server.accept();
+                        Thread connection = new Thread(() -> {
+                            try (socket) {
+                                open.countDown();
+                                open.await();
+                                socket.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                                socket.shutdownOutput();
+                                socket.getInputStream().readAllBytes();
+                            } catch (Exception ex) {
+                                // Client disconnected
+                            }
+                        });
+                        connection.setDaemon(true);
+                        connection.start();
+                    }
+                } catch (Exception ex) {
+                    // Server closed
+                }
+            });
+            serverThread.setDaemon(true);
+            serverThread.start();
+            String url = "http://" + server.getInetAddress().getHostAddress() + ":" + server.getLocalPort() + "/";
+            when(project.getWebhookListenerUrls(any(), anyString())).thenReturn(ImmutableSet.of(
+                    new WebhookListener(WebhookListener.ResourceType.POST, "VOTE_CHANGED", url)));
+            doAnswer(call -> URI.create(call.getArgument(0))).when(outboundUrlGuard).validate(any(), any());
+
+            List<ListenableFuture<Void>> events = IntStream.range(0, projects)
+                    .mapToObj(i -> vote("project" + i, () -> mock(UserStore.UserModel.class)))
+                    .collect(Collectors.toList());
+            assertTrue(open.await(10, TimeUnit.SECONDS));
+            for (ListenableFuture<Void> event : events) {
+                event.get(10, TimeUnit.SECONDS);
+            }
+        }
+    }
+
     @Test
     public void testListenerUrlIsNotLogged() throws Exception {
         OutboundUrlGuard guard = mock(OutboundUrlGuard.class);

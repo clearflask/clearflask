@@ -106,6 +106,7 @@ public class SlackStoreTest extends AbstractTest {
         when(ideaStore.createIdeaAndUpvote(any())).thenReturn(mock(IdeaStore.IdeaAndIndexingFuture.class));
         when(commentStore.createCommentAndUpvote(any())).thenReturn(mock(CommentStore.CommentAndIndexingFuture.class));
         when(ideaStore.isSyncedOutward(any())).thenCallRealMethod();
+        when(ideaStore.isContentSyncedOutward(any(), any())).thenCallRealMethod();
         when(slackClientProvider.getOAuthClient()).thenReturn(client);
         when(slackClientProvider.getClientWithToken(anyString())).thenReturn(client);
         when(slackClientProvider.getClient(anyString())).thenReturn(Optional.of(
@@ -318,6 +319,28 @@ public class SlackStoreTest extends AbstractTest {
         assertFalse(store.cfPostStatusChangedAsync(project, hidden).get().isPresent());
         assertFalse(store.cfResponseChangedAsync(project, hidden).get().isPresent());
         verifyNoInteractions(client);
+    }
+
+    @Test(timeout = 20_000L)
+    public void postWithHiddenStatusIsNotSentToSlack() throws Exception {
+        Project project = project(config("p", slack(TEAM)));
+        when(project.isStatusHidden(CATEGORY, "hidden")).thenReturn(true);
+        mockPostMessage("100.1");
+        IdeaModel visible = idea("post", null);
+        store.cfPostCreatedAsync(project, visible, user()).get(5, TimeUnit.SECONDS);
+        clearInvocations(client);
+
+        IdeaModel hidden = visible.toBuilder().statusId("hidden").response("response").build();
+        CommentStore.CommentModel comment = MockModelUtil.getRandomComment().toBuilder().projectId("p").ideaId("post").build();
+        assertFalse(store.cfPostCreatedAsync(project, hidden.toBuilder().ideaId("post2").build(), user()).get().isPresent());
+        assertFalse(store.cfCommentCreatedAsync(project, hidden, comment, user()).get().isPresent());
+        assertFalse(store.cfCommentUpdatedAsync(project, hidden, comment, user()).get().isPresent());
+        assertFalse(store.cfPostStatusChangedAsync(project, hidden).get().isPresent());
+        assertFalse(store.cfResponseChangedAsync(project, hidden).get().isPresent());
+        verifyNoInteractions(client);
+
+        IdeaModel shown = hidden.toBuilder().statusId("shown").build();
+        assertTrue(store.cfResponseChangedAsync(project, shown).get(5, TimeUnit.SECONDS).isPresent());
     }
 
     private void verifyNoMoreInteractionsWithComment(String commentId) {

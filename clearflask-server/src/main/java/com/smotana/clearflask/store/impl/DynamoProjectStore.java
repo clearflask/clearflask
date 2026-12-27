@@ -658,6 +658,17 @@ public class DynamoProjectStore implements ProjectStore {
         projectCache.invalidate(projectId);
     }
 
+    private void recordReleasedDomainIfUnknown(String domain, String accountId) {
+        try {
+            releasedDomainSchema.table().putItem(new PutItemSpec()
+                    .withItem(releasedDomainSchema.toItem(new ReleasedDomainModel(domain, accountId)))
+                    .withConditionExpression("attribute_not_exists(#partitionKey)")
+                    .withNameMap(new NameMap().with("#partitionKey", releasedDomainSchema.partitionKeyName())));
+        } catch (ConditionalCheckFailedException ex) {
+            log.debug("Release of domain {} already recorded", domain);
+        }
+    }
+
     @Extern
     @Override
     public void deleteProject(String projectId) {
@@ -674,11 +685,18 @@ public class DynamoProjectStore implements ProjectStore {
                 .collect(ImmutableSet.toImmutableSet());
 
         // Must precede deleting anything, a retry after a partial deletion no longer knows the owner
-        getProject(projectId, false).map(Project::getAccountId).ifPresent(accountId -> slugs.stream()
-                .map(SlugModel::getSlug)
-                .filter(DynamoProjectStore::isCustomDomain)
-                .forEach(domain -> releasedDomainSchema.table().putItem(new PutItemSpec()
-                        .withItem(releasedDomainSchema.toItem(new ReleasedDomainModel(domain, accountId))))));
+        getProject(projectId, false).ifPresent(project -> {
+            slugs.stream()
+                    .map(SlugModel::getSlug)
+                    .filter(DynamoProjectStore::isCustomDomain)
+                    .forEach(domain -> releasedDomainSchema.table().putItem(new PutItemSpec()
+                            .withItem(releasedDomainSchema.toItem(new ReleasedDomainModel(domain, project.getAccountId())))));
+            // Projects saved in the past may have lost the slug of their domain
+            Optional.ofNullable(Strings.emptyToNull(project.getVersionedConfigAdmin().getConfig().getDomain()))
+                    .filter(DynamoProjectStore::isCustomDomain)
+                    .filter(domain -> getSlugModel(domain, false).isEmpty())
+                    .ifPresent(domain -> recordReleasedDomainIfUnknown(domain, project.getAccountId()));
+        });
 
         // Delete Slug
         Iterables.partition(slugs, DYNAMO_WRITE_BATCH_MAX_SIZE)

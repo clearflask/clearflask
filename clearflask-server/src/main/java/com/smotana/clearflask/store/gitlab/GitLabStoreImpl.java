@@ -898,7 +898,7 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
             log.debug("Not enabled, skipping");
             return Futures.immediateFuture(Optional.empty());
         }
-        if (!ideaStore.isSyncedOutward(idea)) {
+        if (!ideaStore.isContentSyncedOutward(project, idea)) {
             return Futures.immediateFuture(Optional.empty());
         }
 
@@ -986,7 +986,9 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
             return Futures.immediateFuture(Optional.empty());
         }
         boolean syncStatus = integration.get().getStatusSync() != null;
-        boolean syncResponse = integration.get().getResponseSync() == Boolean.TRUE;
+        // The status itself is still synced, without revealing the name of a hidden one
+        boolean syncResponse = integration.get().getResponseSync() == Boolean.TRUE
+                && ideaStore.isContentSyncedOutward(project, idea);
         if ((!statusChanged || !syncStatus)
                 && (!responseChanged || !syncResponse)) {
             return Futures.immediateFuture(Optional.empty());

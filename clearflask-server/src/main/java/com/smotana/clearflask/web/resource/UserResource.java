@@ -123,6 +123,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
     private VoteStore voteStore;
     @Inject
     private IdeaStore ideaStore;
+    @Inject
     private ContentStore contentStore;
     @Inject
     private ProjectStore projectStore;

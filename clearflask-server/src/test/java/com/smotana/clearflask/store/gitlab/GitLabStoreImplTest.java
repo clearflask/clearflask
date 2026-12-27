@@ -64,6 +64,7 @@ public class GitLabStoreImplTest {
         when(project.getProjectId()).thenReturn("project");
         when(project.getGitLabIntegration()).thenReturn(Optional.of(integration));
         when(ideaStore.isSyncedOutward(any())).thenCallRealMethod();
+        when(ideaStore.isContentSyncedOutward(any(), any())).thenCallRealMethod();
         when(ideaStore.genDeterministicIdeaIdForGitlabIssue(anyLong(), anyLong(), anyLong())).thenReturn(POST_ID);
         when(ideaStore.extractGitLabIssueFromIdeaId(POST_ID)).thenReturn(Optional.of(new IdeaStore.GitLabIssueMetadata(7, 70, 1)));
         when(ideaStore.getIdea("project", POST_ID)).thenReturn(Optional.of(MockModelUtil.getRandomIdea()));
@@ -116,6 +117,20 @@ public class GitLabStoreImplTest {
         assertEquals(Optional.empty(), store.cfCommentCreatedAsync(project, post, MockModelUtil.getRandomComment(), MockModelUtil.getRandomUser()).get());
         assertEquals(Optional.empty(), store.cfStatusAndOrResponseChangedAsync(project, post, false, true).get());
         verifyNoInteractions(executor);
+    }
+
+    @Test
+    public void contentOfPostWithHiddenStatusIsNotSyncedOutward() throws Exception {
+        IdeaModel post = MockModelUtil.getRandomIdea().toBuilder().ideaId(POST_ID).visibility(null).categoryId("category").statusId("hidden").build();
+        when(project.isStatusHidden("category", "hidden")).thenReturn(true);
+        assertEquals(Optional.empty(), store.cfCommentCreatedAsync(project, post, MockModelUtil.getRandomComment(), MockModelUtil.getRandomUser()).get());
+        assertEquals(Optional.empty(), store.cfStatusAndOrResponseChangedAsync(project, post, true, true).get());
+        verifyNoInteractions(executor);
+
+        // The issue still follows the status
+        when(project.getGitLabIntegration().get().getStatusSync()).thenReturn(mock(com.smotana.clearflask.api.model.GitLabStatusSync.class));
+        store.cfStatusAndOrResponseChangedAsync(project, post, true, false);
+        verify(executor).submit(any(Callable.class));
     }
 
     @Test

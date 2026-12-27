@@ -112,6 +112,8 @@ public class WebhookServiceImpl extends ManagedService implements WebhookService
         executor.allowCoreThreadTimeOut(true);
         client = outboundUrlGuard.newClientBuilder()
                 .setMaxConnTotal(config.maxThreads())
+                // Projects often share a host such as an automation service, each is held to its own limit above
+                .setMaxConnPerRoute(config.maxThreads())
                 .build();
     }
 
