@@ -3,6 +3,7 @@
 package com.smotana.clearflask.web.security;
 
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableSet;
 import com.google.inject.AbstractModule;
 import com.google.inject.Module;
 import com.kik.config.ice.ConfigSystem;
@@ -16,6 +17,7 @@ import com.smotana.clearflask.store.AccountStore.AccountSession;
 import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.UserStore.UserSession;
 import com.smotana.clearflask.util.IpUtil;
+import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.resource.AccountResource;
 import com.smotana.clearflask.web.resource.UserResource;
 import javax.inject.Inject;
@@ -31,9 +33,12 @@ import javax.ws.rs.core.Context;
 import javax.ws.rs.core.Cookie;
 import javax.ws.rs.ext.Provider;
 import java.io.IOException;
+import java.net.MalformedURLException;
+import java.net.URL;
 import java.util.List;
 import java.util.Optional;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 @Slf4j
 @Provider
@@ -44,6 +49,7 @@ public class AuthenticationFilter implements ContainerRequestFilter {
 
     /** Session IDs are 32-character hex strings (UUID without dashes) */
     private static final Pattern SESSION_ID_PATTERN = Pattern.compile("^[a-f0-9]{32}$");
+    private static final ImmutableSet<String> SAFE_METHODS = ImmutableSet.of("GET", "HEAD", "OPTIONS");
 
     public interface Config {
         @NoDefaultValue
@@ -56,6 +62,8 @@ public class AuthenticationFilter implements ContainerRequestFilter {
     protected HttpServletResponse response;
     @Inject
     private Config config;
+    @Inject
+    private Application.Config configApp;
     @Inject
     private Environment env;
     @Inject
@@ -78,6 +86,14 @@ public class AuthenticationFilter implements ContainerRequestFilter {
     @Override
     public void filter(ContainerRequestContext requestContext) throws IOException {
         try {
+            if (isCrossOriginWithSession(requestContext)) {
+                log.info("Refusing cross-origin {} request carrying a session cookie", requestContext.getMethod());
+                requestContext.abortWith(javax.ws.rs.core.Response.status(403)
+                        .type(javax.ws.rs.core.MediaType.APPLICATION_JSON)
+                        .entity(new com.smotana.clearflask.api.model.ErrorResponse("Cross-origin request not allowed"))
+                        .build());
+                return;
+            }
             ExtendedSecurityContext securityContext = authenticate(requestContext);
             requestContext.setSecurityContext(securityContext);
             Optional<String> accountId = Optional.ofNullable(securityContext.getUserPrincipal())
@@ -108,6 +124,60 @@ public class AuthenticationFilter implements ContainerRequestFilter {
         return java.util.Set.of("v1/admin/account/bind", "v1/admin/account/login", "v1/admin/account/logout",
                 "v1/admin/account/forgot", "v1/admin/account/password-reset",
                 "v1/admin/account/email/verification", "v1/admin/account/email/verification/resend").contains(normalized);
+    }
+
+    /**
+     * Browsers attach session cookies to requests made by any sibling project subdomain regardless of SameSite, and
+     * customers run arbitrary JS there. Clients that are not browsers send none of these headers and are unaffected.
+     */
+    private boolean isCrossOriginWithSession(ContainerRequestContext requestContext) {
+        if (SAFE_METHODS.contains(Strings.nullToEmpty(requestContext.getMethod()))
+                || !hasSessionCookie(requestContext)) {
+            return false;
+        }
+        Optional<String> fetchSiteOpt = getHeaderParameter(requestContext, "Sec-Fetch-Site");
+        boolean isCrossOrigin;
+        if (fetchSiteOpt.isPresent()) {
+            isCrossOrigin = !"same-origin".equals(fetchSiteOpt.get()) && !"none".equals(fetchSiteOpt.get());
+        } else {
+            // Browsers omit Sec-Fetch-Site over plain HTTP. Those deployments may sit behind a proxy that rewrites the
+            // Host header and have SameSite=Strict cookies, so only compare the origin on secure deployments.
+            boolean isSecureDeployment = !AccountResource.ACCOUNT_AUTH_COOKIE_NAME.equals(authCookie.wireName(AccountResource.ACCOUNT_AUTH_COOKIE_NAME));
+            Optional<String> originOpt = getHeaderParameter(requestContext, "Origin");
+            isCrossOrigin = isSecureDeployment && originOpt.isPresent() && !isOwnOrigin(requestContext, originOpt.get());
+        }
+        return isCrossOrigin && !getAccountByApiKey(requestContext).isPresent();
+    }
+
+    private boolean hasSessionCookie(ContainerRequestContext requestContext) {
+        String accountCookieName = authCookie.wireName(AccountResource.ACCOUNT_AUTH_COOKIE_NAME);
+        String superAdminCookieName = authCookie.wireName(AccountResource.SUPER_ADMIN_AUTH_COOKIE_NAME);
+        String userCookiePrefix = authCookie.wireName(UserResource.USER_AUTH_COOKIE_NAME_PREFIX);
+        return requestContext.getCookies().keySet().stream().anyMatch(name -> name.equals(accountCookieName)
+                || name.equals(superAdminCookieName)
+                || name.startsWith(userCookiePrefix)
+                || name.startsWith(UserResource.USER_AUTH_COOKIE_NAME_PREFIX));
+    }
+
+    /** Compares hostnames only, proxies commonly drop the port from the Host header. */
+    private boolean isOwnOrigin(ContainerRequestContext requestContext, String origin) {
+        Optional<String> originHostOpt = parseHostname(origin);
+        return originHostOpt.isPresent() && Stream.of(
+                        getHeaderParameter(requestContext, "Host"),
+                        getHeaderParameter(requestContext, "X-Forwarded-Host").map(hosts -> hosts.split(",")[0].trim()),
+                        Optional.ofNullable(Strings.emptyToNull(configApp.domain())))
+                .flatMap(Optional::stream)
+                .flatMap(host -> parseHostname("https://" + host).stream())
+                .anyMatch(originHostOpt.get()::equalsIgnoreCase);
+    }
+
+    private static Optional<String> parseHostname(String url) {
+        try {
+            return Optional.ofNullable(Strings.emptyToNull(new URL(url).getHost()));
+        } catch (MalformedURLException ex) {
+            // An opaque origin is sent as "null"
+            return Optional.empty();
+        }
     }
 
     private ExtendedSecurityContext authenticate(ContainerRequestContext requestContext) throws IOException {
