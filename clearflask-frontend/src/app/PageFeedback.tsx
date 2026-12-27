@@ -14,7 +14,7 @@ import { T } from '../i18n';
 import LogIn from './comps/LogIn';
 import { Direction, PanelTitle } from './comps/Panel';
 import PanelPost from './comps/PanelPost';
-import PostCreateForm from './comps/PostCreateForm';
+import PostCreateForm, { getCategoryOptions } from './comps/PostCreateForm';
 import ErrorMsg from './ErrorMsg';
 
 const styles = (theme: Theme) => createStyles({
@@ -102,6 +102,9 @@ const PageFeedback = (props: {
   const { t } = useTranslation('app');
   const loggedIn = useSelector<ReduxState, boolean>(state => !!state.users.loggedIn.user?.userId, shallowEqual);
   const [onLogIn, setOnLogIn] = useState<((userId: string) => void) | undefined>();
+  const canPost = useSelector<ReduxState, boolean>(state => !state.conf.conf
+    || !!getCategoryOptions(state.conf.conf.content.categories, false, [props.pageFeedback.categoryId]).length, shallowEqual);
+  const [formKey, setFormKey] = useState<number>(0);
   const [createdPostId, setCreatedPostId] = useState<string | undefined>();
   const [similarText, setSimilarText] = useState<string | undefined>();
   const [similarCount, setSimilarCount] = useState<number>(0);
@@ -119,10 +122,11 @@ const PageFeedback = (props: {
 
   return (
     <div className={classNames(classes.container, props.className)}>
-      <Collapse in={!createdPostId}>
+      <Collapse in={!createdPostId && canPost}>
         <div className={classes.feedbackForm}>
           <PanelTitle text={T<'app'>('how-can-we-improve')} />
           <PostCreateForm
+            key={formKey}
             server={props.server}
             type='large'
             mandatoryCategoryIds={[props.pageFeedback.categoryId]}
@@ -187,6 +191,11 @@ const PageFeedback = (props: {
           <ErrorMsg msg='Thank you' variant='success' action={(
             <Button
               onClick={() => {
+                // Remount as the form keeps the content of the previous post
+                setFormKey(formKey + 1);
+                setFormSubmit(undefined);
+                setSimilarText(undefined);
+                setSimilarCount(0);
                 setCreatedPostId(undefined);
                 setRelatedClosed(false);
               }}

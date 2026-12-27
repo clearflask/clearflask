@@ -23,6 +23,7 @@ import { MutableRef } from '../../common/util/refUtil';
 import RenderControl from '../../common/util/RenderControl';
 import { truncateWithElipsis } from '../../common/util/stringUtil';
 import Subscription, { useSubsciption } from '../../common/util/subscriptionUtil';
+import { translateName } from '../../common/util/translateName';
 import { droppableDataSerialize } from './dashboardDndActionHandler';
 import FirstTimeNotice, { FirstTimeNoticeHandle } from './FirstTimeNotice';
 import PostList from './PostList';
@@ -158,7 +159,7 @@ const DashboardQuickActions = (props: {
                     if (! await noticeChangeStatusRef.current?.invoke()) return;
                     return await onClick?.(droppableId);
                   }}
-                  title={status.name}
+                  title={translateName(t, status.name)}
                 />
               );
             })}
@@ -193,7 +194,7 @@ const DashboardQuickActions = (props: {
                         if (! await noticeConvertToTaskRef.current?.invoke()) return;
                         return await onClick?.(droppableId);
                       }}
-                      title={status.name}
+                      title={translateName(t, status.name)}
                     />
                   ))}
                 </div>

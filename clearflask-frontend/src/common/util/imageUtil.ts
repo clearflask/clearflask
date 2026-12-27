@@ -17,3 +17,9 @@ export function dataImageToBlob(imageDataUrl: string): Blob {
   var blob = base64ToBlob(realData, contentType);
   return blob;
 }
+
+/** Matches the URLs of our content store, which the server accepts back from the same project. */
+export const isUploadedImageUrl = (url: string, projectId?: string): boolean => {
+  const match = /^https?:\/\/[^/]+\/(?:img\/ugc\/([^/]+)\/[^/]+|api\/v1\/project\/([^/]+)\/content\/proxy\/userId\/[^/]+\/file)\/[^/?#]+(?:[?#]|$)/.exec(url);
+  return !!match && !!projectId && (match[1] || match[2]) === projectId;
+}

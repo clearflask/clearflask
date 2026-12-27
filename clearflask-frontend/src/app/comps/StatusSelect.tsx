@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createStyles, Theme, withStyles, WithStyles } from '@material-ui/core/styles';
 import React, { Component } from 'react';
+import { WithTranslation, withTranslation } from 'react-i18next';
 import * as Client from '../../api/client';
+import { translateName } from '../../common/util/translateName';
 import SelectionPicker, { Label } from './SelectionPicker';
 
 const styles = (theme: Theme) => createStyles({
@@ -22,7 +24,7 @@ interface Props {
   variant?: 'standard' | 'outlined' | 'filled';
   SelectionPickerProps?: Partial<React.ComponentProps<typeof SelectionPicker>>;
 }
-class StatusSelect extends Component<Props & WithStyles<typeof styles, true>> {
+class StatusSelect extends Component<Props & WithTranslation<'app'> & WithStyles<typeof styles, true>> {
   render() {
     const initialStatus: Client.IdeaStatus | undefined = this.props.initialStatusId ? this.props.workflow?.statuses.find(s => s.statusId === this.props.initialStatusId) : undefined;
     var options: Client.IdeaStatus[] | undefined;
@@ -85,12 +87,12 @@ class StatusSelect extends Component<Props & WithStyles<typeof styles, true>> {
 
   getLabel(status: Client.IdeaStatus): Label {
     return {
-      label: status.name,
-      filterString: status.name,
+      label: translateName(this.props.t, status.name),
+      filterString: translateName(this.props.t, status.name),
       value: status.statusId,
       color: status.color,
     };
   }
 }
 
-export default withStyles(styles, { withTheme: true })(StatusSelect);
+export default withStyles(styles, { withTheme: true })(withTranslation('app', { withRef: true })(StatusSelect));

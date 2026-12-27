@@ -20,6 +20,7 @@ import { FeedbackInstance } from '../../common/config/template/feedback';
 import { RoadmapInstance } from '../../common/config/template/roadmap';
 import { contentScrollApplyStyles, Orientation } from '../../common/ContentScroll';
 import { initialWidth } from '../../common/util/screenUtil';
+import { translateName } from '../../common/util/translateName';
 import Histogram from './Histogram';
 import DashboardHomeBox from './DashboardHomeBox';
 import WorkflowPreview from '../../common/config/settings/injects/WorkflowPreview';
@@ -176,7 +177,7 @@ class DashboardHome extends Component<Props & ConnectProps & WithTranslation<'si
         name: category.name,
         aggregate: this.getAggregate(category.categoryId),
       }));
-    const workflowPreviewRenderAggregateLabel = (aggr: Admin.IdeaAggregateResponse) => (statusId: string | 'total', name: string) => `${name} (${statusId === 'total' ? aggr.total : aggr.statuses[statusId] || 0})`;
+    const workflowPreviewRenderAggregateLabel = (aggr: Admin.IdeaAggregateResponse) => (statusId: string | 'total', name: string) => `${translateName(this.props.t, name)} (${statusId === 'total' ? aggr.total : aggr.statuses[statusId] || 0})`;
     const workflowPreviewDimensions = { width: 700, height: 200 };
     const feedbackAggregate = this.props.feedback && workflows?.find(w => w.categoryId === this.props.feedback?.categoryAndIndex.category.categoryId)?.aggregate;
 

@@ -309,7 +309,7 @@ public class IdeaCommentIntegrityTest extends AbstractTest {
 
         // Deleted in the past, when only some of it was removed
         com.smotana.clearflask.api.model.Comment previouslyDeleted = deleted.toBuilder()
-                .authorIsMod(true).authorPic("identicon").authorPicUrl("url").build().toComment(mock(Sanitizer.class));
+                .authorIsMod(true).authorPic("identicon").authorPicUrl("url").build().toComment(mock(Sanitizer.class), Optional.empty());
         assertNull(previouslyDeleted.getAuthorIsMod());
         assertNull(previouslyDeleted.getAuthorPic());
         assertNull(previouslyDeleted.getAuthorPicUrl());

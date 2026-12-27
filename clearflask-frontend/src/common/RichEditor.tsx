@@ -25,10 +25,11 @@ export default class RichEditor extends Component<React.ComponentProps<typeof Ri
   }
 
   renderFallback() {
+    const { uploadImage, onUploadingChange, projectId, ...TextFieldProps } = this.props;
     return (
       <TextField
         key='rich-editor-internal-fallback' // Not sure if this is needed, it may fix the spurious bug of disappering text
-        {...this.props}
+        {...TextFieldProps}
         {...(this.props.minInputHeight !== undefined ? {
           inputProps: {
             ...this.props.inputProps,

@@ -198,7 +198,7 @@ interface State {
   search?: Admin.IdeaSearchAdmin;
   isSubmitting?: boolean;
 }
-class PostConnectDialog extends Component<Props & WithWidthProps & WithStyles<typeof styles, true>, State> {
+export class PostConnectDialog extends Component<Props & WithWidthProps & WithStyles<typeof styles, true>, State> {
 
   constructor(props) {
     super(props);
@@ -342,9 +342,9 @@ class PostConnectDialog extends Component<Props & WithWidthProps & WithStyles<ty
                 const ideaId = this.state.directionReversed ? this.state.selectedPostId : this.props.post.ideaId;
                 const parentIdeaId = this.state.directionReversed ? this.props.post.ideaId : this.state.selectedPostId;
                 const dispatcher = await this.props.server.dispatchAdmin();
-                await this.state.action === 'link'
+                await (this.state.action === 'link'
                   ? dispatcher.ideaLinkAdmin({ projectId, ideaId, parentIdeaId })
-                  : dispatcher.ideaMergeAdmin({ projectId, ideaId, parentIdeaId });
+                  : dispatcher.ideaMergeAdmin({ projectId, ideaId, parentIdeaId }));
                 this.props.onClose();
                 this.setState({ selectedPostId: undefined });
               } finally {

@@ -51,6 +51,7 @@ export class Server {
   readonly dispatcherClient: Client.Dispatcher;
   readonly dispatcherAdmin: Admin.Dispatcher;
   readonly dispatchDebounceCache = new Cache(1000);
+  dispatchDebounceUser?: Client.UserMe;
 
   // NOTE: If creating multiple projects, only one project can have projectId undefined
   // and is conside
@@ -63,9 +64,8 @@ export class Server {
         || createStore(reducers, Server.initialState(projectId, settings), storeMiddleware);
       this.store = windowIso.storesState.serverStores[projectStoreId];
     } else {
-      const preloadedState = (htmlDataRetrieve('__SSR_STORE_INITIAL_STATE__') as StoresStateSerializable | undefined)?.serverStores?.[projectStoreId]
-        || Server.initialState(projectId, settings);
-      this.store = createStore(reducers, preloadedState, storeMiddleware);
+      const ssrState = (htmlDataRetrieve('__SSR_STORE_INITIAL_STATE__') as StoresStateSerializable | undefined)?.serverStores?.[projectStoreId];
+      this.store = createStore(reducers, ssrState ? withoutFailedRequests(ssrState) : Server.initialState(projectId, settings), storeMiddleware);
     }
 
     const castleMiddleware = getCastleApiMiddleware()
@@ -93,6 +93,10 @@ export class Server {
     } catch (response) {
       if (!isProd()) {
         console.trace('Dispatch error: ', msg, response);
+      }
+      if (response && response.status === 403 && msg?.meta?.suppressForbiddenError) {
+        ServerAdmin.get().onForbidenAttemptRebind();
+        throw response;
       }
       try {
         if (response && response.status === 429 && response.headers && response.headers.has && response.headers.has('x-cf-challenge')) {
@@ -180,17 +184,44 @@ export class Server {
 
   isModOrAdminLoggedIn(): boolean {
     if (ServerAdmin.get().isAdminLoggedIn()) return true;
-    const state = this.store.getState();
-    return state.users.loggedIn.status === Status.FULFILLED
-      && !!state.users.loggedIn.user?.isMod;
+    // Regardless of status, binding again must not close what a moderator is editing
+    return !!this.store.getState().users.loggedIn.user?.isMod;
   }
 
   dispatch(props: DispatchProps = {}): Promise<Client.Dispatcher> {
+    this.clearDebounceIfUserChanged();
     return Server.__dispatch(props, this.dispatcherClient, this.dispatchDebounceCache);
   }
 
   dispatchAdmin(props: DispatchProps = {}): Promise<Admin.Dispatcher> {
+    this.clearDebounceIfUserChanged();
     return Server.__dispatch(props, this.dispatcherAdmin, this.dispatchDebounceCache);
+  }
+
+  /**
+   * Moderator endpoints are refused on a lapsed plan or after a demotion, where the same person can still do what any
+   * other user can. If userCall is set, it is then used instead.
+   */
+  async dispatchAdminOrUser<T>(
+    adminCall: (dispatcher: Admin.Dispatcher, metaExtra?: any) => Promise<T>,
+    userCall?: (dispatcher: Client.Dispatcher) => Promise<T>,
+  ): Promise<T> {
+    const dispatcherAdmin = await this.dispatchAdmin();
+    if (!userCall) return adminCall(dispatcherAdmin);
+    try {
+      return await adminCall(dispatcherAdmin, { suppressForbiddenError: true });
+    } catch (e) {
+      if ((e as any)?.status !== 403) throw e;
+    }
+    return userCall(await this.dispatch());
+  }
+
+  /** Another user may get a different response to the same call */
+  clearDebounceIfUserChanged() {
+    const user = this.store.getState().users.loggedIn.user;
+    if (user === this.dispatchDebounceUser) return;
+    this.dispatchDebounceUser = user;
+    this.dispatchDebounceCache.clear();
   }
 
   static __dispatch<D extends object>(props: DispatchProps = {}, dispatcher: D, debounceCache: Cache): Promise<D> {
@@ -316,6 +347,22 @@ export class Server {
     Server._dispatch(msg, this.store);
   }
 }
+
+const onlyFulfilled = <T extends { status?: Status }>(entries: { [key: string]: T }): { [key: string]: T } => {
+  const result: { [key: string]: T } = {};
+  Object.keys(entries).forEach(key => {
+    if (entries[key].status === Status.FULFILLED) result[key] = entries[key];
+  });
+  return result;
+}
+
+/** The page is rendered on the server without a user, whatever failed there may succeed in the browser */
+const withoutFailedRequests = (state: ReduxState): ReduxState => ({
+  ...state,
+  ideas: { ...state.ideas, byId: onlyFulfilled(state.ideas.byId), bySearch: onlyFulfilled(state.ideas.bySearch) },
+  comments: { ...state.comments, bySearch: onlyFulfilled(state.comments.bySearch) },
+  users: { ...state.users, byId: onlyFulfilled(state.users.byId) },
+});
 
 export const getSearchKey = (search?: object): string => {
   var searchKey = 'sk';
@@ -489,7 +536,7 @@ export interface StateIdeas {
   // TODO eventually we should invalidate these searches over time
   bySearch: {
     [searchKey: string]: {
-      status: Status,
+      status?: Status, // Unset if results are outdated
       ideaIds?: string[],
       cursor?: string,
       filterStatusIds?: string[],
@@ -907,6 +954,21 @@ function reducerIdeas(state: StateIdeas = stateIdeasDefault, action: AllActions)
           },
         },
         maxFundAmountSeen: Math.max(action.payload.idea.funded || 0, state.maxFundAmountSeen),
+      };
+    case Client.userBindActionStatus.Fulfilled:
+    case Client.userBindSlugActionStatus.Fulfilled:
+    case Client.configAndUserBindSlugActionStatus.Fulfilled:
+    case Client.userLoginActionStatus.Fulfilled:
+    case Client.userCreateActionStatus.Fulfilled:
+      const signedInUser: Client.UserMe | undefined = action.type === Client.userLoginActionStatus.Fulfilled
+        ? action.payload : action.payload.user;
+      if (!signedInUser) return state;
+      // The user may see posts that were not found before, only moderators also see more posts in lists
+      return {
+        ...state,
+        byId: onlyFulfilled(state.byId),
+        bySearch: !signedInUser.isMod ? onlyFulfilled(state.bySearch) : Object.keys(state.bySearch)
+          .reduce((obj, key) => ({ ...obj, [key]: { ...state.bySearch[key], status: undefined, cursor: undefined } }), {}),
       };
     default:
       return state;
@@ -1520,6 +1582,7 @@ function reducerUsers(state: StateUsers = stateUsersDefault, action: AllActions)
       return {
         ...state,
         loggedIn: {
+          ...state.loggedIn,
           status: Status.PENDING,
         },
       };
@@ -1529,6 +1592,7 @@ function reducerUsers(state: StateUsers = stateUsersDefault, action: AllActions)
       return {
         ...state,
         loggedIn: {
+          ...state.loggedIn,
           status: Status.REJECTED,
         },
       };
@@ -1539,7 +1603,6 @@ function reducerUsers(state: StateUsers = stateUsersDefault, action: AllActions)
         return {
           ...state,
           loggedIn: {
-            ...state.loggedIn,
             status: Status.FULFILLED,
           },
         };
@@ -1854,6 +1917,11 @@ function reducerVotes(state: StateVotes = stateVotesDefault, action: AllActions)
           },
         },
       };
+    case Client.userBindActionStatus.Fulfilled:
+    case Client.userBindSlugActionStatus.Fulfilled:
+    case Client.configAndUserBindSlugActionStatus.Fulfilled:
+      // An anonymous server render marks everything as loaded without any vote
+      return action.payload.user ? stateVotesDefault : state;
     case Client.userLoginActionStatus.Fulfilled:
     case Client.userCreateActionStatus.Fulfilled:
     case Client.userLogoutActionStatus.Fulfilled:
@@ -1992,6 +2060,11 @@ function reducerCommentVotes(state: StateCommentVotes = stateCommentVotesDefault
             }, {}),
         },
       };
+    case Client.userBindActionStatus.Fulfilled:
+    case Client.userBindSlugActionStatus.Fulfilled:
+    case Client.configAndUserBindSlugActionStatus.Fulfilled:
+      // An anonymous server render marks everything as loaded without any vote
+      return action.payload.user ? stateCommentVotesDefault : state;
     case Client.userLoginActionStatus.Fulfilled:
     case Client.userCreateActionStatus.Fulfilled:
     case Client.userLogoutActionStatus.Fulfilled:

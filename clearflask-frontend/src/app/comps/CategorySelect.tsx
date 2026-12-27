@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createStyles, Theme, withStyles, WithStyles } from '@material-ui/core/styles';
 import React, { Component } from 'react';
+import { WithTranslation, withTranslation } from 'react-i18next';
 import { connect } from 'react-redux';
 import * as Client from '../../api/client';
 import { ReduxState } from '../../api/server';
+import { translateName } from '../../common/util/translateName';
 import SelectionPicker, { Label } from './SelectionPicker';
 
 const styles = (theme: Theme) => createStyles({
@@ -25,7 +27,7 @@ interface Props {
   variant?: 'standard' | 'outlined' | 'filled';
   SelectionPickerProps?: Partial<React.ComponentProps<typeof SelectionPicker>>;
 }
-class CategorySelect extends Component<Props & WithStyles<typeof styles, true>> {
+class CategorySelect extends Component<Props & WithTranslation<'app'> & WithStyles<typeof styles, true>> {
   render() {
     const selectedValue: Label[] = [];
     const options: Label[] = this.props.categoryOptions.map(category => {
@@ -65,18 +67,18 @@ class CategorySelect extends Component<Props & WithStyles<typeof styles, true>> 
 
   getLabel(category: Client.Category): Label {
     return {
-      label: category.name,
-      filterString: category.name,
+      label: translateName(this.props.t, category.name),
+      filterString: translateName(this.props.t, category.name),
       value: category.categoryId,
       color: category.color,
     };
   }
 }
 
-export default withStyles(styles, { withTheme: true })(CategorySelect);
+export default withStyles(styles, { withTheme: true })(withTranslation('app', { withRef: true })(CategorySelect));
 export const CategorySelectWithConnect = connect<Pick<Props, 'categoryOptions'>, {}, Omit<Props, 'categoryOptions'>, ReduxState>((state, ownProps) => {
   const connectProps: Pick<Props, 'categoryOptions'> = {
     categoryOptions: state.conf.conf?.content.categories || [],
   };
   return connectProps;
-})(withStyles(styles, { withTheme: true })(CategorySelect));
+})(withStyles(styles, { withTheme: true })(withTranslation('app', { withRef: true })(CategorySelect)));

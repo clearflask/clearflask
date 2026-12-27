@@ -25,8 +25,9 @@ import static io.dataspray.singletable.TableType.Primary;
 
 public interface CommentStore {
 
-    default String genCommentId(String content) {
-        return IdUtil.contentUnique(content);
+    /** Remains visible after the comment is deleted, so it must not contain any of the content. */
+    default String genCommentId() {
+        return IdUtil.randomId();
     }
 
     default String genDeterministicCommentIdForGithubIssueComment(long commentId) {
@@ -202,11 +203,14 @@ public interface CommentStore {
             return getContent();
         }
 
-        public Comment toComment(Sanitizer sanitizer) {
+        /**
+         * @param presentedParentCommentIdOpt see {@link com.smotana.clearflask.web.util.DeletedCommentIds}
+         */
+        public Comment toComment(Sanitizer sanitizer, Optional<String> presentedParentCommentIdOpt) {
             return new Comment(
                     getIdeaId(),
                     getCommentId(),
-                    getParentCommentIds().isEmpty() ? null : getParentCommentIds().get(getParentCommentIds().size() - 1),
+                    presentedParentCommentIdOpt.orElse(null),
                     getChildCommentCount(),
                     getAuthorUserId(),
                     getAuthorName(),
@@ -222,16 +226,14 @@ public interface CommentStore {
                     (long) (getUpvotes() - getDownvotes()));
         }
 
-        public CommentWithVote toCommentWithVote(@Nullable VoteOption vote, Sanitizer sanitizer) {
-            return toCommentWithVote(vote, sanitizer, Optional.empty());
-        }
-
-        public CommentWithVote toCommentWithVote(@Nullable VoteOption vote, Sanitizer sanitizer, Optional<String> overrideParentCommentIdOpt) {
+        /**
+         * @param presentedCommentId see {@link com.smotana.clearflask.web.util.DeletedCommentIds}
+         */
+        public CommentWithVote toCommentWithVote(@Nullable VoteOption vote, Sanitizer sanitizer, String presentedCommentId, Optional<String> presentedParentCommentIdOpt) {
             return new CommentWithVote(
                     getIdeaId(),
-                    getCommentId(),
-                    overrideParentCommentIdOpt.orElse(getParentCommentIds().isEmpty()
-                            ? null : getParentCommentIds().get(getParentCommentIds().size() - 1)),
+                    presentedCommentId,
+                    presentedParentCommentIdOpt.orElse(null),
                     getChildCommentCount(),
                     getAuthorUserId(),
                     getAuthorName(),

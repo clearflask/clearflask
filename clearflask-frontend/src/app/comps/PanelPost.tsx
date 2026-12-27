@@ -154,6 +154,10 @@ class PanelPost extends Component<Props & ConnectProps & WithTranslation<'app'> 
   });
 
   componentDidMount() {
+    this.fetchMissingVotes();
+  }
+
+  fetchMissingVotes() {
     if (this.props.missingVotes?.length) {
       const missingVotes = this.props.missingVotes;
       this.props.server.dispatch().then(d => d.ideaVoteGetOwn({
@@ -169,6 +173,9 @@ class PanelPost extends Component<Props & ConnectProps & WithTranslation<'app'> 
   }
 
   componentDidUpdate(prevProps, prevState) {
+    if (this.props.missingVotes?.join() !== prevProps.missingVotes?.join()) {
+      this.fetchMissingVotes();
+    }
     if (!!this.props.navigatorChanged
       && (this.props.searchCursor !== prevProps.searchCursor
         || this.props.searchIdeas.length !== prevProps.searchIdeas.length
@@ -197,7 +204,7 @@ class PanelPost extends Component<Props & ConnectProps & WithTranslation<'app'> 
       : this.props.searchIdeas.filter(this.props.filterPosts);
     const hasAny = !!searchIdeas.length;
     var content;
-    if (!this.props.searchStatus || this.props.searchStatus === Status.REJECTED) {
+    if ((!this.props.searchStatus && !this.props.searchIdeas.length) || this.props.searchStatus === Status.REJECTED) {
       content = (
         <div className={classNames(marginsClassName, this.props.classes.placeholder)}>
           <ErrorMsg msg='Failed to load' />
@@ -344,7 +351,7 @@ class PanelPost extends Component<Props & ConnectProps & WithTranslation<'app'> 
 
     const hasAny = !!this.props.draftSearchDrafts?.length;
     var content;
-    if (!this.props.searchStatus || this.props.searchStatus === Status.REJECTED) {
+    if ((!this.props.searchStatus && !this.props.searchIdeas.length) || this.props.searchStatus === Status.REJECTED) {
       content = (
         <ErrorMsg msg='Failed to load drafts' />
       );

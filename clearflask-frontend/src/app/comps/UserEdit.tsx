@@ -25,6 +25,7 @@ import { saltHashPassword } from '../../common/util/auth';
 import { WithMediaQuery, withMediaQuery } from '../../common/util/MediaQuery';
 import { safeLinkUrl } from '../../common/util/safeUrl';
 import { truncateWithElipsis } from '../../common/util/stringUtil';
+import { translateName } from '../../common/util/translateName';
 import LoadingPage from '../LoadingPage';
 import TimeAgoI18n from '../utils/TimeAgoI18n';
 import { PanelTitle } from './Panel';
@@ -689,7 +690,7 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
             {categoriesWithSubscribe.map(category => !!user && (
               <Grid container alignItems='center' className={this.props.classes.item}>
                 <Grid item xs={12} sm={6}>
-                  <Typography>{this.props.t('new-category', { category: category.name })}</Typography>
+                  <Typography>{this.props.t('new-category', { category: translateName(this.props.t, category.name) })}</Typography>
                 </Grid>
                 <Grid item xs={12} sm={6} className={this.props.classes.itemControls}>
                   {this.renderCategorySubscribeControl(category, isMe, user)}

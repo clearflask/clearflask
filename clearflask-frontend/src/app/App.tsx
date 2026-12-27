@@ -6,6 +6,7 @@ import { Provider } from 'react-redux';
 import { match } from 'react-router';
 import { Route } from 'react-router-dom';
 import { Server, StateSettings, Status } from '../api/server';
+import ServerAdmin from '../api/serverAdmin';
 import ServerMock from '../api/serverMock';
 import MyLoadingBar from '../common/MyLoadingBar';
 import WebNotification, { Status as WebNotificationStatus } from '../common/notification/webNotification';
@@ -59,6 +60,7 @@ interface Props {
 class App extends Component<Props> {
   readonly uniqId = randomUuid();
   readonly server: Server;
+  unregisterServer?: () => void;
 
   constructor(props) {
     super(props);
@@ -89,6 +91,14 @@ class App extends Component<Props> {
       server = new Server(undefined, this.props.settings);
     }
     return server;
+  }
+
+  componentDidMount() {
+    this.unregisterServer = ServerAdmin.get().registerPortalServer(this.server);
+  }
+
+  componentWillUnmount() {
+    this.unregisterServer?.();
   }
 
   async initSsr() {

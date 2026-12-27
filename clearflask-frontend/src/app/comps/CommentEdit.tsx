@@ -28,6 +28,7 @@ interface Props {
 interface State {
   deleteDialogOpen?: boolean;
   isSubmitting?: boolean;
+  isUploading?: boolean;
   content?: string;
 }
 class CommentEdit extends Component<Props & WithMediaQuery & WithStyles<typeof styles, true>, State> {
@@ -35,12 +36,14 @@ class CommentEdit extends Component<Props & WithMediaQuery & WithStyles<typeof s
   readonly richEditorImageUploadRef = React.createRef<RichEditorImageUpload>();
 
   render() {
-    const canSubmit = this.state.content !== undefined;
+    const canSubmit = this.state.content !== undefined && !this.state.isUploading;
 
     return (
       <>
         <RichEditor
           uploadImage={(file) => this.richEditorImageUploadRef.current!.uploadImage(file)}
+          onUploadingChange={isUploading => this.setState({ isUploading })}
+          projectId={this.props.server.getProjectId()}
           autoFocusAndSelect
           variant='outlined'
           size='small'

@@ -32,6 +32,7 @@ const UserWithAvatarDisplay = (props: {
     name?: string;
     isMod?: boolean;
     pic?: string;
+    picUrl?: string;
   } | Client.User;
   disabled?: boolean;
   backgroundColor?: 'default' | 'paper' | 'inherit';

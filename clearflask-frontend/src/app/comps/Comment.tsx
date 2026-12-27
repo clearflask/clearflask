@@ -223,7 +223,7 @@ class Comment extends Component<Props & WithTranslation<'app'> & WithStyles<type
             comment={this.props.comment}
             loggedInUser={this.props.loggedInUser}
             open={this.state.editing}
-            onClose={() => this.setState({ editing: false })}
+            onCancel={() => this.setState({ editing: false })}
             onUpdated={() => {
               this.props.onUpdated?.();
               this.setState({ editing: false });
@@ -466,7 +466,8 @@ class Comment extends Component<Props & WithTranslation<'app'> & WithStyles<type
     const user = (!this.props.comment.authorUserId || !this.props.comment.authorName) ? undefined : {
       userId: this.props.comment.authorUserId,
       name: this.props.comment.authorName,
-      isMod: this.props.comment.authorIsMod
+      isMod: this.props.comment.authorIsMod,
+      picUrl: this.props.comment.authorPicUrl,
     };
     return (
       <div className={this.props.classes.authorContainer}>

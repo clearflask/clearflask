@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createStyles, Theme, withStyles, WithStyles } from '@material-ui/core/styles';
 import React, { Component } from 'react';
+import { WithTranslation, withTranslation } from 'react-i18next';
 import * as Client from '../../api/client';
+import { translateName } from '../../common/util/translateName';
 import SelectionPicker, { Label } from './SelectionPicker';
 
 interface TagSelection {
@@ -42,7 +44,7 @@ interface Props {
   wrapper?: (children: any) => any;
 }
 
-class TagSelect extends Component<Props & WithStyles<typeof styles, true>> {
+class TagSelect extends Component<Props & WithTranslation<'app'> & WithStyles<typeof styles, true>> {
   render() {
     const tagSelection = this.getTagSelection(this.props.category, this.props.tagIds);
 
@@ -102,15 +104,16 @@ class TagSelect extends Component<Props & WithStyles<typeof styles, true>> {
         // Skip groups with tags that have mandatory tags
         if (tagGroup.tagIds.findIndex(t => mandatoryTagIds.has(t)) !== -1) return;
 
+        const groupName = translateName(this.props.t, tagGroup.name);
         var selectedCount = 0;
         category.tagging.tags
           .filter(t => tagGroup.tagIds.includes(t.tagId))
           .forEach(tag => {
             const label: Label = {
-              label: tag.name,
-              filterString: tag.name,
+              label: translateName(this.props.t, tag.name),
+              filterString: translateName(this.props.t, tag.name),
               value: `${tagGroup.tagGroupId}:${tag.tagId}`,
-              groupBy: moreThanOneTag ? tagGroup.name : undefined,
+              groupBy: moreThanOneTag ? groupName : undefined,
               color: tag.color,
             };
             tagSelection.options.push(label);
@@ -122,22 +125,22 @@ class TagSelect extends Component<Props & WithStyles<typeof styles, true>> {
         if (tagGroup.minRequired !== undefined && selectedCount < tagGroup.minRequired) {
           if (tagGroup.minRequired === tagGroup.maxRequired) {
             if (tagGroup.minRequired === 1) {
-              tagSelection.error = `Choose one ${tagGroup.name} tag`;
+              tagSelection.error = `Choose one ${groupName} tag`;
             } else {
-              tagSelection.error = `Choose ${tagGroup.minRequired} ${tagGroup.name} tags`;
+              tagSelection.error = `Choose ${tagGroup.minRequired} ${groupName} tags`;
             }
           } else {
             if (tagGroup.minRequired === 1) {
-              tagSelection.error = `Choose at least one ${tagGroup.name} tag`;
+              tagSelection.error = `Choose at least one ${groupName} tag`;
             } else {
-              tagSelection.error = `Choose at least ${tagGroup.minRequired} ${tagGroup.name} tags`;
+              tagSelection.error = `Choose at least ${tagGroup.minRequired} ${groupName} tags`;
             }
           }
         } else if (tagGroup.maxRequired !== undefined && selectedCount > tagGroup.maxRequired) {
           if (tagGroup.maxRequired === 1) {
-            tagSelection.error = `Cannot choose more than one ${tagGroup.name} tag`;
+            tagSelection.error = `Cannot choose more than one ${groupName} tag`;
           } else {
-            tagSelection.error = `Cannot choose more than ${tagGroup.maxRequired} ${tagGroup.name} tags`;
+            tagSelection.error = `Cannot choose more than ${tagGroup.maxRequired} ${groupName} tags`;
           }
         }
       });
@@ -146,4 +149,4 @@ class TagSelect extends Component<Props & WithStyles<typeof styles, true>> {
   }
 }
 
-export default withStyles(styles, { withTheme: true })(TagSelect);
+export default withStyles(styles, { withTheme: true })(withTranslation('app', { withRef: true })(TagSelect));

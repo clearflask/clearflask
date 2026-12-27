@@ -51,6 +51,7 @@ import {notEmpty} from '../../common/util/arrayUtil';
 import {preserveEmbed} from '../../common/util/historyUtil';
 import {customShouldComponentUpdate} from '../../common/util/reactUtil';
 import {createMutableRef} from '../../common/util/refUtil';
+import {translateName} from '../../common/util/translateName';
 import {ThisOrThat} from '../../common/util/typeUtil';
 import {importFailed, importSuccess} from '../../Main';
 import {animateWrapper} from '../../site/landing/animateUtil';
@@ -479,6 +480,7 @@ interface State {
     showEditingConnect?: boolean;
     isSubmittingStatusAndResponse?: boolean;
     editingResponse?: string;
+    isUploadingResponse?: boolean;
     editingStatusId?: string;
     commentExpanded?: boolean;
     iWantThisCommentExpanded?: boolean;
@@ -499,19 +501,7 @@ class Post extends Component<Props & ConnectProps & WithTranslation<'app'> & Wit
             currentVariant: props.variant,
         };
 
-        // Refresh votes from server if missing
-        if (props.idea
-            && props.voteStatus === undefined
-            // Don't refresh votes if inside a panel which will refresh votes for us
-            && props.variant === 'page'
-            && props.loggedInUser) {
-            props.server.dispatch().then(d => d.ideaVoteGetOwn({
-                projectId: props.projectId,
-                ideaIds: [props.idea!.ideaId],
-                myOwnIdeaIds: props.idea!.authorUserId === props.loggedInUser!.userId
-                    ? [props.idea!.ideaId] : [],
-            }));
-        }
+        this.fetchMissingVote(props);
 
         if (props.fetchPostIds?.length) {
             props.server.dispatch({ssr: true}).then(d => d.ideaGetAll({
@@ -538,6 +528,30 @@ class Post extends Component<Props & ConnectProps & WithTranslation<'app'> & Wit
         }
         if (!!this.props.settings.demoVotingExpressionsAnimate) {
             this.demoVotingExpressionsAnimate(this.props.settings.demoVotingExpressionsAnimate);
+        }
+    }
+
+    componentDidUpdate(prevProps: Props & ConnectProps) {
+        if (prevProps.voteStatus !== this.props.voteStatus
+            || prevProps.loggedInUser?.userId !== this.props.loggedInUser?.userId
+            || prevProps.idea?.ideaId !== this.props.idea?.ideaId) {
+            this.fetchMissingVote(this.props);
+        }
+    }
+
+    fetchMissingVote(props: Props & ConnectProps) {
+        if (props.idea?.ideaId
+            && props.voteStatus === undefined
+            // Don't refresh votes if inside a panel which will refresh votes for us
+            && props.variant === 'page'
+            && props.loggedInUser) {
+            const ideaId = props.idea.ideaId;
+            const isOwnIdea = props.idea.authorUserId === props.loggedInUser.userId;
+            props.server.dispatch().then(d => d.ideaVoteGetOwn({
+                projectId: props.projectId,
+                ideaIds: [ideaId],
+                myOwnIdeaIds: isOwnIdea ? [ideaId] : [],
+            }));
         }
     }
 
@@ -712,7 +726,8 @@ class Post extends Component<Props & ConnectProps & WithTranslation<'app'> & Wit
                     user={{
                         userId: this.props.idea.authorUserId,
                         name: this.props.idea.authorName,
-                        isMod: this.props.idea.authorIsMod
+                        isMod: this.props.idea.authorIsMod,
+                        picUrl: this.props.idea.authorPicUrl,
                     }}
                     baseline
                 />
@@ -976,7 +991,7 @@ class Post extends Component<Props & ConnectProps & WithTranslation<'app'> & Wit
             );
         } else {
             if (!status) return null;
-            content = status.name;
+            content = translateName(this.props.t, status.name);
         }
 
         content = (
@@ -1026,7 +1041,7 @@ class Post extends Component<Props & ConnectProps & WithTranslation<'app'> & Wit
                         disabled={!this.props.onClickTag || this.props.disableOnClick || this.props.variant !== 'list'}
                         onClick={e => this.props.onClickTag && !this.props.disableOnClick && this.props.onClickTag(tag!.tagId)}>
                     <Typography variant='caption' style={{color: tag!.color}}>
-                        {tag!.name}
+                        {translateName(this.props.t, tag!.name)}
                     </Typography>
                 </Button>
             ));
@@ -1061,7 +1076,7 @@ class Post extends Component<Props & ConnectProps & WithTranslation<'app'> & Wit
 
         return (
             <PostClassification
-                title={this.props.category.name}
+                title={translateName(this.props.t, this.props.category.name)}
                 color={this.props.category.color}
                 onClick={!this.props.onClickCategory || this.props.disableOnClick || this.props.variant !== 'list' ? undefined
                     : (() => this.props.onClickCategory && !this.props.disableOnClick && this.props.onClickCategory(this.props.category!.categoryId))}
@@ -1784,7 +1799,8 @@ class Post extends Component<Props & ConnectProps & WithTranslation<'app'> & Wit
             author = (this.props.idea.responseAuthorUserId && this.props.idea.responseAuthorName) ? {
                 userId: this.props.idea.responseAuthorUserId,
                 name: this.props.idea.responseAuthorName,
-                isMod: true
+                isMod: true,
+                picUrl: this.props.idea.responseAuthorPicUrl,
             } : undefined;
 
             // Don't show if nothing to show OR if only status is present and author is unknown
@@ -1851,6 +1867,7 @@ class Post extends Component<Props & ConnectProps & WithTranslation<'app'> & Wit
                 <PostSaveButton
                     open
                     isSubmitting={this.state.isSubmittingStatusAndResponse}
+                    isUploading={this.state.isUploadingResponse}
                     showNotify
                     onCancel={() => this.setState({
                         showEditingStatusAndResponse: false,
@@ -1936,6 +1953,7 @@ class Post extends Component<Props & ConnectProps & WithTranslation<'app'> & Wit
                         ? this.state.editingResponse
                         : this.props.idea.response}
                     onChange={response => this.setState({editingResponse: response})}
+                    onUploadingChange={isUploading => this.setState({isUploadingResponse: isUploading})}
                     isSubmitting={this.state.isSubmittingStatusAndResponse}
                     RichEditorProps={{
                         placeholder: this.props.t('add-a-response'),

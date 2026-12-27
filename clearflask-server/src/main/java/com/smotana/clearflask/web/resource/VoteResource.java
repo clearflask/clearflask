@@ -39,6 +39,7 @@ import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext;
 import com.smotana.clearflask.web.security.Role;
+import com.smotana.clearflask.web.util.DeletedCommentIds;
 import com.smotana.clearflask.web.util.WebhookService;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang.StringUtils;
@@ -78,6 +79,8 @@ public class VoteResource extends AbstractResource implements VoteApi, VoteAdmin
     private UserStore userStore;
     @Inject
     private CommentStore commentStore;
+    @Inject
+    private DeletedCommentIds deletedCommentIds;
     @Inject
     private Billing billing;
     @Inject
@@ -147,7 +150,11 @@ public class VoteResource extends AbstractResource implements VoteApi, VoteAdmin
         CommentModel comment = commentStore.voteComment(projectId, ideaId, commentId, userId, vote)
                 .getCommentModel();
 
-        return new CommentVoteUpdateResponse(comment.toCommentWithVote(vote.toVoteOption(), sanitizer));
+        return new CommentVoteUpdateResponse(comment.toCommentWithVote(
+                vote.toVoteOption(),
+                sanitizer,
+                comment.getCommentId(),
+                deletedCommentIds.present(projectId, ImmutableSet.of(comment), ImmutableSet.of(commentId)).parentCommentId(comment)));
     }
 
     @RolesAllowed({Role.PROJECT_USER})

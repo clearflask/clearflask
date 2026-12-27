@@ -81,6 +81,12 @@ public class ServerSecretTest extends AbstractTest {
         log.info("KEY: {}", getRandomSharedKey());
         log.info("KEY: {}", getRandomSharedKey());
         log.info("KEY: {}", getRandomSharedKey());
+        String deterministic = serverSecretOne.encryptStringDeterministic(expected);
+        assertEquals(deterministic, serverSecretOne.encryptStringDeterministic(expected));
+        assertNotEquals(deterministic, serverSecretOne.encryptStringDeterministic(expected + "a"));
+        assertNotEquals(deterministic, serverSecretTwo.encryptStringDeterministic(expected));
+        assertEquals(expected, serverSecretOne.decryptString(deterministic));
+
         String cipherTextOne = serverSecretOne.encryptString(expected);
         String cipherTextTwo = serverSecretTwo.encryptString(expected);
         String actualOne = serverSecretOne.decryptString(cipherTextOne);

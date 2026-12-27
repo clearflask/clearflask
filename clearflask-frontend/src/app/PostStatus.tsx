@@ -4,12 +4,14 @@ import { createStyles, Theme, withStyles, WithStyles } from '@material-ui/core/s
 import OpenIcon from '@material-ui/icons/OpenInNew';
 import QueryString from 'query-string';
 import { Component } from 'react';
+import { WithTranslation, withTranslation } from 'react-i18next';
 import { RouteComponentProps } from 'react-router';
 import * as Client from '../api/client';
 import { Server } from '../api/server';
 import WebNotification from '../common/notification/webNotification';
 import Promised from '../common/Promised';
 import { detectEnv, Environment } from '../common/util/detectEnv';
+import { translateName } from '../common/util/translateName';
 import windowIso, { getSsrRequestContext } from '../common/windowIso';
 
 export class PostStatusConfigDef {
@@ -50,7 +52,7 @@ interface Props {
 interface State {
 }
 
-class PostStatus extends Component<Props & RouteComponentProps & WithStyles<typeof styles, true>, State> {
+class PostStatus extends Component<Props & WithTranslation<'app'> & RouteComponentProps & WithStyles<typeof styles, true>, State> {
   state: State = {};
   dataPromise: Promise<[Client.VersionedConfig, Client.UserMeWithBalance | undefined, Client.IdeaWithVote]>;
 
@@ -174,7 +176,7 @@ class PostStatus extends Component<Props & RouteComponentProps & WithStyles<type
                 rel="noopener nofollow"
                 className={this.props.classes.link}
               >
-                {status.name}
+                {translateName(this.props.t, status.name)}
                 &nbsp;
                 <OpenIcon fontSize="inherit" />
               </a>
@@ -190,4 +192,4 @@ class PostStatus extends Component<Props & RouteComponentProps & WithStyles<type
   }
 }
 
-export default withStyles(styles, { withTheme: true })(PostStatus);
+export default withStyles(styles, { withTheme: true })(withTranslation('app', { withRef: true })(PostStatus));

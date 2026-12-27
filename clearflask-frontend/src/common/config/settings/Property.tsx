@@ -280,7 +280,8 @@ class Property extends Component<Props & WithTranslation<'app'>, State> {
               {...{
                 uploadImage: prop.subType === ConfigEditor.PropSubType.Rich
                   ? (file) => this.richEditorImageUploadRef.current!.uploadImage(file)
-                  : undefined
+                  : undefined,
+                ...(prop.subType === ConfigEditor.PropSubType.Rich ? { projectId: this.props.server.getProjectId() } : {}),
               }}
               {...this.props.TextFieldProps}
             />
