@@ -112,6 +112,30 @@ public class S3ContentStore extends ManagedService implements ContentStore {
         if (config.createBucket()) {
             s3.createBucket(config.bucketName());
         }
+        warnIfSignedUrlsAreNotRecognized();
+    }
+
+    /** Images are dropped from content unless the configured hostname matches the links S3 generates. */
+    @VisibleForTesting
+    boolean warnIfSignedUrlsAreNotRecognized() {
+        if (config.proxyEnabled()) {
+            // Links lead to our own domain
+            return false;
+        }
+        String signedUrl;
+        try {
+            signedUrl = signUrl(generateContentUrl("project", "user", ContentType.JPEG, "check.jpeg"));
+        } catch (Exception ex) {
+            log.warn("Could not verify the S3 hostname setting", ex);
+            return false;
+        }
+        if (parseContentUrl(signedUrl).isPresent()) {
+            return false;
+        }
+        URI signedUri = URI.create(signedUrl);
+        log.error("Uploaded images will not be shown: S3 links lead to {} but the configured hostname is {}",
+                signedUri.getRawAuthority(), config.hostname());
+        return true;
     }
 
     /** Only for links to our proxy. Loaded on first use as Guice starts a different instance of this class than the one it injects. */

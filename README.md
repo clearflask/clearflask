@@ -120,6 +120,7 @@ helm repo update
 
 ```shell
 helm install clearflask-deps clearflask/clearflask-dependencies \
+  --set fullnameOverride=clearflask-deps \
   --set mysql.enabled=true \
   --set localstack.enabled=true
 ```
@@ -184,6 +185,7 @@ helm repo add clearflask https://clearflask.github.io/clearflask
 helm repo update
 
 helm install clearflask-deps clearflask/clearflask-dependencies \
+  --set fullnameOverride=clearflask-deps \
   --set mysql.enabled=true \
   --set localstack.enabled=true
 ```

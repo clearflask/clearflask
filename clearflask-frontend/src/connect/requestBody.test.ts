@@ -6,7 +6,9 @@ import net, { AddressInfo } from 'net';
 import os from 'os';
 import path from 'path';
 import { Writable } from 'stream';
+import vm from 'vm';
 import { createApiProxy } from './apiProxy';
+import { headerLimitOptions, onClientError } from './cookies';
 import httpx from './httpx';
 import { getClientKey } from './banlist';
 import { getRequestBodyLimits, RequestBodyLimits } from './requestBody';
@@ -42,16 +44,15 @@ async function setup(overrides: Partial<RequestBodyLimits> = {}) {
     api.open++;
     api.headers = req.headers;
     req.socket.once('close', () => api.open--);
+    if (req.url === '/aborted') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write('data: 1\n\n', () => req.socket.destroy());
+      return;
+    }
     if (req.url === '/events') {
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       res.write('data: 1\n\n');
       setTimeout(() => res.end('data: 2\n\n'), 600);
-      return;
-    }
-    if (req.url === '/cut') {
-      res.writeHead(200);
-      res.write('partial');
-      setTimeout(() => req.socket.destroy(), 100);
       return;
     }
     if (req.headers['x-denied']) {
@@ -84,7 +85,7 @@ async function setup(overrides: Partial<RequestBodyLimits> = {}) {
     tmpDir,
     ...overrides,
   });
-  const httpServer = http.createServer(proxy.web);
+  const httpServer = http.createServer(headerLimitOptions, proxy.web);
   httpServer.on('upgrade', proxy.ws);
   const server = httpx.createServer(httpServer, https.createServer(proxy.web));
   const port = await listen(server);
@@ -411,20 +412,90 @@ function drip(port: number, path: string, start: string = '', headers: string = 
     close();
   });
 
-  await run('an incomplete response is passed on as such', async () => {
+  await run('a response cut off by the API server is cut off for the client', async () => {
     const { port, close } = await setup();
-    const result = await new Promise<string>((resolve, reject) => {
-      const timeout = setTimeout(() => resolve('open'), 2000);
-      const done = (state: string) => { clearTimeout(timeout); resolve(state); };
-      http.get({ port, host: '127.0.0.1', path: '/cut', agent: false }, res => {
-        res.on('data', () => { });
-        res.on('aborted', () => done('aborted'));
+    const isComplete = await Promise.race([
+      new Promise<boolean>((resolve, reject) => http.get({ port, host: '127.0.0.1', path: '/aborted', agent: false }, res => {
         res.on('error', () => { });
-        res.on('end', () => done('end'));
-      }).on('error', reject);
-    });
-    assert.strictEqual(result, 'aborted');
+        res.once('aborted', () => resolve(false));
+        res.once('close', () => resolve(res.complete));
+        res.resume();
+      }).on('error', reject)),
+      sleep(2000).then(() => { throw new Error('Left open'); }),
+    ]);
+    assert.strictEqual(isComplete, false);
     close();
+  });
+
+  await run('only cookies of the API are forwarded', async () => {
+    const { api, port, close } = await setup();
+    const big = 'a'.repeat(4000);
+    const received = async (cookie: string) => {
+      assert.strictEqual(await post(port, LOGIN, 'a', false, 'POST', { Cookie: cookie }), '200 POST 1');
+      return api.headers.cookie;
+    };
+    assert.strictEqual(await received(`x=${big}; cf_act_auth=1; x-cf-lang=de; y=${big}; __Host-cf_usr_auth_p=2; cf_usr_auth_q=3`),
+      '__Host-cf_usr_auth_p=2; cf_act_auth=1; cf_usr_auth_q=3');
+    // Planted under a name that looks like one of ours
+    assert.strictEqual(await received(`cf_usr_auth_a=${big}; cf_usr_auth_b=${big}; __Host-cf_act_auth=1`),
+      `__Host-cf_act_auth=1; cf_usr_auth_a=${big}`);
+    assert.strictEqual(await received('x=1'), undefined);
+    // More than Node accepts by default
+    const planted = ['a', 'b', 'c', 'd', 'e'].map(name => `${name}=${big}`).join('; ');
+    assert.strictEqual(await received(`${planted}; __Host-cf_act_auth=1`), '__Host-cf_act_auth=1');
+    // An account with many projects that signed in again last
+    for (const prefix of ['__Host-', '']) {
+      const projects = Array.from({ length: 100 }, (_, i) => `${prefix}cf_usr_auth_project-${i}-${'b'.repeat(18)}=${'c'.repeat(32)}`);
+      const forwarded = (await received([...projects, `${prefix}cf_sup_auth=1`, `${prefix}cf_act_auth=2`].join('; ')))!.split('; ');
+      assert.deepStrictEqual(forwarded.slice(0, 3), [`${prefix}cf_sup_auth=1`, `${prefix}cf_act_auth=2`, projects[0]]);
+      assert.ok(forwarded.length > 60);
+    }
+    // Only spaces and tabs are not part of a name
+    assert.strictEqual(await received('\u00a0__Host-cf_act_auth=1'), undefined);
+    close();
+  });
+
+  await run('a page on our domain with too many cookies can recover', async () => {
+    const request = async (servername: string, parentDomain = 'clearflask.com') => {
+      const server = http.createServer(headerLimitOptions, (req, res) => res.end('ok'));
+      server.on('connection', socket => { (socket as any).servername = servername; socket.on('error', () => { }); });
+      server.on('clientError', (err, socket) => onClientError(err, socket as any, { parentDomain }));
+      const port = await listen(server);
+      const response = await new Promise<string>(resolve => {
+        const socket = net.connect(port, '127.0.0.1');
+        let text = '';
+        socket.on('data', data => text += data);
+        socket.on('error', () => { });
+        socket.on('close', () => resolve(text));
+        socket.on('end', () => socket.destroy());
+        socket.write(`GET /dashboard HTTP/1.1\r\nHost: x\r\nCookie: x=${'a'.repeat(300000)}\r\n\r\n`);
+      });
+      server.close();
+      return response;
+    };
+    const page = await request('portal.clearflask.com');
+    assert.ok(page.startsWith('HTTP/1.1 431 '));
+    assert.ok(page.endsWith('</html>'));
+
+    const jar = { x: 'a'.repeat(9000), y: '1' } as { [name: string]: string };
+    let reloads = 0;
+    const messages: string[] = [];
+    const runScript = () => vm.runInNewContext(page.match(/<script>([^]*)<\/script>/)![1], {
+      document: {
+        get cookie() { return Object.entries(jar).map(([name, value]) => `${name}=${value}`).join('; '); },
+        set cookie(cookie: string) { if (/; Max-Age=0; Domain=clearflask.com; Path=\/api; Secure; SameSite=None$/.test(cookie)) delete jar[cookie.split('=')[0]]; },
+      },
+      window: { parent: { postMessage: message => messages.push(message) } },
+      location: { pathname: '/api/v1/project', reload: () => reloads++ },
+    });
+    runScript();
+    assert.deepStrictEqual([jar, reloads, messages], [{}, 1, ['cf-cookies-cleared']]);
+    jar.z = '1';
+    runScript();
+    assert.deepStrictEqual([jar, reloads, messages.length], [{ z: '1' }, 1, 1]);
+
+    assert.strictEqual(await request('feedback.customer.com'), '');
+    assert.strictEqual(await request('example.com', 'example.com'), '');
   });
 
   await run('page renders forward the visitor address like the proxy does', async () => {

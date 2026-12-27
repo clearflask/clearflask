@@ -49,10 +49,11 @@ externalServices:
   s3:
     endpoint: "http://s3.localhost.localstack.cloud:4566"
     bucketName: "test-upload"
+    hostname: "test-upload.s3.localhost.localstack.cloud:4566"
   mysql:
     enabled: true
     host: "clearflask-deps-mysql"
-    password: "test123"
+    password: "clearflask"
   email:
     provider: "ses"
     ses:

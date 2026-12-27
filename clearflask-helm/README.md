@@ -42,9 +42,14 @@ helm repo update
 
 ```bash
 helm install clearflask-deps clearflask/clearflask-dependencies \
+  --set fullnameOverride=clearflask-deps \
   --set mysql.enabled=true \
   --set localstack.enabled=true
 ```
+
+Keep `fullnameOverride=clearflask-deps`: the clearflask chart expects the services under that name. Do not add it to an
+existing release, as that would create new, empty volumes. Set the hosts in `externalServices` to the names of the
+services instead, see `kubectl get svc`.
 
 3. **Generate secrets**:
 
@@ -164,7 +169,7 @@ helm install clearflask clearflask/clearflask \
 ### Required
 
 - Kubernetes 1.19+
-- Helm 3.0+
+- Helm 3.14+
 - kubectl configured to access your cluster
 
 ### Optional
@@ -259,8 +264,14 @@ See [charts/clearflask/README.md](charts/clearflask/README.md) for complete conf
 ### Upgrade ClearFlask
 
 ```bash
-helm upgrade clearflask charts/clearflask --reuse-values
+helm repo update
+helm upgrade clearflask clearflask/clearflask --reset-then-reuse-values
 ```
+
+`--reset-then-reuse-values` needs Helm 3.14 or later. It keeps your own settings and takes everything else, including
+the image versions, from the new chart. Do not use `--reuse-values` for this: it also keeps the image versions of the
+installed release. With an older Helm, pass your values file with `-f` instead. If you have set `server.image.tag` and
+`connect.image.tag` yourself, they are kept too, so change or remove them (`--set server.image.tag=null`).
 
 ### Change Configuration
 
@@ -268,15 +279,6 @@ helm upgrade clearflask charts/clearflask --reuse-values
 helm upgrade clearflask charts/clearflask \
   --reuse-values \
   --set server.config.signupEnabled=false
-```
-
-### Upgrade to New Version
-
-```bash
-helm upgrade clearflask charts/clearflask \
-  --reuse-values \
-  --set server.image.tag=2.2.1 \
-  --set connect.image.tag=2.2.1
 ```
 
 ## Uninstallation

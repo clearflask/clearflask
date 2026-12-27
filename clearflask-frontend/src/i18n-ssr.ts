@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2019-2022 Matus Faro <matus@smotana.com>
 // SPDX-License-Identifier: Apache-2.0
 import CountryLocaleMap from 'country-locale-map';
+import type { Handler } from 'express';
 import i18nMiddleware from 'i18next-http-middleware';
-import { defaultLanguage, getI18n as getI18nGeneric, LANGUAGE_SELECTION_COOKIE_NAME, supportedLanguages, supportedLanguagesSet } from './i18n';
+import { defaultLanguage, getI18n as getI18nGeneric, LANGUAGE_SELECTION_COOKIE_NAME, resolveLanguageAlias, setLangIsUserSelected, supportedLanguages, supportedLanguagesSet } from './i18n';
 
 const contributeOnlyCodes = new Set(supportedLanguages.filter(l => l.isContribute).map(l => l.code));
 
@@ -64,6 +65,15 @@ export const getI18n = () => {
   );
 };
 
+/** Gives each request its own i18n instance in the language of the visitor. */
+export const createI18nHandler = (): Handler => {
+  const handle = i18nMiddleware.handle(getI18n());
+  return (req, res, next) => handle(req, res, () => {
+    if (req['isLangUserSelected']) setLangIsUserSelected(req['i18n']);
+    next();
+  });
+};
+
 // Pick the highest-quality Accept-Language tag that we support. Tries exact
 // match first (covers "zh-CN"), then the primary subtag (covers "zh"). Legacy
 // "zh" is treated as Chinese Simplified.
@@ -76,7 +86,7 @@ const matchAcceptLanguage = (header: string): string | undefined => {
     lowerSupported.set(lng.toLowerCase(), lng);
   }
   for (const tag of tags) {
-    const lower = tag.toLowerCase();
+    const lower = resolveLanguageAlias(tag).toLowerCase();
     if (lowerSupported.has(lower)) return lowerSupported.get(lower);
     const primary = lower.split('-')[0];
     if (primary === 'zh') return 'zh-CN';

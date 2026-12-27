@@ -22,6 +22,7 @@ import EnvironmentNotifier from './app/utils/EnvironmentNotifier';
 import Loading from './app/utils/Loading';
 import MuiSnackbarProvider from './app/utils/MuiSnackbarProvider';
 import ServerErrorNotifier from './app/utils/ServerErrorNotifier';
+import { failedModule, reloadForNewChunks } from './common/chunkLoadFailure';
 import { closeLoadingScreen } from './common/loadingScreen';
 import { isSelfHostLike, isProd } from './common/util/detectEnv';
 import { vh } from './common/util/screenUtil';
@@ -47,35 +48,41 @@ export const importFailed = e => {
     preventDuplicate: true,
     persist: true,
   });
+  closeLoadingScreen();
+  return failedModule;
 };
-const App = loadable(() => import(/* webpackChunkName: "app", webpackPreload: true */'./app/App').then(importSuccess).catch(importFailed), {
+/** Only for whole pages, reloading for a part of one would lose what the visitor has typed. */
+export const importPageFailed = e => reloadForNewChunks()
+  ? new Promise<any>(() => { })
+  : importFailed(e);
+const App = loadable(() => import(/* webpackChunkName: "app", webpackPreload: true */'./app/App').then(importSuccess).catch(importPageFailed), {
   fallback: (<Loading />),
 });
-const Dashboard = loadable(() => import(/* webpackChunkName: "dashboard" */'./site/Dashboard').then(importSuccess).catch(importFailed), {
+const Dashboard = loadable(() => import(/* webpackChunkName: "dashboard" */'./site/Dashboard').then(importSuccess).catch(importPageFailed), {
   fallback: (<Loading />),
 });
-const Site = loadable(() => import(/* webpackChunkName: "site" */'./site/Site').then(importSuccess).catch(importFailed), {
+const Site = loadable(() => import(/* webpackChunkName: "site" */'./site/Site').then(importSuccess).catch(importPageFailed), {
   fallback: (<Loading />),
 });
-const Invoice = loadable(() => import(/* webpackChunkName: "invoice" */'./site/InvoicePage').then(importSuccess).catch(importFailed), {
+const Invoice = loadable(() => import(/* webpackChunkName: "invoice" */'./site/InvoicePage').then(importSuccess).catch(importPageFailed), {
   fallback: (<Loading />),
 });
-const PostStatus = loadable(() => import(/* webpackChunkName: "postStatus" */'./app/PostStatus').then(importSuccess).catch(importFailed), {
+const PostStatus = loadable(() => import(/* webpackChunkName: "postStatus" */'./app/PostStatus').then(importSuccess).catch(importPageFailed), {
   fallback: (<Loading />),
 });
-const EmailVerificationPage = loadable(() => import(/* webpackChunkName: "email-verification" */'./site/EmailVerificationPage').then(importSuccess).catch(importFailed), {
+const EmailVerificationPage = loadable(() => import(/* webpackChunkName: "email-verification" */'./site/EmailVerificationPage').then(importSuccess).catch(importPageFailed), {
   fallback: (<Loading />),
 });
-const AccountEnterPage = loadable(() => import(/* webpackChunkName: "AccountEnterPage", webpackPreload: true */'./site/AccountEnterPage').then(importSuccess).catch(importFailed), {
+const AccountEnterPage = loadable(() => import(/* webpackChunkName: "AccountEnterPage", webpackPreload: true */'./site/AccountEnterPage').then(importSuccess).catch(importPageFailed), {
   fallback: (<Loading />),
 });
-const BathtubOauthProvider = loadable(() => import(/* webpackChunkName: "BathtubOauthProvider" */'./common/BathtubOauthProvider').then(importSuccess).catch(importFailed), {
+const BathtubOauthProvider = loadable(() => import(/* webpackChunkName: "BathtubOauthProvider" */'./common/BathtubOauthProvider').then(importSuccess).catch(importPageFailed), {
   fallback: (<Loading />),
 });
-const DemoOnboardingLogin = loadable(() => import(/* webpackChunkName: "DemoOnboardingLogin" */'./app/DemoOnboardingLogin').then(importSuccess).catch(importFailed), {
+const DemoOnboardingLogin = loadable(() => import(/* webpackChunkName: "DemoOnboardingLogin" */'./app/DemoOnboardingLogin').then(importSuccess).catch(importPageFailed), {
   fallback: (<Loading />),
 });
-const ApiDocs = loadable(() => import(/* webpackChunkName: "ApiDocs" */'./ApiDocs').then(importSuccess).catch(importFailed), {
+const ApiDocs = loadable(() => import(/* webpackChunkName: "ApiDocs" */'./ApiDocs').then(importSuccess).catch(importPageFailed), {
   fallback: (<Loading />),
 });
 

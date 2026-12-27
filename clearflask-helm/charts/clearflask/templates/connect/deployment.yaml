@@ -35,7 +35,7 @@ spec:
         {{- toYaml .Values.connect.podSecurityContext | nindent 8 }}
       containers:
         - name: connect
-          image: "{{ .Values.connect.image.repository }}:{{ .Values.connect.image.tag }}"
+          image: "{{ .Values.connect.image.repository }}:{{ .Values.connect.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.connect.image.pullPolicy }}
           securityContext:
             {{- toYaml .Values.connect.securityContext | nindent 12 }}

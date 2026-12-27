@@ -134,7 +134,7 @@ deploy-singlehost-%: get-project-version
 	ssh $* "sudo cp /home/ec2-user/clearflask-server-$(TIMESTAMP)-$(PROJECT_VERSION).war /var/lib/tomcat/webapps/150clearflask/ROOT##$(TIMESTAMP)-$(PROJECT_VERSION).war && \
 		ls -tp /home/ec2-user | grep '^clearflask-server-' | tail -n +6 | xargs -I {} rm -- {}"
 	scp ./clearflask-frontend/target/clearflask-frontend-$(PROJECT_VERSION)-connect.tar.gz $*:/home/ec2-user/clearflask-frontend-0.1-connect.tar.gz
-	ssh $* "sudo service connect stop && sudo rm -fr /srv/clearflask-connect/* && sudo tar -xzf /home/ec2-user/clearflask-frontend-0.1-connect.tar.gz -C /srv/clearflask-connect && sudo chmod go-rwx -R /srv/clearflask-connect && sudo chown connect:connect -R /srv/clearflask-connect && sudo service connect start"
+	ssh $* "sudo bash -s -- /home/ec2-user/clearflask-frontend-0.1-connect.tar.gz /srv/clearflask-connect" < tools/install-connect.sh
 	./tools/check-deployed-commit.sh record $*
 
 deploy-connect-singlehost:
@@ -145,7 +145,7 @@ deploy-connect-singlehost:
 deploy-connect-singlehost-%: get-project-version
 	echo "Deploying to $*"
 	scp ./clearflask-frontend/target/clearflask-frontend-$(PROJECT_VERSION)-connect.tar.gz $*:/home/ec2-user/clearflask-frontend-0.1-connect.tar.gz
-	ssh $* "sudo service connect stop && sudo rm -fr /srv/clearflask-connect/* && sudo tar -xzf /home/ec2-user/clearflask-frontend-0.1-connect.tar.gz -C /srv/clearflask-connect && sudo chmod go-rwx -R /srv/clearflask-connect && sudo chown connect:connect -R /srv/clearflask-connect && sudo service connect start"
+	ssh $* "sudo bash -s -- /home/ec2-user/clearflask-frontend-0.1-connect.tar.gz /srv/clearflask-connect" < tools/install-connect.sh
 
 deploy-server-singlehost:
 	@$(ASSERT_SINGLEHOST_HOSTS)
@@ -217,7 +217,7 @@ deploy-running-connects:
 deploy-running-connect-%: get-project-version
 	echo "Deploying to $*"
 	scp ./clearflask-frontend/target/clearflask-frontend-$(PROJECT_VERSION)-connect.tar.gz $*:/home/ec2-user/clearflask-frontend-0.1-connect.tar.gz
-	ssh $* "sudo service connect stop && sudo rm -fr /srv/clearflask-connect/* && sudo tar -xzf /home/ec2-user/clearflask-frontend-0.1-connect.tar.gz -C /srv/clearflask-connect && sudo chmod go-rwx -R /srv/clearflask-connect && sudo chown connect:connect -R /srv/clearflask-connect && sudo service connect start"
+	ssh $* "sudo bash -s -- /home/ec2-user/clearflask-frontend-0.1-connect.tar.gz /srv/clearflask-connect" < tools/install-connect.sh
 
 deploy-cloudfront-invalidate:
 	aws cloudfront create-invalidation --distribution-id EQHBQLQZXVKCU --paths /index.html /service-worker.js /sw.js /asset-manifest.json

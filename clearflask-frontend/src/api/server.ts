@@ -5,6 +5,7 @@ import { loadingBarReducer } from 'react-redux-loading-bar';
 import { combineReducers, createStore, Store } from 'redux';
 import * as ConfigEditor from '../common/config/configEditor';
 import Cache from '../common/util/cache';
+import { fetchWithCookieRecovery } from '../common/util/cookieRecovery';
 import debounce from '../common/util/debounce';
 import { detectEnv, Environment, isProd } from '../common/util/detectEnv';
 import { htmlDataRetrieve } from '../common/util/htmlData';
@@ -70,7 +71,7 @@ export class Server {
 
     const castleMiddleware = getCastleApiMiddleware()
     const apiConf: Client.ConfigurationParameters = {
-      fetchApi: windowIso.fetch.bind(windowIso),
+      fetchApi: fetchWithCookieRecovery(windowIso.fetch.bind(windowIso)),
       basePath: Server.augmentApiBasePath(Client.BASE_PATH),
       middleware: !!castleMiddleware ? [castleMiddleware] : [],
     };

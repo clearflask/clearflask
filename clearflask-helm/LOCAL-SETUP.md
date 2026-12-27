@@ -51,6 +51,7 @@ cd clearflask-helm
 
 # Install MySQL and LocalStack
 helm install clearflask-deps charts/clearflask-dependencies \
+  --set fullnameOverride=clearflask-deps \
   --set mysql.enabled=true \
   --set localstack.enabled=true \
   --set mysql.persistence.size=2Gi \

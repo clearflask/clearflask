@@ -8,7 +8,7 @@ server:
   replicaCount: 2
 
   config:
-    environment: "PRODUCTION_AWS"
+    environment: "PRODUCTION_SELF_HOST"
     searchEngine: "READWRITE_ELASTICSEARCH"  # Using AWS ElasticSearch/OpenSearch
     startupWaitUntilDeps: true
     createIndexesOnStartup: true
@@ -121,7 +121,7 @@ externalServices:
     bucketName: "clearflask-production-uploads"  # CHANGE THIS
     createBucket: false  # Create bucket manually
     scheme: "https"
-    hostname: "clearflask-production-uploads.s3.amazonaws.com"  # CHANGE THIS
+    hostname: "clearflask-production-uploads.s3.amazonaws.com"  # CHANGE THIS, outside us-east-1 use BUCKET.s3.REGION.amazonaws.com
     proxyEnabled: false
     signingRegion: "us-east-1"
     productionRegion: "us-east-1"

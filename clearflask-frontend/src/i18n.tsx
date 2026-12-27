@@ -96,6 +96,9 @@ export const supportedLanguages: Array<SupportedLanguage>
   ];
 export const supportedLanguagesSet = new Set(supportedLanguages.map(l => l.code));
 
+/** Browsers ask for Norwegian under the codes of its two written forms. */
+export const resolveLanguageAlias = (tag: string): string => /^n[bn](-|$)/i.test(tag) ? 'no' : tag;
+
 export const getI18n = (
   prepare: (i: typeof i18n) => typeof i18n,
   opts?: InitOptions,

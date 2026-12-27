@@ -50,7 +50,7 @@ Please update the following values:
   - server.secrets.browserPush.publicKey and privateKey (generate: npx web-push generate-vapid-keys)
 
 Then upgrade the release:
-  helm upgrade {{ .Release.Name }} clearflask/clearflask --reuse-values --set server.secrets.tokenSignerPrivKey=<value>
+  helm upgrade {{ .Release.Name }} clearflask/clearflask --reset-then-reuse-values --set server.secrets.tokenSignerPrivKey=<value>
 
 {{- end }}
 

@@ -10,6 +10,38 @@
     <meta name="theme-color" content="#000000" />
     <link rel="manifest" href="/manifest.json" />
     <title>ClearFlask</title>
+    <script id="cookie-recovery">
+      // A project page can leave so many cookies for all of clearflask.com that requests are refused. If they are
+      // limited to the path of a refused request, only a page opened there can remove them, see connect/cookies.ts
+      window.cfClearCookies = function (url, done) {
+        var frame = document.createElement('iframe');
+        var finish = function (isCleared) {
+          if (!frame) return;
+          window.removeEventListener('message', onMessage);
+          frame.parentNode && frame.parentNode.removeChild(frame);
+          frame = null;
+          done(isCleared);
+        };
+        var onMessage = function (event) {
+          if (event.data === 'cf-cookies-cleared' && frame && event.source === frame.contentWindow) finish(true);
+        };
+        window.addEventListener('message', onMessage);
+        frame.onload = function () {
+          setTimeout(function () { finish(false); }, 500);
+        };
+        setTimeout(function () { finish(false); }, 10000);
+        frame.style.display = 'none';
+        frame.src = url;
+        (document.body || document.documentElement).appendChild(frame);
+      };
+      window.addEventListener('error', function (event) {
+        var src = event.target && event.target.tagName === 'SCRIPT' && event.target.src;
+        if (!src || !/^https:\/\/([^/]+\.)?clearflask\.com\/static\//.test(src)) return;
+        window.cfClearCookies(src, function (isCleared) {
+          if (isCleared) window.location.reload();
+        });
+      }, true);
+    </script>
     <style>
       /* https://google-webfonts-helper.herokuapp.com/font/inter?subsets=cyrillic,cyrillic-ext,greek,greek-ext,latin,latin-ext,vietnamese */
       /* inter-regular - vietnamese_latin-ext_latin_greek-ext_greek_cyrillic-ext_cyrillic */

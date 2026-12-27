@@ -1,0 +1,13 @@
+{{- if .Values.connect.service.gkeBackendConfig }}
+apiVersion: cloud.google.com/v1
+kind: BackendConfig
+metadata:
+  name: {{ include "clearflask.connect.fullname" . }}
+  labels:
+    {{- include "clearflask.connect.labels" . | nindent 4 }}
+spec:
+  healthCheck:
+    type: HTTP
+    requestPath: /api/health
+    port: 9080
+{{- end }}

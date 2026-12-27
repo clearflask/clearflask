@@ -10,6 +10,7 @@ import { AllTourActions, reducerTour, ReduxStateTour, stateTourDefault } from '.
 import WebNotification from '../common/notification/webNotification';
 import { applyChanges } from '../common/util/applyChanges';
 import Cache from '../common/util/cache';
+import { fetchWithCookieRecovery } from '../common/util/cookieRecovery';
 import debounce from '../common/util/debounce';
 import { detectEnv, Environment } from '../common/util/detectEnv';
 import { htmlDataRetrieve } from '../common/util/htmlData';
@@ -63,7 +64,7 @@ export default class ServerAdmin {
       // fetch belongs to the request being rendered
       fetchApi: windowIso.isSsr
         ? (...args) => windowIso.fetch(...args)
-        : windowIso.fetch.bind(windowIso),
+        : fetchWithCookieRecovery(windowIso.fetch.bind(windowIso)),
       basePath: Server.augmentApiBasePath(Admin.BASE_PATH),
       middleware: !!castleMiddleware ? [castleMiddleware] : [],
     };

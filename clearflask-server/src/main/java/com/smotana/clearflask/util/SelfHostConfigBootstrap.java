@@ -41,6 +41,8 @@ import java.util.regex.Pattern;
  * file so platforms that configure via environment (Railway, PikaPods, Elestio, plain docker)
  * work without hand-editing Java properties files. Environment always wins over the file.
  *
+ * 3. On every boot, renames settings filled in under a wrong name that the template used to document.
+ *
  * The connect token is only overridden via {@code CLEARFLASK_CONNECT_TOKEN} since Connect must be
  * given the same value; generating one unilaterally would break Connect-Server communication.
  */
@@ -75,6 +77,22 @@ public class SelfHostConfigBootstrap {
     private static final String KEY_SUPER_ADMIN_REGEX = "com.smotana.clearflask.web.security.SuperAdminPredicate$Config.superAdminEmailRegex";
     private static final String KEY_SMTP_HOST = "com.smotana.clearflask.core.push.provider.EmailServiceImpl$Config.smtpHost";
     private static final String KEY_EMAIL_USE_SERVICE = "com.smotana.clearflask.core.push.provider.EmailServiceImpl$Config.useService";
+
+    /** Names the template used to document, which nothing reads, with the ones that are read. */
+    private static final ImmutableMap<String, String> MISNAMED_KEYS = ImmutableMap.<String, String>builder()
+            .put("com.smotana.clearflask.store.github.GitHubClientProviderImplImpl$Config.appId",
+                    "com.smotana.clearflask.store.github.GitHubClientProviderImpl$Config.appId")
+            .put("com.smotana.clearflask.store.github.GitHubClientProviderImplImpl$Config.privateKeyPem",
+                    "com.smotana.clearflask.store.github.GitHubClientProviderImpl$Config.privateKeyPem")
+            .put("com.smotana.clearflask.store.jira.JiraStoreImpl$Config.clientId",
+                    "com.smotana.clearflask.store.jira.JiraClientProviderImpl$Config.clientId")
+            .put("com.smotana.clearflask.store.jira.JiraStoreImpl$Config.clientSecret",
+                    "com.smotana.clearflask.store.jira.JiraClientProviderImpl$Config.clientSecret")
+            .put("com.smotana.clearflask.store.slack.SlackStoreImpl$Config.clientId",
+                    "com.smotana.clearflask.store.slack.SlackClientProviderImpl$Config.clientId")
+            .put("com.smotana.clearflask.store.slack.SlackStoreImpl$Config.clientSecret",
+                    "com.smotana.clearflask.store.slack.SlackClientProviderImpl$Config.clientSecret")
+            .build();
 
     /** Environment variables applied verbatim to a single config property. */
     private static final ImmutableMap<String, String> ENV_TO_PROPERTY = ImmutableMap.<String, String>builder()
@@ -132,6 +150,7 @@ public class SelfHostConfigBootstrap {
                 warnIfTemplateSecretsPresent(lines);
             }
 
+            changed |= renameMisnamedProperties(lines);
             changed |= applyEnvOverrides(lines, getenv);
 
             if (changed) {
@@ -217,6 +236,42 @@ public class SelfHostConfigBootstrap {
         }
     }
 
+    /**
+     * Renames in place, so that a single line remains to be edited later. A setting already present under its correct
+     * name wins. Returns whether lines changed.
+     */
+    private static boolean renameMisnamedProperties(List<String> lines) {
+        boolean changed = false;
+        for (Map.Entry<String, String> entry : MISNAMED_KEYS.entrySet()) {
+            Optional<String> valueOpt = getProperty(lines, entry.getKey());
+            if (!valueOpt.isPresent()) {
+                continue;
+            }
+            Optional<String> correctValueOpt = getProperty(lines, entry.getValue());
+            if (!correctValueOpt.isPresent()) {
+                lines.replaceAll(line -> line.startsWith(entry.getKey() + "=")
+                        ? entry.getValue() + line.substring(entry.getKey().length())
+                        : line);
+                changed = true;
+                log.warn("Config setting {} has no effect, renamed it to {}", entry.getKey(), entry.getValue());
+            } else if (!correctValueOpt.equals(valueOpt)) {
+                log.warn("Config setting {} is ignored, {} is used instead", entry.getKey(), entry.getValue());
+            }
+        }
+        return changed;
+    }
+
+    /** The correct name wins if both are given. */
+    private static void renameMisnamedOverrides(Map<String, String> overrides) {
+        MISNAMED_KEYS.forEach((misnamed, correct) -> {
+            String value = overrides.remove(misnamed);
+            if (value != null) {
+                overrides.putIfAbsent(correct, value);
+                log.warn("Setting {} in {} should be named {}", misnamed, ENV_EXTRA_PROPS, correct);
+            }
+        });
+    }
+
     /** Applies CLEARFLASK_* environment variables onto config lines. Returns whether lines changed. */
     private static boolean applyEnvOverrides(List<String> lines, Function<String, String> getenv) {
         Map<String, String> overrides = new LinkedHashMap<>();
@@ -252,6 +307,8 @@ public class SelfHostConfigBootstrap {
                 overrides.put(extraLine.substring(0, separatorIndex), extraLine.substring(separatorIndex + 1));
             }
         }
+
+        renameMisnamedOverrides(overrides);
 
         if (overrides.isEmpty()) {
             return false;

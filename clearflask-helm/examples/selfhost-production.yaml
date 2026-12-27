@@ -7,9 +7,6 @@ global:
 server:
   replicaCount: 3  # HA with 3 replicas
 
-  image:
-    tag: "2.2.0"  # Pin to specific version for production
-
   config:
     environment: "PRODUCTION_SELF_HOST"
     searchEngine: "READWRITE_MYSQL"
@@ -67,9 +64,6 @@ server:
 
 connect:
   replicaCount: 3  # HA with 3 replicas
-
-  image:
-    tag: "2.2.0"  # Pin to specific version
 
   config:
     disableAutoFetchCertificate: true  # Using cert-manager
@@ -146,7 +140,6 @@ externalServices:
     scheme: "http"
     hostname: "clearflask-prod-uploads.s3.localhost.localstack.cloud:4566"
     proxyEnabled: true
-    dnsResolverTo: "localstack"
 
   # MySQL for search/filtering
   mysql:

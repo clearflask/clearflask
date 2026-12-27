@@ -52,6 +52,9 @@ connect:
     disableAutoFetchCertificate: true
     forceRedirectHttpToHttps: true
 
+  service:
+    gkeBackendConfig: true
+
   # Workload Identity
   serviceAccount:
     create: true
@@ -116,7 +119,7 @@ externalServices:
     bucketName: "clearflask-production-uploads"  # CHANGE THIS
     createBucket: false
     scheme: "https"
-    hostname: "storage.googleapis.com/clearflask-production-uploads"  # CHANGE THIS
+    hostname: "clearflask-production-uploads.storage.googleapis.com"  # CHANGE THIS to <bucketName>.storage.googleapis.com
     proxyEnabled: false
     signingRegion: "auto"
     productionRegion: "auto"
@@ -147,10 +150,11 @@ externalServices:
       fromEmailLocalPart: "support"
       fromEmailDomainOverride: ""
 
-  # Credentials for LocalStack
+  # Used for both Cloud Storage and LocalStack. Cloud Storage only accepts an HMAC key of a service account with access
+  # to the bucket (Cloud Storage > Settings > Interoperability), LocalStack accepts any value.
   aws:
-    accessKeyId: "test"
-    secretKey: "test"
+    accessKeyId: "test"  # CHANGE THIS to the HMAC access key
+    secretKey: "test"  # CHANGE THIS to the HMAC secret
 
 # Monitoring
 monitoring:

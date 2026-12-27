@@ -1,6 +1,7 @@
 import http from 'http';
 import httpp from 'http-proxy';
 import { Socket } from 'net';
+import { getApiCookieHeader } from './cookies';
 import { createRequestBodyReceiver, ReceivedBody, RequestBodyLimits } from './requestBody';
 
 export const connectTokenHeader = 'x-cf-connect-token';
@@ -12,6 +13,9 @@ function removeHeaders(req: http.IncomingMessage) {
   delete req.headers.trailer;
   // Already answered by Node
   delete req.headers.expect;
+  const cookies = req.headers.cookie && getApiCookieHeader(req.headers.cookie);
+  if (cookies) req.headers.cookie = cookies;
+  else delete req.headers.cookie;
 }
 
 // Describe the body as it is actually sent. http-proxy announces an empty one
@@ -48,7 +52,7 @@ export function createApiProxy(apiBasePath: string, limits?: Partial<RequestBody
   serverHttpp.on('proxyRes', (proxyRes, req, res) => {
     // Already decided by hostname in connect.ts
     if (res.hasHeader('Strict-Transport-Security')) delete proxyRes.headers['strict-transport-security'];
-    // http-proxy leaves the response open, an incomplete download would never end or fail
+    // The pipe to the client neither ends nor fails when the API server goes away
     proxyRes.once('aborted', () => res.destroy());
   });
 

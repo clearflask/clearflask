@@ -9,7 +9,7 @@ This Helm chart deploys ClearFlask on a Kubernetes cluster. ClearFlask is an alt
 ## Prerequisites
 
 - Kubernetes 1.19+
-- Helm 3.0+
+- Helm 3.14+
 - PV provisioner support in the underlying infrastructure (for dependencies)
 - Optional: cert-manager for automatic TLS certificates
 - Optional: NGINX Ingress Controller or equivalent
@@ -21,9 +21,14 @@ This Helm chart deploys ClearFlask on a Kubernetes cluster. ClearFlask is an alt
 1. Install dependencies (MySQL + LocalStack):
 ```bash
 helm install clearflask-deps ../clearflask-dependencies \
+  --set fullnameOverride=clearflask-deps \
   --set mysql.enabled=true \
   --set localstack.enabled=true
 ```
+
+Keep `fullnameOverride=clearflask-deps`: the clearflask chart expects the services under that name. Do not add it to an
+existing release, as that would create new, empty volumes. Set the hosts in `externalServices` to the names of the
+services instead, see `kubectl get svc`.
 
 2. Generate required secrets:
 ```bash
@@ -99,9 +104,13 @@ The following secrets **must** be generated before installation:
 |-----------|-------------|---------|
 | `server.replicaCount` | Number of server replicas | `2` |
 | `server.image.repository` | Server image repository | `ghcr.io/clearflask/clearflask-server` |
-| `server.image.tag` | Server image tag | `latest` |
+| `server.image.tag` | Server image tag | version of the chart |
 | `server.config.environment` | Environment mode | `PRODUCTION_SELF_HOST` |
 | `server.config.searchEngine` | Search engine | `READWRITE_MYSQL` |
+| `server.config.extraProperties` | Any other server settings, one `name=value` per line | `""` |
+| `server.secrets.gitlab.*` | GitLab integration: `enabled`, `clientId`, `clientSecret`, `webhookSecret` | disabled |
+| `server.secrets.jira.*` | Jira integration: `enabled`, `clientId`, `clientSecret`, `webhookSecret` | disabled |
+| `server.secrets.slack.*` | Slack integration: `enabled`, `clientId`, `clientSecret`, `signingSecret` | disabled |
 | `server.resources.requests.memory` | Memory request | `2Gi` |
 | `server.resources.limits.memory` | Memory limit | `4Gi` |
 | `server.autoscaling.enabled` | Enable HPA | `true` |
@@ -114,7 +123,7 @@ The following secrets **must** be generated before installation:
 |-----------|-------------|---------|
 | `connect.replicaCount` | Number of connect replicas | `2` |
 | `connect.image.repository` | Connect image repository | `ghcr.io/clearflask/clearflask-connect` |
-| `connect.image.tag` | Connect image tag | `latest` |
+| `connect.image.tag` | Connect image tag | version of the chart |
 | `connect.config.disableAutoFetchCertificate` | Disable built-in Let's Encrypt | `true` |
 | `connect.config.forceRedirectHttpToHttps` | Force HTTPS redirect | `false` |
 | `connect.autoscaling.minReplicas` | Min replicas | `2` |
@@ -135,6 +144,7 @@ The following secrets **must** be generated before installation:
 |-----------|-------------|---------|
 | `externalServices.dynamodb.endpoint` | DynamoDB endpoint | `http://clearflask-deps-localstack:4566` |
 | `externalServices.s3.endpoint` | S3 endpoint | `http://s3.localhost.localstack.cloud:4566` |
+| `externalServices.s3.dnsResolverTo` | LocalStack service name | host of `externalServices.dynamodb.endpoint` |
 | `externalServices.mysql.enabled` | Use MySQL | `true` |
 | `externalServices.mysql.host` | MySQL host | `clearflask-deps-mysql` |
 | `externalServices.elasticsearch.enabled` | Use ElasticSearch | `false` |
@@ -203,10 +213,13 @@ Perfect for: Production deployments on Google Cloud
 ### Upgrade to a New Version
 
 ```bash
-helm upgrade clearflask . \
-  --reuse-values \
-  --set server.image.tag=2.2.1
+helm upgrade clearflask . --reset-then-reuse-values
 ```
+
+`--reset-then-reuse-values` needs Helm 3.14 or later. It keeps your own settings and takes everything else, including
+the image versions, from the new chart. Do not use `--reuse-values` for this: it also keeps the image versions of the
+installed release. With an older Helm, pass your values file with `-f` instead. If you have set `server.image.tag` and
+`connect.image.tag` yourself, they are kept too, so change or remove them (`--set server.image.tag=null`).
 
 ### Modify Configuration
 

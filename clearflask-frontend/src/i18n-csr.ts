@@ -4,7 +4,7 @@ import i18n from 'i18next';
 import BrowserLanguageDetector from 'i18next-browser-languagedetector';
 import Cookies from './common/util/cookies';
 import { htmlDataRetrieve } from './common/util/htmlData';
-import { getI18n as getI18nGeneric, LANGUAGE_SELECTION_COOKIE_NAME, setLangIsUserSelected, supportedLanguages, supportedLanguagesSet } from './i18n';
+import { getI18n as getI18nGeneric, LANGUAGE_SELECTION_COOKIE_NAME, resolveLanguageAlias, setLangIsUserSelected, supportedLanguages, supportedLanguagesSet } from './i18n';
 
 var instance: typeof i18n | undefined;
 export const getI18n = () => {
@@ -18,6 +18,14 @@ export const getI18n = () => {
       }
     });
 
+    languageDetector.addDetector({
+      name: 'detection-via-navigator',
+      lookup: () => [...(navigator.languages || []), navigator.language].filter(Boolean).map(resolveLanguageAlias),
+      cacheUserLanguage: function (lng, options) {
+        // Don't store it
+      }
+    });
+
     instance = getI18nGeneric(
       i18n => i18n.use(languageDetector),
       {
@@ -25,7 +33,7 @@ export const getI18n = () => {
         resources: htmlDataRetrieve('__SSR_I18N_INIT_STORE__'),
         partialBundledLanguages: true,
         detection: {
-          order: ['querystring', 'detection-via-cookie', 'navigator'],
+          order: ['querystring', 'detection-via-cookie', 'detection-via-navigator'],
           caches: [],
           lookupLocalStorage: undefined,
           lookupSessionStorage: undefined,
