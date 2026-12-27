@@ -10,6 +10,7 @@ import { useSelector } from 'react-redux';
 import { Link, useHistory, useLocation } from 'react-router-dom';
 import ServerAdmin, { ReduxStateAdmin } from '../api/serverAdmin';
 import { Status } from '../api/server';
+import { takeUrlToken } from '../common/util/urlSecrets';
 
 const tokenKey = 'clearflask-admin-email-verification';
 const useStyles = makeStyles(theme => ({
@@ -39,7 +40,7 @@ export default function EmailVerificationPage() {
 
   useEffect(() => {
     const fragment = new URLSearchParams(window.location.hash.replace(/^#/, ''));
-    const incoming = fragment.get('token');
+    const incoming = fragment.get('token') || takeUrlToken('verifyEmail');
     let saved = '';
     try {
       if (incoming) window.sessionStorage.setItem(tokenKey, incoming);
@@ -125,6 +126,7 @@ export default function EmailVerificationPage() {
               <Button disabled={busy} onClick={async () => {
                 await (await ServerAdmin.get().dispatchAdmin()).accountLogoutAdmin();
                 history.push('/login', { ADMIN_LOGIN_REDIRECT_TO: '/verify-email' });
+                ServerAdmin.get().reloadForAccountChange();
               }}>Sign out</Button>
             </> : <Button variant="contained" color="primary" component={Link} to={{ pathname: '/login', state: { ADMIN_LOGIN_REDIRECT_TO: '/verify-email' } }}>Sign in to continue</Button>}
         </div>

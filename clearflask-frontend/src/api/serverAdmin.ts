@@ -39,6 +39,7 @@ export default class ServerAdmin {
   static instance: ServerAdmin | undefined;
 
   readonly projects: { [projectId: string]: Project } = {};
+  isReloading: boolean = false;
   readonly dispatcherAdmin: Admin.Dispatcher;
   readonly dispatchDebounceCache = new Cache(1000);
   readonly store: Store<ReduxStateAdmin, AllActionsAdmin>;
@@ -133,7 +134,7 @@ export default class ServerAdmin {
         }
       });
       !windowIso.isSsr && windowIso.addEventListener('beforeunload', e => {
-        if (!hasUnsavedChanges) return undefined;
+        if (!hasUnsavedChanges || this.isReloading) return undefined;
         const confirmationMessage = 'If you leave before publishing, your changes will be lost.';
         //Gecko + IE
         if ((e || windowIso['event'])) {
@@ -199,6 +200,16 @@ export default class ServerAdmin {
 
   removeProject(projectId: string): void {
     delete this.projects[projectId];
+  }
+
+  /**
+   * Project stores, editors and their users stay in memory for the lifetime of the page, so
+   * a full page load is needed to not carry them over to the next account.
+   */
+  reloadForAccountChange(): void {
+    // Cancelling the unsaved changes prompt would keep the previous account's data
+    this.isReloading = true;
+    if (!windowIso.isSsr) windowIso.location.reload();
   }
 
   isSuperAdminLoggedIn(): boolean {
@@ -610,6 +621,10 @@ function reducerInvitations(state: StateInvitations = stateInvitationsDefault, a
           },
         },
       };
+    case Admin.accountLogoutAdminActionStatus.Fulfilled:
+    case Admin.accountDeleteAdminActionStatus.Fulfilled:
+    case Admin.accountLoginAsSuperAdminActionStatus.Fulfilled:
+      return stateInvitationsDefault;
     default:
       return state;
   }
@@ -867,6 +882,10 @@ function reducerLlm(state: StateLlm = stateLlmDefault, action: AllActionsAdmin):
           },
         },
       };
+    case Admin.accountLogoutAdminActionStatus.Fulfilled:
+    case Admin.accountDeleteAdminActionStatus.Fulfilled:
+    case Admin.accountLoginAsSuperAdminActionStatus.Fulfilled:
+      return stateLlmDefault;
     default:
       return state;
   }

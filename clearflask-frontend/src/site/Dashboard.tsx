@@ -702,8 +702,10 @@ export class Dashboard extends Component<Props & ConnectProps & WithTranslation<
 
     const signOutButton: MenuButton = {
       type: 'button', onClick: () => {
-        ServerAdmin.get().dispatchAdmin().then(d => d.accountLogoutAdmin());
-        redirectIso('/login', this.props.history);
+        ServerAdmin.get().dispatchAdmin().then(d => d.accountLogoutAdmin()).then(() => {
+          redirectIso('/login', this.props.history);
+          ServerAdmin.get().reloadForAccountChange();
+        }, () => this.bind() /* Still signed in, bring the dashboard back */);
       }, title: this.props.t('sign-out'), icon: LogoutIcon,
     };
     var content = (
