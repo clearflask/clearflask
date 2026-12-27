@@ -8,6 +8,9 @@ import com.google.inject.Inject;
 import com.google.inject.name.Names;
 import com.google.inject.util.Modules;
 import com.kik.config.ice.ConfigSystem;
+import com.smotana.clearflask.api.model.EmailSignup;
+import com.smotana.clearflask.api.model.NotificationMethods;
+import com.smotana.clearflask.api.model.Onboarding;
 import com.smotana.clearflask.api.model.UserUpdateAdmin;
 import com.smotana.clearflask.store.AccountStore;
 import com.smotana.clearflask.store.ContentStore;
@@ -25,6 +28,7 @@ import com.smotana.clearflask.util.IdUtil;
 import com.smotana.clearflask.util.ServerSecret;
 import com.smotana.clearflask.util.StringableSecretKey;
 import com.smotana.clearflask.web.util.WebhookService;
+import com.smotana.clearflask.web.security.ProjectAccess;
 import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.SignatureAlgorithm;
 import io.jsonwebtoken.security.Keys;
@@ -36,6 +40,7 @@ import org.junit.Test;
 import javax.crypto.spec.SecretKeySpec;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
@@ -166,6 +171,57 @@ public class PortalModeratorTest extends AbstractTest {
         resource.restorePortalModerator(projectId, account);
         assertEquals(Optional.empty(), store.getUserByIdentifier(projectId, UserStore.IdentifierType.EMAIL, EMAIL));
         assertTrue(isMod(store.accountCreateOrGet(projectId, account)));
+    }
+
+    @Test(timeout = 20_000L)
+    public void removedTeammateCannotReturnToPrivatePortal() throws Exception {
+        AccountStore.Account account = account("account");
+        ProjectStore.Project project = privateProject(EmailSignup.ModeEnum.LOGINONLY);
+        for (boolean isMod : new boolean[]{true, false}) {
+            when(project.isAdmin("account")).thenReturn(true);
+            UserModel user = store.accountCreateOrGet(projectId, account);
+            store.updateUser(projectId, user.getUserId(), UserUpdateAdmin.builder().isMod(isMod).build());
+            String notificationToken = store.createToken(projectId, user.getUserId(), Duration.ofDays(7));
+            // Tokens are issued in whole seconds
+            Thread.sleep(1_000L);
+            assertTrue(ProjectAccess.isAdmitted(project, reload(user)));
+
+            when(project.isAdmin("account")).thenReturn(false);
+            resource.removePortalModerator(projectId, "account");
+            assertEquals(Optional.empty(), store.verifyToken(notificationToken));
+            assertEquals(ProjectAccess.Admission.REFUSED, ProjectAccess.check(project, reload(user)));
+            // The same as anyone else if sign ups are open
+            assertTrue(ProjectAccess.isAdmitted(privateProject(EmailSignup.ModeEnum.SIGNUPANDLOGIN), reload(user)));
+
+            when(project.isAdmin("account")).thenReturn(true);
+            assertTrue(ProjectAccess.isAdmitted(project, reload(user)));
+        }
+    }
+
+    @Test(timeout = 20_000L)
+    public void removedTeammateKeepsAccessBySso() {
+        AccountStore.Account account = account("account");
+        when(account.getEmailVerified()).thenReturn(true);
+        UserModel user = store.accountCreateOrGet(projectId, account);
+        assertEquals(user.getUserId(), sso("employee", EMAIL, true).get().getUserId());
+        resource.removePortalModerator(projectId, "account");
+        assertFalse(isMod(user));
+        assertTrue(ProjectAccess.isAdmitted(privateProject(EmailSignup.ModeEnum.LOGINONLY), reload(user)));
+    }
+
+    private ProjectStore.Project privateProject(EmailSignup.ModeEnum mode) {
+        ProjectStore.Project project = mock(ProjectStore.Project.class, RETURNS_DEEP_STUBS);
+        when(project.getVersionedConfigAdmin().getConfig().getSsoSecretKey()).thenReturn(SECRET);
+        Onboarding onboarding = project.getVersionedConfigAdmin().getConfig().getUsers().getOnboarding();
+        when(onboarding.getVisibility()).thenReturn(Onboarding.VisibilityEnum.PRIVATE);
+        NotificationMethods methods = mock(NotificationMethods.class);
+        when(methods.getEmail()).thenReturn(EmailSignup.builder().mode(mode).verification(EmailSignup.VerificationEnum.NONE).build());
+        when(onboarding.getNotificationMethods()).thenReturn(methods);
+        return project;
+    }
+
+    private UserModel reload(UserModel user) {
+        return store.getUser(projectId, user.getUserId()).get();
     }
 
     private boolean isMod(UserModel user) {

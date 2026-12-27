@@ -52,7 +52,7 @@ public class EmailChangeRecovery {
         boolean isUnverified = markedUserId.startsWith(UNVERIFIED);
         return userStore.getUser(projectId, isUnverified ? markedUserId.substring(UNVERIFIED.length()) : markedUserId)
                 // Since signed in through a provider, which is how the owner gets back in
-                .filter(user -> Strings.isNullOrEmpty(user.getSsoGuid()))
+                .filter(user -> !user.hasSingleSignOn())
                 // Since taken over by someone who proved to own the new email, the change may have been to a stranger's
                 .filter(user -> !isUnverified || !user.hasProvenEmail());
     }

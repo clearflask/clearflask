@@ -157,7 +157,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         }
 
         UserModel user = userOpt.get();
-        if (user.getSsoGuid() != null) {
+        if (user.hasSingleSignOn()) {
             log.info("Forgot password for sso user {}", user.getEmail());
             return;
         }
@@ -519,6 +519,9 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
     @Limit(requiredPermits = 1)
     @Override
     public void userDeleteAdmin(String projectId, String userId) {
+        if (!securityContext.isUserInRole(Role.PROJECT_ADMIN)) {
+            assertModeratorCanDelete(projectId, userId);
+        }
         deleteUsers(projectId, ImmutableList.of(userId));
     }
 
@@ -547,6 +550,13 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
     }
 
     private void deleteUsers(String projectId, ImmutableList<String> userIds) {
+        try {
+            userStore.getUsers(projectId, userIds).values().forEach(user -> user.getSubscribedCategoryIds().forEach(categoryId ->
+                    voteStore.vote(projectId, user.getUserId(), categoryId, VoteStore.VoteValue.None)));
+        } catch (Exception ex) {
+            // Non-fatal, subscribers that no longer exist are skipped
+            log.warn("Failed to remove category subscriptions of deleted users in project {}", projectId, ex);
+        }
         userStore.deleteUsers(projectId, userIds);
         try {
             contentStore.deleteProfilePics(projectId, userIds);
@@ -576,8 +586,9 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         }
         UserModel user = userOpt.get();
 
-        if (user.getSsoGuid() != null) {
-            log.info("Account login for sso user {}", user.getEmail());
+        // A code sent by email is as good as the link in the same email
+        if (user.hasSingleSignOn() && !Strings.isNullOrEmpty(userLogin.getPassword())) {
+            log.info("Account password-login for sso user {}", user.getEmail());
             throw new ApiException(Response.Status.UNAUTHORIZED, "Email or password incorrect");
         }
 
@@ -646,6 +657,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         EmailSignup emailSignup = getEmailSignup(project);
         return emailSignup != null
                 && ProjectAccess.isDomainAllowed(emailSignup, user.getEmail())
+                && ProjectAccess.check(project, user) != ProjectAccess.Admission.REFUSED
                 && userBindUtil.canSignIn(user);
     }
 
@@ -695,7 +707,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         UserModel user = userStore.getUser(projectId, userId)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "User not found"));
 
-        if (!Strings.isNullOrEmpty(user.getSsoGuid())) {
+        if (user.hasSingleSignOn()) {
             if (!Strings.isNullOrEmpty(userUpdate.getEmail())) {
                 throw new ApiException(Response.Status.BAD_REQUEST, "Cannot change email when using Single Sign-On");
             }
@@ -818,7 +830,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
                 && !Strings.isNullOrEmpty(user.getEmail())
                 && (user.getEmailLastUpdated() == null || user.getEmailLastUpdated().plus(config.sendOnEmailChangedEmailIfLastChangeGreaterThan()).isBefore(Instant.now()))) {
             // An admin may be moving the user off a mailbox that is no longer theirs, don't let it back in
-            boolean canRecover = ownSessionOpt.isPresent() && Strings.isNullOrEmpty(user.getSsoGuid());
+            boolean canRecover = ownSessionOpt.isPresent() && !user.hasSingleSignOn();
             notificationService.onEmailChanged(project.getVersionedConfigAdmin().getConfig(), user, user.getEmail(), canRecover, newEmailVerified);
         }
     }
@@ -850,6 +862,11 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             UserModel userWithBalance = userStore.updateUserBalance(projectId, userId, userUpdateAdmin.getTransactionCreate().getAmount(), Optional.empty()).getUser();
             notificationService.onCreditChanged(project.getVersionedConfigAdmin().getConfig(), userWithBalance, transaction);
         }
+        // The admin means the owner of the email, who may not be the one that signed up with it
+        boolean isAccessRevoked = userUpdateAdmin.getIsMod() == Boolean.TRUE
+                && user.getIsMod() != Boolean.TRUE
+                && !(Strings.isNullOrEmpty(user.getEmail()) && Strings.isNullOrEmpty(userUpdateAdmin.getEmail()))
+                && userStore.revokeUnprovenAccess(user).isPresent();
         UserModel userUpdated = userStore.updateUser(
                 projectId,
                 userId,
@@ -861,6 +878,9 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             userStore.admitImportedUser(projectId, userId);
         }
         onCredentialsUpdated(project, user, userUpdateAdmin.getEmail(), userUpdateAdmin.getPassword(), false);
+        if (isAccessRevoked) {
+            notificationService.onModInvite(project.getVersionedConfigAdmin().getConfig(), userUpdated);
+        }
         return userUpdated.toUserAdmin(sanitizer);
     }
 
@@ -874,17 +894,35 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         if (!emailChanged && userUpdateAdmin.getPassword() == null) {
             return;
         }
-        boolean isSelf = getExtendedPrincipal()
-                .flatMap(ExtendedPrincipal::getAuthenticatedUserSessionOpt)
-                .map(UserSession::getUserId)
-                .filter(user.getUserId()::equals)
-                .isPresent();
-        if (!isSelf || !Strings.isNullOrEmpty(user.getSsoGuid())) {
+        if (!isSelf(user.getUserId()) || user.hasSingleSignOn()) {
             throw new ApiException(Response.Status.FORBIDDEN, "Only project admins can change email and password");
         }
         if (emailChanged && assertEmailChangeAllowed(project, user, userUpdateAdmin.getEmail())) {
             throw new ApiException(Response.Status.BAD_REQUEST, "Change your email from your account page to verify it");
         }
+    }
+
+    /** Deleting a user takes away more than the role */
+    private void assertModeratorCanDelete(String projectId, String userId) {
+        if (isSelf(userId)) {
+            return;
+        }
+        Optional<UserModel> userOpt = userStore.getUser(projectId, userId);
+        boolean isModerator = userOpt.filter(user -> user.getIsMod() == Boolean.TRUE).isPresent();
+        boolean isTeammate = userOpt.map(UserModel::getSsoGuid)
+                .filter(guid -> projectStore.getProject(projectId, true).filter(project -> project.isAdmin(guid)).isPresent())
+                .isPresent();
+        if (isModerator || isTeammate) {
+            throw new ApiException(Response.Status.FORBIDDEN, "Only project admins can delete a moderator");
+        }
+    }
+
+    private boolean isSelf(String userId) {
+        return getExtendedPrincipal()
+                .flatMap(ExtendedPrincipal::getAuthenticatedUserSessionOpt)
+                .map(UserSession::getUserId)
+                .filter(userId::equals)
+                .isPresent();
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN, Role.PROJECT_MODERATOR})

@@ -107,6 +107,7 @@ public class AccountDeletionTest {
         order.verify(projectStore).removeAdmin("shared", "target");
         order.verify(projectStore).revokeInvitation("shared", "toTarget");
         order.verify(projectStore).revokeInvitation("shared", "byTarget");
+        order.verify(users).setFormerTeammate(user, "target");
         order.verify(users).updateUser("shared", "user", UserUpdateAdmin.builder().isMod(false).build());
         order.verify(users).revokeSessions("shared", "user", Optional.empty());
         order.verify(accounts).removeExternalProject("target", "shared");

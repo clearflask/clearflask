@@ -5,7 +5,9 @@ package com.smotana.clearflask.store;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import com.amazonaws.services.dynamodbv2.document.Item;
 import com.amazonaws.services.dynamodbv2.document.spec.DeleteItemSpec;
+import com.amazonaws.services.dynamodbv2.model.AmazonDynamoDBException;
 import com.google.common.collect.ImmutableList;
 import com.smotana.clearflask.web.security.ProjectAccess;
 import com.smotana.clearflask.web.security.Sanitizer;
@@ -53,19 +55,28 @@ import org.junit.Test;
 import org.slf4j.LoggerFactory;
 
 import javax.crypto.spec.SecretKeySpec;
+import javax.ws.rs.core.Response;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.Assert.*;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.*;
 
@@ -662,8 +673,176 @@ public class UserEmailLinkTest extends AbstractTest {
     public void existingMemberMatchedByImportStaysMember() {
         UserModel member = createUser(false);
         assertEquals(member.getUserId(), importUser("gh-1", EMAIL, true).getUserId());
-        assertEquals("gh-1", reload(member).getSsoGuid());
+        // Would otherwise count as single sign-on and refuse their password
+        assertNull(reload(member).getSsoGuid());
         assertFalse(reload(member).isImportedAuthorOnly());
+        assertEquals(member.getUserId(), importUser("gh-1", null, true).getUserId());
+        store.updateUser(projectId, member.getUserId(), UserUpdate.builder().password("hash").build());
+
+        // Everything known about the user is removed or no longer in the way
+        store.deleteUsers(projectId, ImmutableList.of(member.getUserId()));
+        createUser("again", EMAIL, "gh-1", null);
+    }
+
+    @Test(timeout = 20_000L)
+    public void loginByGuidAttachedWithoutLoginVouchesForUser() {
+        for (String login : new String[]{EMAIL, "other@example.com"}) {
+            String guid = "guid-" + login;
+            UserModel member = createUser("member", login, null, null);
+            store.createOrGet(projectId, guid, Optional.of(login), Optional.empty(), false);
+            // The email changed since, still nobody proved to own it
+            String changed = "changed-" + login;
+            store.updateUser(projectId, member.getUserId(), UserUpdate.builder().email(changed).password("hash").build());
+            UserSession session = createSession(member);
+            assertEquals(member.getUserId(), sso(guid, changed, null).get().getUserId());
+            assertEquals(guid, reload(member).getSsoGuid());
+            assertNull(reload(member).getPassword());
+            assertEquals(Optional.empty(), store.getSession(session.getSessionId()));
+        }
+    }
+
+    @Test(timeout = 20_000L)
+    public void collidingGuidIsDifferentUser() {
+        String guid = "alice@victim-corp.com";
+        String colliding = "hhudsqiii6i2ms3gxhR'IjPY6Kyz9tkp@attacker.io";
+        TableSchema<UserStore.IdentifierUser> identifierSchema = singleTable.parseTableSchema(UserStore.IdentifierUser.class);
+        UserModel alice = sso(guid, guid, null).get();
+        for (boolean isLegacy : new boolean[]{false, true}) {
+            if (isLegacy) {
+                identifierSchema.table().scan().forEach(item -> {
+                    if (item.isPresent("identifierDigest")) {
+                        identifierSchema.table().putItem(item.removeAttribute("identifierDigest"));
+                    }
+                });
+            }
+            assertEquals(Optional.empty(), store.getUserByIdentifier(projectId, IdentifierType.GUID, colliding));
+            assertThrows(ApiException.class, () -> sso(colliding, colliding, null));
+            assertEquals(alice.getUserId(), sso(guid, guid, null).get().getUserId());
+        }
+        // Signing in recorded the digest, now also if another guid is linked
+        assertEquals(alice.getUserId(), sso("second", guid, true).get().getUserId());
+        assertEquals(alice.getUserId(), sso(guid, guid, null).get().getUserId());
+        assertEquals(Optional.empty(), store.getUserByIdentifier(projectId, IdentifierType.GUID, colliding));
+    }
+
+    @Test(timeout = 20_000L)
+    public void furtherGuidStoredBeforeDigestStillIdentifies() {
+        TableSchema<UserStore.IdentifierUser> identifierSchema = singleTable.parseTableSchema(UserStore.IdentifierUser.class);
+        UserModel user = sso("first", EMAIL, true).get();
+        sso("second", EMAIL, true);
+        identifierSchema.table().scan().forEach(item -> {
+            if (item.isPresent("identifierDigest")) {
+                identifierSchema.table().putItem(item.removeAttribute("identifierDigest"));
+            }
+        });
+        assertEquals(user.getUserId(), sso("first", EMAIL, null).get().getUserId());
+        assertEquals(user.getUserId(), sso("second", EMAIL, null).get().getUserId());
+    }
+
+    @Test(timeout = 20_000L)
+    public void parallelEmailChangesReserveOnlyOneEmail() throws Exception {
+        for (String emailBefore : new String[]{null, ""}) {
+            UserModel user = store.createUser(createUserModel(false, emailBefore)).getUser();
+            ExecutorService executor = Executors.newFixedThreadPool(8);
+            try {
+                List<Future<?>> updates = new ArrayList<>();
+                for (int i = 0; i < 16; i++) {
+                    String email = "parallel" + i + "@example.com";
+                    updates.add(executor.submit(() -> store.updateUser(projectId, user.getUserId(), UserUpdate.builder().email(email).build())));
+                }
+                for (Future<?> update : updates) {
+                    try {
+                        update.get();
+                    } catch (ExecutionException ex) {
+                        assertTrue(ex.getCause().toString(), ex.getCause() instanceof ApiException || ex.getCause() instanceof AmazonDynamoDBException);
+                    }
+                }
+            } finally {
+                executor.shutdown();
+            }
+            TableSchema<UserStore.IdentifierUser> identifierSchema = singleTable.parseTableSchema(UserStore.IdentifierUser.class);
+            List<String> emails = new ArrayList<>();
+            identifierSchema.table().scan().forEach(item -> {
+                if (item.isPresent("identifierHash") && item.isPresent("userId") && user.getUserId().equals(item.getString("userId"))) {
+                    emails.add(item.getString("identifierHash"));
+                }
+            });
+            assertEquals(ImmutableList.of(reload(user).getEmail()), emails);
+            store.deleteUsers(projectId, ImmutableList.of(user.getUserId()));
+        }
+    }
+
+    @Test(timeout = 20_000L)
+    public void leftoverEmailOfAnotherUserIsIgnoredAndReleased() {
+        TableSchema<UserStore.IdentifierUser> identifierSchema = singleTable.parseTableSchema(UserStore.IdentifierUser.class);
+        UserModel attacker = createUser("attacker", "attacker@example.com", null, true);
+        identifierSchema.table().putItem(identifierSchema.toItem(new UserStore.IdentifierUser("e", EMAIL, projectId, attacker.getUserId(), null)));
+
+        UserModel teammate = accountLogin("account", EMAIL, true);
+        assertNotEquals(attacker.getUserId(), teammate.getUserId());
+        assertNull(reload(attacker).getIsMod());
+        assertEquals(attacker.getUserId(), store.getUserByIdentifier(projectId, IdentifierType.EMAIL, "attacker@example.com").get().getUserId());
+    }
+
+    @Test(timeout = 20_000L)
+    public void updatesDoNotRecreateDeletedUser() throws Exception {
+        UserModel user = createUser(false);
+        TableSchema<UserModel> userSchema = singleTable.parseTableSchema(UserModel.class);
+        // Consulted between reading and updating the user
+        Field configField = DynamoElasticUserStore.class.getDeclaredField("config");
+        configField.setAccessible(true);
+        DynamoElasticUserStore.Config config = (DynamoElasticUserStore.Config) configField.get(store);
+        DynamoElasticUserStore.Config racingConfig = mock(DynamoElasticUserStore.Config.class, delegatesTo(config));
+        doAnswer(call -> {
+            store.deleteUsers(projectId, ImmutableList.of(user.getUserId()));
+            return config.voteBloomFilterExpectedInsertions();
+        }).when(racingConfig).voteBloomFilterExpectedInsertions();
+        configField.set(store, racingConfig);
+        assertEquals(Response.Status.NOT_FOUND, assertThrows(ApiException.class, () ->
+                store.userVoteUpdateBloom(projectId, user.getUserId(), "idea")).getStatus());
+        assertEquals(Response.Status.NOT_FOUND, assertThrows(ApiException.class, () ->
+                store.updateUserBalance(projectId, user.getUserId(), 5L, Optional.empty())).getStatus());
+        store.setUserTracked(projectId, user.getUserId());
+        assertNull(userSchema.table().getItem(userSchema.primaryKey(user)));
+    }
+
+    @Test(timeout = 20_000L)
+    public void remainsOfDeletedUserAreIgnored() {
+        UserModel user = createUser(false);
+        TableSchema<UserModel> userSchema = singleTable.parseTableSchema(UserModel.class);
+        userSchema.table().putItem(new Item().withPrimaryKey(userSchema.primaryKey(Map.of("projectId", projectId, "userId", "jira-1")))
+                .withBinary("voteBloom", new byte[]{1}));
+        assertEquals(Optional.empty(), store.getUser(projectId, "jira-1"));
+        assertEquals(ImmutableSet.of(user.getUserId()), store.getUsers(projectId, ImmutableSet.of("jira-1", user.getUserId())).keySet());
+        // The same id may be used again
+        assertEquals("jira-1", store.createIntegrationUser(createUserModel(false, null).toBuilder().userId("jira-1").build()).getUserId());
+
+        userSchema.table().putItem(new Item().withPrimaryKey(userSchema.primaryKey(Map.of("projectId", projectId, "userId", "jira-2")))
+                .withBinary("voteBloom", new byte[]{1}));
+        store.deleteUsers(projectId, ImmutableList.of("jira-2"));
+        assertNull(userSchema.table().getItem(userSchema.primaryKey(Map.of("projectId", projectId, "userId", "jira-2"))));
+    }
+
+    @Test(timeout = 20_000L)
+    public void unprovenAccessIsRevokedBeforePromotion() {
+        mockSources(true, 0, SECRET);
+        UserModel user = createUserWithPassword(null);
+        UserSession session = createSession(user);
+        UserModel revoked = store.revokeUnprovenAccess(user).get();
+        assertNull(revoked.getPassword());
+        assertNull(revoked.getBrowserPushToken());
+        assertFalse(revoked.hasProvenEmail());
+        assertEquals(Optional.empty(), store.getSession(session.getSessionId()));
+        // The invitation
+        assertTrue(store.verifyToken(store.createToken(projectId, user.getUserId(), Duration.ofDays(1))).isPresent());
+        store.confirmEmail(revoked, EMAIL);
+        assertEquals(Optional.empty(), store.revokeUnprovenAccess(reload(user)));
+
+        // Provider does not vouch for the email, the project's own SSO does
+        UserModel oauthUser = oauth("graph.facebook.com", "attacker", "oauth@example.com", false);
+        assertNull(store.revokeUnprovenAccess(oauthUser).get().getSsoGuid());
+        assertIdentityRevoked("oauth:graph.facebook.com:attacker");
+        assertEquals(Optional.empty(), store.revokeUnprovenAccess(sso("guid", "sso@example.com", null).get()));
     }
 
     @Test(timeout = 20_000L)
@@ -770,7 +949,7 @@ public class UserEmailLinkTest extends AbstractTest {
     }
 
     private UserModel importUser(String guid, String email, boolean canLinkModerator) {
-        return store.importCreateOrGet(projectId, guid, () -> Optional.of(email), () -> Optional.of("author"), canLinkModerator);
+        return store.importCreateOrGet(projectId, guid, () -> Optional.ofNullable(email), () -> Optional.of("author"), canLinkModerator);
     }
 
     private UserModel reload(UserModel user) {

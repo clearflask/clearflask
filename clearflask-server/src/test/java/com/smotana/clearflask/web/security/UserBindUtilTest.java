@@ -196,7 +196,7 @@ public class UserBindUtilTest {
         UserModel user = mock(UserModel.class);
         when(user.getProjectId()).thenReturn("mine");
         when(user.getUserId()).thenReturn("user");
-        when(user.getSsoGuid()).thenReturn("guid");
+        when(user.hasSingleSignOn()).thenReturn(true);
         when(userStore.getUser("mine", "user")).thenReturn(Optional.of(user));
         when(tokenVerifyStore.useToken("token", "userEmailChangeRecovery/mine/user")).thenReturn(true);
 

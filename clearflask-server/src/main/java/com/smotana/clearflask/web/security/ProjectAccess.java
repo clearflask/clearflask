@@ -45,9 +45,11 @@ public class ProjectAccess {
     public static Admission check(Project project, UserModel user) {
         if (!isPrivate(project)
                 || user.getIsMod() == Boolean.TRUE
-                || isVouchedFor(user)) {
+                || isVouchedFor(project, user)) {
             return Admission.ADMITTED;
         }
+        // Has to satisfy the same rules as someone signing up
+        boolean isFormerTeammate = isFormerTeammate(project, user);
         NotificationMethods methods = project.getVersionedConfigAdmin().getConfig().getUsers().getOnboarding().getNotificationMethods();
 
         if (Strings.isNullOrEmpty(user.getEmail())) {
@@ -59,11 +61,14 @@ public class ProjectAccess {
         // Admins may add users by email that do not satisfy the rules and those are not told apart from the ones that
         // signed up. Hence only users from before the rules were narrowed are checked.
         Instant accessRestrictedAt = project.getModel().getAccessRestrictedAt();
-        if (accessRestrictedAt == null || user.getCreated().isAfter(accessRestrictedAt)) {
+        if (!isFormerTeammate && (accessRestrictedAt == null || user.getCreated().isAfter(accessRestrictedAt))) {
             return Admission.ADMITTED;
         }
         EmailSignup emailSignup = methods.getEmail();
         if (emailSignup == null) {
+            return Admission.REFUSED;
+        }
+        if (isFormerTeammate && emailSignup.getMode() == EmailSignup.ModeEnum.LOGINONLY) {
             return Admission.REFUSED;
         }
         if (!isDomainAllowed(emailSignup, user.getEmail())) {
@@ -76,10 +81,29 @@ public class ProjectAccess {
     }
 
     /** By SSO, OAuth or an account. A guid given by an import only identifies the author of imported content. */
-    private static boolean isVouchedFor(UserModel user) {
-        return !Strings.isNullOrEmpty(user.getSsoGuid())
+    private static boolean isVouchedFor(Project project, UserModel user) {
+        return !isFormerTeammate(project, user)
+                && !Strings.isNullOrEmpty(user.getSsoGuid())
                 // Before this was tracked, an import may have replaced the guid of an existing member
                 && (user.getImportedOnly() == null || !UserStore.IMPORTED_SSO_GUID_PATTERN.matcher(user.getSsoGuid()).matches());
+    }
+
+    /** Whether the only one that vouched for the user is an account that has since lost access to the project. */
+    private static boolean isFormerTeammate(Project project, UserModel user) {
+        String ssoGuid = user.getSsoGuid();
+        if (Strings.isNullOrEmpty(ssoGuid) || project.isAdmin(ssoGuid)) {
+            return false;
+        }
+        if (ssoGuid.equals(user.getFormerAccountId())) {
+            return true;
+        }
+        if (!ssoGuid.equals(user.getFormerModGuid())) {
+            return false;
+        }
+        // Removed before the account was recorded, the guid is only known to be an account if there is no other source
+        ConfigAdmin config = project.getVersionedConfigAdmin().getConfig();
+        return Strings.isNullOrEmpty(config.getSsoSecretKey())
+                && config.getUsers().getOnboarding().getNotificationMethods().getOauth().isEmpty();
     }
 
     /**

@@ -643,14 +643,13 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
             log.warn("No portal user behind identifier of account {} in project {}", accountId, projectId, ex);
             return;
         }
-        userOpt.filter(user -> user.getIsMod() == Boolean.TRUE)
-                .ifPresent(user -> {
-                    if (!Strings.isNullOrEmpty(user.getSsoGuid())) {
-                        userStore.setFormerModGuid(projectId, user.getUserId(), user.getSsoGuid());
-                    }
-                    userStore.updateUser(projectId, user.getUserId(), UserUpdateAdmin.builder().isMod(false).build());
-                    userStore.revokeSessions(projectId, user.getUserId(), Optional.empty());
-                });
+        userOpt.ifPresent(user -> {
+            userStore.setFormerTeammate(user, accountId);
+            if (user.getIsMod() == Boolean.TRUE) {
+                userStore.updateUser(projectId, user.getUserId(), UserUpdateAdmin.builder().isMod(false).build());
+            }
+            userStore.revokeSessions(projectId, user.getUserId(), Optional.empty());
+        });
     }
 
     /**

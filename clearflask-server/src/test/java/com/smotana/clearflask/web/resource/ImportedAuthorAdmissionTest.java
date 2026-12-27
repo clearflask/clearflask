@@ -162,17 +162,22 @@ public class ImportedAuthorAdmissionTest extends AbstractTest {
     }
 
     @Test(timeout = 20_000L)
-    public void addingWithPasswordNeedsUserWithoutGuid() {
+    public void addingWithPasswordNeedsUserWithoutSingleSignOn() {
         UserModel slackUser = createUntracked("slack-U0123ABC", null);
         assertFalse(userBindUtil.canSignIn(slackUser));
         resource.userCreateAdmin(projectId, UserCreateAdmin.builder().email(EMAIL).password("pass").build());
         assertEquals("hashed", reload(slackUser).getPassword());
         assertTrue(userBindUtil.canSignIn(reload(slackUser)));
+
+        // Nobody signs in with the guid of an import
+        UserModel author = store.importCreateOrGet(projectId, "gh-1", () -> Optional.of("gh@example.com"), () -> Optional.of("author"), true);
+        resource.userCreateAdmin(projectId, UserCreateAdmin.builder().email("gh@example.com").password("pass").build());
+        assertEquals("hashed", reload(author).getPassword());
     }
 
     @Test(timeout = 20_000L)
     public void rejectedPasswordChangesNothing() {
-        UserModel author = importUser("gh-1");
+        UserModel author = createUntracked("slack-U0123ABC", "guid");
         ApiException ex = assertThrows(ApiException.class, () ->
                 resource.userCreateAdmin(projectId, UserCreateAdmin.builder().name("Jane").email(EMAIL).password("pass").build()));
         assertEquals(400, ex.getStatus().getStatusCode());
