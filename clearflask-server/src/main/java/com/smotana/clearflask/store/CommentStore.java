@@ -48,6 +48,12 @@ public interface CommentStore {
 
     CommentAndIndexingFuture<List<Void>> createCommentAndUpvote(CommentModel comment);
 
+    /**
+     * For comments imported under a deterministic id. Returns empty, without any side effect, if the comment was
+     * already imported, including when it has since been deleted by {@link #markAsDeletedComment}.
+     */
+    Optional<CommentAndIndexingFuture<List<Void>>> createCommentAndUpvoteIfNotExists(CommentModel comment);
+
     Optional<CommentModel> getComment(String projectId, String ideaId, String commentId);
 
     ImmutableMap<String, CommentModel> getComments(String projectId, String ideaId, Collection<String> commentIds);
@@ -60,7 +66,11 @@ public interface CommentStore {
 
     void exportAllForProject(String projectId, Consumer<CommentModel> consumer);
 
+    /** Throws not found if the comment doesn't exist or is deleted. */
     CommentAndIndexingFuture<Void> updateComment(String projectId, String ideaId, String commentId, Instant updated, CommentUpdate commentUpdate);
+
+    /** Returns empty if the comment doesn't exist or is deleted. */
+    Optional<CommentAndIndexingFuture<Void>> updateCommentIfNotDeleted(String projectId, String ideaId, String commentId, Instant updated, CommentUpdate commentUpdate);
 
     CommentAndIndexingFuture<Void> voteComment(String projectId, String ideaId, String commentId, String userId, VoteValue vote);
 

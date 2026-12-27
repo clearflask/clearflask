@@ -589,6 +589,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     @Override
     public void ideaDelete(String projectId, String ideaId) {
         ideaStore.getIdea(projectId, ideaId).ifPresent(this::assertIdeaVisible);
+        ideaStore.markImportedIdeasDeleted(projectId, ImmutableSet.of(ideaId));
         ideaStore.deleteIdea(projectId, ideaId, false);
         commentStore.deleteCommentsForIdea(projectId, ideaId);
 
@@ -605,6 +606,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     @Limit(requiredPermits = 1)
     @Override
     public void ideaDeleteAdmin(String projectId, String ideaId) {
+        ideaStore.markImportedIdeasDeleted(projectId, ImmutableSet.of(ideaId));
         ideaStore.deleteIdea(projectId, ideaId, true);
         commentStore.deleteCommentsForIdea(projectId, ideaId);
 
@@ -629,6 +631,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                             DefaultDynamoDbProvider.DYNAMO_WRITE_BATCH_MAX_SIZE)).build(),
                     true,
                     searchResponse == null ? Optional.empty() : searchResponse.getCursorOpt());
+            ideaStore.markImportedIdeasDeleted(projectId, searchResponse.getIdeaIds());
             ideaStore.deleteIdeas(projectId, searchResponse.getIdeaIds());
             searchResponse.getIdeaIds().forEach(ideaId -> commentStore.deleteCommentsForIdea(projectId, ideaId));
         } while (!searchResponse.getCursorOpt().isPresent());

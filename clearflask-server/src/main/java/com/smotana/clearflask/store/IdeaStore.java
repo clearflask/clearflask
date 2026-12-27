@@ -112,7 +112,27 @@ public interface IdeaStore {
 
     ListenableFuture<Void> deleteIdeas(String projectId, ImmutableCollection<String> ideaIds);
 
+    /**
+     * Remembers that posts were deleted on the portal so integrations do not import them again. Posts that did not
+     * originate from an integration are ignored.
+     */
+    void markImportedIdeasDeleted(String projectId, ImmutableCollection<String> ideaIds);
+
+    boolean isImportedIdeaDeleted(String projectId, String ideaId);
+
     ListenableFuture<Void> deleteAllForProject(String projectId);
+
+    @Value
+    @AllArgsConstructor
+    @DynamoTable(type = Primary, partitionKeys = {"ideaId", "projectId"}, rangePrefix = "importedIdeaDeleted")
+    @DynamoTable(type = Gsi, indexNumber = 2, partitionKeys = {"projectId"}, rangePrefix = "importedIdeaDeletedByProjectId", rangeKeys = "ideaId")
+    class ImportedIdeaDeleted {
+        @NonNull
+        String projectId;
+
+        @NonNull
+        String ideaId;
+    }
 
     @Value
     class GitHubIssueMetadata {
@@ -306,6 +326,11 @@ public interface IdeaStore {
          * Private notes visible only to admins and moderators.
          */
         String adminNotes;
+
+        /** Private posts must not leave the portal, a linked issue may well be public. */
+        public boolean isSyncedOutward() {
+            return visibility != IdeaVisibility.PRIVATE;
+        }
 
         public String getDescriptionSanitized(Sanitizer sanitizer) {
             return sanitizer.richHtml(getDescription(), "idea", getIdeaId(), getProjectId(), false);

@@ -142,6 +142,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
     private static final long EXP_DECAY_PERIOD_MILLIS = Duration.ofDays(7).toMillis();
     private static final Pattern EXTRACT_GITHUB_ISSUE_FROM_IDEA_ID_MATCHER = Pattern.compile("github-(?<issueNumber>[0-9]+)-(?<issueId>[0-9]+)-(?<repositoryId>[0-9]+)");
     private static final Pattern EXTRACT_GITLAB_ISSUE_FROM_IDEA_ID_MATCHER = Pattern.compile("gitlab-(?<issueIid>[0-9]+)-(?<issueId>[0-9]+)-(?<projectId>[0-9]+)");
+    private static final ImmutableSet<String> IMPORTED_IDEA_ID_PREFIXES = ImmutableSet.of("github-", "gitlab-", "jira-");
 
     @Inject
     private Config config;
@@ -177,6 +178,8 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
 
     private TableSchema<IdeaModel> ideaSchema;
     private IndexSchema<IdeaModel> ideaByProjectIdSchema;
+    private TableSchema<ImportedIdeaDeleted> importedIdeaDeletedSchema;
+    private IndexSchema<ImportedIdeaDeleted> importedIdeaDeletedByProjectIdSchema;
     private ExpDecayScore expDecayScoreWeek;
     private Cache<IdeaSearchKey, SearchResponse> ideaSearchCache;
 
@@ -184,6 +187,8 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
     private void setup() {
         ideaSchema = singleTable.parseTableSchema(IdeaModel.class);
         ideaByProjectIdSchema = singleTable.parseGlobalSecondaryIndexSchema(2, IdeaModel.class);
+        importedIdeaDeletedSchema = singleTable.parseTableSchema(ImportedIdeaDeleted.class);
+        importedIdeaDeletedByProjectIdSchema = singleTable.parseGlobalSecondaryIndexSchema(2, ImportedIdeaDeleted.class);
 
         expDecayScoreWeek = new ExpDecayScore(EXP_DECAY_PERIOD_MILLIS);
 
@@ -1493,6 +1498,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                 .withPrimaryKey(ideaSchema.primaryKey(Map.of(
                         "projectId", projectId,
                         "ideaId", ideaId)))
+                .withExpected(new Expected(ideaSchema.partitionKeyName()).exists())
                 .withReturnValues(ReturnValue.ALL_NEW);
         Map<String, Object> indexUpdatesElastic = Maps.newHashMap();
         SearchEngine searchEngine = projectStore.getSearchEngineForProject(projectId);
@@ -1655,7 +1661,12 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
             // accidental exposure through search results
         }
 
-        IdeaModel idea = ideaSchema.fromItem(ideaSchema.table().updateItem(updateItemSpec).getItem());
+        IdeaModel idea;
+        try {
+            idea = ideaSchema.fromItem(ideaSchema.table().updateItem(updateItemSpec).getItem());
+        } catch (ConditionalCheckFailedException ex) {
+            throw new ApiException(Response.Status.NOT_FOUND, "Post not found", ex);
+        }
 
         SettableFuture<Void> indexingFuture = SettableFuture.create();
         if (searchEngine.isWriteElastic()) {
@@ -2282,9 +2293,48 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         return indexingFuture;
     }
 
+    @Override
+    public void markImportedIdeasDeleted(String projectId, ImmutableCollection<String> ideaIds) {
+        Iterables.partition(ideaIds.stream()
+                        .filter(ideaId -> IMPORTED_IDEA_ID_PREFIXES.stream().anyMatch(ideaId::startsWith))
+                        .collect(ImmutableSet.toImmutableSet()), DYNAMO_WRITE_BATCH_MAX_SIZE)
+                .forEach(batch -> singleTable.retryUnprocessed(dynamoDoc.batchWriteItem(new TableWriteItems(importedIdeaDeletedSchema.tableName())
+                        .withItemsToPut(batch.stream()
+                                .map(ideaId -> importedIdeaDeletedSchema.toItem(new ImportedIdeaDeleted(projectId, ideaId)))
+                                .collect(ImmutableList.toImmutableList())))));
+    }
+
+    @Override
+    public boolean isImportedIdeaDeleted(String projectId, String ideaId) {
+        return importedIdeaDeletedSchema.table().getItem(new GetItemSpec()
+                .withPrimaryKey(importedIdeaDeletedSchema.primaryKey(Map.of(
+                        "projectId", projectId,
+                        "ideaId", ideaId)))) != null;
+    }
+
     @Extern
     @Override
     public ListenableFuture<Void> deleteAllForProject(String projectId) {
+        // Delete markers of deleted imported ideas
+        Iterables.partition(StreamSupport.stream(importedIdeaDeletedByProjectIdSchema.index().query(new QuerySpec()
+                                        .withHashKey(importedIdeaDeletedByProjectIdSchema.partitionKey(Map.of(
+                                                "projectId", projectId)))
+                                        .withRangeKeyCondition(new RangeKeyCondition(importedIdeaDeletedByProjectIdSchema.rangeKeyName())
+                                                .beginsWith(importedIdeaDeletedByProjectIdSchema.rangeValuePartial(Map.of()))))
+                                .pages()
+                                .spliterator(), false)
+                        .flatMap(p -> StreamSupport.stream(p.spliterator(), false))
+                        .map(importedIdeaDeletedByProjectIdSchema::fromItem)
+                        .filter(deleted -> projectId.equals(deleted.getProjectId()))
+                        .map(ImportedIdeaDeleted::getIdeaId)
+                        .collect(ImmutableSet.toImmutableSet()), DYNAMO_WRITE_BATCH_MAX_SIZE)
+                .forEach(batch -> singleTable.retryUnprocessed(dynamoDoc.batchWriteItem(new TableWriteItems(importedIdeaDeletedSchema.tableName())
+                        .withPrimaryKeysToDelete(batch.stream()
+                                .map(ideaId -> importedIdeaDeletedSchema.primaryKey(Map.of(
+                                        "projectId", projectId,
+                                        "ideaId", ideaId)))
+                                .toArray(PrimaryKey[]::new)))));
+
         // Delete ideas
         Iterables.partition(StreamSupport.stream(ideaByProjectIdSchema.index().query(new QuerySpec()
                                         .withHashKey(ideaByProjectIdSchema.partitionKey(Map.of(
