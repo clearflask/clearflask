@@ -20,6 +20,9 @@ import org.mockito.ArgumentCaptor;
 import org.slf4j.LoggerFactory;
 
 import javax.mail.internet.InternetAddress;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
@@ -335,6 +338,17 @@ public class EmailServiceImplTest extends AbstractTest {
     public void testSmtpValidationFailureIsLoggedWithoutContent() throws Exception {
         configSet(EmailServiceImpl.Config.class, "fromEmailDomainOverride", "not a domain");
         assertSmtpFailureLogged("MailerException");
+    }
+
+    @Test(timeout = 30_000L)
+    public void testSmtpEmailsAreNotDroppedOnceStopped() throws Exception {
+        Method create = EmailServiceImpl.class.getDeclaredMethod("createSmtpExecutor");
+        create.setAccessible(true);
+        ThreadPoolExecutor executor = (ThreadPoolExecutor) create.invoke(null);
+        executor.shutdown();
+        AtomicBoolean isSent = new AtomicBoolean();
+        executor.execute(() -> isSent.set(true));
+        assertTrue(isSent.get());
     }
 
     private void assertSmtpFailureLogged(String expectedReason) throws Exception {
