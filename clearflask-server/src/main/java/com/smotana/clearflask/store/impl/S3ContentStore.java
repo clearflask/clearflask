@@ -3,12 +3,13 @@
 package com.smotana.clearflask.store.impl;
 
 import com.amazonaws.HttpMethod;
-import com.amazonaws.auth.internal.SignerConstants;
+import com.amazonaws.SdkClientException;
 import com.amazonaws.services.s3.AmazonS3;
 import com.amazonaws.services.s3.Headers;
 import com.amazonaws.services.s3.model.DeleteObjectsRequest;
 import com.amazonaws.services.s3.model.ObjectListing;
 import com.amazonaws.services.s3.model.ObjectMetadata;
+import com.amazonaws.services.s3.model.S3Object;
 import com.amazonaws.services.s3.model.S3ObjectSummary;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Iterables;
@@ -23,12 +24,10 @@ import com.smotana.clearflask.store.ContentStore;
 import com.smotana.clearflask.util.IdUtil;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
-import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.http.client.methods.CloseableHttpResponse;
 import org.apache.http.client.methods.HttpGet;
 import org.apache.http.client.utils.HttpClientUtils;
-import org.apache.http.client.utils.URIBuilder;
 import org.apache.http.config.RegistryBuilder;
 import org.apache.http.conn.socket.ConnectionSocketFactory;
 import org.apache.http.conn.socket.PlainConnectionSocketFactory;
@@ -42,6 +41,7 @@ import org.elasticsearch.common.Strings;
 import javax.ws.rs.NotFoundException;
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.core.Response;
+import java.io.ByteArrayInputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -55,20 +55,14 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Date;
 import java.util.Optional;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 @Slf4j
 public class S3ContentStore extends ManagedService implements ContentStore {
 
-    private static final String KEY_PREFIX = "img/ugc/";
     private static final int DELETE_OBJECTS_MAX_SIZE = 1000;
-    private static final Pattern CONTENT_TYPE_URL_MATCHER_S3 = Pattern.compile("^(?<scheme>[^:]+)://(?<domain>[^/]+)/" + KEY_PREFIX + "(?<projectId>[^/]+)/(?<userId>[^/]+)/(?<fileName>[^/?]+\\.(?<extension>[^.?]+))(?<query>\\?[^#]*)?$");
-    private static final Pattern CONTENT_TYPE_URL_MATCHER_PROXY = Pattern.compile("^(?<scheme>[^:]+)://(?<domain>[^/]+)/api" + Application.RESOURCE_VERSION + "/project/(?<projectId>[^/]+)/content/proxy/userId/(?<userId>[^/]+)/file/(?<fileName>[^/?]+\\.(?<extension>[^.?]+))(?<query>\\?[^#]*)?$");
-
-    /** The proxied path is resolved by the upstream, reject anything that could point it elsewhere. */
-    private static final Pattern SAFE_SEGMENT = Pattern.compile("(?!\\.{1,2}$)[A-Za-z0-9._-]+");
+    /** Kept next to the content, outside of {@link ContentLinks#KEY_PREFIX}, so links survive a restart without configuration. */
+    private static final String SIGNING_KEY_OBJECT = ".url-signing-key";
 
     public interface Config {
         @DefaultValue("clearflask-upload.s3.amazonaws.com")
@@ -103,11 +97,41 @@ public class S3ContentStore extends ManagedService implements ContentStore {
     @Inject
     private AmazonS3 s3;
 
+    private byte[] signingKey;
+
     @Override
     protected void serviceStart() throws Exception {
         if (config.createBucket()) {
             s3.createBucket(config.bucketName());
         }
+    }
+
+    /** Only for links to our proxy. Loaded on first use as Guice starts a different instance of this class than the one it injects. */
+    private synchronized byte[] getSigningKey() {
+        if (signingKey == null) {
+            signingKey = loadOrCreateSigningKey();
+        }
+        return signingKey;
+    }
+
+    private byte[] loadOrCreateSigningKey() {
+        byte[] key = ContentLinks.generateSigningKey();
+        try {
+            if (s3.doesObjectExist(config.bucketName(), SIGNING_KEY_OBJECT)) {
+                try (S3Object existingKeyObject = s3.getObject(config.bucketName(), SIGNING_KEY_OBJECT)) {
+                    byte[] existingKey = existingKeyObject.getObjectContent().readAllBytes();
+                    if (existingKey.length == ContentLinks.SIGNING_KEY_BYTES) {
+                        return existingKey;
+                    }
+                }
+            }
+            ObjectMetadata metadata = new ObjectMetadata();
+            metadata.setContentLength(key.length);
+            s3.putObject(config.bucketName(), SIGNING_KEY_OBJECT, new ByteArrayInputStream(key), metadata);
+        } catch (IOException | SdkClientException ex) {
+            log.warn("Failed to persist content signing key, existing content links will stop working on restart", ex);
+        }
+        return key;
     }
 
     @Override
@@ -150,9 +174,13 @@ public class S3ContentStore extends ManagedService implements ContentStore {
             throw new NotFoundException();
         }
         for (String segment : new String[]{projectId, userId, object}) {
-            if (segment == null || !SAFE_SEGMENT.matcher(segment).matches()) {
+            if (!ContentLinks.isSafeSegment(segment)) {
                 throw new NotFoundException();
             }
+        }
+        // Not left to the upstream, LocalStack accepts any signature
+        if (!ContentLinks.isSignatureValid(getSigningKey(), projectId, userId, object, xAmzDate, xAmzExpires, xAmzSignature)) {
+            throw new WebApplicationException(Response.Status.FORBIDDEN);
         }
         HttpClientBuilder clientBuilder = HttpClientBuilder.create();
         if (!Strings.isNullOrEmpty(config.proxyResolveTo())) {
@@ -177,16 +205,8 @@ public class S3ContentStore extends ManagedService implements ContentStore {
         CloseableHttpResponse response = null;
         boolean isStreaming = false;
         try {
-            String url = getContentUrl(getContentKey(projectId, userId, object));
-            URIBuilder uriBuilder = new URIBuilder(url)
-                    .setParameter(SignerConstants.X_AMZ_SECURITY_TOKEN, xAmzSecurityToken)
-                    .setParameter(SignerConstants.X_AMZ_ALGORITHM, xAmzAlgorithm)
-                    .setParameter(SignerConstants.X_AMZ_DATE, xAmzDate)
-                    .setParameter(SignerConstants.X_AMZ_SIGNED_HEADER, xAmzSignedHeaders)
-                    .setParameter(SignerConstants.X_AMZ_EXPIRES, xAmzExpires)
-                    .setParameter(SignerConstants.X_AMZ_CREDENTIAL, xAmzCredential)
-                    .setParameter(SignerConstants.X_AMZ_SIGNATURE, xAmzSignature);
-            HttpGet request = new HttpGet(uriBuilder.build());
+            String key = getContentKey(projectId, userId, object);
+            HttpGet request = new HttpGet(new URI(getContentUrl(key) + "?" + presignUrl(key).getRawQuery()));
             log.trace("Proxying to url {}", request.getURI());
             response = client.execute(request);
             if (response.getStatusLine().getStatusCode() < 200
@@ -277,12 +297,12 @@ public class S3ContentStore extends ManagedService implements ContentStore {
 
     @Override
     public void deleteAllForUser(String projectId, String userId) {
-        deleteAllForPrefix(KEY_PREFIX + projectId + "/" + userId + "/");
+        deleteAllForPrefix(ContentLinks.KEY_PREFIX + projectId + "/" + userId + "/");
     }
 
     @Override
     public void deleteAllForProject(String projectId) {
-        deleteAllForPrefix(KEY_PREFIX + projectId + "/");
+        deleteAllForPrefix(ContentLinks.KEY_PREFIX + projectId + "/");
     }
 
     private void deleteAllForPrefix(String prefix) {
@@ -315,61 +335,23 @@ public class S3ContentStore extends ManagedService implements ContentStore {
     }
 
     @Override
-    @SneakyThrows
     public String signUrl(ContentUrl contentUrl) {
-        String signedUrl = s3.generatePresignedUrl(
+        return config.proxyEnabled()
+                ? ContentLinks.signProxyUrl(getSigningKey(), config.scheme(), configApp.domain(), contentUrl, config.presignedUrlExpiry())
+                : presignUrl(contentUrl.getKey()).toString();
+    }
+
+    private URI presignUrl(String key) {
+        return URI.create(s3.generatePresignedUrl(
                 config.bucketName(),
-                contentUrl.getKey(),
+                key,
                 Date.from(Instant.now().plus(config.presignedUrlExpiry())),
-                HttpMethod.GET).toString();
-
-        if (!config.proxyEnabled()) {
-            return signedUrl;
-        }
-
-        URI signedUri = URI.create(signedUrl);
-        String signedProxyUrl = new URI(
-                config.scheme(),
-                configApp.domain(),
-                "/api" + Application.RESOURCE_VERSION + "/project/" + contentUrl.getProjectId() + "/content/proxy/userId/" + contentUrl.getUserId() + "/file/" + contentUrl.getFileName(),
-                signedUri.getQuery(),
-                signedUri.getFragment())
-                .toString();
-        return signedProxyUrl;
+                HttpMethod.GET).toString());
     }
 
     @Override
     public Optional<ContentUrl> parseContentUrl(String url) {
-        boolean isProxied = false;
-        Matcher matcher = CONTENT_TYPE_URL_MATCHER_S3.matcher(url);
-        // Fallback to proxy URL
-        if (!matcher.matches() && config.proxyEnabled()) {
-            isProxied = true;
-            matcher = CONTENT_TYPE_URL_MATCHER_PROXY.matcher(url);
-        }
-        if (!matcher.matches()) {
-            return Optional.empty();
-        }
-        String scheme = matcher.group("scheme");
-        String domain = matcher.group("domain");
-        String projectId = matcher.group("projectId");
-        String userId = matcher.group("userId");
-        String fileName = matcher.group("fileName");
-        String extension = matcher.group("extension");
-        String key = KEY_PREFIX + projectId + "/" + userId + "/" + fileName;
-        String query = matcher.group("query");
-        ContentType contentType = ContentType.EXTENSION_TO_CONTENT_TYPE.getOrDefault(extension, ContentType.UNKNOWN);
-        if (!config.scheme().equals(scheme)) {
-            return Optional.empty();
-        }
-        if (!isProxied && !config.hostname().equals(domain)) {
-            return Optional.empty();
-        }
-        if (isProxied && !configApp.domain().equals(domain)) {
-            return Optional.empty();
-        }
-
-        return Optional.of(new ContentUrl(url, key, fileName, query, projectId, userId, contentType));
+        return ContentLinks.parse(url, getContentUrl(""), config.hostname(), configApp.domain(), config.proxyEnabled());
     }
 
     @VisibleForTesting
@@ -381,7 +363,7 @@ public class S3ContentStore extends ManagedService implements ContentStore {
     }
 
     private String getContentKey(String projectId, String userId, String fileName) {
-        return KEY_PREFIX + projectId + "/" + userId + "/" + fileName;
+        return ContentLinks.KEY_PREFIX + projectId + "/" + userId + "/" + fileName;
     }
 
     private String getContentUrl(String path) {

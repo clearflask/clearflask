@@ -568,7 +568,7 @@ public class Sanitizer {
                         // Does not load, but unlike a removed image it is not lost if the content is edited and saved
                         return contentStore.parseContentUrl(value)
                                 .filter(contentUrl -> projectId.equals(contentUrl.getProjectId()))
-                                .map(contentUrl -> value)
+                                .map(ContentStore.ContentUrl::getUrl)
                                 .orElse(null);
                     }
                     Optional<String> signedUrlOpt = signedUrls.computeIfAbsent(value, url -> contentStore.signUrl(projectId, url));
@@ -591,7 +591,8 @@ public class Sanitizer {
                 .onElements("img")
 
                 .allowElements((elementName, attrs) -> attrs.containsAll(ImmutableSet.of("src")) ? elementName : null, "img")
-                .allowUrlProtocols(contentStore.getScheme())
+                // Stored links may be from before the install was moved between them, they are replaced above
+                .allowUrlProtocols("https", "http")
                 .allowElements("img")
                 .toFactory();
     }

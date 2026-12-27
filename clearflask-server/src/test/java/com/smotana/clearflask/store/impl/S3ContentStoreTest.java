@@ -3,6 +3,7 @@
 package com.smotana.clearflask.store.impl;
 
 import com.amazonaws.services.s3.AmazonS3;
+import com.google.common.base.Splitter;
 import com.google.common.collect.ImmutableList;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
@@ -21,10 +22,17 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.URL;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.junit.Assert.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 @Slf4j
 public class S3ContentStoreTest extends AbstractTest {
@@ -51,7 +59,9 @@ public class S3ContentStoreTest extends AbstractTest {
         });
         upstream.start();
 
-        bindMock(AmazonS3.class);
+        AmazonS3 s3 = mock(AmazonS3.class);
+        bind(AmazonS3.class).toInstance(s3);
+        when(s3.generatePresignedUrl(any(), any(), any(), any())).thenReturn(new URL("http://upstream/?X-Amz-Signature=server"));
         install(Modules.override(
                 S3ContentStore.module()
         ).with(new AbstractModule() {
@@ -75,8 +85,33 @@ public class S3ContentStoreTest extends AbstractTest {
 
     @Test(timeout = 10_000L)
     public void testProxy() throws Exception {
-        assertEquals(200, proxy("my-project", "my-user", "profilepic.jpeg"));
+        assertEquals(200, proxy(sign("my-user"), "my-project", "my-user", "profilepic.jpeg"));
         assertEquals(ImmutableList.of("/img/ugc/my-project/my-user/profilepic.jpeg"), upstreamRequests);
+    }
+
+    @Test(timeout = 10_000L)
+    public void testProxyRequiresOwnSignature() throws Exception {
+        assertEquals(403, proxy("my-project", "my-user", "profilepic.jpeg"));
+        assertEquals(403, proxy(sign("other-user"), "my-project", "my-user", "profilepic.jpeg"));
+        assertEquals(ImmutableList.of(), upstreamRequests);
+    }
+
+    @Test(timeout = 10_000L)
+    public void testUserIdWithColonAndEncodedLinks() throws Exception {
+        String userId = "jira-712020:1b2c3d4e";
+        for (String storedUserId : ImmutableList.of(userId, "jira-712020%3A1b2c3d4e", "jira-712020%253A1b2c3d4e")) {
+            assertEquals(200, proxy(sign(storedUserId), "my-project", userId, "profilepic.jpeg"));
+        }
+        assertEquals(Optional.empty(), store.signUrl("my-project", url("%2E%2E")));
+        assertEquals(Optional.empty(), store.signUrl("my-project", url("a%252Fb")));
+    }
+
+    private String url(String userId) {
+        return "http://127.0.0.1:" + upstream.getAddress().getPort() + "/img/ugc/my-project/" + userId + "/profilepic.jpeg";
+    }
+
+    private String sign(String userId) {
+        return store.signUrl("my-project", url(userId)).orElseThrow();
     }
 
     @Test(timeout = 10_000L)
@@ -90,8 +125,13 @@ public class S3ContentStoreTest extends AbstractTest {
     }
 
     private int proxy(String projectId, String userId, String object) {
+        return proxy("http://localhost?X-Amz-Date=20260101T000000Z&X-Amz-Expires=60&X-Amz-Signature=sig", projectId, userId, object);
+    }
+
+    private int proxy(String signedUrl, String projectId, String userId, String object) {
+        Map<String, String> params = Splitter.on('&').withKeyValueSeparator('=').split(URI.create(signedUrl).getQuery());
         try {
-            store.proxy(projectId, userId, object, null, "AWS4-HMAC-SHA256", "20260101T000000Z", "host", "60", "cred", "sig");
+            store.proxy(projectId, userId, object, null, null, params.get("X-Amz-Date"), null, params.get("X-Amz-Expires"), null, params.get("X-Amz-Signature"));
             throw new AssertionError("Expected a response to be thrown");
         } catch (WebApplicationException ex) {
             if (ex.getResponse().getStatus() == 200) {
