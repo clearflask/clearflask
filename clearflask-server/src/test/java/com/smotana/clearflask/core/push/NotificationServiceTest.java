@@ -11,6 +11,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.ControllableSleepingStopwatch;
 import com.google.common.util.concurrent.GuavaRateLimiters;
 import com.google.common.util.concurrent.MoreExecutors;
+import com.google.common.util.concurrent.Uninterruptibles;
 import com.google.inject.Inject;
 import com.smotana.clearflask.api.model.ConfigAdmin;
 import com.smotana.clearflask.api.model.EmailSignup;
@@ -67,6 +68,8 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.smotana.clearflask.testutil.HtmlUtil.textToSimpleHtml;
 import static nl.martijndwars.webpush.Utils.ALGORITHM;
@@ -209,6 +212,61 @@ public class NotificationServiceTest extends AbstractTest {
         assertFalse(push.getBody(), push.getBody().contains("__"));
         assertNotNull(inApp);
         assertFalse(inApp.getDescription(), inApp.getDescription().contains("__"));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testSlowBrowserPushDoesNotHoldUpOthers() throws Exception {
+        String projectId = "myProject";
+        VersionedConfigAdmin versionedConfigAdmin = ModelUtil.createEmptyConfig(projectId);
+        IdeaModel idea = MockModelUtil.getRandomIdea().toBuilder()
+                .projectId(projectId)
+                .statusId(versionedConfigAdmin.getConfig().getContent().getCategories().get(0).getWorkflow().getStatuses().get(0).getStatusId())
+                .response(textToSimpleHtml("My response"))
+                .categoryId(versionedConfigAdmin.getConfig().getContent().getCategories().get(0).getCategoryId())
+                .fundersCount(0L).funded(0L)
+                .votersCount(30L).voteValue(30L)
+                .expressions(ImmutableMap.of()).expressionsValue(0d)
+                .build();
+        ImmutableMap.Builder<String, UserModel> users = ImmutableMap.builder();
+        ImmutableList.Builder<VoteModel> votes = ImmutableList.builder();
+        for (int i = 0; i < 30; i++) {
+            String userId = "user-" + i;
+            users.put(userId, MockModelUtil.getRandomUser().toBuilder()
+                    .projectId(projectId)
+                    .userId(userId)
+                    .emailNotify(false)
+                    .browserPushToken(i < 8 ? "slow" : "fast")
+                    .build());
+            votes.add(VoteModel.builder()
+                    .userId(userId)
+                    .projectId(projectId)
+                    .targetId(idea.getIdeaId())
+                    .vote(1)
+                    .build());
+        }
+        when(this.mockVoteStore.voteListByTarget(any(), any(), any())).thenReturn(new VoteStore.ListResponse<>(votes.build(), Optional.empty()));
+        when(this.mockUserStore.getUsers(any(), any())).thenReturn(users.build());
+        when(this.mockUserStore.createToken(any(), any(), any())).thenReturn("myAuthToken");
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger active = new AtomicInteger();
+        AtomicInteger maxActive = new AtomicInteger();
+        mockBrowserPushService.onSend = push -> {
+            maxActive.accumulateAndGet(active.incrementAndGet(), Math::max);
+            if ("slow".equals(push.getSubscription())) {
+                Uninterruptibles.awaitUninterruptibly(release);
+            }
+            active.decrementAndGet();
+        };
+
+        service.onStatusOrResponseChanged(versionedConfigAdmin.getConfig(), idea, false, true, Optional.empty());
+        for (int i = 0; i < 22; i++) {
+            assertEquals("fast", mockBrowserPushService.sent.take().getSubscription());
+        }
+        release.countDown();
+        for (int i = 0; i < 8; i++) {
+            assertEquals("slow", mockBrowserPushService.sent.take().getSubscription());
+        }
+        assertEquals(9, maxActive.get());
     }
 
     @Test(timeout = 10_000L)

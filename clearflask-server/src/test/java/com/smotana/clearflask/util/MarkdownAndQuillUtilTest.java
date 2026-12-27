@@ -13,7 +13,12 @@ import com.smotana.clearflask.web.security.Sanitizer;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.Test;
 
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
+
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 @Slf4j
 public class MarkdownAndQuillUtilTest extends AbstractTest {
@@ -881,7 +886,7 @@ public class MarkdownAndQuillUtilTest extends AbstractTest {
 
     @Test(timeout = 10_000L)
     public void testConvert() throws Exception {
-        String html = markdownAndQuillUtil.markdownToQuill("project-1", "test", "test", MARKDOWN_SAMPLE);
+        String html = markdownAndQuillUtil.markdownToQuill("project-1", "test", "test", MARKDOWN_SAMPLE, MARKDOWN_SAMPLE.length());
         String markdown = markdownAndQuillUtil.quillToMarkdown(html);
 
         assertEquals(html, sanitizer.richHtml(html, "test", "1", "project-1", false));
@@ -898,5 +903,87 @@ public class MarkdownAndQuillUtilTest extends AbstractTest {
                         "Matus",
                         "wrote",
                         "asfd\nfdsa"));
+    }
+
+    @Test(timeout = 30_000L)
+    public void testHostileMarkdownIsBounded() throws Exception {
+        for (String markdown : new String[]{
+                "1. ".repeat(21_000),
+                "1. ".repeat(1_000) + "\n\n\n",
+                (("1. ".repeat(20) + "a\n").repeat(1_000)),
+                ("- ".repeat(20) + "a\n\n").repeat(1_000),
+                "- ".repeat(5_000),
+                "> 1. ".repeat(13_000),
+                ">".repeat(65_000),
+                "*".repeat(65_000),
+                "[a](".repeat(250_000),
+                "[".repeat(65_000),
+                "![".repeat(65_000),
+                "*a _b ".repeat(20_000),
+                "<a ".repeat(20_000),
+                "`".repeat(65_000),
+                "[a]: b\n".repeat(140_000),
+                "[a]: http://x/" + "y".repeat(5_000) + "\n\n" + "[a] ".repeat(1_200),
+                "[a]: http://x/" + "y".repeat(15_000) + "\n\n" + "[a] ".repeat(3_700),
+                "[a]: http://x/ '" + "y".repeat(15_000) + "'\n\n" + "![a] ".repeat(2_900),
+                "- ".repeat(5_000) + "\u2028a",
+                "- ".repeat(5_000) + "\u0085a",
+                "- a\n" + "        " + "- ".repeat(5_000),
+                "- a\n\n" + "      " + "- ".repeat(5_000) + "\n",
+                "* ".repeat(5_000) + "\n" + "* ".repeat(5_000) + "a",
+                "1. " + "-\t".repeat(5_000),
+                IntStream.range(0, 400).mapToObj(i -> " ".repeat(i * 2) + "- a\n").collect(Collectors.joining()),
+        }) {
+            for (int maxLength : new int[]{(int) Sanitizer.CONTENT_MAX_LENGTH, MarkdownAndQuillUtil.RELEASE_MAX_LENGTH}) {
+                long start = System.nanoTime();
+                String html = markdownAndQuillUtil.markdownToQuill("project-1", "test", "test", markdown, maxLength);
+                long tookMs = (System.nanoTime() - start) / 1_000_000;
+                log.info("Took {}ms for {} max {} html {}", tookMs, markdown.substring(0, 6), maxLength, html.length());
+                assertTrue("Took " + tookMs + "ms: " + markdown.substring(0, 6), tookMs < 3_000);
+                assertTrue(markdown.substring(0, 6) + " html " + html.length(), html.length() < 1_000_000);
+            }
+        }
+    }
+
+    @Test(timeout = 10_000L)
+    public void testNullAndLongMarkdown() throws Exception {
+        assertEquals("", markdownAndQuillUtil.markdownToQuill("project-1", "test", "test", null));
+
+        String full = "a".repeat((int) Sanitizer.CONTENT_MAX_LENGTH);
+        assertFalse(markdownAndQuillUtil.markdownToQuill("project-1", "test", "test", full).contains("continued at source"));
+        String cut = markdownAndQuillUtil.markdownToQuill("project-1", "test", "test", full + "b");
+        assertTrue(cut.contains("continued at source"));
+        assertFalse(cut.contains("b"));
+        // Does not split a surrogate pair
+        assertFalse(markdownAndQuillUtil.markdownToQuill("project-1", "test", "test", full.substring(1) + "\uD83D\uDE00").contains("\uD83D"));
+        assertFalse(markdownAndQuillUtil.markdownToQuill("project-1", "test", "test", full + "b", MarkdownAndQuillUtil.RELEASE_MAX_LENGTH)
+                .contains("continued at source"));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testDeeplyNestedMarkdownFallsBackToPlainText() throws Exception {
+        String html = markdownAndQuillUtil.markdownToQuill("project-1", "test", "test", "first <b>\n" + "- ".repeat(100) + "last");
+        assertTrue(html, html.contains("first &lt;b&gt;"));
+        assertTrue(html, html.contains("last"));
+        assertFalse(html, html.contains("<li>"));
+        // Dividers are not nesting
+        assertTrue(markdownAndQuillUtil.markdownToQuill("project-1", "test", "test", "a\n\n" + "-".repeat(200) + "\n\n- b").contains("<li>"));
+        for (String divider : new String[]{"- ".repeat(25), "* ".repeat(25), "  " + "-  ".repeat(25) + "-", "> " + "- ".repeat(25), "```\n" + "- ".repeat(25) + "\n```"}) {
+            for (String newline : new String[]{"\n", "\r\n"}) {
+                String withDivider = markdownAndQuillUtil.markdownToQuill("project-1", "test", "test",
+                        "hello **b**" + newline + newline + divider + newline + newline + "- c");
+                assertTrue(withDivider, withDivider.contains("<strong>b</strong>"));
+                assertTrue(withDivider, withDivider.contains("<li>"));
+            }
+        }
+        assertTrue(markdownAndQuillUtil.markdownToQuill("project-1", "test", "test", "- a\n  - b\n    - c\n").contains("<li>"));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testLinkReferences() throws Exception {
+        String url = "https://example.com/" + "y".repeat(80);
+        String html = markdownAndQuillUtil.markdownToQuill("project-1", "test", "test", "[a]: " + url + "\n\n" + "[a] ".repeat(500));
+        // Plain text would keep the brackets
+        assertFalse(html, html.contains("["));
     }
 }

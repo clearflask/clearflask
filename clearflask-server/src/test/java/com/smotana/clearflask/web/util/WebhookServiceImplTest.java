@@ -44,7 +44,6 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -79,6 +78,7 @@ public class WebhookServiceImplTest {
                 new WebhookListener(WebhookListener.ResourceType.POST, "VOTE_CHANGED", "https://example.com")));
         ProjectStore projectStore = mock(ProjectStore.class);
         when(projectStore.getProject(anyString(), anyBoolean())).thenReturn(Optional.of(project));
+        when(outboundUrlGuard.startDeadlineWithin(any())).thenAnswer(call -> new OutboundUrlGuard().startDeadline(call.getArgument(0)));
         when(outboundUrlGuard.newClientBuilder()).thenReturn(HttpClientBuilder.create());
         // Never reaches the network
         doThrow(new ApiException(Response.Status.BAD_REQUEST)).when(outboundUrlGuard).validate(any(), any());
@@ -179,6 +179,7 @@ public class WebhookServiceImplTest {
     public void testListenerUrlIsNotLogged() throws Exception {
         OutboundUrlGuard guard = mock(OutboundUrlGuard.class);
         when(guard.validate(anyString(), anyString())).thenReturn(URI.create(URL));
+        when(guard.startDeadlineWithin(any())).thenAnswer(call -> new OutboundUrlGuard().startDeadline(call.getArgument(0)));
         CloseableHttpClient client = mock(CloseableHttpClient.class);
         WebhookServiceImpl service = service(guard, client, URL);
         Logger logger = (Logger) LoggerFactory.getLogger(WebhookServiceImpl.class);
@@ -210,6 +211,7 @@ public class WebhookServiceImplTest {
     @Test
     public void testListenerUrlWithSurroundingWhitespaceIsDelivered() throws Exception {
         OutboundUrlGuard.Config guardConfig = mock(OutboundUrlGuard.Config.class);
+        when(guardConfig.totalTimeout()).thenReturn(Duration.ofSeconds(30));
         OutboundUrlGuard guard = new OutboundUrlGuard();
         inject(guard, "config", guardConfig);
         CloseableHttpClient client = mock(CloseableHttpClient.class);
@@ -264,7 +266,6 @@ public class WebhookServiceImplTest {
         inject(service, "sanitizer", mock(Sanitizer.class));
         inject(service, "outboundUrlGuard", guard);
         inject(service, "executor", new ThreadPoolExecutor(1, 1, 1L, TimeUnit.SECONDS, new LinkedBlockingQueue<>()));
-        inject(service, "abortExecutor", new ScheduledThreadPoolExecutor(1));
         inject(service, "client", client);
         return service;
     }

@@ -46,10 +46,8 @@ import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.Map;
 import java.util.Queue;
-import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
@@ -94,7 +92,6 @@ public class WebhookServiceImpl extends ManagedService implements WebhookService
     private OutboundUrlGuard outboundUrlGuard;
 
     private ThreadPoolExecutor executor;
-    private ScheduledThreadPoolExecutor abortExecutor;
     private CloseableHttpClient client;
     /** Also guards {@link #pendingEvents} */
     private final Map<String, ProjectEvents> eventsByProject = Maps.newHashMap();
@@ -113,9 +110,6 @@ public class WebhookServiceImpl extends ManagedService implements WebhookService
                 config.maxThreads(), config.maxThreads(), 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(),
                 new ThreadFactoryBuilder().setNameFormat("WebhookServiceImpl-worker-%d").build());
         executor.allowCoreThreadTimeOut(true);
-        abortExecutor = new ScheduledThreadPoolExecutor(1,
-                new ThreadFactoryBuilder().setNameFormat("WebhookServiceImpl-abort-%d").build());
-        abortExecutor.setRemoveOnCancelPolicy(true);
         client = outboundUrlGuard.newClientBuilder()
                 .setMaxConnTotal(config.maxThreads())
                 .build();
@@ -125,7 +119,6 @@ public class WebhookServiceImpl extends ManagedService implements WebhookService
     protected void serviceStop() throws Exception {
         executor.shutdownNow();
         executor.awaitTermination(30, TimeUnit.SECONDS);
-        abortExecutor.shutdownNow();
         client.close();
     }
 
@@ -328,9 +321,8 @@ public class WebhookServiceImpl extends ManagedService implements WebhookService
                     // Stored urls may have surrounding whitespace, only the validated one is known to parse
                     HttpPost req = new HttpPost(uri);
                     req.setEntity(new StringEntity(payload, Charsets.UTF_8));
-                    // Socket timeout alone does not bound a listener that keeps sending its response slowly
-                    Future<?> abortFuture = abortExecutor.schedule(req::abort, remainingNanos, TimeUnit.NANOSECONDS);
-                    try (CloseableHttpResponse res = client.execute(req)) {
+                    try (OutboundUrlGuard.Deadline deadline = outboundUrlGuard.startDeadlineWithin(Duration.ofNanos(remainingNanos));
+                         CloseableHttpResponse res = deadline.execute(client, req)) {
                         int statusCode = res.getStatusLine().getStatusCode();
                         if (statusCode == 410) {
                             log.info("Webhook returned 410 Gone, removing listener. url {} projectId {} event {}",
@@ -347,8 +339,6 @@ public class WebhookServiceImpl extends ManagedService implements WebhookService
                         // The exception message may quote the url
                         log.warn("Failed to send webhook. url {} projectId {} event {} reason {}",
                                 describeUrl(listener.getUrl()), projectId, eventType, ex.getClass().getName());
-                    } finally {
-                        abortFuture.cancel(false);
                     }
                 }
             });

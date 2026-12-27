@@ -36,6 +36,7 @@ import java.net.MalformedURLException;
 import java.net.URL;
 import java.security.*;
 import java.security.spec.InvalidKeySpecException;
+import java.time.Duration;
 import java.util.Optional;
 import java.util.stream.Stream;
 
@@ -53,6 +54,10 @@ public class BrowserPushServiceImpl implements BrowserPushService {
 
         @DefaultValue("NORMAL")
         Urgency urgency();
+
+        /** Few recipients are notified at once, slow endpoints hold up the ones after them */
+        @DefaultValue("PT10S")
+        Duration timeout();
 
         @NoDefaultValue
         String publicKey();
@@ -185,7 +190,8 @@ public class BrowserPushServiceImpl implements BrowserPushService {
         }
 
         try (CloseableHttpClient client = outboundUrlGuard.newClientBuilder().build();
-             CloseableHttpResponse response = client.execute(request)) {
+             OutboundUrlGuard.Deadline deadline = outboundUrlGuard.startDeadline(config.timeout());
+             CloseableHttpResponse response = deadline.execute(client, request)) {
             handleResponse(browserPush, subscription, response);
         } catch (IOException ex) {
             throw new RuntimeException("Failed to send browser push for projectId " + browserPush.getProjectId()

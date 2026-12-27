@@ -48,6 +48,7 @@ import com.smotana.clearflask.store.mysql.model.tables.records.JooqUserRecord;
 import com.smotana.clearflask.util.BloomFilters;
 import com.smotana.clearflask.util.BoundedCompressionCodecResolver;
 import com.smotana.clearflask.util.Extern;
+import com.smotana.clearflask.util.KeyedConcurrencyLimiter;
 import com.smotana.clearflask.util.LogUtil;
 import com.smotana.clearflask.util.OAuthUtil;
 import com.smotana.clearflask.util.OAuthUtil.OAuthResult;
@@ -227,6 +228,8 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
     private IndexSchema<UserSession> sessionByUserSchema;
     private TableSchema<UserCounter> userCounterSchema;
     private CloseableHttpClient client;
+    /** The request thread waits for a server chosen by the project, which must not get to hold many of them */
+    private final KeyedConcurrencyLimiter oauthLimiter = new KeyedConcurrencyLimiter(5, Duration.ofSeconds(3));
 
     @Inject
     private void setup() {
@@ -1500,6 +1503,14 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
     @Extern
     @Override
     public Optional<UserModel> oauthCreateOrGet(String projectId, NotificationMethodsOauth oauthProvider, String clientSecret, String redirectUrl, String code) {
+        try (KeyedConcurrencyLimiter.Permit permit = oauthLimiter.acquire(projectId)
+                .orElseThrow(() -> new ApiException(Response.Status.SERVICE_UNAVAILABLE,
+                        "Too many logins in progress, please try again"))) {
+            return oauthFetchAndCreateOrGet(projectId, oauthProvider, clientSecret, redirectUrl, code);
+        }
+    }
+
+    private Optional<UserModel> oauthFetchAndCreateOrGet(String projectId, NotificationMethodsOauth oauthProvider, String clientSecret, String redirectUrl, String code) {
         return OAuthUtil
                 .fetch(
                         outboundUrlGuard,

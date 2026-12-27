@@ -53,7 +53,6 @@ import org.apache.http.client.methods.CloseableHttpResponse;
 import org.apache.http.client.methods.HttpPost;
 import org.apache.http.impl.client.CloseableHttpClient;
 import org.apache.http.message.BasicNameValuePair;
-import org.apache.http.util.EntityUtils;
 import org.gitlab4j.api.GitLabApi;
 import org.gitlab4j.api.GitLabApiException;
 import org.gitlab4j.api.models.Issue;
@@ -71,7 +70,6 @@ import java.io.IOException;
 import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URL;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -194,15 +192,9 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                     Charsets.UTF_8));
 
             DynamoElasticUserStore.OAuthAuthorizationResponse oAuthResponse;
-            try (CloseableHttpResponse res = client.execute(reqAuthorize)) {
-                String responseBody = "";
-                try {
-                    responseBody = res.getEntity() != null
-                            ? new String(res.getEntity().getContent().readAllBytes(), StandardCharsets.UTF_8)
-                            : "";
-                } catch (Exception e) {
-                    log.warn("Failed to read response body", e);
-                }
+            try (OutboundUrlGuard.Deadline deadline = outboundUrlGuard.startDeadline();
+                 CloseableHttpResponse res = deadline.execute(client, reqAuthorize)) {
+                String responseBody = outboundUrlGuard.readBodyBounded(res);
 
                 if (res.getStatusLine().getStatusCode() < 200
                         || res.getStatusLine().getStatusCode() > 299) {
@@ -383,11 +375,10 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
             DynamoElasticUserStore.OAuthAuthorizationResponse oAuthResponse;
             int refreshStatus;
             String refreshBody;
-            try (CloseableHttpResponse res = client.execute(reqRefresh)) {
+            try (OutboundUrlGuard.Deadline deadline = outboundUrlGuard.startDeadline();
+                 CloseableHttpResponse res = deadline.execute(client, reqRefresh)) {
                 refreshStatus = res.getStatusLine().getStatusCode();
-                refreshBody = res.getEntity() != null
-                        ? EntityUtils.toString(res.getEntity(), StandardCharsets.UTF_8)
-                        : "";
+                refreshBody = outboundUrlGuard.readBodyBounded(res);
             }
             if (refreshStatus < 200 || refreshStatus > 299) {
                 log.info("GitLab token refresh failed, url {} response status {}",
@@ -848,7 +839,7 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                         user.getPicUrl(),
                         Instant.now(),
                         releaseEvent.getName(),
-                        markdownAndQuillUtil.markdownToQuill(project.getProjectId(), "gl-new-release", ideaId, releaseEvent.getDescription()),
+                        markdownAndQuillUtil.markdownToQuill(project.getProjectId(), "gl-new-release", ideaId, releaseEvent.getDescription(), MarkdownAndQuillUtil.RELEASE_MAX_LENGTH),
                         null,
                         null,
                         null,

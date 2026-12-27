@@ -9,16 +9,21 @@ import com.google.inject.Singleton;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.concurrent.BlockingQueue;
+import java.util.function.Consumer;
 
 @Slf4j
 @Singleton
 public class MockBrowserPushService implements BrowserPushService {
 
     public final BlockingQueue<BrowserPush> sent = Queues.newLinkedBlockingDeque();
+    /** Called before a push is considered sent */
+    public volatile Consumer<BrowserPush> onSend = push -> {
+    };
 
     @Override
     public void send(BrowserPush browserPush) {
         log.info("Send {}", browserPush);
+        this.onSend.accept(browserPush);
         this.sent.add(browserPush);
     }
 

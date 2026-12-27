@@ -4,11 +4,19 @@ package com.smotana.clearflask.util;
 
 import com.google.inject.Guice;
 import com.smotana.clearflask.web.ApiException;
+import org.apache.http.client.methods.CloseableHttpResponse;
+import org.apache.http.client.methods.HttpGet;
+import org.apache.http.impl.client.CloseableHttpClient;
 import org.junit.Test;
 import org.mockito.Mockito;
 
+import java.io.IOException;
+import java.io.OutputStream;
 import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 
 import static org.junit.Assert.assertEquals;
@@ -26,6 +34,7 @@ public class OutboundUrlGuardTest {
         Mockito.when(config.allowPlainHttp()).thenReturn(allowHttp);
         Mockito.when(config.connectTimeout()).thenReturn(Duration.ofSeconds(5));
         Mockito.when(config.socketTimeout()).thenReturn(Duration.ofSeconds(5));
+        Mockito.when(config.totalTimeout()).thenReturn(Duration.ofSeconds(1));
         Mockito.when(config.maxResponseBytes()).thenReturn(1024L);
         return Guice.createInjector(binder -> binder.bind(OutboundUrlGuard.Config.class).toInstance(config))
                 .getInstance(OutboundUrlGuard.class);
@@ -133,5 +142,103 @@ public class OutboundUrlGuardTest {
         // Hex/octal shorthand is not an IP literal to Java, it goes through DNS where the resolver policy applies
         assertNull(OutboundUrlGuard.parseLiteralAddress("0x7f000001"));
         assertNull(OutboundUrlGuard.parseLiteralAddress("accounts.google.com"));
+    }
+
+    @Test(timeout = 20_000L)
+    public void acceptsOrdinaryResponse() throws Exception {
+        assertEquals("hello", fetch(out -> write(out, "HTTP/1.1 200 OK\r\nSet-Cookie: a=" + "b".repeat(8 * 1024) + "\r\nContent-Length: 5\r\n\r\nhello")));
+        assertEquals("", fetch(out -> write(out, "HTTP/1.1 204 No Content\r\n\r\n")));
+        // Pauses shorter than the deadline are fine
+        assertEquals("hello", fetch(out -> {
+            write(out, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhel");
+            Thread.sleep(300);
+            write(out, "lo");
+        }));
+    }
+
+    @Test(timeout = 20_000L)
+    public void refusesOversizedHeaders() {
+        assertFails(out -> {
+            write(out, "HTTP/1.1 200 OK\r\nX: ");
+            writeForever(out, "a".repeat(8 * 1024), 0);
+        });
+        assertFails(out -> write(out, "HTTP/1.1 200 OK\r\n" + "X: a\r\n".repeat(201) + "Content-Length: 0\r\n\r\n"));
+    }
+
+    @Test(timeout = 20_000L)
+    public void refusesOversizedBodyWithoutReadingTheRest() {
+        assertFails(out -> {
+            write(out, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+            writeForever(out, "400\r\n" + "a".repeat(1024) + "\r\n", 0);
+        });
+    }
+
+    @Test(timeout = 20_000L)
+    public void deadlineEndsTricklingResponses() {
+        assertFails(out -> {
+            write(out, "HTTP/1.1 200 OK\r\nX: ");
+            writeForever(out, "a", 100);
+        });
+        assertFails(out -> {
+            write(out, "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n");
+            writeForever(out, "a", 100);
+        });
+    }
+
+    @Test(timeout = 20_000L)
+    public void deadlineIsSharedBetweenRequests() throws Exception {
+        OutboundUrlGuard guard = create(true, true);
+        try (CloseableHttpClient client = guard.newClientBuilder().build();
+             OutboundUrlGuard.Deadline deadline = guard.startDeadline(Duration.ofMillis(50))) {
+            Thread.sleep(500);
+            assertThrows(IOException.class, () -> deadline.execute(client, new HttpGet("http://127.0.0.1:1/")));
+        }
+    }
+
+    private void assertFails(Responder responder) {
+        long start = System.nanoTime();
+        assertThrows(IOException.class, () -> fetch(responder));
+        long tookMs = (System.nanoTime() - start) / 1_000_000;
+        assertTrue("Took " + tookMs + "ms", tookMs < 4_000);
+    }
+
+    private String fetch(Responder responder) throws Exception {
+        OutboundUrlGuard guard = create(true, true);
+        try (ServerSocket server = new ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))) {
+            Thread thread = new Thread(() -> {
+                while (!server.isClosed()) {
+                    try (Socket socket = server.accept()) {
+                        socket.getInputStream().read(new byte[8 * 1024]);
+                        responder.respond(socket.getOutputStream());
+                    } catch (IOException | InterruptedException ex) {
+                        // Client went away
+                    }
+                }
+            });
+            thread.setDaemon(true);
+            thread.start();
+            HttpGet request = new HttpGet("http://127.0.0.1:" + server.getLocalPort() + "/");
+            try (CloseableHttpClient client = guard.newClientBuilder().build();
+                 OutboundUrlGuard.Deadline deadline = guard.startDeadline();
+                 CloseableHttpResponse response = deadline.execute(client, request)) {
+                return guard.readBodyBounded(response);
+            }
+        }
+    }
+
+    private interface Responder {
+        void respond(OutputStream out) throws IOException, InterruptedException;
+    }
+
+    private static void write(OutputStream out, String data) throws IOException {
+        out.write(data.getBytes(StandardCharsets.US_ASCII));
+        out.flush();
+    }
+
+    private static void writeForever(OutputStream out, String data, long intervalMs) throws IOException, InterruptedException {
+        while (true) {
+            write(out, data);
+            Thread.sleep(intervalMs);
+        }
     }
 }

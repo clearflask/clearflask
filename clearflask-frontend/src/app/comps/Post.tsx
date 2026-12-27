@@ -2171,6 +2171,7 @@ export const PostCoverEdit = (props: {
     return (
         <>
             <Dropzone
+                accept="image/png,image/jpeg,image/gif"
                 minSize={1}
                 maxFiles={1}
                 onDrop={async (acceptedFiles, rejectedFiles, e) => {
@@ -2185,7 +2186,13 @@ export const PostCoverEdit = (props: {
                     if (acceptedFiles.length < 1) return;
                     const acceptedFile = acceptedFiles[0];
 
-                    const coverUrl = await imageUploadRef.current?.uploadImage(acceptedFile);
+                    let coverUrl: string | undefined;
+                    try {
+                        coverUrl = await imageUploadRef.current?.uploadImage(acceptedFile);
+                    } catch (e) {
+                        // Reason is already shown by ServerErrorNotifier
+                        return;
+                    }
                     if (!coverUrl) return;
 
                     props.onUploaded(coverUrl);

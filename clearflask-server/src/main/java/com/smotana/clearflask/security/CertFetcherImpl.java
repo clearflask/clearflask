@@ -5,13 +5,13 @@ package com.smotana.clearflask.security;
 import com.amazonaws.util.StringInputStream;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
+import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
 import com.google.common.cache.LoadingCache;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.util.concurrent.ListeningExecutorService;
-import com.google.common.util.concurrent.MoreExecutors;
+import com.google.common.collect.Maps;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.gson.Gson;
 import com.google.inject.AbstractModule;
@@ -29,9 +29,12 @@ import com.smotana.clearflask.store.CertStore.ChallengeModel;
 import com.smotana.clearflask.store.CertStore.KeypairModel;
 import com.smotana.clearflask.store.CertStore.KeypairModel.KeypairType;
 import com.smotana.clearflask.store.ProjectStore;
+import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.util.LogUtil;
+import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
 import lombok.SneakyThrows;
+import lombok.Value;
 import lombok.extern.slf4j.Slf4j;
 import org.jetbrains.annotations.NotNull;
 import org.shredzone.acme4j.*;
@@ -43,7 +46,6 @@ import org.shredzone.acme4j.toolbox.AcmeUtils;
 import org.shredzone.acme4j.util.CSRBuilder;
 import org.shredzone.acme4j.util.KeyPairUtils;
 import org.xbill.DNS.ARecord;
-import org.xbill.DNS.Cache;
 import org.xbill.DNS.Lookup;
 import org.xbill.DNS.NSRecord;
 import org.xbill.DNS.Record;
@@ -52,6 +54,7 @@ import org.xbill.DNS.SimpleResolver;
 import org.xbill.DNS.TXTRecord;
 import org.xbill.DNS.Type;
 
+import javax.ws.rs.core.Response;
 import java.io.StringWriter;
 import java.security.KeyPair;
 import java.security.Security;
@@ -63,10 +66,18 @@ import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 
 @Slf4j
@@ -97,7 +108,25 @@ public class CertFetcherImpl extends ManagedService implements CertFetcher {
          */
         @DefaultValue("sni.clearflask.com")
         String customDomainExpectedCnameTarget();
+
+        /** How long a request waits for a certificate that is being created, enough for an ordinary HTTP challenge */
+        @DefaultValue("PT25S")
+        Duration creationWaitTimeout();
+
+        /** Waiting requests occupy threads shared with the rest of the API */
+        @DefaultValue("5")
+        int creationMaxWaiting();
+
+        /** Delay before trying a domain again after a failure, doubled for each consecutive failure */
+        @DefaultValue("PT1M")
+        Duration failureBackoffMin();
+
+        @DefaultValue("PT1H")
+        Duration failureBackoffMax();
     }
+
+    private static final int CUSTOM_DOMAIN_THREADS = 4;
+    private static final int CUSTOM_DOMAIN_QUEUE_SIZE = 100;
 
     @Inject
     private Config config;
@@ -121,15 +150,35 @@ public class CertFetcherImpl extends ManagedService implements CertFetcher {
                     return gson.fromJson(certStr, CertGetOrCreateResponse.class);
                 }
             });
-    private ListeningExecutorService executor;
+    private final ConcurrentMap<String, Future<Optional<CertAndKeypair>>> creationsInProgress = Maps.newConcurrentMap();
+    private final Cache<String, Backoff> backoffs = CacheBuilder.newBuilder()
+            .maximumSize(10_000)
+            .expireAfterWrite(Duration.ofDays(1))
+            .build();
+    /** Separate from custom domains, so that those cannot hold up our own certificate */
+    private ExecutorService wildcardExecutor;
+    private ExecutorService customDomainExecutor;
+    private Semaphore creationWaiting;
     private Duration renewWithExpiry;
+
+    @Value
+    private static class Backoff {
+        int failures;
+        Instant retryAt;
+        /** Saving the project's settings allows another attempt right away */
+        String configVersion;
+    }
 
     @Override
     protected void serviceStart() throws Exception {
         Security.addProvider(new org.bouncycastle.jce.provider.BouncyCastleProvider());
 
-        executor = MoreExecutors.listeningDecorator(Executors.newSingleThreadExecutor(new ThreadFactoryBuilder()
-                .setNameFormat("WildCertManager-worker-%d").build()));
+        wildcardExecutor = Executors.newSingleThreadExecutor(new ThreadFactoryBuilder()
+                .setNameFormat("WildCertManager-worker-%d").build());
+        customDomainExecutor = new ThreadPoolExecutor(
+                CUSTOM_DOMAIN_THREADS, CUSTOM_DOMAIN_THREADS, 0L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(CUSTOM_DOMAIN_QUEUE_SIZE),
+                new ThreadFactoryBuilder().setNameFormat("CustomDomainCertManager-worker-%d").build());
+        creationWaiting = new Semaphore(config.creationMaxWaiting());
         Duration expiryRange = config.renewWithExpiryRangeMax()
                 .minus(config.renewWithExpiryRangeMin());
         renewWithExpiry = config.renewWithExpiryRangeMin()
@@ -138,8 +187,10 @@ public class CertFetcherImpl extends ManagedService implements CertFetcher {
 
     @Override
     protected void serviceStop() throws Exception {
-        executor.shutdownNow();
-        executor.awaitTermination(30, TimeUnit.SECONDS);
+        wildcardExecutor.shutdownNow();
+        customDomainExecutor.shutdownNow();
+        wildcardExecutor.awaitTermination(30, TimeUnit.SECONDS);
+        customDomainExecutor.awaitTermination(30, TimeUnit.SECONDS);
     }
 
     @Override
@@ -165,76 +216,149 @@ public class CertFetcherImpl extends ManagedService implements CertFetcher {
             // which only succeeds if their DNS resolves to us. Our own (sub)domains use a wildcard
             // cert via the DNS-01 challenge and never need this check.
             boolean isCustomDomain;
+            String configVersion = "";
             if (configApp.domain().equals(domain)
                     || domain.endsWith("." + configApp.domain())) {
                 domainToRequest = "*." + configApp.domain();
                 isCustomDomain = false;
-            } else if (!projectStore.getProjectBySlug(domain, true).isPresent()) {
-                return Optional.empty();
             } else {
+                Optional<Project> projectOpt = projectStore.getProjectBySlug(domain, true);
+                if (projectOpt.isEmpty()) {
+                    return Optional.empty();
+                }
                 domainToRequest = domain;
                 isCustomDomain = true;
+                configVersion = Strings.nullToEmpty(projectOpt.get().getVersion());
             }
 
             Optional<CertModel> certModelOpt = certStore.getCert(domainToRequest, false);
             if (certModelOpt.isPresent()
                     && Instant.now().isAfter(certModelOpt.get().getExpiresAt().minus(renewWithExpiry))
                     && (certModelOpt.get().getRetryAfter() == null || Instant.now().isAfter(certModelOpt.get().getRetryAfter()))) {
-                if (isCustomDomain && !isCustomDomainPointingToUs(domain)) {
-                    if (LogUtil.rateLimitAllowLog("CertFetcher-custom-domain-dns-mismatch-" + domain)) {
-                        log.info("Skipping cert renewal for custom domain {}, its DNS no longer resolves to us (expected to match {}); serving existing cert until it does",
-                                domain, config.customDomainExpectedCnameTarget());
-                    }
-                } else {
-                    executor.submit(() -> {
-                        try {
-                            createCert(domainToRequest);
-                        } catch (AcmeRateLimitedException ex) {
-                            log.warn("Acme rate limit for domain {}", domain, ex);
-                            ex.getRetryAfter().ifPresent(retryAfter -> certStore.setCertRetryAfter(domainToRequest, retryAfter));
-                        } catch (Exception ex) {
-                            log.warn("Failed to renew cert for domain {}", domain, ex);
-                        }
-                    });
+                try {
+                    startCreation(domainToRequest, isCustomDomain, configVersion, true);
+                } catch (RejectedExecutionException ex) {
+                    log.info("Too many certs are being created, will renew domain {} later", domainToRequest);
                 }
             }
-            if (certModelOpt.isEmpty()) {
-                if (isCustomDomain && !isCustomDomainPointingToUs(domain)) {
-                    if (LogUtil.rateLimitAllowLog("CertFetcher-custom-domain-dns-mismatch-" + domain)) {
-                        log.info("Skipping cert creation for custom domain {}, its DNS does not resolve to us (expected to match {})",
-                                domain, config.customDomainExpectedCnameTarget());
-                    }
-                    return Optional.empty();
+            if (certModelOpt.isPresent()) {
+                Optional<KeypairModel> keypairModelOpt = certStore.getKeypair(KeypairType.CERT, domainToRequest);
+                if (keypairModelOpt.isPresent()) {
+                    return Optional.of(new CertAndKeypair(
+                                    certModelOpt.get(),
+                                    keypairModelOpt.get()))
+                            .map(CertAndKeypair::toCertGetOrCreateResponse);
                 }
-                synchronized (this) {
-                    certModelOpt = certStore.getCert(domainToRequest, true);
-                    if (certModelOpt.isEmpty()) {
-                        try {
-                            return Optional.of(createCert(domainToRequest))
-                                    .map(CertAndKeypair::toCertGetOrCreateResponse);
-                        } catch (Exception ex) {
-                            log.warn("Failed to create cert for domain {}", domain, ex);
-                            return Optional.empty();
-                        }
-                    }
-                }
-            }
-            Optional<KeypairModel> keypairModelOpt = certStore.getKeypair(KeypairType.CERT, domainToRequest);
-            if (keypairModelOpt.isEmpty()) {
                 log.warn("No keypair found matching cert for domain {}, re-creating both", domainToRequest);
                 certStore.deleteCert(domainToRequest);
-                return Optional.of(createCert(domainToRequest))
-                        .map(CertAndKeypair::toCertGetOrCreateResponse);
             }
 
-            return Optional.of(new CertAndKeypair(
-                            certModelOpt.get(),
-                            keypairModelOpt.get()))
+            Optional<Future<Optional<CertAndKeypair>>> creationOpt = startCreation(domainToRequest, isCustomDomain, configVersion, false);
+            if (creationOpt.isEmpty()) {
+                return Optional.empty();
+            }
+            return awaitCreation(domainToRequest, creationOpt.get())
                     .map(CertAndKeypair::toCertGetOrCreateResponse);
+        } catch (ApiException ex) {
+            throw ex;
+        } catch (RejectedExecutionException ex) {
+            if (LogUtil.rateLimitAllowLog("CertFetcher-creation-queue-full")) {
+                log.warn("Too many certs are being created, skipping domain {}", domain);
+            }
+            throw new ApiException(Response.Status.SERVICE_UNAVAILABLE, "Certificate is not ready yet", ex);
         } catch (Exception ex) {
             if (LogUtil.rateLimitAllowLog("WildCertFetcherImpl-failed-get-create-wildcart-cert")) {
                 log.warn("Failed to get/create wildcard cert for domain {}", domain, ex);
             }
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * Starts creating a cert in the background, or joins the attempt already in progress for the same domain. Returns
+     * empty if the domain failed recently and it is too early to try again.
+     *
+     * @throws RejectedExecutionException if too many certs are being created already
+     */
+    private Optional<Future<Optional<CertAndKeypair>>> startCreation(String domain, boolean isCustomDomain, String configVersion, boolean isRenewal) {
+        if (isBackingOff(domain, configVersion)) {
+            return Optional.empty();
+        }
+        return Optional.of(creationsInProgress.computeIfAbsent(domain, d -> (isCustomDomain ? customDomainExecutor : wildcardExecutor).submit(() -> {
+            try {
+                return createCertIfPossible(domain, isCustomDomain, configVersion, isRenewal);
+            } finally {
+                creationsInProgress.remove(domain);
+            }
+        })));
+    }
+
+    private boolean isBackingOff(String domain, String configVersion) {
+        Backoff backoff = backoffs.getIfPresent(domain);
+        return backoff != null
+                && Instant.now().isBefore(backoff.getRetryAt())
+                && backoff.getConfigVersion().equals(configVersion);
+    }
+
+    private Optional<CertAndKeypair> awaitCreation(String domain, Future<Optional<CertAndKeypair>> creation) throws Exception {
+        if (!creationWaiting.tryAcquire()) {
+            throw new ApiException(Response.Status.SERVICE_UNAVAILABLE, "Certificate is not ready yet");
+        }
+        try {
+            return creation.get(config.creationWaitTimeout().toMillis(), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException ex) {
+            log.info("Cert for domain {} is still being created, not waiting any longer", domain);
+            throw new ApiException(Response.Status.SERVICE_UNAVAILABLE, "Certificate is not ready yet", ex);
+        } finally {
+            creationWaiting.release();
+        }
+    }
+
+    private Optional<CertAndKeypair> createCertIfPossible(String domain, boolean isCustomDomain, String configVersion, boolean isRenewal) {
+        // The previous attempt may have failed just before this one was started
+        if (isBackingOff(domain, configVersion)) {
+            return Optional.empty();
+        }
+        Backoff previous = backoffs.getIfPresent(domain);
+        int failures = previous == null ? 0 : previous.getFailures();
+        try {
+            if (isCustomDomain && !isCustomDomainPointingToUs(domain)) {
+                if (LogUtil.rateLimitAllowLog("CertFetcher-custom-domain-dns-mismatch-" + domain)) {
+                    log.info("Skipping cert {} for custom domain {}, its DNS does not resolve to us (expected to match {})",
+                            isRenewal ? "renewal" : "creation", domain, config.customDomainExpectedCnameTarget());
+                }
+                // Not counted as a failure so that it is picked up soon after the DNS is fixed
+                backoffs.put(domain, new Backoff(failures, Instant.now().plus(config.failureBackoffMin()), configVersion));
+                return Optional.empty();
+            }
+
+            if (!isRenewal) {
+                // Another server may have created it in the meantime
+                Optional<CertModel> certModelOpt = certStore.getCert(domain, true);
+                Optional<KeypairModel> keypairModelOpt = certModelOpt.isPresent()
+                        ? certStore.getKeypair(KeypairType.CERT, domain) : Optional.empty();
+                if (keypairModelOpt.isPresent()) {
+                    return Optional.of(new CertAndKeypair(certModelOpt.get(), keypairModelOpt.get()));
+                }
+            }
+
+            CertAndKeypair certAndKeypair = createCert(domain);
+            backoffs.invalidate(domain);
+            return Optional.of(certAndKeypair);
+        } catch (Exception ex) {
+            log.warn("Failed to {} cert for domain {}", isRenewal ? "renew" : "create", domain, ex);
+            Duration delay = config.failureBackoffMin().multipliedBy(1L << Math.min(failures, 16));
+            Instant retryAt = Instant.now().plus(delay.compareTo(config.failureBackoffMax()) < 0 ? delay : config.failureBackoffMax());
+            if (ex instanceof AcmeRateLimitedException) {
+                Optional<Instant> retryAfterOpt = ((AcmeRateLimitedException) ex).getRetryAfter();
+                if (retryAfterOpt.isPresent() && isRenewal) {
+                    certStore.setCertRetryAfter(domain, retryAfterOpt.get());
+                }
+                if (retryAfterOpt.isPresent() && retryAfterOpt.get().isAfter(retryAt)) {
+                    retryAt = retryAfterOpt.get();
+                }
+            }
+            backoffs.put(domain, new Backoff(failures + 1, retryAt, configVersion));
             return Optional.empty();
         }
     }
@@ -245,7 +369,8 @@ public class CertFetcherImpl extends ManagedService implements CertFetcher {
      * before we bother attempting it. Fails open (returns true) if our own target can't be resolved,
      * so a transient resolver hiccup never blocks legitimate renewals.
      */
-    private boolean isCustomDomainPointingToUs(String domain) {
+    @VisibleForTesting
+    boolean isCustomDomainPointingToUs(String domain) {
         String target = config.customDomainExpectedCnameTarget();
         if (Strings.isNullOrEmpty(target)) {
             // Check disabled
@@ -276,7 +401,7 @@ public class CertFetcherImpl extends ManagedService implements CertFetcher {
 
     private ImmutableSet<String> resolveARecords(String host) throws Exception {
         // Use a fresh, cache-less lookup so DNS changes are picked up immediately (mirrors dnsChallengeSetup)
-        Cache cache = new Cache();
+        org.xbill.DNS.Cache cache = new org.xbill.DNS.Cache();
         cache.setMaxCache(0);
         cache.setMaxNCache(0);
         cache.setMaxEntries(0);
@@ -305,7 +430,8 @@ public class CertFetcherImpl extends ManagedService implements CertFetcher {
         }
     }
 
-    private CertAndKeypair createCert(String domain) throws Exception {
+    @VisibleForTesting
+    CertAndKeypair createCert(String domain) throws Exception {
         log.info("Creating cert for domain {}", domain);
 
         KeypairModel accountKeypair = loadOrCreateKeyPair(KeypairType.ACCOUNT, domain);
@@ -500,7 +626,7 @@ public class CertFetcherImpl extends ManagedService implements CertFetcher {
         for (int i = 0; i < attempts; i++) {
             // Fresh Lookup + empty cache each iteration so we actually re-query rather than
             // returning the first (likely empty) result.
-            Cache cache = new Cache();
+            org.xbill.DNS.Cache cache = new org.xbill.DNS.Cache();
             cache.setMaxCache(0);
             cache.setMaxNCache(0);
             cache.setMaxEntries(0);
