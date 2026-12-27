@@ -4,6 +4,7 @@ package com.smotana.clearflask.store.impl;
 
 import com.amazonaws.auth.AWSStaticCredentialsProvider;
 import com.amazonaws.auth.BasicAWSCredentials;
+import com.amazonaws.client.builder.AwsClientBuilder;
 import com.amazonaws.services.s3.AmazonS3;
 import com.amazonaws.services.s3.AmazonS3ClientBuilder;
 import com.google.common.util.concurrent.Service;
@@ -34,11 +35,24 @@ public class S3ContentStoreUrlTest {
         assertTrue(isMismatch("eu-west-1", "https", "my-bucket.s3.amazonaws.com"));
     }
 
+    @Test(timeout = 30_000L)
+    public void testDocumentedGoogleCloudStorageHostname() {
+        AmazonS3 s3 = client().withEndpointConfiguration(
+                new AwsClientBuilder.EndpointConfiguration("https://storage.googleapis.com", "auto")).build();
+        assertFalse(isMismatch(s3, "https", "my-bucket.storage.googleapis.com"));
+        assertTrue(isMismatch(s3, "https", "storage.googleapis.com/my-bucket"));
+    }
+
+    private AmazonS3ClientBuilder client() {
+        return AmazonS3ClientBuilder.standard()
+                .withCredentials(new AWSStaticCredentialsProvider(new BasicAWSCredentials("key", "secret")));
+    }
+
     private boolean isMismatch(String region, String scheme, String hostname) {
-        AmazonS3 s3 = AmazonS3ClientBuilder.standard()
-                .withRegion(region)
-                .withCredentials(new AWSStaticCredentialsProvider(new BasicAWSCredentials("key", "secret")))
-                .build();
+        return isMismatch(client().withRegion(region).build(), scheme, hostname);
+    }
+
+    private boolean isMismatch(AmazonS3 s3, String scheme, String hostname) {
         S3ContentStore.Config config = mock(S3ContentStore.Config.class);
         when(config.scheme()).thenReturn(scheme);
         when(config.hostname()).thenReturn(hostname);
