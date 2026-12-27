@@ -184,7 +184,6 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         if (!Strings.isNullOrEmpty(userCreate.getEmail())) {
             sanitizer.email(userCreate.getEmail());
         }
-        sanitizer.pushToken(userCreate.getBrowserPushToken());
 
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
@@ -247,6 +246,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             }
         }
         if (!Strings.isNullOrEmpty(userCreate.getBrowserPushToken())) {
+            sanitizer.pushToken(userCreate.getBrowserPushToken());
             // Create by browser push
             isGuest = false;
             if (notificationMethods.getBrowserPush() != Boolean.TRUE) {
