@@ -72,6 +72,9 @@ public class DynamoRemoteLicenseStore implements RemoteLicenseStore {
     /** Interim result while the license server cannot be reached, short so that recovery is noticed soon. */
     @VisibleForTesting
     final Cache<String, Boolean> failedCheckCache = CacheBuilder.newBuilder().expireAfterWrite(5, TimeUnit.MINUTES).build();
+    /** Shorter than an accepted license, so that a renewed license unblocks soon. */
+    @VisibleForTesting
+    final Cache<String, Boolean> rejectedCheckCache = CacheBuilder.newBuilder().expireAfterWrite(15, TimeUnit.MINUTES).build();
     private TableSchema<License> licenseSchema;
 
     @Inject
@@ -153,12 +156,15 @@ public class DynamoRemoteLicenseStore implements RemoteLicenseStore {
             }
             isValid = validator.apply(license);
             if (isValid.isPresent()) {
-                lastValidationCache.put(license, isValid.get());
                 failedCheckCache.invalidate(license);
                 if (isValid.get()) {
+                    lastValidationCache.put(license, Boolean.TRUE);
+                    rejectedCheckCache.invalidate(license);
                     successfulValidationCache.put(license, Boolean.TRUE);
                     recordValidated(license);
                 } else {
+                    rejectedCheckCache.put(license, Boolean.FALSE);
+                    lastValidationCache.invalidate(license);
                     successfulValidationCache.invalidate(license);
                     recordInvalid(license);
                 }
@@ -175,6 +181,7 @@ public class DynamoRemoteLicenseStore implements RemoteLicenseStore {
 
     private Optional<Boolean> getCached(String license) {
         return Optional.ofNullable(lastValidationCache.getIfPresent(license))
+                .or(() -> Optional.ofNullable(rejectedCheckCache.getIfPresent(license)))
                 .or(() -> Optional.ofNullable(failedCheckCache.getIfPresent(license)));
     }
 
@@ -275,6 +282,7 @@ public class DynamoRemoteLicenseStore implements RemoteLicenseStore {
         successfulValidationCache.invalidateAll();
         lastValidationCache.invalidateAll();
         failedCheckCache.invalidateAll();
+        rejectedCheckCache.invalidateAll();
     }
 
     public static Module module() {

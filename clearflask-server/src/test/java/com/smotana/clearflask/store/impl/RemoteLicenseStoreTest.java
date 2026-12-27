@@ -147,6 +147,21 @@ public class RemoteLicenseStoreTest extends AbstractTest {
     }
 
     @Test(timeout = 10_000L)
+    public void testRejectionIsRetriedSoon() throws Exception {
+        store.setLicense(licenseValid);
+        assertEquals(Optional.of(true), store.validateLicenseRemotely(true, validator));
+        assertEquals(Optional.of(false), store.validateLicenseRemotely(false, l -> Optional.of(false)));
+        assertEquals(Optional.of(false), store.validateLicenseRemotely(true, validatorThrow));
+        assertNull(store.lastValidationCache.getIfPresent(licenseValid));
+
+        store.rejectedCheckCache.invalidateAll(); // Expires
+        assertEquals(Optional.of(false), store.validateLicenseRemotely(true, validatorFailing));
+        store.failedCheckCache.invalidateAll(); // Expires
+        assertEquals(Optional.of(true), store.validateLicenseRemotely(true, validator));
+        assertEquals(Optional.of(true), store.validateLicenseRemotely(true, validatorThrow));
+    }
+
+    @Test(timeout = 10_000L)
     public void testFailedCheckIsRetriedSoon() throws Exception {
         store.setLicense(licenseValid);
         assertEquals(Optional.of(false), store.validateLicenseRemotely(true, validatorFailing));

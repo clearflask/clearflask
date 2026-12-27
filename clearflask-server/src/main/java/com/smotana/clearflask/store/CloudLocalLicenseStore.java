@@ -48,6 +48,7 @@ public class CloudLocalLicenseStore implements LocalLicenseStore {
             case ACTIVENORENEWAL:
             case ACTIVETRIAL:
             case ACTIVE:
+            case ACTIVEPAYMENTRETRY:
                 break;
             default:
                 log.info("License Check: account {} with email {} not in good billing status {}, ip {}",
