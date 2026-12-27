@@ -107,6 +107,16 @@ public class GitLabWebhookRemovalTest extends AbstractTest {
     }
 
     @Test(timeout = 30_000L)
+    public void missingInstanceIsTheConfiguredOne() throws Exception {
+        GitLabStoreImpl.Config config = mock(GitLabStoreImpl.Config.class);
+        when(config.oauthInstanceUrl()).thenReturn(gitLabUrl + "/");
+        inject("config", config);
+        authorize("owner");
+        store.removeIntegrationWebhook("project", null, 3L);
+        assertEquals(List.of("/api/v4/projects/3/hooks/7"), deletedPaths);
+    }
+
+    @Test(timeout = 30_000L)
     public void unrelatedAuthorizationIsNotUsed() {
         authorize("stranger");
         store.removeIntegrationWebhook("project", gitLabUrl, 3L);

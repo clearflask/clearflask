@@ -481,14 +481,8 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                         null,
                         null,
                         integration.getCreateWithCategoryId(),
-                        Optional.ofNullable(Strings.emptyToNull(integration.getInitialStatusId()))
-                                .or(() -> project.getCategory(integration.getCreateWithCategoryId())
-                                        .map(Category::getWorkflow)
-                                        .flatMap(workflow -> Optional.ofNullable(workflow.getEntryStatus())))
-                                .orElse(null),
-                        integration.getCreateWithTags() != null
-                                ? ImmutableSet.copyOf(integration.getCreateWithTags())
-                                : ImmutableSet.of(),
+                        ImportedIdeaDefaults.statusId(project, integration.getCreateWithCategoryId(), integration.getInitialStatusId()).orElse(null),
+                        ImportedIdeaDefaults.tagIds(project, integration.getCreateWithCategoryId(), integration.getCreateWithTags()),
                         0L,
                         0L,
                         null,

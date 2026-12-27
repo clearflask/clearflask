@@ -112,11 +112,7 @@ public class GitLabResource {
         if (projectOpt.isEmpty()) {
             log.info("Unlinking webhook for missing integration with projectId {} gitlabProjectId {}",
                     projectId, gitlabProjectId);
-            String instanceUrl = Strings.nullToEmpty(request.getHeader(GITLAB_INSTANCE_HEADER));
-            if (Strings.isNullOrEmpty(instanceUrl)) {
-                instanceUrl = "https://gitlab.com";
-            }
-            gitLabStore.removeIntegrationWebhook(projectId, instanceUrl, gitlabProjectId);
+            gitLabStore.removeIntegrationWebhook(projectId, request.getHeader(GITLAB_INSTANCE_HEADER), gitlabProjectId);
             throw new ClientErrorException(Response.Status.GONE);
         }
         Project project = projectOpt.get();

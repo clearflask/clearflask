@@ -41,6 +41,7 @@ import com.smotana.clearflask.store.CommentStore.CommentModel;
 import com.smotana.clearflask.store.IdeaStore;
 import com.smotana.clearflask.store.IdeaStore.IdeaAndIndexingFuture;
 import com.smotana.clearflask.store.IdeaStore.IdeaModel;
+import com.smotana.clearflask.store.ImportedIdeaDefaults;
 import com.smotana.clearflask.store.JiraStore;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.ProjectStore.Project;
@@ -681,7 +682,7 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
         }
 
         // Determine initial status
-        String statusId = jiraConfig.getInitialStatusId();
+        String statusId = ImportedIdeaDefaults.statusId(project, jiraConfig.getCreateWithCategoryId(), jiraConfig.getInitialStatusId()).orElse(null);
         if (statusId == null) {
             // Use workflow default
             var category = project.getCategory(jiraConfig.getCreateWithCategoryId());
@@ -692,9 +693,7 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
         }
 
         // Build tags
-        ImmutableSet<String> tagIds = jiraConfig.getCreateWithTags() != null
-                ? ImmutableSet.copyOf(jiraConfig.getCreateWithTags())
-                : ImmutableSet.of();
+        ImmutableSet<String> tagIds = ImportedIdeaDefaults.tagIds(project, jiraConfig.getCreateWithCategoryId(), jiraConfig.getCreateWithTags());
 
         IdeaModel idea = new IdeaModel(
                 project.getProjectId(),

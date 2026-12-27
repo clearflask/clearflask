@@ -64,6 +64,7 @@ import org.gitlab4j.api.webhook.IssueEvent;
 import org.gitlab4j.api.webhook.NoteEvent;
 import org.gitlab4j.api.webhook.ReleaseEvent;
 
+import javax.annotation.Nullable;
 import javax.ws.rs.core.Response;
 import java.awt.*;
 import java.io.IOException;
@@ -91,7 +92,6 @@ import static com.smotana.clearflask.store.dynamo.DefaultDynamoDbProvider.DYNAMO
 public class GitLabStoreImpl extends ManagedService implements GitLabStore {
 
     public static final String USER_GUID_GITLAB_PREFIX = "gl-";
-    public static final String DEFAULT_GITLAB_URL = "https://gitlab.com";
 
     public interface Config {
         @DefaultValue("true")
@@ -459,8 +459,7 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
         // Authorize new
         Optional<GitLabAuthorization> authorizationOpt = Optional.empty();
         if (integrationOpt.isPresent()) {
-            String instanceUrl = Strings.isNullOrEmpty(integrationOpt.get().getGitlabInstanceUrl())
-                    ? DEFAULT_GITLAB_URL : integrationOpt.get().getGitlabInstanceUrl();
+            String instanceUrl = resolveInstanceUrl(integrationOpt.get().getGitlabInstanceUrl());
             authorizationOpt = Optional.of(getAccountAuthorizationForProject(accountId,
                     instanceUrl,
                     integrationOpt.get().getProjectId())
@@ -469,8 +468,7 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
 
         // Uninstall old
         if (integrationPreviousOpt.isPresent()) {
-            String instanceUrl = Strings.isNullOrEmpty(integrationPreviousOpt.get().getGitlabInstanceUrl())
-                    ? DEFAULT_GITLAB_URL : integrationPreviousOpt.get().getGitlabInstanceUrl();
+            String instanceUrl = resolveInstanceUrl(integrationPreviousOpt.get().getGitlabInstanceUrl());
             removeIntegrationWebhook(
                     configAdmin.getProjectId(),
                     instanceUrl,
@@ -479,8 +477,7 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
 
         // Install new
         if (authorizationOpt.isPresent()) {
-            String instanceUrl = Strings.isNullOrEmpty(integrationOpt.get().getGitlabInstanceUrl())
-                    ? DEFAULT_GITLAB_URL : integrationOpt.get().getGitlabInstanceUrl();
+            String instanceUrl = resolveInstanceUrl(integrationOpt.get().getGitlabInstanceUrl());
             // Remove first in case it was created previously
             removeIntegrationWebhook(
                     configAdmin.getProjectId(),
@@ -507,9 +504,10 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
     }
 
     @Override
-    public void removeIntegrationWebhook(String projectId, String gitlabInstanceUrl, long gitlabProjectId) {
+    public void removeIntegrationWebhook(String projectId, @Nullable String gitlabInstanceUrl, long gitlabProjectId) {
+        String instanceUrl = resolveInstanceUrl(gitlabInstanceUrl);
         try {
-            Optional<GitLabAuthorization> authOpt = getAccountAuthorizationForProjectByProjectId(projectId, gitlabInstanceUrl, gitlabProjectId);
+            Optional<GitLabAuthorization> authOpt = getAccountAuthorizationForProjectByProjectId(projectId, instanceUrl, gitlabProjectId);
             if (authOpt.isEmpty()) {
                 log.info("No authorization found for webhook removal, projectId {} gitlabProjectId {}", projectId, gitlabProjectId);
                 return;
@@ -530,7 +528,7 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                 }
             }
 
-            GitLabApi api = GitLabClientProviderImpl.withTimeouts(new GitLabApi(gitlabInstanceUrl, org.gitlab4j.api.Constants.TokenType.OAUTH2_ACCESS, auth.getAccessToken()));
+            GitLabApi api = GitLabClientProviderImpl.withTimeouts(new GitLabApi(instanceUrl, org.gitlab4j.api.Constants.TokenType.OAUTH2_ACCESS, auth.getAccessToken()));
             URL webhookUrl = getWebhookUrl(projectId, gitlabProjectId);
 
             for (org.gitlab4j.api.models.ProjectHook hook : api.getProjectApi().getHooks(gitlabProjectId)) {
@@ -687,14 +685,8 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                         null,
                         null,
                         integration.getCreateWithCategoryId(),
-                        Optional.ofNullable(Strings.emptyToNull(integration.getInitialStatusId()))
-                                .or(() -> project.getCategory(integration.getCreateWithCategoryId())
-                                        .map(Category::getWorkflow)
-                                        .flatMap(workflow -> Optional.ofNullable(workflow.getEntryStatus())))
-                                .orElse(null),
-                        integration.getCreateWithTags() != null
-                                ? ImmutableSet.copyOf(integration.getCreateWithTags())
-                                : ImmutableSet.of(),
+                        ImportedIdeaDefaults.statusId(project, integration.getCreateWithCategoryId(), integration.getInitialStatusId()).orElse(null),
+                        ImportedIdeaDefaults.tagIds(project, integration.getCreateWithCategoryId(), integration.getCreateWithTags()),
                         0L,
                         0L,
                         null,
@@ -924,8 +916,7 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                 }
             }
 
-            String instanceUrl = Strings.isNullOrEmpty(integration.get().getGitlabInstanceUrl())
-                    ? DEFAULT_GITLAB_URL : integration.get().getGitlabInstanceUrl();
+            String instanceUrl = resolveInstanceUrl(integration.get().getGitlabInstanceUrl());
             Optional<GitLabAuthorization> authOpt = getAccountAuthorizationForProject(
                     project.getAccountId(), instanceUrl, integration.get().getProjectId());
             if (authOpt.isEmpty()) {
@@ -1000,8 +991,7 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
         }
 
         return submit(() -> {
-            String instanceUrl = Strings.isNullOrEmpty(integration.get().getGitlabInstanceUrl())
-                    ? DEFAULT_GITLAB_URL : integration.get().getGitlabInstanceUrl();
+            String instanceUrl = resolveInstanceUrl(integration.get().getGitlabInstanceUrl());
             Optional<GitLabAuthorization> authOpt = getAccountAuthorizationForProject(
                     project.getAccountId(), instanceUrl, integration.get().getProjectId());
             if (authOpt.isEmpty()) {
@@ -1170,6 +1160,11 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
         }
     }
 
+    /** Projects linked without an instance URL belong to the instance configured by the administrator. */
+    private String resolveInstanceUrl(@Nullable String gitlabInstanceUrl) {
+        return (Strings.isNullOrEmpty(gitlabInstanceUrl) ? config.oauthInstanceUrl() : gitlabInstanceUrl).replaceAll("/+$", "");
+    }
+
     /**
      * Validates a customer supplied GitLab instance URL before the server talks to it. The gitlab4j client has its own
      * HTTP stack, so the hostname is resolved and checked here right before use rather than inside the client.
@@ -1179,8 +1174,8 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
     private String validateGitLabInstanceUrl(String gitlabInstanceUrl) {
         // Public-address validation alone does not authorize sending our client secret
         // to a caller-supplied OAuth server. Pin both exchange and refresh to config.
-        String configured = config.oauthInstanceUrl().replaceAll("/+$", "");
-        String requested = Strings.isNullOrEmpty(gitlabInstanceUrl) ? configured : gitlabInstanceUrl.replaceAll("/+$", "");
+        String configured = resolveInstanceUrl(null);
+        String requested = resolveInstanceUrl(gitlabInstanceUrl);
         URI trusted;
         URI candidate;
         try {

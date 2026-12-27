@@ -52,6 +52,7 @@ import com.smotana.clearflask.store.CommentStore.CommentModel;
 import com.smotana.clearflask.store.IdeaStore;
 import com.smotana.clearflask.store.IdeaStore.IdeaAndIndexingFuture;
 import com.smotana.clearflask.store.IdeaStore.IdeaModel;
+import com.smotana.clearflask.store.ImportedIdeaDefaults;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.SlackStore;
@@ -896,14 +897,8 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                 null,
                 null,
                 link.getCategoryId(),
-                Optional.ofNullable(Strings.emptyToNull(link.getInitialStatusId()))
-                        .or(() -> project.getCategory(link.getCategoryId())
-                                .map(Category::getWorkflow)
-                                .flatMap(workflow -> Optional.ofNullable(workflow.getEntryStatus())))
-                        .orElse(null),
-                link.getCreateWithTags() != null
-                        ? ImmutableSet.copyOf(link.getCreateWithTags())
-                        : ImmutableSet.of(),
+                ImportedIdeaDefaults.statusId(project, link.getCategoryId(), link.getInitialStatusId()).orElse(null),
+                ImportedIdeaDefaults.tagIds(project, link.getCategoryId(), link.getCreateWithTags()),
                 0L,
                 0L,
                 null,

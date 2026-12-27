@@ -59,7 +59,7 @@ components:
           # If changed, also change in Sanitizer.java
           pattern: '^[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?$'
         domain:
-          x-clearflask-prop: { order: 5, name: 'Custom Domain', description: 'Use a custom domain to host this project (ie: "feedback.yourwebsite.com"). NOTE: This bypasses our global CDN, contact support if you need both. SETUP: First add a DNS entry for the custom domain to CNAME sni.clearflask.com' }
+          x-clearflask-prop: { order: 5, name: 'Custom Domain', description: 'Use a custom domain to host this project (ie: "feedback.yourwebsite.com"). NOTE: This bypasses our global CDN, contact support if you need both. SETUP: First add a DNS entry for the custom domain as shown in the Custom domain settings.' }
           type: string
         langDefault:
           x-clearflask-prop: { order: 9, subType: 'language', name: 'Default language', description: 'If selected, this language will initially be selected. If left blank, the language preference will be auto-detected from browser settings.' }
@@ -616,7 +616,7 @@ components:
                 x-clearflask-prop: { order: 3, subType: 'i18n', name: 'Page Title', description: 'Page title that appears on your browser window or tab when this page is open.' }
                 type: string
               slug:
-                x-clearflask-prop: { order: 2, name: 'Slug', description: 'Text to display in the URL part of this page. Leave blank for home page.' }
+                x-clearflask-prop: { order: 2, name: 'Slug', description: 'Text to display in the URL part of this page. Leave blank for home page.', uniqueInList: true }
                 type: string
               title:
                 x-clearflask-prop: { order: 3, subType: 'i18n', name: 'Heading', description: 'Main heading visible as the first text on this page', placeholder: 'Feature Requests' }
@@ -1392,6 +1392,21 @@ components:
           $ref: 'api-project.yaml#/components/schemas/ConfigAdmin'
         version:
           type: string
+    ProjectOwnerPlan:
+      type: object
+      description: Plan of the project owner that applies to the project. Only present for projects owned by another account.
+      required:
+        - basePlanId
+        - subscriptionStatus
+      properties:
+        basePlanId:
+          type: string
+        subscriptionStatus:
+          $ref: 'api-account.yaml#/components/schemas/SubscriptionStatus'
+        addons:
+          type: object
+          additionalProperties:
+            type: string
     ProjectAdmin:
       allOf:
         - $ref: 'api-account.yaml#/components/schemas/Account'
@@ -1597,6 +1612,8 @@ components:
                         $ref: 'api-user.yaml#/components/schemas/UserMeWithBalance'
                       isExternal:
                         type: boolean
+                      owner:
+                        $ref: 'api-project.yaml#/components/schemas/ProjectOwnerPlan'
 /project/admin:
   post:
     operationId: projectCreateAdmin
@@ -1752,6 +1769,7 @@ components:
           format: int64
       - name: tzOffInMin
         in: query
+        description: Minutes to add to the dates in the file to get UTC. Negative for time zones ahead of UTC.
         schema:
           type: integer
           format: int64
