@@ -444,6 +444,12 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         slackStore.postConfigSaveActions(
                 Optional.of(project.getVersionedConfigAdmin().getConfig()),
                 configAdmin);
+        gitHubStore.removePreviousGitHubIntegration(
+                Optional.of(project.getVersionedConfigAdmin().getConfig()),
+                configAdmin);
+        gitLabStore.removePreviousGitLabIntegration(
+                Optional.of(project.getVersionedConfigAdmin().getConfig()),
+                configAdmin);
 
         return signImages(versionedConfigAdmin);
     }

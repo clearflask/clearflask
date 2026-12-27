@@ -8,8 +8,10 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.MoreExecutors;
 import com.smotana.clearflask.api.model.AvailableRepo;
 import com.smotana.clearflask.api.model.Category;
+import com.smotana.clearflask.api.model.ConfigAdmin;
 import com.smotana.clearflask.api.model.GitHubStatusSync;
 import com.smotana.clearflask.api.model.IdeaStatus;
+import com.smotana.clearflask.api.model.IdeaUpdateAdmin;
 import com.smotana.clearflask.api.model.IdeaVisibility;
 import com.smotana.clearflask.billing.Billing;
 import com.smotana.clearflask.store.CommentStore;
@@ -22,6 +24,7 @@ import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.util.ColorUtil;
 import com.smotana.clearflask.util.MarkdownAndQuillUtil;
+import com.smotana.clearflask.util.ModelUtil;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.security.Sanitizer;
 import com.sun.net.httpserver.HttpServer;
@@ -37,6 +40,8 @@ import org.kohsuke.github.GitHubBuilder;
 import org.kohsuke.github.HttpException;
 import org.kohsuke.github.PagedIterable;
 
+import java.io.FileNotFoundException;
+import java.io.IOException;
 import java.io.StringReader;
 import java.lang.reflect.Field;
 import java.net.InetAddress;
@@ -114,6 +119,7 @@ public class GitHubStoreImplTest {
         when(ideaStore.genDeterministicIdeaIdForGithubIssue(anyLong(), anyLong(), anyLong())).thenReturn(POST_ID);
         when(ideaStore.genDeterministicIdeaIdForGithubRelease(anyLong(), anyLong())).thenReturn(RELEASE_ID);
         when(commentStore.genDeterministicCommentIdForGithubIssueComment(anyLong())).thenReturn(COMMENT_ID);
+        when(ideaStore.updateIdea(any(), any(), any(), any())).thenReturn(new IdeaStore.IdeaAndIndexingFuture(post(null), Futures.immediateFuture(null)));
         when(userStore.importCreateOrGet(any(), any(), any(), any(), eq(true))).thenReturn(MockModelUtil.getRandomUser());
     }
 
@@ -228,6 +234,87 @@ public class GitHubStoreImplTest {
                 + "\"release\":{\"id\":3,\"name\":\"v1\",\"body\":\"text\",\"html_url\":\"https://github.com/o/r/releases/1\"}}";
         store.ghReleaseEvent(project, GitHub.offline().parseEventPayload(new StringReader(payload), GHEventPayload.Release.class), payload);
         verify(ideaStore, never()).createIdeaAndUpvote(any());
+    }
+
+    @Test
+    public void onlyPublishedReleaseIsImported() throws Exception {
+        when(integration.getCreateReleaseWithCategoryId()).thenReturn("category");
+        when(ideaStore.getIdea(PROJECT_ID, RELEASE_ID)).thenReturn(Optional.empty());
+        when(ideaStore.createIdeaAndUpvote(any())).thenReturn(new IdeaStore.IdeaAndIndexingFuture(post(null), Futures.immediateFuture(null)));
+        releaseEvent("edited", true, "v1");
+        releaseEvent("edited", false, "v1");
+        when(integration.getCreateReleaseWithCategoryId()).thenReturn(null);
+        releaseEvent("published", false, "v1");
+        verify(ideaStore, never()).createIdeaAndUpvote(any());
+
+        when(integration.getCreateReleaseWithCategoryId()).thenReturn("category");
+        releaseEvent("published", false, null);
+        verify(ideaStore).createIdeaAndUpvote(argThat(idea -> "tag-1".equals(idea.getTitle())));
+
+        when(ideaStore.getIdea(PROJECT_ID, RELEASE_ID)).thenReturn(Optional.of(post(null)));
+        releaseEvent("edited", false, "");
+        verify(ideaStore).updateIdea(eq(PROJECT_ID), eq(RELEASE_ID), argThat((IdeaUpdateAdmin update) -> "tag-1".equals(update.getTitle())), any());
+    }
+
+    @Test
+    public void renamedIssueRenamesPost() throws Exception {
+        when(ideaStore.getIdea(PROJECT_ID, POST_ID)).thenReturn(Optional.of(post(null)));
+        issueEvent("edited", ",\"changes\":{\"title\":{\"from\":\"old\"}}");
+        verify(ideaStore).updateIdea(eq(PROJECT_ID), eq(POST_ID), eq(IdeaUpdateAdmin.builder().title("title").build()), any());
+    }
+
+    @Test
+    public void statusFollowsIssueUnlessItAlreadyMatches() throws Exception {
+        GitHubStatusSync statusSync = mock(GitHubStatusSync.class);
+        when(statusSync.getClosedStatuses()).thenReturn(ImmutableList.of("done", "rejected"));
+        when(statusSync.getClosedStatus()).thenReturn("done");
+        when(statusSync.getOpenStatus()).thenReturn("open");
+        when(integration.getStatusSync()).thenReturn(statusSync);
+        when(project.getStatus(eq("category"), any())).thenReturn(Optional.of(mock(IdeaStatus.class)));
+
+        // Issue was closed by us
+        givenPost("category", "rejected");
+        issueEvent("closed");
+        givenPost("category", "planned");
+        issueEvent("reopened");
+        // Status is not one of the category
+        givenPost("other", "planned");
+        issueEvent("closed");
+        verify(ideaStore, never()).updateIdea(any(), any(), any(), any());
+
+        givenPost("category", "planned");
+        issueEvent("closed");
+        verify(ideaStore).updateIdea(eq(PROJECT_ID), eq(POST_ID), eq(IdeaUpdateAdmin.builder().statusId("done").build()), any());
+        givenPost("category", "rejected");
+        issueEvent("reopened");
+        verify(ideaStore).updateIdea(eq(PROJECT_ID), eq(POST_ID), eq(IdeaUpdateAdmin.builder().statusId("open").build()), any());
+    }
+
+    @Test
+    public void unlinkingSucceedsOnceAppIsUninstalled() throws Exception {
+        for (Exception gone : new Exception[]{new FileNotFoundException("url"), new HttpException("gone", 404, "Not Found", "url"), new HttpException("gone", 410, "Gone", "url")}) {
+            doThrow(gone).when(clientProvider).getInstallationClient(10L);
+            store.removeIntegrationWebhook(PROJECT_ID, 10L, 1L);
+        }
+    }
+
+    @Test
+    public void onlyChangeOfRepositoryNeedsGitHub() throws Exception {
+        com.smotana.clearflask.api.model.GitHub linked = com.smotana.clearflask.api.model.GitHub.builder()
+                .installationId(10L).repositoryId(1L).name("o/r").createWithCategoryId("category").build();
+        ConfigAdmin before = ModelUtil.createEmptyConfig(PROJECT_ID).getConfig().toBuilder().github(linked).build();
+        ConfigAdmin after = before.toBuilder().github(linked.toBuilder().createWithCategoryId("other").build()).build();
+
+        store.setupConfigGitHubIntegration("account", Optional.of(before), after);
+        store.removePreviousGitHubIntegration(Optional.of(before), after);
+        ConfigAdmin unlinked = before.toBuilder().github(null).build();
+        store.setupConfigGitHubIntegration("account", Optional.of(before), unlinked);
+        verifyNoInteractions(clientProvider);
+
+        // Config is already saved by now
+        doThrow(new IOException("unavailable")).when(clientProvider).getInstallationClient(10L);
+        store.removePreviousGitHubIntegration(Optional.of(before), unlinked);
+        verify(clientProvider).getInstallationClient(10L);
     }
 
     @Test
@@ -423,8 +510,23 @@ public class GitHubStoreImplTest {
         issueEvent("opened");
     }
 
+    private void givenPost(String categoryId, String statusId) {
+        when(ideaStore.getIdea(PROJECT_ID, POST_ID)).thenReturn(Optional.of(post(null).toBuilder().categoryId(categoryId).statusId(statusId).build()));
+    }
+
+    private void releaseEvent(String action, boolean isDraft, String name) throws Exception {
+        String payload = "{\"action\":\"" + action + "\",\"repository\":{\"id\":1},\"sender\":{\"id\":9},\"changes\":{\"name\":{\"from\":\"old\"}},"
+                + "\"release\":{\"id\":3,\"draft\":" + isDraft + ",\"name\":" + (name == null ? null : "\"" + name + "\"") + ",\"tag_name\":\"tag-1\","
+                + "\"body\":\"text\",\"html_url\":\"https://github.com/o/r/releases/1\"}}";
+        store.ghReleaseEvent(project, GitHub.offline().parseEventPayload(new StringReader(payload), GHEventPayload.Release.class), payload);
+    }
+
     private void issueEvent(String action) throws Exception {
-        String payload = "{\"action\":\"" + action + "\",\"repository\":{\"id\":1},"
+        issueEvent(action, "");
+    }
+
+    private void issueEvent(String action, String extra) throws Exception {
+        String payload = "{\"action\":\"" + action + "\",\"repository\":{\"id\":1}" + extra + ","
                 + "\"issue\":{\"number\":7,\"id\":70,\"title\":\"title\",\"body\":\"text\",\"html_url\":\"https://github.com/o/r/issues/7\",\"user\":{\"id\":9,\"login\":\"author\"}}}";
         store.ghIssueEvent(project, GitHub.offline().parseEventPayload(new StringReader(payload), GHEventPayload.Issue.class));
     }

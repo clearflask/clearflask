@@ -10,6 +10,7 @@ import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.dynamo.InMemoryDynamoDbProvider;
 import com.smotana.clearflask.store.dynamo.SingleTableProvider;
 import com.smotana.clearflask.testutil.AbstractTest;
+import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
 import com.sun.net.httpserver.HttpServer;
 import io.dataspray.singletable.SingleTable;
@@ -28,6 +29,7 @@ import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -41,6 +43,7 @@ public class GitLabWebhookRemovalTest extends AbstractTest {
     private TableSchema<GitLabAuthorization> authorizationSchema;
     private HttpServer gitLab;
     private String gitLabUrl;
+    private volatile int failWithStatus;
 
     @Override
     protected void configure() {
@@ -73,7 +76,9 @@ public class GitLabWebhookRemovalTest extends AbstractTest {
         byte[] hooks = ("[{\"id\":7,\"url\":\"" + webhookUrl() + "\"}]").getBytes(Charsets.UTF_8);
         gitLab = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
         gitLab.createContext("/", exchange -> {
-            if ("DELETE".equals(exchange.getRequestMethod())) {
+            if (failWithStatus != 0) {
+                exchange.sendResponseHeaders(failWithStatus, -1);
+            } else if ("DELETE".equals(exchange.getRequestMethod())) {
                 deletedPaths.add(exchange.getRequestURI().getPath());
                 exchange.sendResponseHeaders(204, -1);
             } else {
@@ -111,6 +116,17 @@ public class GitLabWebhookRemovalTest extends AbstractTest {
         authorize("stranger");
         store.removeIntegrationWebhook("project", gitLabUrl, 3L);
         assertEquals(List.of(), deletedPaths);
+    }
+
+    @Test(timeout = 30_000L)
+    public void revokedOrMissingAccessDoesNotFail() {
+        authorize("owner");
+        for (int status : new int[]{401, 403, 404}) {
+            failWithStatus = status;
+            store.removeIntegrationWebhook("project", gitLabUrl, 3L);
+        }
+        failWithStatus = 500;
+        assertThrows(ApiException.class, () -> store.removeIntegrationWebhook("project", gitLabUrl, 3L));
     }
 
     private Object webhookUrl() throws Exception {
