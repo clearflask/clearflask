@@ -6,6 +6,7 @@ import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
 import com.google.inject.AbstractModule;
 import com.google.inject.Module;
 import com.google.inject.multibindings.Multibinder;
@@ -73,6 +74,8 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+
+import static com.smotana.clearflask.store.dynamo.DefaultDynamoDbProvider.DYNAMO_READ_BATCH_MAX_SIZE;
 
 @Slf4j
 @Singleton
@@ -166,7 +169,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         return new UserBindResponse(loggedInUserOpt
-                .map(loggedInUser -> loggedInUser.toUserMeWithBalance(project.getIntercomEmailToIdentityFun()))
+                .map(loggedInUser -> loggedInUser.toUserMeWithBalance(project.getIntercomEmailToIdentityFun(), sanitizer))
                 .orElse(null));
     }
 
@@ -181,6 +184,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         if (!Strings.isNullOrEmpty(userCreate.getEmail())) {
             sanitizer.email(userCreate.getEmail());
         }
+        sanitizer.pushToken(userCreate.getBrowserPushToken());
 
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
@@ -226,23 +230,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             }
             EmailSignup emailSignup = notificationMethods.getEmail();
 
-            boolean emailVerificationRequired = false;
-
-            if (EmailSignup.VerificationEnum.REQUIRED.equals(emailSignup.getVerification())) {
-                emailVerificationRequired = true;
-            }
-            Optional<List<String>> allowedDomainsOpt = Optional.ofNullable(emailSignup.getAllowedDomains());
-            if (allowedDomainsOpt.isPresent() && !Strings.isNullOrEmpty(userCreate.getEmail())) {
-                String domain = userCreate.getEmail().substring(userCreate.getEmail().indexOf("@") + 1);
-                if (!allowedDomainsOpt.get().contains(domain)) {
-                    throw new ApiException(
-                            Response.Status.BAD_REQUEST,
-                            "Allowed domains are " + String.join(", ", allowedDomainsOpt.get()));
-                }
-                emailVerificationRequired = true;
-            }
-
-            if (emailVerificationRequired) {
+            if (assertDomainAllowed(emailSignup, userCreate.getEmail())) {
                 if (Strings.isNullOrEmpty(userCreate.getEmailVerification())) {
                     TokenVerifyStore.Token token = tokenVerifyStore.createToken("userCreateEmailVerify", projectId, userCreate.getEmail());
                     notificationService.onEmailVerify(
@@ -330,7 +318,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
                     Optional.of("signup-credit"));
         }
 
-        return new UserCreateResponse(null, null, user.toUserMeWithBalance(project.getIntercomEmailToIdentityFun()));
+        return new UserCreateResponse(null, null, user.toUserMeWithBalance(project.getIntercomEmailToIdentityFun(), sanitizer));
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE})
@@ -343,6 +331,9 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         if (!Strings.isNullOrEmpty(userCreateAdmin.getEmail())) {
             sanitizer.email(userCreateAdmin.getEmail());
         }
+        sanitizer.pushToken(userCreateAdmin.getIosPushToken());
+        sanitizer.pushToken(userCreateAdmin.getAndroidPushToken());
+        sanitizer.pushToken(userCreateAdmin.getBrowserPushToken());
 
         String userId = userStore.genUserId(Optional.ofNullable(Strings.emptyToNull(userCreateAdmin.getName())));
         Optional<String> passwordHashed = Optional.empty();
@@ -384,9 +375,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
                     .getVersionedConfigAdmin().getConfig();
             notificationService.onModInvite(configAdmin, user);
         }
-        Project project = projectStore.getProject(projectId, true)
-                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
-        return user.toUserAdmin(project.getIntercomEmailToIdentityFun());
+        return user.toUserAdmin(sanitizer);
     }
 
     @RolesAllowed({Role.PROJECT_USER})
@@ -403,7 +392,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
     public User userGet(String projectId, String userId) {
         return userStore.getUser(projectId, userId)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "User not found"))
-                .toUser();
+                .toUser(sanitizer);
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE, Role.PROJECT_MODERATOR_ACTIVE})
@@ -419,6 +408,8 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
     public void userDeleteBulkAdmin(String projectId, UserSearchAdmin userSearchAdmin) {
         sanitizer.searchText(userSearchAdmin.getSearchText());
 
+        // Find all before deleting any, deletions shift the pages that follow
+        ImmutableSet.Builder<String> userIdsBuilder = ImmutableSet.builder();
         UserStore.SearchUsersResponse searchResponse = null;
         do {
             searchResponse = userStore.searchUsers(
@@ -427,8 +418,10 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
                     true,
                     searchResponse == null ? Optional.empty() : searchResponse.getCursorOpt(),
                     Optional.empty());
-            userStore.deleteUsers(projectId, searchResponse.getUserIds());
-        } while (!searchResponse.getCursorOpt().isPresent());
+            userIdsBuilder.addAll(searchResponse.getUserIds());
+        } while (searchResponse.getCursorOpt().isPresent());
+        Iterables.partition(userIdsBuilder.build(), DYNAMO_READ_BATCH_MAX_SIZE)
+                .forEach(userIds -> userStore.deleteUsers(projectId, ImmutableList.copyOf(userIds)));
     }
 
     @PermitAll
@@ -482,7 +475,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
 
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
-        return user.toUserMeWithBalance(project.getIntercomEmailToIdentityFun());
+        return user.toUserMeWithBalance(project.getIntercomEmailToIdentityFun(), sanitizer);
     }
 
     @PermitAll
@@ -509,8 +502,13 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         assertUserIsSelf(userId);
         sanitizer.userName(userUpdate.getName());
         sanitizer.email(userUpdate.getEmail());
+        sanitizer.userPic(projectId, userId, userUpdate.getPic(), userUpdate.getPicUrl());
+        sanitizer.pushToken(userUpdate.getIosPushToken());
+        sanitizer.pushToken(userUpdate.getAndroidPushToken());
+        sanitizer.pushToken(userUpdate.getBrowserPushToken());
 
-        UserModel user = userStore.getUser(projectId, userId).get();
+        UserModel user = userStore.getUser(projectId, userId)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "User not found"));
 
         if (!Strings.isNullOrEmpty(user.getSsoGuid())) {
             if (!Strings.isNullOrEmpty(userUpdate.getEmail())) {
@@ -524,21 +522,107 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             }
         }
 
-        if (!Strings.isNullOrEmpty(userUpdate.getEmail())) {
-            if (!Strings.isNullOrEmpty(user.getEmail())
-                    && (user.getEmailLastUpdated() == null || user.getEmailLastUpdated().plus(config.sendOnEmailChangedEmailIfLastChangeGreaterThan()).isBefore(Instant.now()))) {
-                ConfigAdmin configAdmin = projectStore.getProject(projectId, true)
-                        .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"))
-                        .getVersionedConfigAdmin().getConfig();
-                notificationService.onEmailChanged(configAdmin, user, user.getEmail());
+        Project project = projectStore.getProject(projectId, true)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
+
+        boolean newEmailVerified = false;
+        if (!Strings.isNullOrEmpty(userUpdate.getEmail())
+                && isEmailChanged(user, userUpdate.getEmail())
+                && assertEmailChangeAllowed(project, user, userUpdate.getEmail())) {
+            if (Strings.isNullOrEmpty(userUpdate.getEmailVerification())) {
+                if (userStore.getUserByIdentifier(projectId, UserStore.IdentifierType.EMAIL, userUpdate.getEmail()).isPresent()) {
+                    throw new ApiException(Response.Status.CONFLICT, "User with your sign in details already exists, please choose another.");
+                }
+                TokenVerifyStore.Token token = tokenVerifyStore.createToken(emailUpdateTargetId(projectId, userId, userUpdate.getEmail()));
+                notificationService.onEmailVerify(
+                        project.getVersionedConfigAdmin().getConfig(),
+                        userUpdate.getEmail(),
+                        token.getToken());
+                // Everything but the email is applied, client repeats the request with the code
+                userUpdate = userUpdate.toBuilder().email(null).build();
+            } else {
+                newEmailVerified = tokenVerifyStore.useToken(userUpdate.getEmailVerification(), emailUpdateTargetId(projectId, userId, userUpdate.getEmail()));
+                if (!newEmailVerified) {
+                    throw new ApiException(Response.Status.BAD_REQUEST, "Invalid code");
+                }
             }
         }
 
-        user = userStore.updateUser(projectId, userId, userUpdate).getUser();
+        UserModel userUpdated = userStore.updateUser(
+                projectId,
+                userId,
+                userUpdate.toBuilder().password(hashPassword(userUpdate.getPassword(), userId)).build(),
+                newEmailVerified).getUser();
+        onCredentialsUpdated(project, user, userUpdate.getEmail(), userUpdate.getPassword());
 
-        Project project = projectStore.getProject(projectId, true)
-                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
-        return user.toUserMe(project.getIntercomEmailToIdentityFun());
+        return userUpdated.toUserMe(project.getIntercomEmailToIdentityFun(), sanitizer);
+    }
+
+    private static String emailUpdateTargetId(String projectId, String userId, String email) {
+        return String.join("/", "userUpdateEmailVerify", projectId, userId, email);
+    }
+
+    private boolean isEmailChanged(UserModel user, String email) {
+        return email != null && !email.equals(Strings.nullToEmpty(user.getEmail()));
+    }
+
+    /**
+     * Signup rules apply to an email added or changed later too.
+     *
+     * @return Whether the user must prove to own the new email
+     */
+    private boolean assertEmailChangeAllowed(Project project, UserModel user, String email) {
+        EmailSignup emailSignup = project.getVersionedConfigAdmin()
+                .getConfig()
+                .getUsers()
+                .getOnboarding()
+                .getNotificationMethods()
+                .getEmail();
+        if (Strings.isNullOrEmpty(user.getEmail())
+                && (emailSignup == null || emailSignup.getMode() == EmailSignup.ModeEnum.LOGINONLY)) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Email signup not allowed.");
+        }
+        return emailSignup != null && assertDomainAllowed(emailSignup, email);
+    }
+
+    /** @return Whether the user must prove to own the email */
+    private boolean assertDomainAllowed(EmailSignup emailSignup, String email) {
+        List<String> allowedDomains = emailSignup.getAllowedDomains();
+        if (allowedDomains != null) {
+            String domain = email.substring(email.indexOf("@") + 1);
+            if (!allowedDomains.contains(domain)) {
+                throw new ApiException(
+                        Response.Status.BAD_REQUEST,
+                        "Allowed domains are " + String.join(", ", allowedDomains));
+            }
+            return true;
+        }
+        return EmailSignup.VerificationEnum.REQUIRED.equals(emailSignup.getVerification());
+    }
+
+    /** Null leaves the password unchanged and empty removes it */
+    private String hashPassword(String password, String userId) {
+        return Strings.isNullOrEmpty(password)
+                ? password : passwordUtil.saltHashPassword(PasswordUtil.Type.USER, password, userId);
+    }
+
+    /**
+     * @param user  User prior to the update
+     * @param email Updated email if any
+     */
+    private void onCredentialsUpdated(Project project, UserModel user, String email, String password) {
+        boolean emailChanged = isEmailChanged(user, email);
+        if (emailChanged || password != null) {
+            userStore.revokeSessions(user.getProjectId(), user.getUserId(), getExtendedPrincipal()
+                    .flatMap(ExtendedPrincipal::getAuthenticatedUserSessionOpt)
+                    .filter(session -> user.getUserId().equals(session.getUserId()))
+                    .map(UserSession::getSessionId));
+        }
+        if (emailChanged
+                && !Strings.isNullOrEmpty(user.getEmail())
+                && (user.getEmailLastUpdated() == null || user.getEmailLastUpdated().plus(config.sendOnEmailChangedEmailIfLastChangeGreaterThan()).isBefore(Instant.now()))) {
+            notificationService.onEmailChanged(project.getVersionedConfigAdmin().getConfig(), user, user.getEmail());
+        }
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE, Role.PROJECT_MODERATOR_ACTIVE})
@@ -547,6 +631,15 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
     public UserAdmin userUpdateAdmin(String projectId, String userId, UserUpdateAdmin userUpdateAdmin) {
         sanitizer.userName(userUpdateAdmin.getName());
         sanitizer.email(userUpdateAdmin.getEmail());
+        sanitizer.userPic(projectId, userId, userUpdateAdmin.getPic(), userUpdateAdmin.getPicUrl());
+
+        UserModel user = userStore.getUser(projectId, userId)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "User not found"));
+        Project project = projectStore.getProject(projectId, true)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
+        if (!securityContext.isUserInRole(Role.PROJECT_ADMIN)) {
+            assertModeratorCanUpdate(project, user, userUpdateAdmin);
+        }
 
         if (userUpdateAdmin.getTransactionCreate() != null) {
             TransactionModel transaction = voteStore.balanceAdjustTransaction(
@@ -555,29 +648,50 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
                     userUpdateAdmin.getTransactionCreate().getAmount(),
                     Optional.ofNullable(Strings.emptyToNull(userUpdateAdmin.getTransactionCreate().getSummary())).orElse("Admin adjustment"),
                     Optional.empty());
-            userStore.updateUserBalance(projectId, userId, userUpdateAdmin.getTransactionCreate().getAmount(), Optional.empty());
-            ConfigAdmin configAdmin = projectStore.getProject(projectId, true)
-                    .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"))
-                    .getVersionedConfigAdmin().getConfig();
-            UserModel user = userStore.getUser(projectId, userId).get();
-            notificationService.onCreditChanged(configAdmin, user, transaction);
+            UserModel userWithBalance = userStore.updateUserBalance(projectId, userId, userUpdateAdmin.getTransactionCreate().getAmount(), Optional.empty()).getUser();
+            notificationService.onCreditChanged(project.getVersionedConfigAdmin().getConfig(), userWithBalance, transaction);
         }
-        Project project = projectStore.getProject(projectId, true)
-                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
-        return userStore.updateUser(projectId, userId, userUpdateAdmin)
-                .getUser()
-                .toUserAdmin(project.getIntercomEmailToIdentityFun());
+        UserModel userUpdated = userStore.updateUser(
+                projectId,
+                userId,
+                userUpdateAdmin.toBuilder().password(hashPassword(userUpdateAdmin.getPassword(), userId)).build()).getUser();
+        onCredentialsUpdated(project, user, userUpdateAdmin.getEmail(), userUpdateAdmin.getPassword());
+        return userUpdated.toUserAdmin(sanitizer);
+    }
+
+    /** Moderators manage content, only project admins decide who is a moderator and how others sign in. */
+    private void assertModeratorCanUpdate(Project project, UserModel user, UserUpdateAdmin userUpdateAdmin) {
+        if (userUpdateAdmin.getIsMod() != null
+                && (userUpdateAdmin.getIsMod() == Boolean.TRUE) != (user.getIsMod() == Boolean.TRUE)) {
+            throw new ApiException(Response.Status.FORBIDDEN, "Only project admins can change who is a moderator");
+        }
+        boolean emailChanged = isEmailChanged(user, userUpdateAdmin.getEmail());
+        if (!emailChanged && userUpdateAdmin.getPassword() == null) {
+            return;
+        }
+        boolean isSelf = getExtendedPrincipal()
+                .flatMap(ExtendedPrincipal::getAuthenticatedUserSessionOpt)
+                .map(UserSession::getUserId)
+                .filter(user.getUserId()::equals)
+                .isPresent();
+        if (!isSelf || !Strings.isNullOrEmpty(user.getSsoGuid())) {
+            throw new ApiException(Response.Status.FORBIDDEN, "Only project admins can change email and password");
+        }
+        if (emailChanged && !userUpdateAdmin.getEmail().isEmpty()
+                && assertEmailChangeAllowed(project, user, userUpdateAdmin.getEmail())) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Change your email from your account page to verify it");
+        }
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN, Role.PROJECT_MODERATOR})
     @Limit(requiredPermits = 1)
     @Override
     public UserAdmin userGetAdmin(String projectId, String userId) {
-        Project project = projectStore.getProject(projectId, true)
+        projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         return userStore.getUser(projectId, userId)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "User not found"))
-                .toUserAdmin(project.getIntercomEmailToIdentityFun());
+                .toUserAdmin(sanitizer);
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN})
@@ -607,14 +721,14 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             usersById = userStore.getUsers(projectId, searchUsersResponse.getUserIds());
         }
 
-        Project project = projectStore.getProject(projectId, true)
+        projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         return new UserSearchResponse(
                 searchUsersResponse.getCursorOpt().orElse(null),
                 searchUsersResponse.getUserIds().stream()
                         .map(usersById::get)
                         .filter(Objects::nonNull)
-                        .map(loggedInUser -> loggedInUser.toUserAdmin(project.getIntercomEmailToIdentityFun()))
+                        .map(loggedInUser -> loggedInUser.toUserAdmin(sanitizer))
                         .collect(ImmutableList.toImmutableList()),
                 new Hits(
                         searchUsersResponse.getTotalHits(),

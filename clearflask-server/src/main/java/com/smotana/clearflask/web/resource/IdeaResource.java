@@ -566,7 +566,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     @Limit(requiredPermits = 1)
     @Override
     public IdeaVotersAdminResponse ideaVotersGetAdmin(String projectId, String ideaId, String cursor) {
-        Project project = projectStore.getProject(projectId, true)
+        projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         VoteStore.ListResponse<VoteStore.VoteModel> votesBatch = voteStore.voteListByTarget(
                 projectId,
@@ -580,7 +580,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         return new IdeaVotersAdminResponse(
                 votesBatch.getCursorOpt().orElse(null),
                 usersBatch.values().stream()
-                        .map(user -> user.toUserAdmin(project.getIntercomEmailToIdentityFun()))
+                        .map(user -> user.toUserAdmin(sanitizer))
                         .collect(ImmutableList.toImmutableList()));
     }
 

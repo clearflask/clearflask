@@ -165,6 +165,9 @@ components:
           type: string
         email:
           type: string
+          description: |
+            If the project requires verified emails, the first request leaves the email unchanged and sends a code to
+            the new address. Repeat the request with the code in emailVerification to complete the change.
         password:
           type: string
         emailNotify:
@@ -179,6 +182,9 @@ components:
           type: string
         picUrl:
           type: string
+        emailVerification:
+          type: string
+          description: Code sent to the new email address.
 
     UserUpdateAdmin:
       type: object

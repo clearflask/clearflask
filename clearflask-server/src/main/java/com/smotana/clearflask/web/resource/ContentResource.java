@@ -130,17 +130,10 @@ public class ContentResource extends AbstractResource implements ContentApi, Con
                 fileName);
 
         // Update user profile with pic type and URL
-        userStore.updateUser(projectId, userId, new com.smotana.clearflask.api.model.UserUpdate(
-                null,  // name
-                null,  // email
-                null,  // password
-                null,  // emailNotify
-                null,  // iosPushToken
-                null,  // androidPushToken
-                null,  // browserPushToken
-                "uploaded",  // pic type
-                signedUrl    // picUrl
-        ));
+        userStore.updateUser(projectId, userId, com.smotana.clearflask.api.model.UserUpdate.builder()
+                .pic("uploaded")
+                .picUrl(signedUrl)
+                .build());
 
         return signedUrl;
     }

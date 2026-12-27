@@ -10,6 +10,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.smotana.clearflask.api.model.*;
 import com.smotana.clearflask.util.IdUtil;
+import com.smotana.clearflask.web.security.Sanitizer;
 import com.smotana.clearflask.web.ApiException;
 import io.dataspray.singletable.DynamoTable;
 import lombok.*;
@@ -58,6 +59,9 @@ public interface UserStore {
 
     UserAndIndexingFuture updateUser(String projectId, String userId, UserUpdate updates);
 
+    /** @param newEmailVerified Whether the user proved to own the email in the update, ignored if email is unchanged */
+    UserAndIndexingFuture updateUser(String projectId, String userId, UserUpdate updates, boolean newEmailVerified);
+
     UserModel userVoteUpdateBloom(String projectId, String userId, String ideaId);
 
     /** Replaces the stored password hash without any other side effect; for upgrading the hash scheme after a successful login. */
@@ -74,8 +78,6 @@ public interface UserStore {
     ListenableFuture<Void> deleteUsers(String projectId, ImmutableCollection<String> userIds);
 
     String createToken(String projectId, String userId, Duration ttl);
-
-    String createToken(String projectId, String userId, Duration ttl, boolean revocable);
 
     Optional<UserModel> verifyToken(String token);
 
@@ -203,6 +205,9 @@ public interface UserStore {
 
         String email;
 
+        /**
+         * Unset also for SSO and OAuth users that did not log in since this is tracked for them
+         */
         Boolean emailVerified;
 
         /**
@@ -256,20 +261,29 @@ public interface UserStore {
         @NonNull
         ImmutableSet<String> subscribedCategoryIds;
 
+        /** Posts and comments copy these, don't spread values stored before their length was limited */
+        public String getPic() {
+            return Sanitizer.isPicValid(pic) ? pic : null;
+        }
+
+        public String getPicUrl() {
+            return Sanitizer.isPicUrlValid(picUrl) ? picUrl : null;
+        }
+
         public String getNameOrEmailOrId() {
             return Optional.ofNullable(Strings.emptyToNull(name))
                     .or(() -> Optional.ofNullable(Strings.emptyToNull(email)))
                     .orElse(userId);
         }
 
-        public UserMe toUserMe(Function<String, String> intercomEmailToIdentity) {
+        public UserMe toUserMe(Function<String, String> intercomEmailToIdentity, Sanitizer sanitizer) {
             return new UserMe(
                     getUserId(),
                     getName(),
                     getIsMod(),
                     getCreated(),
                     getPic(),
-                    getPicUrl(),
+                    sanitizer.signPicUrl(getProjectId(), getPicUrl()),
                     getSsoGuid() != null ? true : null,
                     getEmail(),
                     getEmailVerified(),
@@ -282,14 +296,14 @@ public interface UserStore {
                     getSubscribedCategoryIds().asList());
         }
 
-        public UserMeWithBalance toUserMeWithBalance(Function<String, String> intercomEmailToIdentity) {
+        public UserMeWithBalance toUserMeWithBalance(Function<String, String> intercomEmailToIdentity, Sanitizer sanitizer) {
             return new UserMeWithBalance(
                     getUserId(),
                     getName(),
                     getIsMod(),
                     getCreated(),
                     getPic(),
-                    getPicUrl(),
+                    sanitizer.signPicUrl(getProjectId(), getPicUrl()),
                     getSsoGuid() != null ? true : null,
                     getEmail(),
                     getEmailVerified(),
@@ -303,14 +317,14 @@ public interface UserStore {
                     getBalance());
         }
 
-        public UserAdmin toUserAdmin(Function<String, String> intercomEmailToIdentity) {
+        public UserAdmin toUserAdmin(Sanitizer sanitizer) {
             return new UserAdmin(
                     getUserId(),
                     getName(),
                     getIsMod(),
                     getCreated(),
                     getPic(),
-                    getPicUrl(),
+                    sanitizer.signPicUrl(getProjectId(), getPicUrl()),
                     getSsoGuid() != null ? true : null,
                     getEmail(),
                     getEmailVerified(),
@@ -319,19 +333,19 @@ public interface UserStore {
                     !Strings.isNullOrEmpty(getAndroidPushToken()),
                     !Strings.isNullOrEmpty(getBrowserPushToken()),
                     !Strings.isNullOrEmpty(getPassword()),
-                    getIntercomIdentity(intercomEmailToIdentity),
+                    null, // Lets the holder act as the user in Intercom, only for the user themselves
                     getSubscribedCategoryIds().asList(),
                     getBalance());
         }
 
-        public User toUser() {
+        public User toUser(Sanitizer sanitizer) {
             return new User(
                     getUserId(),
                     getName(),
                     getIsMod(),
                     getCreated(),
                     getPic(),
-                    getPicUrl());
+                    sanitizer.signPicUrl(getProjectId(), getPicUrl()));
         }
 
         public Balance toBalance() {
@@ -344,7 +358,7 @@ public interface UserStore {
             }
             // Don't let unverified emails be verified in Intercom, it allows impersonation
             // and snooping on existing communication with Intercom
-            if (getEmailVerified() != Boolean.TRUE && Strings.isNullOrEmpty(getSsoGuid())) {
+            if (getEmailVerified() == null ? Strings.isNullOrEmpty(getSsoGuid()) : !getEmailVerified()) {
                 return null;
             }
 
