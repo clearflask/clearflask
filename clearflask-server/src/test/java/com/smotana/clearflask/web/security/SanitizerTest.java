@@ -8,6 +8,7 @@ import com.google.inject.util.Modules;
 import com.kik.config.ice.ConfigSystem;
 import com.smotana.clearflask.store.ContentStore;
 import com.smotana.clearflask.testutil.AbstractTest;
+import com.smotana.clearflask.web.ApiException;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.Before;
 import org.junit.Test;
@@ -16,6 +17,8 @@ import org.mockito.Mockito;
 import java.util.Optional;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 
 @Slf4j
 public class SanitizerTest extends AbstractTest {
@@ -159,6 +162,33 @@ public class SanitizerTest extends AbstractTest {
         assertSanitize("Should be unsigned, data url not allowed",
                 "o",
                 "o<img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z/C/HgAGgwJ/lK3Q6wAAAABJRU5ErkJggg==\" />");
+    }
+
+    @Test(timeout = 10_000L)
+    public void testUserPic() throws Exception {
+        String url = "https://upload.clearflask.com/pic.jpeg";
+        Mockito.when(contentStoreMock.parseContentUrl(Mockito.anyString())).thenReturn(Optional.empty());
+        Mockito.when(contentStoreMock.parseContentUrl(url)).thenReturn(Optional.of(new ContentStore.ContentUrl(
+                url, "key", "pic.jpeg", null, PROJECT_ID, "user", ContentStore.ContentType.JPEG)));
+        Mockito.when(contentStoreMock.signUrl(Mockito.anyString(), Mockito.anyString())).thenReturn(Optional.empty());
+        Mockito.when(contentStoreMock.signUrl(PROJECT_ID, url)).thenReturn(Optional.of(url + "?signed"));
+
+        sanitizer.userPic(PROJECT_ID, "user", null, null);
+        sanitizer.userPic(PROJECT_ID, "user", "", "");
+        sanitizer.userPic(PROJECT_ID, "user", "uploaded", url);
+        assertUserPicRejected("user", "uploaded", "https://example.com/pic.gif");
+        assertUserPicRejected("other", "uploaded", url);
+        assertUserPicRejected("user", "a".repeat(51), null);
+        assertUserPicRejected("user", "uploaded", url + "?" + "a".repeat(4096));
+
+        assertEquals(url + "?signed", sanitizer.signPicUrl(PROJECT_ID, url));
+        assertNull(sanitizer.signPicUrl(PROJECT_ID, "https://example.com/pic.gif"));
+        assertNull(sanitizer.signPicUrl(PROJECT_ID, null));
+        assertNull(sanitizer.signPicUrl(PROJECT_ID, url + "?" + "a".repeat(4096)));
+    }
+
+    private void assertUserPicRejected(String userId, String pic, String picUrl) {
+        assertThrows(ApiException.class, () -> sanitizer.userPic(PROJECT_ID, userId, pic, picUrl));
     }
 
     void assertSanitize(String message, String expHtml, String inpHtml) {

@@ -80,6 +80,10 @@ public class Sanitizer {
     public static final long POST_TITLE_MAX_LENGTH = 100;
     public static final long CONTENT_MAX_LENGTH = 10_000;
     public static final long NAME_MAX_LENGTH = 30;
+    private static final long PIC_MAX_LENGTH = 50;
+    /** Uploaded pictures are stored with their presigned URL, which includes a session token of a few thousand characters */
+    private static final long PIC_URL_MAX_LENGTH = 4096;
+    private static final long PUSH_TOKEN_MAX_LENGTH = 4096;
     /**
      * If changed, also change in api-project.yaml
      */
@@ -155,6 +159,41 @@ public class Sanitizer {
     public void userName(String userName) {
         if (userName != null && userName.length() > NAME_MAX_LENGTH) {
             throw new ApiException(BAD_REQUEST, "Name is too long, must be at most " + NAME_MAX_LENGTH + " characters");
+        }
+    }
+
+    /**
+     * Only pictures uploaded by or for this user are allowed, an external URL would be loaded by everyone viewing their
+     * posts. Null leaves the picture unchanged and empty clears it.
+     */
+    public void userPic(String projectId, String userId, String pic, String picUrl) {
+        if (!isPicValid(pic)) {
+            throw new ApiException(BAD_REQUEST, "Picture type is too long, must be at most " + PIC_MAX_LENGTH + " characters");
+        }
+        if (Strings.isNullOrEmpty(picUrl)) {
+            return;
+        }
+        if (!isPicUrlValid(picUrl)) {
+            throw new ApiException(BAD_REQUEST, "Picture URL is too long, must be at most " + PIC_URL_MAX_LENGTH + " characters");
+        }
+        if (contentStore.parseContentUrl(picUrl)
+                .filter(contentUrl -> projectId.equals(contentUrl.getProjectId()) && userId.equals(contentUrl.getUserId()))
+                .isEmpty()) {
+            throw new ApiException(BAD_REQUEST, "Picture must be uploaded first");
+        }
+    }
+
+    public static boolean isPicValid(String pic) {
+        return pic == null || pic.length() <= PIC_MAX_LENGTH;
+    }
+
+    public static boolean isPicUrlValid(String picUrl) {
+        return picUrl == null || picUrl.length() <= PIC_URL_MAX_LENGTH;
+    }
+
+    public void pushToken(String pushToken) {
+        if (pushToken != null && pushToken.length() > PUSH_TOKEN_MAX_LENGTH) {
+            throw new ApiException(BAD_REQUEST, "Push token is too long, must be at most " + PUSH_TOKEN_MAX_LENGTH + " characters");
         }
     }
 
@@ -347,6 +386,14 @@ public class Sanitizer {
             return Optional.empty();
         }
         return contentStore.signUrl(projectId, coverImg);
+    }
+
+    /** Drops anything that was not uploaded to our service and renews the presigned URL. */
+    public String signPicUrl(String projectId, String picUrl) {
+        if (Strings.isNullOrEmpty(picUrl) || !isPicUrlValid(picUrl)) {
+            return null;
+        }
+        return contentStore.signUrl(projectId, picUrl).orElse(null);
     }
 
     public String richHtmlToPlaintext(String html) {
