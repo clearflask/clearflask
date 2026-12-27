@@ -795,6 +795,10 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                     .flatMap(p -> Optional.ofNullable(p.getAdmins()))
                     .map(PlanPricingAdmins::getAdditionalPrice)
                     .orElseThrow(() -> new ApiException(Response.Status.BAD_REQUEST, "Cannot add teammates to this plan"));
+            // Without a subscription, the charge would never be invoiced
+            if (adminAdditionalPrice > 0 && !env.isSelfHostLike() && !billing.hasActiveStripeSubscription(account)) {
+                throw new ApiException(Response.Status.BAD_REQUEST, "Please contact support to add teammates to your plan");
+            }
             billing.creditAdjustment(account.getAccountId(), -adminAdditionalPrice * accountUpdateAdmin.getAddExtraTeammates(), "Additional " + accountUpdateAdmin.getAddExtraTeammates() + " teammates");
             accountStore.updateAddons(account.getAccountId(), ImmutableMap.of(
                             PlanConstants.ADDON_EXTRA_TEAMMATE,
@@ -803,12 +807,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         }
         if (!Strings.isNullOrEmpty(accountUpdateAdmin.getBasePlanId())) {
             String newPlanid = accountUpdateAdmin.getBasePlanId();
-            Optional<Plan> newPlanOpt = (config.enableNonPublicPlans()
-                    ? planStore.getAllPlans().getPlans()
-                    : planStore.getAccountChangePlanOptions(account.getAccountId())).stream()
-                    .filter(p -> p.getBasePlanId().equals(newPlanid))
-                    .findAny();
-            if (!newPlanOpt.isPresent() || newPlanOpt.get().getComingSoon() == Boolean.TRUE) {
+            if (!canChangeToPlan(account, newPlanid)) {
                 log.warn("Account {} not allowed to change plans to {}",
                         account.getAccountId(), newPlanid);
                 throw new ApiException(Response.Status.INTERNAL_SERVER_ERROR, "Cannot change to this plan");
@@ -1148,6 +1147,14 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         // an abandoned Checkout leaves the account on its original plan rather than in
         // a paid-but-unpaid limbo.
         Optional<String> targetPlanIdOpt = Strings.isNullOrEmpty(planId) ? Optional.empty() : Optional.of(planId);
+        // The current plan is always allowed, so that a lapsed account on a retired plan can recover
+        if (targetPlanIdOpt.isPresent() && !planId.equals(account.getPlanid())) {
+            if (!canChangeToPlan(account, planId)) {
+                log.warn("Account {} not allowed to checkout plan {}", account.getAccountId(), planId);
+                throw new ApiException(Response.Status.BAD_REQUEST, "Cannot change to this plan");
+            }
+            planVerifyStore.verifyAccountMeetsPlanRestrictions(planId, account.getAccountId());
+        }
         return new com.smotana.clearflask.api.model.ContentUploadResponse(billing.createCheckoutSession(account, targetPlanIdOpt));
     }
 
@@ -1214,13 +1221,24 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
             throw new ApiException(Response.Status.BAD_REQUEST, "Account is not in good standing, please contact support.");
         }
 
-        CouponModel coupon = couponStore.redeem(couponId, account.getAccountId())
+        Optional<CouponModel> firstRedeemOpt = couponStore.redeemFirst(couponId, account.getAccountId());
+        String accountId = account.getAccountId();
+        CouponModel coupon = firstRedeemOpt
+                .or(() -> couponStore.check(couponId)
+                        .filter(c -> accountId.equals(c.getRedeemedAccountId())))
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Coupon expired or invalid"));
+        if (firstRedeemOpt.isEmpty() && coupon.getBasePlanId().equals(account.getPlanid())) {
+            // Already applied, a coupon counts only once towards stacking
+            return toAccountAdmin(account);
+        }
 
         PlanWithAddons planWithAddons = planStore.getCouponPlan(coupon, Optional.of(account.getAccountId()))
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Coupon plan is not available"));
 
-        account = changePlan(account, planWithAddons.getPlan().getBasePlanId(), planWithAddons.getAddons(), Optional.empty());
+        // Redeemed before but not applied, e.g. a plan change failed. This never stacks, even if a
+        // concurrent request just applied the same coupon.
+        ImmutableMap<String, String> addons = firstRedeemOpt.isPresent() ? planWithAddons.getAddons() : ImmutableMap.of();
+        account = changePlan(account, planWithAddons.getPlan().getBasePlanId(), addons, Optional.empty());
 
         return toAccountAdmin(account);
     }
@@ -1567,6 +1585,14 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
             throw new ApiException(Response.Status.UNAUTHORIZED);
         }
         // All good, return 2xx
+    }
+
+    private boolean canChangeToPlan(Account account, String newPlanid) {
+        return (config.enableNonPublicPlans()
+                ? planStore.getAllPlans().getPlans()
+                : planStore.getAccountChangePlanOptions(account.getAccountId())).stream()
+                .filter(p -> p.getBasePlanId().equals(newPlanid))
+                .anyMatch(p -> p.getComingSoon() != Boolean.TRUE);
     }
 
     private Account changePlan(Account account, String newPlanid, ImmutableMap<String, String> addons, Optional<Long> recurringPriceOpt) {
