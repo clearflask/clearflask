@@ -34,7 +34,7 @@ public interface UserStore {
     Pattern IMPORTED_USER_ID_PATTERN = Pattern.compile("slack-[UW][A-Z0-9]+|jira-([0-9a-f]{24}|[A-Za-z0-9]+:[A-Za-z0-9:_-]+)");
 
     default String genUserId(Optional<String> nameOpt) {
-        return nameOpt.map(IdUtil::contentUnique).orElseGet(IdUtil::randomId);
+        return nameOpt.map(IdUtil::contentSecret).orElseGet(IdUtil::randomId);
     }
 
     ListenableFuture<Void> createIndex(String projectId);
