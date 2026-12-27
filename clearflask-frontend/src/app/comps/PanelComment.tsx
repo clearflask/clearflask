@@ -66,6 +66,11 @@ class PanelComment extends Component<Props & ConnectProps & WithTranslation<'app
     props.callOnMount?.();
   }
 
+  componentDidUpdate(prevProps: ConnectProps) {
+    // Dropped when someone else signs in
+    if (!prevProps.callOnMount) this.props.callOnMount?.();
+  }
+
   render() {
     var content;
     switch (this.props.searchResult.status) {
