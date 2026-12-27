@@ -125,6 +125,18 @@ Get the domain
 {{- end }}
 
 {{/*
+Get the name of the LocalStack service. Older charts had "localstack" as a default that was never used.
+*/}}
+{{- define "clearflask.localstackHost" -}}
+{{- $host := default "" .Values.externalServices.s3.dnsResolverTo }}
+{{- $dynamoEndpoint := default "" .Values.externalServices.dynamodb.endpoint }}
+{{- if and $dynamoEndpoint (or (not $host) (eq $host "localstack")) }}
+{{- $host = (urlParse $dynamoEndpoint).hostname }}
+{{- end }}
+{{- $host }}
+{{- end }}
+
+{{/*
 Get the server API base path for connect
 */}}
 {{- define "clearflask.server.apiBasePath" -}}

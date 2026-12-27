@@ -41,6 +41,7 @@ helm list | grep -q clearflask-deps && {
     echo -e "${YELLOW}⚠️  clearflask-deps already installed, skipping...${NC}"
 } || {
     helm install clearflask-deps charts/clearflask-dependencies \
+      --set fullnameOverride=clearflask-deps \
       --set mysql.enabled=true \
       --set localstack.enabled=true \
       --set mysql.persistence.size=2Gi \
@@ -66,7 +67,7 @@ echo "🎯 Step 3/5: Installing ClearFlask..."
 helm list | grep -q "^clearflask\s" && {
     echo -e "${YELLOW}⚠️  ClearFlask already installed, upgrading...${NC}"
     helm upgrade clearflask charts/clearflask \
-      --reuse-values \
+      --reset-then-reuse-values \
       --set server.secrets.tokenSignerPrivKey="$TOKEN_SIGNER" \
       --set server.secrets.cursorSharedKey="$CURSOR_KEY" \
       --set server.secrets.ssoSecretKey="$SSO_SECRET" \

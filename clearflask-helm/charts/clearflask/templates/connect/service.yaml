@@ -4,6 +4,10 @@ metadata:
   name: {{ include "clearflask.connect.fullname" . }}
   labels:
     {{- include "clearflask.connect.labels" . | nindent 4 }}
+  {{- if .Values.connect.service.gkeBackendConfig }}
+  annotations:
+    cloud.google.com/backend-config: {{ dict "default" (include "clearflask.connect.fullname" .) | toJson | quote }}
+  {{- end }}
 spec:
   type: {{ .Values.connect.service.type }}
   ports:

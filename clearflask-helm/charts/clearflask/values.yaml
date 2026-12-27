@@ -16,12 +16,13 @@ server:
 
   image:
     repository: ghcr.io/clearflask/clearflask-server
-    tag: "2.7.9"
+    # Defaults to the version of this chart
+    tag: ""
     pullPolicy: IfNotPresent
 
   # Server configuration
   config:
-    # ClearFlask environment (PRODUCTION_SELF_HOST, PRODUCTION_AWS, DEVELOPMENT_LOCAL)
+    # ClearFlask environment. Keep PRODUCTION_SELF_HOST, also when using AWS services.
     environment: "PRODUCTION_SELF_HOST"
 
     # Search engine choice: READWRITE_MYSQL or READWRITE_ELASTICSEARCH
@@ -45,6 +46,10 @@ server:
 
     # Secure auth cookies (set to true if using HTTPS)
     authCookieSecure: false
+
+    # Any other settings, one "name=value" per line, as found in config-selfhost.cfg of the server.
+    # Do not repeat a setting that this chart already sets.
+    extraProperties: ""
 
   # Server secrets (REQUIRED - generate these before installing)
   secrets:
@@ -83,6 +88,35 @@ server:
       privateKeyPem: ""
       webhookSecret: ""
       clientSecret: ""
+
+    # Optional: GitLab integration
+    # Create an OAuth application with redirect URI https://<domain>/dashboard/settings/project/gitlab
+    # and scopes: api, read_user
+    gitlab:
+      enabled: false
+      clientId: ""
+      clientSecret: ""
+      # Generate once and keep, changing it disconnects linked projects: openssl rand -hex 32
+      webhookSecret: ""
+
+    # Optional: Jira integration
+    # Create an OAuth 2.0 (3LO) app with callback URL https://<domain>/dashboard/settings/project/jira
+    # and scopes: read:jira-work, write:jira-work, manage:jira-webhook
+    jira:
+      enabled: false
+      clientId: ""
+      clientSecret: ""
+      # Generate once and keep, changing it disconnects linked projects: openssl rand -hex 32
+      webhookSecret: ""
+
+    # Optional: Slack integration
+    # Create a Slack app with redirect URL https://<domain>/dashboard/settings/project/slack
+    # See config-selfhost.cfg of the server for the scopes and events it needs
+    slack:
+      enabled: false
+      clientId: ""
+      clientSecret: ""
+      signingSecret: ""
 
     # Optional: OpenAI for AI features
     openai:
@@ -196,7 +230,8 @@ connect:
 
   image:
     repository: ghcr.io/clearflask/clearflask-connect
-    tag: "2.7.9"
+    # Defaults to the version of this chart
+    tag: ""
     pullPolicy: IfNotPresent
 
   # Connect configuration
@@ -236,6 +271,8 @@ connect:
     type: ClusterIP
     httpPort: 9080
     httpsPort: 9443
+    # GKE Ingress only: check the health of Connect on a path that is not redirected to HTTPS
+    gkeBackendConfig: false
 
   # Resource limits
   resources:
@@ -251,6 +288,10 @@ connect:
     httpGet:
       path: /
       port: 9080
+      # With forceRedirectHttpToHttps the probe is otherwise redirected to HTTPS, which this port does not speak
+      httpHeaders:
+        - name: X-Forwarded-Proto
+          value: https
     initialDelaySeconds: 30
     periodSeconds: 10
     timeoutSeconds: 5
@@ -261,6 +302,10 @@ connect:
     httpGet:
       path: /
       port: 9080
+      # With forceRedirectHttpToHttps the probe is otherwise redirected to HTTPS, which this port does not speak
+      httpHeaders:
+        - name: X-Forwarded-Proto
+          value: https
     initialDelaySeconds: 10
     periodSeconds: 5
     timeoutSeconds: 3
@@ -361,9 +406,11 @@ externalServices:
     scheme: "http"
     # Hostname for pre-signed URLs
     hostname: "local-upload.s3.localhost.localstack.cloud:4566"
-    # Proxy configuration (for LocalStack)
+    # Only used while the endpoint is under localhost.localstack.cloud, a name that points every pod to itself:
+    # whether to serve images through ClearFlask, as browsers cannot reach LocalStack either
     proxyEnabled: true
-    dnsResolverTo: "localstack"
+    # and the name of the LocalStack service. Defaults to the host of externalServices.dynamodb.endpoint.
+    dnsResolverTo: ""
     # AWS region
     signingRegion: "us-east-1"
     productionRegion: "us-east-1"

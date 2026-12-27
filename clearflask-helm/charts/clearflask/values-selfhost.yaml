@@ -108,7 +108,6 @@ externalServices:
     scheme: "http"
     hostname: "clearflask-upload.s3.localhost.localstack.cloud:4566"
     proxyEnabled: true
-    dnsResolverTo: "localstack"
     signingRegion: "us-east-1"
     productionRegion: "us-east-1"
 

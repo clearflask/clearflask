@@ -40,6 +40,7 @@ This Helm chart provides optional in-cluster infrastructure components for Clear
 
 ```bash
 helm install clearflask-deps . \
+  --set fullnameOverride=clearflask-deps \
   --set mysql.enabled=true \
   --set localstack.enabled=true \
   --set mysql.auth.rootPassword="$MYSQL_PASSWORD"
@@ -47,10 +48,15 @@ helm install clearflask-deps . \
 
 Pass the same password to the clearflask chart with `--set externalServices.mysql.password="$MYSQL_PASSWORD"`.
 
+Keep `fullnameOverride=clearflask-deps`: the clearflask chart expects the services under that name. Do not add it to an
+existing release, as that would create new, empty volumes. Set the hosts in `externalServices` to the names of the
+services instead, see `kubectl get svc`.
+
 ### With ElasticSearch
 
 ```bash
 helm install clearflask-deps . \
+  --set fullnameOverride=clearflask-deps \
   --set mysql.enabled=false \
   --set elasticsearch.enabled=true \
   --set localstack.enabled=true
@@ -60,6 +66,7 @@ helm install clearflask-deps . \
 
 ```bash
 helm install clearflask-deps . \
+  --set fullnameOverride=clearflask-deps \
   --set mysql.enabled=true \
   --set localstack.enabled=false
 ```

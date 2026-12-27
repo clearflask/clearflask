@@ -15,5 +15,5 @@ spec:
     - name: wget-connect
       image: busybox
       command: ['wget']
-      args: ['{{ include "clearflask.connect.fullname" . }}:80/']
+      args: ['--header', 'X-Forwarded-Proto: https', '{{ include "clearflask.connect.fullname" . }}:80/']
   restartPolicy: Never

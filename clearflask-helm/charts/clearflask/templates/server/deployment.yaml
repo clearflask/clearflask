@@ -1,3 +1,6 @@
+{{- if eq .Values.server.config.environment "PRODUCTION_AWS" }}
+{{- fail "server.config.environment PRODUCTION_AWS ignores all settings of this chart, use PRODUCTION_SELF_HOST. AWS services work with it too." }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -35,7 +38,7 @@ spec:
         {{- toYaml .Values.server.podSecurityContext | nindent 8 }}
       containers:
         - name: server
-          image: "{{ .Values.server.image.repository }}:{{ .Values.server.image.tag }}"
+          image: "{{ .Values.server.image.repository }}:{{ .Values.server.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.server.image.pullPolicy }}
           securityContext:
             {{- toYaml .Values.server.securityContext | nindent 12 }}
