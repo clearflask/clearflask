@@ -527,6 +527,9 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         if (!securityContext.isUserInRole(Role.PROJECT_ADMIN)) {
             assertModeratorCanDelete(projectId, userId);
         }
+        if (isSelf(userId)) {
+            withdrawIdeaSupport(projectId, userId);
+        }
         deleteUsers(projectId, ImmutableList.of(userId));
     }
 

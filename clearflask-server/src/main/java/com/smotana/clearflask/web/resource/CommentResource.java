@@ -23,6 +23,7 @@ import com.smotana.clearflask.store.CommentStore.CommentModel;
 import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.ProjectStore.WebhookListener.ResourceType;
 import com.smotana.clearflask.store.UserStore.UserModel;
+import com.smotana.clearflask.store.UserStore.UserSession;
 import com.smotana.clearflask.store.VoteStore.VoteValue;
 import com.smotana.clearflask.store.impl.DynamoElasticCommentStore;
 import com.smotana.clearflask.util.BloomFilters;
@@ -225,7 +226,13 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
         gitHubStore.cfCommentCreatedAsync(project, idea, commentModel, user);
         jiraStore.cfCommentCreatedAsync(project, idea, commentModel, user);
         webhookService.eventCommentNew(idea, commentModel, user);
-        return commentModel.toCommentWithVote(VoteOption.UPVOTE, sanitizer);
+        // The author's vote is not the vote of whoever created the comment on their behalf
+        boolean isAuthor = getExtendedPrincipal()
+                .flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedUserSessionOpt)
+                .map(UserSession::getUserId)
+                .filter(user.getUserId()::equals)
+                .isPresent();
+        return commentModel.toCommentWithVote(isAuthor ? VoteOption.UPVOTE : null, sanitizer);
     }
 
     @RolesAllowed({Role.PROJECT_ANON})
