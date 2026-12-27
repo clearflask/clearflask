@@ -176,7 +176,7 @@ public class WeeklyDigestService extends ManagedService {
                 .setNameFormat("WeeklyDigestService-worker-%d").build()));
         Duration nextRuntime = getNextRuntime(now(), config.sendAtTime(), config.jitterSeconds());
         log.info("Weekly digest next runtime {}", nextRuntime);
-        executor.scheduleAtFixedRate(this::processAll, nextRuntime, Duration.ofDays(1));
+        executor.scheduleAtFixedRate(this::processAllSafely, nextRuntime, Duration.ofDays(1));
     }
 
     @Override
@@ -185,8 +185,18 @@ public class WeeklyDigestService extends ManagedService {
         executor.awaitTermination(30, TimeUnit.SECONDS);
     }
 
+    /** An exception would cancel all later runs */
+    private void processAllSafely() {
+        try {
+            processAll();
+        } catch (Exception ex) {
+            log.error("Weekly digest: run failed", ex);
+        }
+    }
+
+    @VisibleForTesting
     @Extern
-    private void processAll() {
+    void processAll() {
         synchronized (this) {
             if (!config.enabled()) {
                 return;
@@ -205,31 +215,44 @@ public class WeeklyDigestService extends ManagedService {
             long countFailed = 0;
             long countSent = 0;
             long countSkipped = 0;
-            Optional<String> cursorOpt = Optional.empty();
-            do {
-                SearchAccountsResponse searchAccountsResponse = accountStore.searchAccounts(AccountSearchSuperAdmin.builder()
-                        .filterStatus(ImmutableList.of(SubscriptionStatus.ACTIVE, SubscriptionStatus.ACTIVETRIAL))
-                        // Pre-filtering by planid, will be checked again below
-                        .filterPlanid(CommonPlanVerifyStore.PLANS_WITHOUT_WEEKLY_DIGEST.asList())
-                        .invertPlanid(true)
-                        .build(), true, cursorOpt, Optional.empty());
-                cursorOpt = searchAccountsResponse.getCursorOpt();
-                for (Account account : searchAccountsResponse.getAccounts()) {
-                    // Process each account individually
-                    try {
-                        boolean isSent = processAccount(digestRun, account);
-                        if (isSent) {
-                            countSent++;
-                        } else {
-                            countSkipped++;
+            try {
+                Optional<String> cursorOpt = Optional.empty();
+                do {
+                    SearchAccountsResponse searchAccountsResponse = accountStore.searchAccounts(AccountSearchSuperAdmin.builder()
+                            .filterStatus(ImmutableList.of(SubscriptionStatus.ACTIVE, SubscriptionStatus.ACTIVETRIAL))
+                            // Pre-filtering by planid, will be checked again below
+                            .filterPlanid(CommonPlanVerifyStore.PLANS_WITHOUT_WEEKLY_DIGEST.asList())
+                            .invertPlanid(true)
+                            .build(), true, cursorOpt, Optional.empty());
+                    cursorOpt = searchAccountsResponse.getCursorOpt();
+                    for (Account account : searchAccountsResponse.getAccounts()) {
+                        // Process each account individually
+                        try {
+                            boolean isSent = processAccount(digestRun, account);
+                            if (isSent) {
+                                countSent++;
+                            } else {
+                                countSkipped++;
+                            }
+                        } catch (Exception ex) {
+                            countFailed++;
+                            log.warn("Weekly digest: Failed to process account {} {}",
+                                    account.getEmail(), account.getAccountId(), ex);
                         }
-                    } catch (Exception ex) {
-                        countFailed++;
-                        log.warn("Weekly digest: Failed to process account {} {}",
-                                account.getEmail(), account.getAccountId(), ex);
                     }
+                } while (cursorOpt.isPresent());
+            } catch (Exception ex) {
+                if (countSent == 0) {
+                    // Try this week again on the next run
+                    unlock(digestRun);
+                } else {
+                    // Trying again would send another digest to the accounts that already got one
+                    complete(digestRun);
+                    log.error("Weekly digest: aborted, remaining accounts are skipped this week, {} sent {} skipped {} failed",
+                            countSent, countSkipped, countFailed);
                 }
-            } while (cursorOpt.isPresent());
+                throw ex;
+            }
 
             // Signal completion
             complete(digestRun);
@@ -426,6 +449,11 @@ public class WeeklyDigestService extends ManagedService {
     boolean lock(Instant now) {
         DigestRun digestRun = new DigestRun(ZonedDateTime.ofInstant(now, ZoneId.of(configApp.zoneId())));
         return lock(digestRun);
+    }
+
+    private void unlock(DigestRun digestRun) {
+        weeklyDigestWorkSchema.table().deleteItem(weeklyDigestWorkSchema.primaryKey(Map.of(
+                "weekStart", digestRun.getStart())));
     }
 
     private boolean lock(DigestRun digestRun) {

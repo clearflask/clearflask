@@ -85,13 +85,22 @@ public class TrialEndingReminderService extends ManagedService {
                 .setNameFormat("TrialEndingReminderService-worker-%d").build()));
         Duration nextRuntime = WeeklyDigestService.getNextRuntime(now(), config.sendAtTime(), config.jitterSeconds());
         log.info("TrialEndingReminderService next runtime {}", nextRuntime);
-        executor.scheduleAtFixedRate(this::processAll, nextRuntime, Duration.ofDays(1));
+        executor.scheduleAtFixedRate(this::processAllSafely, nextRuntime, Duration.ofDays(1));
     }
 
     @Override
     protected void serviceStop() throws Exception {
         executor.shutdownNow();
         executor.awaitTermination(30, TimeUnit.SECONDS);
+    }
+
+    /** An exception would cancel all later runs */
+    private void processAllSafely() {
+        try {
+            processAll();
+        } catch (Exception ex) {
+            log.error("Trial Ending Reminder: run failed", ex);
+        }
     }
 
     @Extern
