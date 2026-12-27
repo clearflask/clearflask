@@ -905,8 +905,22 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
     @Extern
     @Override
     public Account setStripeCustomerId(String accountId, Optional<String> stripeCustomerIdOpt) {
-        ExpressionBuilder expressionBuilder = accountSchema.expressionBuilder()
-                .conditionExists();
+        return setStripeCustomerId(accountId, stripeCustomerIdOpt, accountSchema.expressionBuilder()
+                .conditionExists());
+    }
+
+    @Override
+    public Optional<Account> linkStripeCustomer(String accountId, String stripeCustomerId) {
+        try {
+            return Optional.of(setStripeCustomerId(accountId, Optional.of(stripeCustomerId), accountSchema.expressionBuilder()
+                    .conditionExists()
+                    .conditionFieldNotExists("stripeCustomerId")));
+        } catch (ConditionalCheckFailedException ex) {
+            return Optional.empty();
+        }
+    }
+
+    private Account setStripeCustomerId(String accountId, Optional<String> stripeCustomerIdOpt, ExpressionBuilder expressionBuilder) {
         if (stripeCustomerIdOpt.isPresent()) {
             expressionBuilder.set("stripeCustomerId", stripeCustomerIdOpt.get())
                     .set(accountByStripeCustomerIdSchema.partitionKeyName(), accountByStripeCustomerIdSchema.partitionKey(Map.of("stripeCustomerId", stripeCustomerIdOpt.get())).getValue())
@@ -1435,10 +1449,11 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
     }
 
     @Override
-    public Account setTrialReminderSent(String accountId) {
+    public Account setTrialReminderSent(String accountId, Instant trialEnd) {
         Expression expression = accountSchema.expressionBuilder()
                 .conditionExists()
                 .set("trialEndingReminderSent", true)
+                .set("trialEndingReminderSentFor", trialEnd)
                 .build();
         Account account = accountSchema.fromItem(accountSchema.table().updateItem(new UpdateItemSpec()
                         .withPrimaryKey(accountSchema.primaryKey(Map.of("accountId", accountId)))

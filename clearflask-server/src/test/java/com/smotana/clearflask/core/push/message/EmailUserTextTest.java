@@ -165,6 +165,20 @@ public class EmailUserTextTest extends AbstractTest {
     }
 
     @Test(timeout = 10_000L)
+    public void billingEmailsMatchTheSituation() {
+        when(planStore.prettifyPlanName(any())).thenReturn("Plan");
+        Account account = mock(Account.class);
+        when(account.getEmail()).thenReturn("admin@example.test");
+        when(account.getAccountId()).thenReturn("account");
+        assertEquals("Billing starting - Thank you", onTrialEnded.email(account, LINK, true).getSubject());
+        assertTrue(onTrialEnded.email(account, LINK, false).getSubject().startsWith("Free Trial Ended"));
+
+        Email email = onPaymentFailed.email(LINK, "account", "a@example.com", 9.99, true, true);
+        assertTrue(email.getContentText(), email.getContentText().contains("$9.99 has failed. You are asked for additional information"));
+        assertTrue(email.getContentHtml(), email.getContentHtml().contains("Confirm payment"));
+    }
+
+    @Test(timeout = 10_000L)
     public void testPlaceholdersInUserTextStayLiteral() throws Exception {
         for (String placeholder : PLACEHOLDERS) {
             String text = "evil.co/?" + placeholder;

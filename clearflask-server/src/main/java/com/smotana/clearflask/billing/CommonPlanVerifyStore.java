@@ -3,6 +3,7 @@
 package com.smotana.clearflask.billing;
 
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
@@ -12,6 +13,8 @@ import com.google.inject.Inject;
 import com.google.inject.Module;
 import com.google.inject.Singleton;
 import com.smotana.clearflask.api.model.ConfigAdmin;
+import com.smotana.clearflask.api.model.Integrations;
+import com.smotana.clearflask.api.model.NotificationMethods;
 import com.smotana.clearflask.api.model.Onboarding;
 import com.smotana.clearflask.api.model.Whitelabel;
 import com.smotana.clearflask.core.ServiceInjector;
@@ -316,6 +319,48 @@ public class CommonPlanVerifyStore implements PlanVerifyStore {
     }
 
     @Override
+    public void verifyConfigUpdateMeetsPlanRestrictions(String planId, String accountId, ConfigAdmin configPrevious, ConfigAdmin config) throws RequiresUpgradeException {
+        verifyConfigMeetsPlanRestrictions(planId, accountId, withoutFeaturesInUse(configPrevious, config));
+    }
+
+    /** Turns off the restricted features of the config that the previous one already had turned on */
+    private static ConfigAdmin withoutFeaturesInUse(ConfigAdmin previous, ConfigAdmin config) {
+        Onboarding onboarding = config.getUsers().getOnboarding();
+        Onboarding onboardingPrevious = previous.getUsers().getOnboarding();
+        NotificationMethods methods = onboarding.getNotificationMethods();
+        NotificationMethods methodsPrevious = onboardingPrevious.getNotificationMethods();
+        Whitelabel whitelabel = config.getStyle().getWhitelabel();
+        Integrations integrationsPrevious = previous.getIntegrations();
+        return config.toBuilder()
+                .domain(Strings.isNullOrEmpty(previous.getDomain()) ? config.getDomain() : null)
+                .noIndex(previous.getNoIndex() == Boolean.TRUE ? null : config.getNoIndex())
+                .github(previous.getGithub() == null ? config.getGithub() : null)
+                .integrations(config.getIntegrations().toBuilder()
+                        .googleAnalytics(integrationsPrevious.getGoogleAnalytics() == null ? config.getIntegrations().getGoogleAnalytics() : null)
+                        .hotjar(integrationsPrevious.getHotjar() == null ? config.getIntegrations().getHotjar() : null)
+                        .intercom(integrationsPrevious.getIntercom() == null ? config.getIntegrations().getIntercom() : null)
+                        .build())
+                .style(config.getStyle().toBuilder()
+                        .templates(previous.getStyle().getTemplates() == null ? config.getStyle().getTemplates() : null)
+                        .whitelabel(Whitelabel.PoweredByEnum.SHOW.equals(previous.getStyle().getWhitelabel().getPoweredBy())
+                                ? whitelabel
+                                : whitelabel.toBuilder().poweredBy(Whitelabel.PoweredByEnum.SHOW).build())
+                        .build())
+                .users(config.getUsers().toBuilder()
+                        .onboarding(onboarding.toBuilder()
+                                .visibility(onboardingPrevious.getVisibility() == Onboarding.VisibilityEnum.PRIVATE
+                                        ? Onboarding.VisibilityEnum.PUBLIC
+                                        : onboarding.getVisibility())
+                                .notificationMethods(methods.toBuilder()
+                                        .sso(methodsPrevious.getSso() == null ? methods.getSso() : null)
+                                        .oauth(methodsPrevious.getOauth().isEmpty() ? methods.getOauth() : ImmutableList.of())
+                                        .build())
+                                .build())
+                        .build())
+                .build();
+    }
+
+    @Override
     public void verifyConfigChangeMeetsRestrictions(boolean isSuperAdmin, Optional<ConfigAdmin> configAdminPreviousOpt, ConfigAdmin configAdmin) throws ApiException {
         // Allow Super admins and all of selfhost to change search engine
         if ((!isSuperAdmin && !env.isSelfHostLike())
@@ -383,7 +428,7 @@ public class CommonPlanVerifyStore implements PlanVerifyStore {
             case "pro-lifetime":
             case "pitchground-a-lifetime":
             case "cloud-free":
-            case "cloud-starter-free":
+            case "cloud-starter-monthly":
                 teammateLimitOpt = Optional.of(1L);
                 break;
             case "pitchground-b-lifetime":

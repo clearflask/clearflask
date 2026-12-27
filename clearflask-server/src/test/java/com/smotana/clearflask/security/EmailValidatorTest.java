@@ -31,6 +31,11 @@ public class EmailValidatorTest {
             }
         }
         simple.assertValid("admin+tag@example.com");
+        for (EmailValidator validator : new EmailValidator[]{simple, checkMail}) {
+            String email = "a".repeat(310) + "@example.com";
+            assertThrows(ApiException.class, () -> validator.assertValid(email));
+            assertEquals(EmailValidator.EmailValidResult.INVALID, validator.checkValid(email));
+        }
     }
 
     @Test

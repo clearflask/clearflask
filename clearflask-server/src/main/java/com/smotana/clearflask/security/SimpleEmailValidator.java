@@ -30,7 +30,7 @@ public class SimpleEmailValidator implements EmailValidator {
     }
 
     public boolean checkValidInternal(String email) {
-        if (!EmailUtil.isPlainAddress(email)) {
+        if (!EmailUtil.isPlainAddress(email) || email.length() > EmailUtil.MAX_LENGTH) {
             log.info("Denying email as invalid {}", email);
             return false;
         }

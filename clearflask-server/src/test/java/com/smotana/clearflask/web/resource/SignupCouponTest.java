@@ -3,6 +3,7 @@
 package com.smotana.clearflask.web.resource;
 
 import com.smotana.clearflask.api.model.AccountSignupAdmin;
+import com.smotana.clearflask.api.model.SubscriptionStatus;
 import com.smotana.clearflask.billing.CouponStore;
 import com.smotana.clearflask.billing.CouponStore.CouponModel;
 import com.smotana.clearflask.core.ServiceInjector.Environment;
@@ -13,13 +14,16 @@ import com.smotana.clearflask.web.security.ExtendedSecurityContext;
 import com.smotana.clearflask.web.security.Sanitizer;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
 
 import javax.inject.Inject;
 import javax.ws.rs.core.Response;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
+import java.util.stream.Collectors;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
@@ -75,6 +79,20 @@ public class SignupCouponTest {
         when(accounts.createAccount(any())).thenThrow(new ApiException(Response.Status.CONFLICT, "test"));
         assertStatus(Response.Status.CONFLICT, null);
         verify(coupons).release(coupon, "new-account");
+    }
+
+    @Test
+    public void licenseIsNotActiveBeforePayment() {
+        when(accounts.isEmailAvailable("a@example.com")).thenReturn(true);
+        when(accounts.createAccount(any())).thenThrow(new ApiException(Response.Status.CONFLICT, "test"));
+        for (String planId : new String[]{"selfhost-monthly2", "pro-lifetime", "cloud-monthly2"}) {
+            when(coupons.redeem("coupon", "new-account")).thenReturn(Optional.of(coupon.toBuilder().basePlanId(planId).build()));
+            assertStatus(Response.Status.CONFLICT, null);
+        }
+        ArgumentCaptor<AccountStore.Account> created = ArgumentCaptor.forClass(AccountStore.Account.class);
+        verify(accounts, times(3)).createAccount(created.capture());
+        assertEquals(List.of(SubscriptionStatus.NOPAYMENTMETHOD, SubscriptionStatus.ACTIVE, SubscriptionStatus.ACTIVETRIAL),
+                created.getAllValues().stream().map(AccountStore.Account::getStatus).collect(Collectors.toList()));
     }
 
     private void assertStatus(Response.Status status, String invitationId) {

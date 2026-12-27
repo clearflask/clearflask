@@ -40,6 +40,8 @@ public class FakeStripe implements AutoCloseable {
     public final Map<String, JsonObject> subscriptions = new LinkedHashMap<>();
     public final Map<String, JsonObject> sessions = new LinkedHashMap<>();
     public final Map<String, JsonObject> invoices = new LinkedHashMap<>();
+    public final Map<String, JsonObject> prices = new LinkedHashMap<>();
+    public final Map<String, String> paymentIntentStatuses = new ConcurrentHashMap<>();
     private final Map<String, JsonObject> customers = new LinkedHashMap<>();
     private final Map<String, String> replays = new ConcurrentHashMap<>();
     private final Set<String> failedKeys = ConcurrentHashMap.newKeySet();
@@ -51,6 +53,8 @@ public class FakeStripe implements AutoCloseable {
     /** Error returned for {@link #failOn} instead of a server error */
     public volatile String failWith = null;
     public volatile int failStatus = 404;
+    /** Products and prices are listed one per page, and any page after the first fails */
+    public volatile boolean failNextPages = false;
     /** Resuming leaves the subscription paused with an open invoice of this id */
     public volatile String unpaidInvoiceOnResume = null;
     public final Map<String, List<String>> attachedPaymentMethods = new ConcurrentHashMap<>();
@@ -59,6 +63,9 @@ public class FakeStripe implements AutoCloseable {
         server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
         server.createContext("/", this::handle);
         server.start();
+        for (String planId : List.of("cloud-monthly2", "cloud-yearly", "selfhost-monthly2")) {
+            addPrice("price_" + planId, planId, 2900, 0);
+        }
         Stripe.apiKey = "sk_test_fake";
         Stripe.overrideApiBase("http://127.0.0.1:" + server.getAddress().getPort());
     }
@@ -68,6 +75,23 @@ public class FakeStripe implements AutoCloseable {
         server.stop(0);
         Stripe.overrideApiBase(prevApiBase);
         Stripe.apiKey = prevApiKey;
+    }
+
+    public JsonObject addPrice(String id, String planId, long amount, long created) {
+        JsonObject metadata = new JsonObject();
+        metadata.addProperty("clearflask_plan_id", planId);
+        JsonObject recurring = new JsonObject();
+        recurring.addProperty("interval", "month");
+        JsonObject price = new JsonObject();
+        price.addProperty("id", id);
+        price.addProperty("object", "price");
+        price.addProperty("active", true);
+        price.addProperty("unit_amount", amount);
+        price.addProperty("created", created);
+        price.add("recurring", recurring);
+        price.add("metadata", metadata);
+        prices.put(id, price);
+        return price;
     }
 
     public JsonObject addSubscription(String id, String customerId, String accountId, String planId, String status, long created) {
@@ -145,6 +169,10 @@ public class FakeStripe implements AutoCloseable {
         String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
         Map<String, String> params = parse("GET".equals(method) ? exchange.getRequestURI().getRawQuery() : body);
         String key = exchange.getRequestHeaders().getFirst("Idempotency-Key");
+        if (params.containsKey("starting_after")) {
+            respond(exchange, 500, "{\"error\":{\"type\":\"api_error\",\"message\":\"failed by test\"}}");
+            return;
+        }
         if (failOn != null && (method + " " + path).startsWith(failOn) || key != null && failedKeys.contains(key)) {
             if (failWith != null) {
                 respond(exchange, failStatus, failWith);
@@ -159,7 +187,14 @@ public class FakeStripe implements AutoCloseable {
         String response = key == null ? null : replays.get(key);
         if (response == null) {
             requests.add(new Request(method, path, params));
-            response = process(method, path, params).toString();
+            JsonObject result = process(method, path, params);
+            if (failNextPages && "GET".equals(method) && (path.equals("/v1/products") || path.equals("/v1/prices"))) {
+                JsonObject firstPage = list(List.of(result.getAsJsonArray("data").get(0).getAsJsonObject()));
+                firstPage.addProperty("has_more", true);
+                firstPage.addProperty("url", path);
+                result = firstPage;
+            }
+            response = result.toString();
             if (key != null) {
                 replays.put(key, response);
             }
@@ -170,7 +205,19 @@ public class FakeStripe implements AutoCloseable {
     private JsonObject process(String method, String path, Map<String, String> params) {
         List<String> parts = Splitter.on('/').omitEmptyStrings().splitToList(path);
         String id = parts.get(parts.size() - 1);
-        if (path.equals("/v1/subscriptions")) {
+        if (path.equals("/v1/subscriptions") && "POST".equals(method)) {
+            return addSubscription("sub_new_" + (subscriptions.size() + 1), params.get("customer"),
+                    params.get("metadata[clearflask_account_id]"), params.get("metadata[clearflask_plan_id]"),
+                    params.containsKey("trial_period_days") ? "trialing" : "incomplete", subscriptions.size() + 1);
+        } else if (path.equals("/v1/customers")) {
+            return customer("cus_new_" + (customers.size() + 1));
+        } else if (path.startsWith("/v1/payment_intents/")) {
+            JsonObject paymentIntent = new JsonObject();
+            paymentIntent.addProperty("id", id);
+            paymentIntent.addProperty("object", "payment_intent");
+            paymentIntent.addProperty("status", paymentIntentStatuses.get(id));
+            return paymentIntent;
+        } else if (path.equals("/v1/subscriptions")) {
             return list(subscriptions.values().stream()
                     .filter(s -> !params.containsKey("customer") || params.get("customer").equals(s.get("customer").getAsString()))
                     .collect(Collectors.toList()));
@@ -202,6 +249,13 @@ public class FakeStripe implements AutoCloseable {
             if ("DELETE".equals(method)) {
                 sub.addProperty("status", "canceled");
                 sub.addProperty("ended_at", System.currentTimeMillis() / 1000);
+            } else if (params.containsKey("metadata[clearflask_overdue_cancelled]")) {
+                String value = params.get("metadata[clearflask_overdue_cancelled]");
+                if (value.isEmpty()) {
+                    sub.getAsJsonObject("metadata").remove("clearflask_overdue_cancelled");
+                } else {
+                    sub.getAsJsonObject("metadata").addProperty("clearflask_overdue_cancelled", value);
+                }
             } else if (params.containsKey("cancel_at_period_end")) {
                 sub.addProperty("cancel_at_period_end", Boolean.parseBoolean(params.get("cancel_at_period_end")));
             } else if (params.containsKey("metadata[clearflask_plan_id]")) {
@@ -226,16 +280,36 @@ public class FakeStripe implements AutoCloseable {
                 setPaymentMethod(id, params.get("invoice_settings[default_payment_method]"));
             }
             return customer;
+        } else if (path.equals("/v1/products")) {
+            return list(prices.values().stream()
+                    .map(price -> price.getAsJsonObject("metadata").get("clearflask_plan_id").getAsString())
+                    .distinct()
+                    .map(planId -> {
+                        JsonObject metadata = new JsonObject();
+                        metadata.addProperty("clearflask_plan_id", planId);
+                        JsonObject product = new JsonObject();
+                        product.addProperty("id", "prod_" + planId);
+                        product.addProperty("object", "product");
+                        product.add("metadata", metadata);
+                        return product;
+                    }).collect(Collectors.toList()));
+        } else if (path.equals("/v1/prices") && "POST".equals(method)) {
+            JsonObject price = addPrice("price_new_" + (prices.size() + 1), params.get("metadata[clearflask_plan_id]"),
+                    Long.parseLong(params.get("unit_amount")), prices.size() + 1);
+            price.getAsJsonObject("recurring").addProperty("interval", params.get("recurring[interval]"));
+            return price;
         } else if (path.equals("/v1/prices")) {
-            return list(List.of("cloud-monthly2", "cloud-yearly", "selfhost-monthly2").stream().map(planId -> {
-                JsonObject metadata = new JsonObject();
-                metadata.addProperty("clearflask_plan_id", planId);
-                JsonObject price = new JsonObject();
-                price.addProperty("id", "price_" + planId);
-                price.addProperty("object", "price");
-                price.add("metadata", metadata);
-                return price;
-            }).collect(Collectors.toList()));
+            // Newest first
+            return list(prices.values().stream()
+                    .filter(price -> price.get("active").getAsBoolean())
+                    .sorted((a, b) -> Long.compare(b.get("created").getAsLong(), a.get("created").getAsLong()))
+                    .collect(Collectors.toList()));
+        } else if (path.startsWith("/v1/prices/")) {
+            JsonObject price = prices.get(id);
+            if (params.containsKey("active")) {
+                price.addProperty("active", Boolean.parseBoolean(params.get("active")));
+            }
+            return price;
         } else if (path.equals("/v1/checkout/sessions")) {
             JsonObject session = new JsonObject();
             String sessionId = "cs_" + (sessions.size() + 1);

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.billing;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -22,6 +23,7 @@ import com.stripe.model.ProductFeature;
 import com.stripe.model.entitlements.Feature;
 import com.stripe.param.PriceCreateParams;
 import com.stripe.param.PriceListParams;
+import com.stripe.param.PriceUpdateParams;
 import com.stripe.param.ProductCreateParams;
 import com.stripe.param.ProductFeatureCreateParams;
 import com.stripe.param.ProductFeatureListParams;
@@ -34,6 +36,8 @@ import lombok.AllArgsConstructor;
 import lombok.Value;
 import lombok.extern.slf4j.Slf4j;
 
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -145,6 +149,8 @@ public class StripeProvisioner {
     private com.smotana.clearflask.web.Application.Config configApp;
     @Inject
     private ServiceSecretStore serviceSecretStore;
+    @Inject
+    private StripeBilling stripeBilling;
 
     /** Public-facing app URL derived from {@code Application.Config.domain}. */
     private String publicUrl() {
@@ -224,21 +230,18 @@ public class StripeProvisioner {
         return result;
     }
 
-    private void upsertPrices(Map<String, String> planIdToProductId, StringBuilder report) throws StripeException {
-        // Build a map of (planId -> existing default-price). A "default price" here is one
+    @VisibleForTesting
+    void upsertPrices(Map<String, String> planIdToProductId, StringBuilder report) throws StripeException {
+        // Build a map of (planId -> existing default-prices). A "default price" here is one
         // tagged with metadata.clearflask_plan_id that ISN'T a per-customer one-off.
-        Map<String, Price> existingDefaultPrice = new HashMap<>();
+        Map<String, List<Price>> existingDefaultPrices = new HashMap<>();
         PriceListParams listParams = PriceListParams.builder()
                 .setActive(true)
                 .setLimit(100L)
                 .build();
         for (Price price : Price.list(listParams).autoPagingIterable()) {
-            if (price.getMetadata() == null) continue;
-            String planId = price.getMetadata().get(StripeBilling.META_CLEARFLASK_PLAN_ID);
-            String oneOff = price.getMetadata().get(StripeBilling.META_ONE_OFF_FOR_ACCOUNT);
-            if (planId != null && Strings.isNullOrEmpty(oneOff)) {
-                existingDefaultPrice.put(planId, price);
-            }
+            StripeBilling.defaultPricePlanId(price).ifPresent(planId ->
+                    existingDefaultPrices.computeIfAbsent(planId, id -> new ArrayList<>()).add(price));
         }
 
         for (PlanSpec spec : PLAN_SPECS) {
@@ -247,17 +250,24 @@ public class StripeProvisioner {
                         .append(" SKIPPED (variable per-customer pricing)\n");
                 continue;
             }
-            Price existing = existingDefaultPrice.get(spec.getPlanId());
-            if (existing != null
-                    && existing.getUnitAmount() != null
+            List<Price> existing = existingDefaultPrices.getOrDefault(spec.getPlanId(), List.of());
+            Optional<Price> matchOpt = existing.stream()
                     // .equals() and NOT == -- Long auto-boxing means reference compare; every
                     // upsertAll() run was creating a fresh duplicate Price before this fix.
-                    && existing.getUnitAmount().equals(spec.getMonthlyAmountCents())
-                    && existing.getRecurring() != null
-                    && spec.getInterval().equals(existing.getRecurring().getInterval())) {
+                    .filter(price -> spec.getMonthlyAmountCents().equals(price.getUnitAmount())
+                            && price.getRecurring() != null
+                            && spec.getInterval().equals(price.getRecurring().getInterval()))
+                    .max(Comparator.comparingLong(StripeBilling::createdAt));
+            if (matchOpt.isPresent()) {
                 report.append("  Price ").append(spec.getPlanId()).append(" OK id=")
-                        .append(existing.getId()).append("\n");
-                continue;
+                        .append(matchOpt.get().getId()).append("\n");
+                boolean isCharged = archivePrices(spec, existing, matchOpt.get(), report).stream()
+                        .noneMatch(price -> StripeBilling.createdAt(price) >= StripeBilling.createdAt(matchOpt.get()));
+                if (isCharged) {
+                    continue;
+                }
+                // A newer price that stays active would be charged, replace the matching one by an even newer one
+                existing = List.of(matchOpt.get());
             }
             String productId = planIdToProductId.get(spec.getPlanId());
             PriceCreateParams params = PriceCreateParams.builder()
@@ -273,7 +283,32 @@ public class StripeProvisioner {
             Price created = Price.create(params);
             report.append("  Price ").append(spec.getPlanId()).append(" CREATED id=")
                     .append(created.getId()).append("\n");
+            archivePrices(spec, existing, created, report);
         }
+        stripeBilling.invalidatePrices();
+    }
+
+    /**
+     * New subscriptions use the newest active price. Subscriptions on an archived price keep it.
+     *
+     * @return prices that could not be archived, e.g. because they are the default price of the product
+     */
+    private List<Price> archivePrices(PlanSpec spec, List<Price> prices, Price keep, StringBuilder report) {
+        List<Price> failed = new ArrayList<>();
+        for (Price price : prices) {
+            if (price.getId().equals(keep.getId())) continue;
+            try {
+                price.update(PriceUpdateParams.builder().setActive(false).build());
+                report.append("  Price ").append(spec.getPlanId()).append(" ARCHIVED id=")
+                        .append(price.getId()).append("\n");
+            } catch (StripeException ex) {
+                failed.add(price);
+                log.warn("Failed to archive price {} of plan {}", price.getId(), spec.getPlanId(), ex);
+                report.append("  WARNING: Price ").append(spec.getPlanId()).append(" id=").append(price.getId())
+                        .append(" could not be archived, please archive it in Stripe: ").append(ex.getMessage()).append("\n");
+            }
+        }
+        return failed;
     }
 
     private void attachFeaturesToProducts(Map<String, String> planIdToProductId,

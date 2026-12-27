@@ -8,6 +8,7 @@ import com.google.inject.AbstractModule;
 import com.google.inject.Module;
 import com.google.inject.multibindings.Multibinder;
 import com.google.inject.name.Names;
+import com.smotana.clearflask.api.model.SubscriptionStatus;
 import com.smotana.clearflask.billing.Billing;
 import com.smotana.clearflask.billing.PlanStore;
 import com.smotana.clearflask.billing.StripeBilling;
@@ -21,9 +22,11 @@ import com.smotana.clearflask.web.Application;
 import com.stripe.Stripe;
 import com.stripe.exception.EventDataObjectDeserializationException;
 import com.stripe.exception.SignatureVerificationException;
+import com.stripe.exception.StripeException;
 import com.stripe.model.Customer;
 import com.stripe.model.Event;
 import com.stripe.model.EventDataObjectDeserializer;
+import com.stripe.model.PaymentIntent;
 import com.stripe.model.StripeObject;
 import com.stripe.model.checkout.Session;
 import com.stripe.net.Webhook;
@@ -43,6 +46,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.Map;
 import java.util.Optional;
 
@@ -268,7 +272,19 @@ public class StripeWebhookResource {
         AccountStore.Account account = stripeBilling.findOrLinkAccount(
                 sub.getCustomer(), sub.getMetadata(), !StripeBilling.isEnded(sub)).orElse(null);
         if (account == null) return;
-        notificationService.onTrialEnding(account, java.time.Instant.ofEpochSecond(sub.getTrialEnd()));
+        Instant trialEnd = Instant.ofEpochSecond(sub.getTrialEnd());
+        account = accountStore.getAccount(account.getAccountId(), false).orElse(null);
+        // Subscriptions migrated from KillBill are paid for until the end of what Stripe considers a trial, so
+        // their account is not in a trial. TrialEndingReminderService sends the same reminder.
+        if (account == null
+                || !SubscriptionStatus.ACTIVETRIAL.equals(account.getStatus())
+                || Boolean.TRUE.equals(sub.getCancelAtPeriodEnd())
+                || account.isRemindedOfTrialEnd(trialEnd)
+                || StripeBilling.isMigratedFromKillBill(sub)) {
+            return;
+        }
+        account = accountStore.setTrialReminderSent(account.getAccountId(), trialEnd);
+        notificationService.onTrialEnding(account, trialEnd);
     }
 
     private void onInvoicePaymentSucceeded(Event event) {
@@ -316,15 +332,30 @@ public class StripeWebhookResource {
         com.stripe.model.Invoice invoice = (com.stripe.model.Invoice) deserialize(event);
         AccountStore.Account account = lookupAccount(invoice, false).orElse(null);
         if (account == null) return;
-        long amount = invoice.getAmountDue() == null ? 0L : invoice.getAmountDue() / 100L;
+        double amount = invoice.getAmountDue() == null ? 0d : invoice.getAmountDue() / 100.0;
         boolean hasPaymentMethod = billing.getDefaultPaymentMethodDetails(account.getAccountId()).isPresent();
-        boolean requiresAction = "requires_action".equals(invoice.getStatus());
+        boolean requiresAction = isConfirmationRequired(invoice);
         notificationService.onPaymentFailed(
                 account.getAccountId(),
                 account.getEmail(),
                 amount,
                 requiresAction,
-                hasPaymentMethod);
+                // There is one to confirm, even if it is only set on the subscription
+                hasPaymentMethod || requiresAction,
+                Optional.ofNullable(Strings.emptyToNull(invoice.getHostedInvoiceUrl())));
+    }
+
+    /** Whether the bank asked the customer to confirm the payment, e.g. with 3D Secure. */
+    private boolean isConfirmationRequired(com.stripe.model.Invoice invoice) {
+        if (Strings.isNullOrEmpty(invoice.getPaymentIntent())) {
+            return false;
+        }
+        try {
+            return "requires_action".equals(PaymentIntent.retrieve(invoice.getPaymentIntent()).getStatus());
+        } catch (StripeException ex) {
+            log.warn("Stripe webhook: failed to look up why payment of invoice {} failed", invoice.getId(), ex);
+            return false;
+        }
     }
 
     private StripeObject deserialize(Event event) {

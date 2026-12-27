@@ -81,6 +81,10 @@ public class NoOpBilling implements Billing {
 
     @Inject
     private AccountStore accountStore;
+    @Inject
+    private PlanVerifyStore planVerifyStore;
+    @Inject
+    private StripeBilling.Config stripeConfig;
 
     @Override
     public void createAccountWithSubscriptionAsync(AccountStore.Account accountInDyn) {
@@ -119,6 +123,10 @@ public class NoOpBilling implements Billing {
         AccountStore.Account a = accountStore.getAccount(account.getExternalKey(), true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Account not found"));
         if (!NOOP_BILLED_PLAN_IDS.contains(a.getPlanid())) {
+            // The Stripe customer of this signup could not be created yet, see StripeBilling.retrySignup
+            if (StripeBilling.isWithinSignupTrial(a, stripeConfig.defaultTrialDays())) {
+                return SubscriptionStatus.ACTIVETRIAL;
+            }
             // Orphan: an account on a legacy/paid planid with no Stripe customer, routed here by
             // BillingRouter's orphan fallback (routeOrphansToNoOp) now that KillBilling no longer
             // tracks it. It has no payment method on file, so access is denied via NOPAYMENTMETHOD
@@ -130,7 +138,16 @@ public class NoOpBilling implements Billing {
                     : SubscriptionStatus.NOPAYMENTMETHOD;
         }
         // Grandfathered customers are always considered active.
-        return a.getStatus() == null ? SubscriptionStatus.ACTIVE : a.getStatus();
+        if (a.getStatus() == null
+                // There is nothing to pay for at the end of a trial
+                || a.getStatus() == SubscriptionStatus.ACTIVETRIAL
+                // Stored while KillBill enforced the post limit. It is not enforced for an active account, which
+                // could suddenly lock out customers that have been over the limit since.
+                || (a.getStatus() == SubscriptionStatus.LIMITED
+                && !planVerifyStore.isAccountExceedsPostLimit(a.getPlanid(), a.getAccountId()))) {
+            return SubscriptionStatus.ACTIVE;
+        }
+        return a.getStatus();
     }
 
     @Override
@@ -183,6 +200,8 @@ public class NoOpBilling implements Billing {
                             + " via NoOpBilling. Routing should send this through StripeBilling.");
         }
         accountStore.setPlan(accountId, planId, Optional.empty());
+        // A trial, cancellation or missing payment of the previous plan does not apply to this one
+        accountStore.updateStatus(accountId, SubscriptionStatus.ACTIVE);
         return getSubscription(accountId).setPlanName(planId);
     }
 
@@ -291,7 +310,9 @@ public class NoOpBilling implements Billing {
                 Entitlement.EntitlementState.ACTIVE,
                 Entitlement.EntitlementSourceType.NATIVE,
                 null,
-                LocalDate.parse("2070-01-01"),
+                NOOP_BILLED_PLAN_IDS.contains(a.getPlanid())
+                        ? LocalDate.parse("2070-01-01")
+                        : StripeBilling.signupTrialEnd(a, stripeConfig.defaultTrialDays()).orElseGet(() -> LocalDate.parse("2070-01-01")),
                 LocalDate.parse("1970-01-01"),
                 null,
                 0,

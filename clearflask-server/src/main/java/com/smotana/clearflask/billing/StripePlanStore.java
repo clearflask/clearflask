@@ -108,12 +108,21 @@ public class StripePlanStore extends ManagedService implements PlanStore {
     @Inject
     private com.google.inject.Provider<com.smotana.clearflask.store.AccountStore> accountStoreProvider;
 
+    private static final Duration RETRY_AFTER_FAILURE = Duration.ofSeconds(10);
+
     private Cache<String, ImmutableList<Plan>> plansCache;
+    /** Short-lived, so that an outage of Stripe does not hold up every request */
+    private Cache<String, ImmutableList<Plan>> failureCache;
+    private volatile ImmutableList<Plan> lastLoadedPlans = ImmutableList.of();
 
     @Override
     protected void serviceStart() {
         plansCache = CacheBuilder.newBuilder()
                 .expireAfterWrite(config.cacheTtl())
+                .maximumSize(8)
+                .build();
+        failureCache = CacheBuilder.newBuilder()
+                .expireAfterWrite(RETRY_AFTER_FAILURE)
                 .maximumSize(8)
                 .build();
     }
@@ -123,47 +132,45 @@ public class StripePlanStore extends ManagedService implements PlanStore {
         if (cached != null) {
             return cached;
         }
-        ImmutableList<Plan> result = loadPlansFromStripe();
-        plansCache.put("ALL", result);
-        return result;
+        cached = failureCache.getIfPresent("ALL");
+        if (cached != null) {
+            return cached;
+        }
+        try {
+            ImmutableList<Plan> result = loadPlansFromStripe();
+            lastLoadedPlans = result;
+            plansCache.put("ALL", result);
+            return result;
+        } catch (StripeException | RuntimeException ex) { // Paging wraps the exception
+            log.warn("Stripe: failed to load plan list, using the previous one", ex);
+            ImmutableList<Plan> result = lastLoadedPlans;
+            failureCache.put("ALL", result);
+            return result;
+        }
     }
 
-    private ImmutableList<Plan> loadPlansFromStripe() {
-        try {
-            // Index Products by metadata.clearflask_plan_id
-            Map<String, Product> productByPlanId = new HashMap<>();
-            ProductListParams pParams = ProductListParams.builder().setActive(true).setLimit(100L).build();
-            for (Product p : Product.list(pParams).autoPagingIterable()) {
-                if (p.getMetadata() == null) continue;
-                String planId = p.getMetadata().get(StripeBilling.META_CLEARFLASK_PLAN_ID);
-                if (!Strings.isNullOrEmpty(planId)) {
-                    productByPlanId.put(planId, p);
-                }
+    private ImmutableList<Plan> loadPlansFromStripe() throws StripeException {
+        // Index Products by metadata.clearflask_plan_id
+        Map<String, Product> productByPlanId = new HashMap<>();
+        ProductListParams pParams = ProductListParams.builder().setActive(true).setLimit(100L).build();
+        for (Product p : Product.list(pParams).autoPagingIterable()) {
+            if (p.getMetadata() == null) continue;
+            String planId = p.getMetadata().get(StripeBilling.META_CLEARFLASK_PLAN_ID);
+            if (!Strings.isNullOrEmpty(planId)) {
+                productByPlanId.put(planId, p);
             }
-            // Index default Prices by metadata.clearflask_plan_id (skipping per-customer one-offs)
-            Map<String, Price> priceByPlanId = new HashMap<>();
-            PriceListParams prParams = PriceListParams.builder().setActive(true).setLimit(100L).build();
-            for (Price price : Price.list(prParams).autoPagingIterable()) {
-                if (price.getMetadata() == null) continue;
-                String planId = price.getMetadata().get(StripeBilling.META_CLEARFLASK_PLAN_ID);
-                String oneOff = price.getMetadata().get(StripeBilling.META_ONE_OFF_FOR_ACCOUNT);
-                if (!Strings.isNullOrEmpty(planId) && Strings.isNullOrEmpty(oneOff)) {
-                    priceByPlanId.put(planId, price);
-                }
-            }
-
-            ImmutableList.Builder<Plan> plans = ImmutableList.builder();
-            for (Map.Entry<String, Product> entry : productByPlanId.entrySet()) {
-                String planId = entry.getKey();
-                Product product = entry.getValue();
-                Price price = priceByPlanId.get(planId);
-                plans.add(buildPlan(planId, product, price));
-            }
-            return plans.build();
-        } catch (StripeException ex) {
-            log.warn("Stripe: failed to load plan list", ex);
-            return ImmutableList.of();
         }
+        PriceListParams prParams = PriceListParams.builder().setActive(true).setLimit(100L).build();
+        Map<String, Price> priceByPlanId = StripeBilling.newestPriceByPlanId(Price.list(prParams).autoPagingIterable());
+
+        ImmutableList.Builder<Plan> plans = ImmutableList.builder();
+        for (Map.Entry<String, Product> entry : productByPlanId.entrySet()) {
+            String planId = entry.getKey();
+            Product product = entry.getValue();
+            Price price = priceByPlanId.get(planId);
+            plans.add(buildPlan(planId, product, price));
+        }
+        return plans.build();
     }
 
     private Plan buildPlan(String planId, Product product, Price price) {

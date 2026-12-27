@@ -728,13 +728,21 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                     .getBasePlanId();
         }
 
+        SubscriptionStatus initialStatus;
+        if (PlanStore.SELFHOST_SERVICE_PLANS.contains(planId)) {
+            // Nothing is paid yet and the account id is the license key
+            initialStatus = SubscriptionStatus.NOPAYMENTMETHOD;
+        } else if (PlanStore.PLANS_WITHOUT_TRIAL.contains(planId)) {
+            initialStatus = SubscriptionStatus.ACTIVE;
+        } else {
+            initialStatus = SubscriptionStatus.ACTIVETRIAL;
+        }
+
         // Create account locally
         Account account = new Account(
                 accountId,
                 email,
-                PlanStore.PLANS_WITHOUT_TRIAL.contains(planId)
-                        ? SubscriptionStatus.ACTIVE
-                        : SubscriptionStatus.ACTIVETRIAL,
+                initialStatus,
                 null,
                 planId,
                 Instant.now(),

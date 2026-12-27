@@ -95,6 +95,16 @@ public class LapsedLicenseConfigTest {
     }
 
     @Test
+    public void activeSelfHostKeepsFeaturesInUse() throws Exception {
+        inject("env", Environment.PRODUCTION_SELF_HOST);
+        when(owner.getStatus()).thenReturn(SubscriptionStatus.ACTIVE);
+        when(owner.getPlanid()).thenReturn("self-host");
+        resource.configSetAdmin(PROJECT_ID, CONFIG, null);
+        verify(planVerify).verifyConfigUpdateMeetsPlanRestrictions("self-host", "owner", EMPTY.getConfig(), CONFIG);
+        verify(planVerify, never()).verifyConfigMeetsPlanRestrictions(any(), any(), any());
+    }
+
+    @Test
     public void inactiveCloudOwnerIsRefused() throws Exception {
         inject("env", Environment.PRODUCTION_AWS);
         when(owner.getStatus()).thenReturn(SubscriptionStatus.BLOCKED);

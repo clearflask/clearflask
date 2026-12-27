@@ -96,9 +96,9 @@ Restart the server. Now:
   teammate-unlimited) now route to `NoOpBilling`. Their KillBill subscriptions become
   orphans (no charges since $0); bulk-cancel them via super-admin once you're confident.
 - Daily Stripe reconciliation runs (`StripeSyncService`) catches webhook-delivery drift.
-- 90-day NOPAYMENTMETHOD escalation runs (`StripeOverdueEscalationService`); its
-  `firstRunCutoff` auto-defaults to the JVM start time so aged accounts get a fresh
-  90-day grace from this deploy.
+- 90-day NOPAYMENTMETHOD escalation runs (`StripeOverdueEscalationService`); the
+  time of its first run is stored, and only accounts that lapse after it are escalated.
+  Set `firstRunCutoff` explicitly to include older ones, 90 days after that date.
 
 Existing customers (anyone whose `account.stripeCustomerId` is still null after this
 flip) continue on KillBill — the router checks the field per call, not per startup.

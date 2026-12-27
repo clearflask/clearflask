@@ -42,7 +42,8 @@ public interface NotificationService {
 
     void onInvoicePaymentSuccess(String accountId, String accountEmail, String invoiceIdStr, Optional<String> hostedInvoiceUrlOpt, boolean isCardExpiringSoon);
 
-    void onPaymentFailed(String accountId, String accountEmail, long amount, boolean requiresAction, boolean hasPaymentMethod);
+    /** @param confirmUrlOpt where the customer can confirm the payment, if the bank requires it */
+    void onPaymentFailed(String accountId, String accountEmail, double amount, boolean requiresAction, boolean hasPaymentMethod, Optional<String> confirmUrlOpt);
 
     void onModInvite(ConfigAdmin configAdmin, UserModel user);
 

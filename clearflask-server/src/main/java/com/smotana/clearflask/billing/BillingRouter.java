@@ -22,6 +22,7 @@ import org.killbill.billing.client.model.gen.PaymentMethod;
 import org.killbill.billing.client.model.gen.PlanDetail;
 import org.killbill.billing.client.model.gen.Subscription;
 
+import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -183,6 +184,11 @@ public class BillingRouter implements Billing {
     }
 
     @Override
+    public Optional<Instant> getTrialEnd(String accountId) {
+        return pick(accountId).getTrialEnd(accountId);
+    }
+
+    @Override
     public Optional<String> getEndOfTermChangeToPlanId(Subscription subscription) {
         // No accountId available here. Subscription.externalKey is the accountId in the
         // KillBill DTO convention used by all backends, so route by that.
@@ -271,10 +277,7 @@ public class BillingRouter implements Billing {
             log.info("Downgrade from Stripe-billed plan {} to grandfathered/free {} for account {} -- cancelling Stripe sub, routing through NoOpBilling",
                     current.getPlanid(), planId, accountId);
             stripe.cancelAllSubscriptionsOrFail(accountId);
-            Subscription subscription = noOp.changePlan(accountId, planId, recurringPriceOpt);
-            // NoOpBilling keeps whatever status is stored, so a trial or cancellation would stick.
-            accountStore.updateStatus(accountId, SubscriptionStatus.ACTIVE);
-            return subscription;
+            return noOp.changePlan(accountId, planId, recurringPriceOpt);
         }
         // Without a live subscription, e.g. when coming from a NoOp plan, StripeBilling answers with the
         // same 409 as above.

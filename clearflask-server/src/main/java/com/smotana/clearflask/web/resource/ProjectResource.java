@@ -488,7 +488,12 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         projectStore.validateConfigUpdate(projectId, versionLastOpt, configAdmin, isSuperAdmin, Optional.of(accountId));
 
         try {
-            planVerifyStore.verifyConfigMeetsPlanRestrictions(planId, projectAccount.getAccountId(), configAdmin);
+            if (isOwnerActive && env.isSelfHostLike()) {
+                // Installations that used these features before they required a license keep them
+                planVerifyStore.verifyConfigUpdateMeetsPlanRestrictions(planId, projectAccount.getAccountId(), project.getVersionedConfigAdmin().getConfig(), configAdmin);
+            } else {
+                planVerifyStore.verifyConfigMeetsPlanRestrictions(planId, projectAccount.getAccountId(), configAdmin);
+            }
         } catch (RequiresUpgradeException ex) {
             if (!billing.tryAutoUpgradePlan(projectAccount, ex.getRequiredPlanId())) {
                 throw ex;

@@ -52,8 +52,8 @@ import static com.smotana.clearflask.api.model.SubscriptionStatus.NOPAYMENTMETHO
  *       status doesn't suddenly lock paying customers out. Mirrors KillBill's safe-fallback
  *       choice (see {@code KillBilling.getEntitlementStatus} default branch).
  *   <li>{@code null} subscription (no sub object at all) &mdash; {@link SubscriptionStatus#BLOCKED}.
- *       Distinct from the unknown-status case: no sub means no billing relationship and the
- *       caller is responsible for surfacing this.
+ *       Distinct from the unknown-status case: no sub means no billing relationship.
+ *       {@link StripeBilling#getEntitlementStatus} handles this case itself.
  * </ul>
  *
  * <p>{@link SubscriptionStatus#LIMITED} overlay: when {@code isLimited} returns true for an
@@ -83,8 +83,7 @@ public final class StripeStatusMapper {
                 // Migrated-from-KillBill subs use trial_end as a deferred-billing mechanism
                 // (the customer has already pre-paid via KB through that date). They are NOT
                 // in a trial -- surface as ACTIVE so the UI doesn't claim trial state.
-                if (stripeSub.getMetadata() != null
-                        && "true".equals(stripeSub.getMetadata().get(StripeBilling.META_MIGRATED_FROM_KILLBILL))) {
+                if (StripeBilling.isMigratedFromKillBill(stripeSub)) {
                     if (willCancel) {
                         return isLimited.getAsBoolean() ? LIMITED : ACTIVENORENEWAL;
                     }

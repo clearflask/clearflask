@@ -23,7 +23,6 @@ import com.smotana.clearflask.util.Extern;
 import com.smotana.clearflask.web.Application;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
-import org.joda.time.DateTimeZone;
 import org.killbill.billing.catalog.api.PhaseType;
 import org.killbill.billing.client.model.gen.EventSubscription;
 import org.killbill.billing.client.model.gen.Subscription;
@@ -31,6 +30,7 @@ import org.killbill.billing.entitlement.api.SubscriptionEventType;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
@@ -136,13 +136,12 @@ public class TrialEndingReminderService extends ManagedService {
         if (!SubscriptionStatus.ACTIVETRIAL.equals(account.getStatus())) {
             return;
         }
-        if (Boolean.TRUE.equals(account.getTrialEndingReminderSent())) {
-            return;
-        }
-
         // Sanity check, some old accounts have subscription already blocked but account status is not updated
         Subscription subscription = billing.getSubscription(account.getAccountId());
         if (subscription.getPhaseType() != PhaseType.TRIAL) {
+            if (Boolean.TRUE.equals(account.getTrialEndingReminderSent())) {
+                return;
+            }
             SubscriptionStatus newStatus = billing.updateAndGetEntitlementStatus(
                     account.getStatus(),
                     billing.getAccount(account.getAccountId()),
@@ -157,6 +156,22 @@ public class TrialEndingReminderService extends ManagedService {
             return;
         }
 
+        Instant trialEnd = billing.getTrialEnd(account.getAccountId())
+                .orElseGet(() -> getTrialEndFromEvents(subscription));
+        if (account.isRemindedOfTrialEnd(trialEnd)) {
+            return;
+        }
+
+        int sendDaysBeforeEnd = config.sendDaysBeforeEnd();
+        if (Instant.now().plus(sendDaysBeforeEnd, ChronoUnit.DAYS).isBefore(trialEnd)) {
+            return;
+        }
+
+        account = accountStore.setTrialReminderSent(account.getAccountId(), trialEnd);
+        notificationService.onTrialEnding(account, trialEnd);
+    }
+
+    private Instant getTrialEndFromEvents(Subscription subscription) {
         org.joda.time.LocalDate trialEndLocalDate = subscription.getEvents()
                 .stream()
                 .filter(e -> e.getPhase() != null && e.getPhase().contains("evergreen")
@@ -167,18 +182,10 @@ public class TrialEndingReminderService extends ManagedService {
                 .orElseGet(() -> Optional.ofNullable(subscription.getChargedThroughDate())
                         .orElseGet(subscription::getStartDate)
                         .plusDays(14));
-        Instant trialEnd = Instant.ofEpochMilli(trialEndLocalDate
-                .toDateTimeAtStartOfDay(DateTimeZone.UTC)
-                .toInstant()
-                .getMillis());
-
-        int sendDaysBeforeEnd = config.sendDaysBeforeEnd();
-        if (Instant.now().plus(sendDaysBeforeEnd, ChronoUnit.DAYS).isBefore(trialEnd)) {
-            return;
-        }
-
-        account = accountStore.setTrialReminderSent(account.getAccountId());
-        notificationService.onTrialEnding(account, trialEnd);
+        // Same zone as the email uses to print the date
+        return LocalDate.of(trialEndLocalDate.getYear(), trialEndLocalDate.getMonthOfYear(), trialEndLocalDate.getDayOfMonth())
+                .atStartOfDay(ZoneId.of(configApp.zoneId()))
+                .toInstant();
     }
 
     private ZonedDateTime now() {

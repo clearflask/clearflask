@@ -15,6 +15,9 @@ public class EmailUtil {
     /** Quoting, comments, display names, routes, groups and address lists */
     private static final CharMatcher ADDRESS_SYNTAX = CharMatcher.anyOf("<>(),;:\"\\");
 
+    /** Longest possible address: 64 characters, {@code @} and 255 characters */
+    public static final int MAX_LENGTH = 320;
+
     private EmailUtil() {
         // Disallow ctor
     }

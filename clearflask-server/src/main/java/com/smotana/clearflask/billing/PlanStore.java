@@ -62,6 +62,8 @@ public interface PlanStore {
             "standard2-unlimited",
             TEAMMATE_PLAN_ID,
             "pro-lifetime",
+            "lifetime-lifetime",
+            "lifetime2-lifetime",
             "pitchground-a-lifetime",
             "pitchground-b-lifetime",
             "pitchground-c-lifetime",
