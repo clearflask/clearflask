@@ -4626,6 +4626,7 @@ const SlackChannelLinksConfig = (props: {
           </Button>
           <Typography variant="caption" color="textSecondary" display="block" style={{ marginTop: 8 }}>
             Select additional channels in Slack to sync with ClearFlask.
+            A private channel is only listed after you invite ClearFlask to it and connect Slack as one of its members.
           </Typography>
         </div>
       </Collapse>
