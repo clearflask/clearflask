@@ -441,19 +441,13 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         if (legacyTokenRejected.getIfPresent(cacheKey) != null) {
             return false;
         }
-        // A config token is weaker proof than an OAuth authorization, never let it join the workspace of another account
-        boolean isTeamOwnedByAnother = getProjectIdsByTeamId(teamId).stream()
-                .filter(ownerProjectId -> !ownerProjectId.equals(projectId))
-                .flatMap(ownerProjectId -> getAuth(ownerProjectId).stream())
-                .anyMatch(auth -> teamId.equals(auth.getTeamId())
-                        && !auth.getAccountId().equals(project.getAccountId()));
-        if (!isTeamOwnedByAnother) {
-            try {
-                AuthTestResponse authTest = slackClientProvider.getClientWithToken(accessToken).authTest(r -> r);
-                if (authTest.isOk()
-                        && teamId.equals(authTest.getTeamId())
-                        && !Strings.isNullOrEmpty(authTest.getBotId())
-                        && !Strings.isNullOrEmpty(authTest.getUserId())) {
+        try {
+            AuthTestResponse authTest = slackClientProvider.getClientWithToken(accessToken).authTest(r -> r);
+            if (authTest.isOk()
+                    && teamId.equals(authTest.getTeamId())
+                    && !Strings.isNullOrEmpty(authTest.getBotId())
+                    && !Strings.isNullOrEmpty(authTest.getUserId())) {
+                if (canJoinTeam(project, teamId, authTest.getUserId())) {
                     authSchema.table().putItem(new PutItemSpec()
                             .withItem(authSchema.toItem(SlackAuth.builder()
                                     .projectId(projectId)
@@ -467,15 +461,35 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                             .withNameMap(Map.of("#partitionKey", authSchema.partitionKeyName())));
                     return true;
                 }
+                log.warn("Slack token in config of project {} is of a different bot than other accounts use in workspace {}, re-authorization required",
+                        projectId, teamId);
+            } else {
                 log.warn("Slack token in config of project {} does not match its workspace, re-authorization required", projectId);
-            } catch (ConditionalCheckFailedException ex) {
-                return getAuth(projectId).filter(auth -> teamId.equals(auth.getTeamId())).isPresent();
-            } catch (IOException | SlackApiException ex) {
-                log.warn("Failed to verify Slack token in config of project {}", projectId, ex);
             }
+        } catch (ConditionalCheckFailedException ex) {
+            return getAuth(projectId).filter(auth -> teamId.equals(auth.getTeamId())).isPresent();
+        } catch (IOException | SlackApiException ex) {
+            log.warn("Failed to verify Slack token in config of project {}", projectId, ex);
         }
         legacyTokenRejected.put(cacheKey, Boolean.TRUE);
         return false;
+    }
+
+    /**
+     * Anyone can put the token of an unrelated Slack app in their config. In a workspace that another account is already
+     * authorized for, the token has to be of the same bot, unless the project received its events all along.
+     */
+    private boolean canJoinTeam(Project project, String teamId, String botUserId) {
+        if (getTeamMapping(teamId).filter(mapping -> project.getProjectId().equals(mapping.getProjectId())).isPresent()) {
+            return true;
+        }
+        List<SlackAuth> otherAuths = getProjectIdsByTeamId(teamId).stream()
+                .filter(otherProjectId -> !otherProjectId.equals(project.getProjectId()))
+                .flatMap(otherProjectId -> getAuth(otherProjectId).stream())
+                .filter(auth -> teamId.equals(auth.getTeamId()))
+                .collect(ImmutableList.toImmutableList());
+        return otherAuths.stream().allMatch(auth -> project.getAccountId().equals(auth.getAccountId()))
+                || otherAuths.stream().anyMatch(auth -> botUserId.equals(auth.getBotUserId()));
     }
 
     @Override
@@ -838,6 +852,12 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
             return Optional.empty();
         }
 
+        // Slack delivers an event again if any project failed to handle it or took too long
+        if (getMessageMapping(project.getProjectId(), event.getChannelId(), event.getMessageTs()).isPresent()) {
+            log.debug("Slack message {} is already imported", event.getMessageTs());
+            return Optional.empty();
+        }
+
         log.info("Creating CF post from Slack message: channel={}, category={}", event.getChannelId(), link.getCategoryId());
 
         // Generate deterministic post ID
@@ -852,7 +872,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         String description = parts[1];
 
         // Create the post
-        IdeaAndIndexingFuture result = ideaStore.createIdeaAndUpvote(new IdeaModel(
+        IdeaModel idea = new IdeaModel(
                 project.getProjectId(),
                 postId,
                 user.getUserId(),
@@ -898,12 +918,22 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                 null,  // coverImg
                 null,  // visibility
                 null   // adminNotes
-        ));
+        );
+        Optional<IdeaAndIndexingFuture> resultOpt;
+        try {
+            resultOpt = Optional.of(ideaStore.createIdeaAndUpvote(idea));
+        } catch (ApiException ex) {
+            if (ex.getStatus() != Response.Status.CONFLICT) {
+                throw ex;
+            }
+            // Created by an earlier delivery, which may not have got to storing the mapping
+            resultOpt = Optional.empty();
+        }
 
         // Store the mapping
         storeMessageMapping(project.getProjectId(), event, postId);
 
-        return Optional.of(result);
+        return resultOpt;
     }
 
     @Override
@@ -946,6 +976,11 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
             return Optional.empty();
         }
 
+        // Slack delivers an event again if any project failed to handle it or took too long
+        if (getCommentMapping(project.getProjectId(), event.getChannelId(), event.getThreadTs(), event.getMessageTs()).isPresent()) {
+            return Optional.empty();
+        }
+
         String postId = mappingOpt.get().getPostId();
         if (!isPostVisible(project, postId)) {
             return Optional.empty();
@@ -956,7 +991,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         UserModel user = getCfUserFromSlackUser(project.getProjectId(), event.getUserId());
 
         // Create comment
-        CommentAndIndexingFuture<?> result = commentStore.createCommentAndUpvote(new CommentModel(
+        Optional<CommentAndIndexingFuture<?>> resultOpt = commentStore.createCommentAndUpvoteIfNotExists(new CommentModel(
                 project.getProjectId(),
                 postId,
                 commentId,
@@ -972,12 +1007,12 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                 null,
                 markdownAndQuillUtil.markdownToQuill(project.getProjectId(), "slack-new-comment", commentId, slackMrkdwnToMarkdown(event.getText())),
                 0,
-                0));
+                0)).map(Function.identity());
 
         // Store comment mapping
         storeCommentMapping(project.getProjectId(), event, postId, commentId);
 
-        return Optional.of(result);
+        return resultOpt;
     }
 
     @Override

@@ -51,6 +51,7 @@ import io.dataspray.singletable.TableSchema;
 import org.junit.Before;
 import org.junit.Test;
 
+import javax.ws.rs.core.Response;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.time.Duration;
@@ -115,7 +116,7 @@ public class SlackStoreTest extends AbstractTest {
     public void setupMocks() throws Exception {
         when(contentStore.getScheme()).thenReturn("https");
         when(ideaStore.createIdeaAndUpvote(any())).thenReturn(mock(IdeaStore.IdeaAndIndexingFuture.class));
-        when(commentStore.createCommentAndUpvote(any())).thenReturn(mock(CommentStore.CommentAndIndexingFuture.class));
+        when(commentStore.createCommentAndUpvoteIfNotExists(any())).thenReturn(Optional.of(mock(CommentStore.CommentAndIndexingFuture.class)));
         when(ideaStore.isSyncedOutward(any())).thenCallRealMethod();
         when(ideaStore.isContentSyncedOutward(any(), any())).thenCallRealMethod();
         when(slackClientProvider.getOAuthClient()).thenReturn(client);
@@ -235,11 +236,65 @@ public class SlackStoreTest extends AbstractTest {
         assertTrue(store.isAuthorizedForTeam(project(legacy), TEAM));
         verify(client, times(2)).authTest(anyConfigurator(AuthTestRequest.AuthTestRequestBuilder.class));
 
-        // Cannot join the workspace of another account
+        // Token of an unrelated app cannot join the workspace of another account
+        authTest.setUserId("UOTHERBOT");
         ConfigAdmin other = config("other", slack(TEAM).toBuilder().accessToken("xoxb-other").build());
         accountId = "otherAccount";
         save(other, other);
         assertProjects("legacy");
+
+        // Token of the same app can
+        authTest.setUserId(BOT);
+        other = config("other", slack(TEAM).toBuilder().accessToken("xoxb-other2").build());
+        save(other, other);
+        assertProjects("legacy", "other");
+    }
+
+    @Test(timeout = 20_000L)
+    public void legacyProjectThatReceivedEventsKeepsThem() throws Exception {
+        connect("b", TEAM);
+        Project b = existing(config("b", slack(TEAM)));
+        accountId = "otherAccount";
+        Project a = existing(config("a", slack(TEAM).toBuilder().accessToken("xoxb-legacy").build()));
+        TableSchema<SlackTeamMapping> schema = schema("teamMappingSchema");
+        schema.table().putItem(schema.toItem(SlackTeamMapping.builder()
+                .teamId(TEAM).accountId("otherAccount").projectId("a").updatedEpochMs(1L).build()));
+        doAnswer(invocation -> {
+            Consumer<Project> consumer = invocation.getArgument(0);
+            ImmutableList.of(b, a).forEach(consumer);
+            return null;
+        }).when(projectStore).listAllProjects(any());
+        AuthTestResponse authTest = new AuthTestResponse();
+        authTest.setOk(true);
+        authTest.setTeamId(TEAM);
+        authTest.setBotId("B1");
+        authTest.setUserId("UOLDBOT");
+        when(client.authTest(anyConfigurator(AuthTestRequest.AuthTestRequestBuilder.class))).thenReturn(authTest);
+
+        assertProjects("a", "b");
+    }
+
+    @Test(timeout = 20_000L)
+    public void eventsDeliveredAgainAreImportedOnce() throws Exception {
+        Project project = project(config("p", slack(TEAM)));
+        String postId = "slack-" + CHANNEL + "-100-1";
+        mockSlackUser();
+        idea(postId, null);
+        SlackMessageEvent message = event("U1", "100.1", null, "hello");
+        SlackMessageEvent reply = event("U1", "100.2", "100.1", "reply");
+
+        // Post created by an earlier delivery that failed before storing the mapping
+        doThrow(new ApiException(Response.Status.SERVICE_UNAVAILABLE)).when(ideaStore).createIdeaAndUpvote(any());
+        assertThrows(ApiException.class, () -> store.slackMessageCreated(project, message));
+        doThrow(new ApiException(Response.Status.CONFLICT)).when(ideaStore).createIdeaAndUpvote(any());
+        assertFalse(store.slackMessageCreated(project, message).isPresent());
+        assertFalse(store.slackMessageCreated(project, message).isPresent());
+        verify(ideaStore, times(2)).createIdeaAndUpvote(any());
+
+        assertTrue(store.slackReplyCreated(project, reply).isPresent());
+        assertFalse(store.slackReplyCreated(project, reply).isPresent());
+        verify(commentStore, times(1)).createCommentAndUpvoteIfNotExists(any());
+        verify(commentStore, never()).createCommentAndUpvote(any());
     }
 
     @Test(timeout = 20_000L)
@@ -416,11 +471,11 @@ public class SlackStoreTest extends AbstractTest {
 
         idea("post", IdeaVisibility.PRIVATE);
         store.slackReplyCreated(project, event("U1", "100.2", "100.1", "reply"));
-        verify(commentStore, never()).createCommentAndUpvote(any());
+        verify(commentStore, never()).createCommentAndUpvoteIfNotExists(any());
 
         idea("post", null);
         store.slackReplyCreated(project, event("U1", "100.2", "100.1", "reply"));
-        verify(commentStore).createCommentAndUpvote(any());
+        verify(commentStore).createCommentAndUpvoteIfNotExists(any());
         store.slackMessageEdited(project, event("U1", "100.2", "100.1", "edited"));
         verify(commentStore).updateCommentIfNotDeleted(eq("p"), eq("post"), eq("slack-100-2"), any(), any(CommentUpdate.class));
         store.slackMessageDeleted(project, event("U1", "100.2", "100.1", null));
