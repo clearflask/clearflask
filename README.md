@@ -610,6 +610,8 @@ To disable any telemetry, set the following configuration property:
 
 `config-selfhost.cfg:com.smotana.clearflask.web.Application$Config.enableTelemetry`: `false`
 
+The dashboard and portal pages of a self-hosted installation never load ClearFlask's own analytics or error reporting.
+
 # Contributing
 
 Your contributions are very much appreciated. Please see here on how to contribute to our codebase.

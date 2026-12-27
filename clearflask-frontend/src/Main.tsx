@@ -124,7 +124,8 @@ class Main extends Component<Props> {
       vh,
     });
 
-    trackingBlock(() => {
+    // ClearFlask's own analytics, never load them on someone else's installation
+    !isSelfHostLike() && trackingBlock(() => {
       try {
         ReactGA4.initialize('G-5YG6HJ8X98');
 
@@ -134,7 +135,7 @@ class Main extends Component<Props> {
           anonymizeIp: true,
           forceSSL: true,
         });
-        ReactGA.pageview(windowIso.location.pathname + windowIso.location.search);
+        ReactGA.pageview(windowIso.location.pathname);
 
         LinkedInTag.init('3564876', 'dc', false);
       } catch (e) {
@@ -200,9 +201,9 @@ class Main extends Component<Props> {
                     >
                       <ScrollAnchor scrollOnNavigate />
                       <Route path="/" render={routeProps => {
-                        trackingBlock(() => {
-                          ReactGA.set({ page: routeProps.location.pathname + routeProps.location.search });
-                          ReactGA.pageview(routeProps.location.pathname + routeProps.location.search);
+                        !isSelfHostLike() && trackingBlock(() => {
+                          ReactGA.set({ page: routeProps.location.pathname });
+                          ReactGA.pageview(routeProps.location.pathname);
                         });
                         return null;
                       }} />
