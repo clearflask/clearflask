@@ -6,11 +6,14 @@ import com.smotana.clearflask.api.model.CreditFormatterEntry;
 import com.smotana.clearflask.api.model.Credits;
 
 import javax.annotation.Nullable;
+import java.math.RoundingMode;
 import java.text.NumberFormat;
 import java.util.Locale;
 import java.util.Optional;
 
 public class CreditViewUtil {
+    private static final long FRACTION_DIGITS_MAX = 20L;
+
     /**
      * If changed, also change CreditView.tsx
      */
@@ -45,24 +48,24 @@ public class CreditViewUtil {
      * If changed, also change CreditView.tsx
      */
     private static String creditFormatVal(long amount, CreditFormatterEntry format) {
-        long resultLong = amount;
-
-        resultLong = Math.abs(resultLong);
+        double result = Math.abs(amount);
 
         if (format.getMultiplier() != null) {
-            resultLong = (long) (resultLong * format.getMultiplier());
+            result = result * format.getMultiplier();
         }
 
         if (format.getMaximumFractionDigits() != null) {
-            double exp = Math.pow(10, format.getMaximumFractionDigits());
-            resultLong = (long) (Math.floor(resultLong * exp) / exp);
+            double exp = Math.pow(10, Math.min(format.getMaximumFractionDigits(), FRACTION_DIGITS_MAX));
+            result = Math.floor(result * exp) / exp;
         }
 
+        // Same defaults as toLocaleString in JavaScript
+        int minimumFractionDigits = clampFractionDigits(format.getMinimumFractionDigits());
         NumberFormat numberInstance = NumberFormat.getNumberInstance(Locale.US);
-        if (format.getMinimumFractionDigits() != null) {
-            numberInstance.setMinimumFractionDigits(format.getMinimumFractionDigits().intValue());
-        }
-        String resultStr = numberInstance.format(resultLong);
+        numberInstance.setRoundingMode(RoundingMode.HALF_UP);
+        numberInstance.setMinimumFractionDigits(minimumFractionDigits);
+        numberInstance.setMaximumFractionDigits(Math.max(3, minimumFractionDigits));
+        String resultStr = numberInstance.format(result);
 
         resultStr = Optional.ofNullable(format.getPrefix()).orElse("")
                 + resultStr
@@ -70,6 +73,13 @@ public class CreditViewUtil {
 
         return resultStr;
 
+    }
+
+    /**
+     * If changed, also change CreditView.tsx
+     */
+    private static int clampFractionDigits(@Nullable Long digits) {
+        return digits == null ? 0 : (int) Math.max(0L, Math.min(digits, FRACTION_DIGITS_MAX));
     }
 
     /**
