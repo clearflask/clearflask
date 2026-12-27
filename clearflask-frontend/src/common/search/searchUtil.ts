@@ -179,6 +179,10 @@ export const postSearchToLabels = (
           && (tagGroup.minRequired || 0) <= matchingCount
           && (tagGroup.maxRequired || tagGroup.tagIds.length) >= matchingCount;
         tagGroup.tagIds.forEach(tagId => {
+          // Excluded tags, and tags a post cannot have together with the page's tags, would never match
+          if (!permanent && matchingCount > 0 && (explorer.search.invertTag
+            ? filterTagIds.has(tagId)
+            : tagGroup.maxRequired === 1 && !filterTagIds.has(tagId))) return;
           const tag = category.tagging.tags.find(t => t.tagId === tagId);
           if (!tag) return;
           const label: Label = getLabel(tagGroup.name, tag.tagId, tag.name, tag.color);
@@ -233,19 +237,16 @@ export const postLabelsToSearch = (labelValues: string[], forceSingleCategory?: 
   return partialSearch;
 }
 /**
- * Tags that a page is limited to and a visitor cannot deselect must hold on top of the selected tags.
+ * A page's own tag limit must hold on top of the tags selected by a visitor.
  */
 export const restrictSearchToExplorerTags = (
   explorer: Client.PageExplorer,
-  controls: PostLabels,
   partialSearch: Partial<Client.IdeaSearch>,
 ): Partial<Client.IdeaSearch> => {
   const pageTagIds = explorer.search.filterTagIds;
   if (!pageTagIds?.length || !partialSearch.filterTagIds?.length) return partialSearch;
-  const permanentIds = new Set(controls.permanent.map(label => label.value.substring(label.value.indexOf(':') + 1)));
-  if (!pageTagIds.some(tagId => permanentIds.has(tagId))) return partialSearch;
   return explorer.search.invertTag
-    ? { ...partialSearch, filterTagIds: [...pageTagIds, ...partialSearch.filterTagIds] }
+    ? { ...partialSearch, filterTagIds: Array.from(new Set([...pageTagIds, ...partialSearch.filterTagIds])) }
     : { ...partialSearch, restrictTagIds: pageTagIds };
 }
 export const isFilterControllable = (explorer: Client.PageExplorer, type: PostFilterType | string): boolean => {

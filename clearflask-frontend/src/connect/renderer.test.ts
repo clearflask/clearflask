@@ -99,13 +99,13 @@ test('over capacity page on the hosted service keeps the defaults', async () => 
 });
 
 describe('rendered page', () => {
-  const requestPage = async (host: string, renderIndexSsr: (props: any) => string) => {
+  const requestPage = async (host: string, renderIndexSsr: (props: any) => string, parentDomain = 'example.com') => {
     jest.useRealTimers();
     jest.spyOn(console, 'info').mockImplementation(() => { });
     mockRenderIndexSsr = renderIndexSsr;
     try {
       process.env.ENV = 'selfhost';
-      Object.assign(require('./config').default, { publicPath, parentDomain: 'example.com' });
+      Object.assign(require('./config').default, { publicPath, parentDomain });
       const req = { app: { settings: {} }, protocol: 'https', headers: { host }, socket: { remoteAddress: '127.0.0.1' }, path: '/post/x', url: '/post/x?a=b', i18n: { language: 'en', services: { resourceStore: { data: {} } } } };
       return await new Promise<any>((resolve, reject) => {
         const res: any = { locals: {}, header: jest.fn(), vary: jest.fn(), status: jest.fn(), writeHead: jest.fn(), end: () => resolve(res) };
@@ -125,11 +125,12 @@ describe('rendered page', () => {
     const res = await requestPage('www.acme.com', notFound);
     expect(res.writeHead).toHaveBeenCalledWith(302, { Location: 'https://acme.com/post/x?a=b', 'Cache-Control': 'no-store' });
   });
-  test.each<[string, (props: any) => string]>([
-    ['www.acme.com', () => ''],
-    ['acme.com', notFound],
-  ])('is served on %s', async (host, renderIndexSsr) => {
-    const res = await requestPage(host, renderIndexSsr);
+  test.each<[string, (props: any) => string, string]>([
+    ['www.acme.com', () => '', 'example.com'],
+    ['acme.com', notFound, 'example.com'],
+    ['www.example.com', notFound, 'www.example.com'],
+  ])('is served on %s', async (host, renderIndexSsr, parentDomain) => {
+    const res = await requestPage(host, renderIndexSsr, parentDomain);
     expect(res.writeHead.mock.calls[0][1]).not.toHaveProperty('Location');
   });
 });

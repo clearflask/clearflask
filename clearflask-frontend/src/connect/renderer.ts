@@ -191,7 +191,8 @@ export default function render(): Handler {
       }
 
       // Without a project of its own, www stands for the bare domain
-      if (staticRouterContext.projectNotFound && hostname?.startsWith('www.')) {
+      if (staticRouterContext.projectNotFound && hostname?.startsWith('www.')
+        && hostname !== connectConfig.parentDomain.toLowerCase()) {
         staticRouterContext.statusCode = 302;
         staticRouterContext.url = `${req.protocol}://${hostname.substring('www.'.length)}${req.url}`;
       }

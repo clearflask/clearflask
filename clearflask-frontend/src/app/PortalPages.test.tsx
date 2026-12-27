@@ -98,6 +98,42 @@ describe('custom template', () => {
     await flush();
     expect(container.textContent).toBe('Hi Bob');
   });
+  test('keeps its scripts working after an update', async () => {
+    const onError = jest.fn();
+    window.addEventListener('error', onError);
+    // jsdom does not run scripts of a contextual fragment, browsers do
+    const createContextualFragment = Range.prototype.createContextualFragment;
+    Range.prototype.createContextualFragment = function (html) {
+      const fragment = createContextualFragment.call(this, html);
+      fragment.querySelectorAll('script').forEach(parsed => {
+        const script = document.createElement('script');
+        script.id = parsed.id;
+        script.text = parsed.text;
+        parsed.replaceWith(script);
+      });
+      return fragment;
+    };
+    try {
+      const { set } = setup(<TemplateLiquid template={`<button>{{ loggedInUser.name }}</button><b></b><script id="s">
+        const btn = document.querySelector('button'); let clicks = 0; class Menu { }
+        function increment() { document.querySelector('b').textContent = ++clicks; }
+        btn.addEventListener('click', () => increment()); // end</script><script>increment()</script>`} />);
+      await flush();
+      for (const name of ['Bob', 'Alice']) {
+        set(stateOf({}, { users: { loggedIn: { user: { name } } } }));
+        await flush();
+        expect(container.querySelector('button')!.textContent).toBe(name);
+        expect(container.querySelector('b')!.textContent).toBe('1');
+        click(container.querySelector('button')!);
+        expect(container.querySelector('b')!.textContent).toBe('2');
+        expect(container.querySelectorAll('#s').length).toBe(1);
+      }
+      expect(onError).not.toHaveBeenCalled();
+    } finally {
+      Range.prototype.createContextualFragment = createContextualFragment;
+      window.removeEventListener('error', onError);
+    }
+  });
   test('knows the home page', async () => {
     setup(<TemplateLiquid template='{{ page.name }}' customPageSlug='' />);
     await flush();
@@ -269,23 +305,39 @@ describe('explorer limited to a tag', () => {
     content: {
       categories: [{
         categoryId: 'c', name: 'c', workflow: { statuses: [] }, tagging: {
-          tags: ['bug', 'idea', 'windows'].map(tagId => ({ tagId, name: tagId })),
-          tagGroups: [{ tagGroupId: 'type', name: 'Type', tagIds: ['bug', 'idea'], maxRequired: 1 }, { tagGroupId: 'platform', name: 'Platform', tagIds: ['windows'] }],
+          tags: ['bug', 'idea', 'question', 'windows', 'ungrouped'].map(tagId => ({ tagId, name: tagId })),
+          tagGroups: [{ tagGroupId: 'type', name: 'Type', tagIds: ['bug', 'idea', 'question'], maxRequired: 1 }, { tagGroupId: 'platform', name: 'Platform', tagIds: ['windows'] }],
         },
       }],
     },
   };
   const select = (search: object, value: string) => {
     const explorer: any = { allowSearch: { enableSearchByTag: true }, search };
-    return restrictSearchToExplorerTags(explorer, postSearchToLabels(config, explorer, {}), postLabelsToSearch([value]));
+    return restrictSearchToExplorerTags(explorer, postLabelsToSearch([value]));
   };
-  test('keeps the limit when another tag is selected', () => {
-    expect(select({ filterTagIds: ['bug'] }, 'Platform:windows')).toEqual({ filterTagIds: ['windows'], restrictTagIds: ['bug'] });
-    expect(select({ filterTagIds: ['bug'], invertTag: true }, 'Platform:windows')).toEqual({ filterTagIds: ['bug', 'windows'] });
+  test.each([
+    [['bug']],
+    [['bug', 'idea']],
+    [['ungrouped']],
+  ])('keeps the limit to %s when another tag is selected', filterTagIds => {
+    expect(select({ filterTagIds }, 'Platform:windows')).toEqual({ filterTagIds: ['windows'], restrictTagIds: filterTagIds });
+    expect(select({ filterTagIds, invertTag: true }, 'Platform:windows')).toEqual({ filterTagIds: [...filterTagIds, 'windows'] });
+  });
+  test('can be narrowed to one of its tags', () => {
+    expect(select({ filterTagIds: ['bug', 'idea'] }, 'Type:idea')).toEqual({ filterTagIds: ['idea'], restrictTagIds: ['bug', 'idea'] });
   });
   test('leaves other searches alone', () => {
     expect(select({ filterTagIds: ['bug'] }, 'Sort:New')).toEqual({ sortBy: 'New' });
     expect(select({}, 'Platform:windows')).toEqual({ filterTagIds: ['windows'] });
+  });
+  test.each<[object, string[]]>([
+    [{ filterTagIds: ['bug', 'idea'] }, ['bug', 'idea', 'windows']],
+    [{ filterTagIds: ['bug', 'idea'], invertTag: true }, ['question', 'windows']],
+    [{ filterTagIds: ['bug'] }, ['windows']],
+    [{}, ['bug', 'idea', 'question', 'windows']],
+  ])('%j offers only tags that can match', (search, expected) => {
+    const explorer: any = { allowSearch: { enableSearchByTag: true }, search: { sortBy: 'New', ...search } };
+    expect(postSearchToLabels(config, explorer, {}).options.map(o => o.label)).toEqual(expected);
   });
 });
 

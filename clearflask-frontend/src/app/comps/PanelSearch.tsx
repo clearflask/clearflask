@@ -110,7 +110,7 @@ class PanelSearch extends Component<Props & ConnectProps & WithStyles<typeof sty
             disableClearOnValueChange
             onValueChange={labels => {
               const partialSearch = postLabelsToSearch(labels.map(l => l.value));
-              this.props.onSearchChanged(restrictSearchToExplorerTags(this.props.explorer, controls, partialSearch));
+              this.props.onSearchChanged(restrictSearchToExplorerTags(this.props.explorer, partialSearch));
             }}
             formatHeader={inputValue => !!inputValue ? `Searching for "${inputValue}"` : `Type to search`}
             dropdownIcon={FilterIcon}

@@ -29,6 +29,27 @@ export function templateScriptsAllowed(): boolean {
   return !windowIso.isSsr && !isSharedAccountOrigin();
 }
 
+const templateAttribute = 'data-custom-template';
+const redeclarationMessage = /has already been declared|redeclaration of|Can't create duplicate variable/;
+const retriedScripts = new WeakSet<Element>();
+/**
+ * Inline scripts run again each time the rendered template changes. Top-level const, let and class
+ * outlive the replaced elements, so the next run is rejected before its first statement.
+ * Such a script is run inside a block, where it gets its own declarations.
+ */
+const retryRedeclaringScript = (event: ErrorEvent) => {
+  const script = document.currentScript;
+  if (!script || script.hasAttribute('src') || retriedScripts.has(script)
+    || !redeclarationMessage.test(event.message) || !script.closest(`[${templateAttribute}]`)) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  const retry = document.createElement('script');
+  Array.from(script.attributes).forEach(({ name, value }) => retry.setAttribute(name, value));
+  retry.text = `{\n${script.textContent}\n}`;
+  retriedScripts.add(retry);
+  script.replaceWith(retry);
+};
+
 interface Props {
   template: string;
   customPageSlug?: string;
@@ -41,6 +62,11 @@ interface ConnectProps {
   state: ReduxState;
 }
 class TemplateLiquid extends Component<Props & ConnectProps> {
+  componentDidMount() {
+    // Adding the same listener again has no effect
+    if (templateScriptsAllowed()) window.addEventListener('error', retryRedeclaringScript, true);
+  }
+
   render() {
     if (!templateScriptsAllowed()) {
       return (
@@ -69,7 +95,7 @@ class TemplateLiquid extends Component<Props & ConnectProps> {
             }}
             render={(renderedTemplate) => {
               if (!renderedTemplate?.__html) return null;
-              return (<DangerouslySetInnerHtmlWithScriptExecution allowRerender html={renderedTemplate.__html} />);
+              return (<DangerouslySetInnerHtmlWithScriptExecution allowRerender {...{ [templateAttribute]: '' }} html={renderedTemplate.__html} />);
             }}
           />
         </ErrorBoundary>
