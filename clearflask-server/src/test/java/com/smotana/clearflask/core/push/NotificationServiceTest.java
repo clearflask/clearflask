@@ -60,6 +60,7 @@ import static org.bouncycastle.jce.provider.BouncyCastleProvider.PROVIDER_NAME;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -308,7 +309,7 @@ public class NotificationServiceTest extends AbstractTest {
                 .browserPushToken("browserPushToken")
                 .build();
         when(this.mockUserStore.getUser(any(), any())).thenReturn(Optional.of(user));
-        when(this.mockUserStore.createToken(any(), any(), any())).thenReturn("myAuthToken");
+        when(this.mockUserStore.createEmailToken(any(), any(), anyBoolean())).thenReturn("myAuthToken");
 
         service.onForgotPassword(
                 versionedConfigAdmin.getConfig(),

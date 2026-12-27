@@ -83,7 +83,9 @@ public class UserBindUtil {
                     // All projects share the signing key, a token is only good for the project it was issued for
                     .filter(tokenUser -> projectId.equals(tokenUser.getProjectId()));
             if (tokenUserOpt.isPresent()
-                    && (!userOpt.isPresent() || !userOpt.get().getUserId().equals(tokenUserOpt.get().getUserId()))) {
+                    && (!userOpt.isPresent() || !userOpt.get().getUserId().equals(tokenUserOpt.get().getUserId())
+                    // The token may have just confirmed the email which revokes existing sessions
+                    || userStore.getSession(userSessionOpt.get().getSessionId()).isEmpty())) {
                 userOpt = tokenUserOpt;
                 createSession = true;
             }

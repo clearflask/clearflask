@@ -77,6 +77,12 @@ public interface UserStore {
 
     String createToken(String projectId, String userId, Duration ttl, boolean revocable);
 
+    /**
+     * Create a token that is only ever sent to the user's own mailbox in response to a sign in request. Signing in with
+     * it confirms the email, see {@link #confirmEmail}.
+     */
+    String createEmailToken(UserModel user, Duration ttl, boolean revocable);
+
     Optional<UserModel> verifyToken(String token);
 
     /**
@@ -93,6 +99,12 @@ public interface UserStore {
      * Create or return existing user tied to an account
      */
     UserModel accountCreateOrGet(String projectId, AccountStore.Account account);
+
+    /**
+     * Call once a user has shown access to the mailbox. The first time, everything set up by somebody who never proved
+     * to own the email is revoked: sessions, password and push tokens.
+     */
+    UserModel confirmEmail(UserModel user);
 
     /**
      * Create or return existing user.
@@ -255,6 +267,13 @@ public interface UserStore {
 
         @NonNull
         ImmutableSet<String> subscribedCategoryIds;
+
+        /**
+         * Older records keep the verified flag after an email change, so it only counts if the email never changed since.
+         */
+        public boolean hasProvenEmail() {
+            return emailVerified == Boolean.TRUE && emailLastUpdated == null;
+        }
 
         public String getNameOrEmailOrId() {
             return Optional.ofNullable(Strings.emptyToNull(name))

@@ -176,6 +176,8 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
     private static final String USER_INDEX = "user";
     /** Tokens are parsed before they are authenticated, legitimate ones are far below this. */
     private static final int MAX_TOKEN_LENGTH = 16 * 1024;
+    /** The mailbox a token was sent to */
+    private static final String TOKEN_CLAIM_EMAIL = "eml";
 
     private final HashFunction hashFunction = Hashing.murmur3_128(-223823442);
 
@@ -1205,13 +1207,25 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
 
     @Override
     public String createToken(String projectId, String userId, Duration ttl, boolean revocable) {
+        return createToken(ImmutableMap.of(
+                "pid", projectId,
+                "uid", userId), ttl, revocable);
+    }
+
+    @Override
+    public String createEmailToken(UserModel user, Duration ttl, boolean revocable) {
+        return createToken(ImmutableMap.of(
+                "pid", user.getProjectId(),
+                "uid", user.getUserId(),
+                TOKEN_CLAIM_EMAIL, user.getEmail()), ttl, revocable);
+    }
+
+    private String createToken(ImmutableMap<String, Object> claims, Duration ttl, boolean revocable) {
         Instant now = Instant.now();
         return Jwts.builder()
                 .setIssuedAt(revocable ? new Date(now.toEpochMilli()) : null)
                 .setExpiration(new Date(now.plus(ttl).toEpochMilli()))
-                .addClaims(ImmutableMap.of(
-                        "pid", projectId,
-                        "uid", userId))
+                .addClaims(claims)
                 .signWith(config.tokenSignerPrivKey(), MoreConfigValueConverters.TOKEN_ALGO)
                 .compressWith(new GzipCompressionCodec())
                 .compact();
@@ -1282,6 +1296,11 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             return Optional.empty();
         }
 
+        if (userOpt.get().getEmail() != null
+                && userOpt.get().getEmail().equals(claims.get(TOKEN_CLAIM_EMAIL))) {
+            return Optional.of(confirmEmail(userOpt.get()));
+        }
+
         return userOpt;
     }
 
@@ -1344,7 +1363,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
         // The project vouches for its own users, so an email links to an existing user by default. Moderators can
         // see and change everything on the portal, linking to one needs an explicit claim that the email is verified.
         Optional<UserModel> userModelOpt = createOrGet(projectId, guid, () -> emailOpt, () -> nameOpt, false,
-                existingUser -> emailVerifiedOpt.orElse(existingUser.getIsMod() != Boolean.TRUE));
+                existingUser -> emailVerifiedOpt.orElse(existingUser.getIsMod() != Boolean.TRUE), emailVerifiedOpt.orElse(false), true);
         if (userModelOpt.isEmpty()) {
             if (LogUtil.rateLimitAllowLog("ssoCreateOrGet-email-link-refused")) {
                 log.warn("SSO token refused, email belongs to an existing user and is not verified, projectId {}", projectId);
@@ -1388,7 +1407,9 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                         result::getEmailOpt,
                         result::getNameOpt,
                         false,
-                        existingUser -> result.isEmailVerified())
+                        existingUser -> result.isEmailVerified(),
+                        result.isEmailVerified(),
+                        true)
                         .orElseThrow(() -> new ApiException(Response.Status.CONFLICT,
                                 "User with your email already exists, please sign in using your email instead")));
     }
@@ -1401,15 +1422,18 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
 
     @Override
     public UserModel createOrGet(String projectId, String guid, Supplier<Optional<String>> emailOptSupplier, Supplier<Optional<String>> nameOptSupplier, boolean isMod) {
-        return createOrGet(projectId, guid, emailOptSupplier, nameOptSupplier, isMod, existingUser -> true)
+        return createOrGet(projectId, guid, emailOptSupplier, nameOptSupplier, isMod, existingUser -> true, false, false)
                 .orElseThrow();
     }
 
     /**
      * @param canLinkByEmail Whether a user that exists under the same email, but not under this guid, may be taken over
      *                       by it. Empty is returned if not.
+     * @param emailVerified  Whether the source vouches that the email belongs to this guid
+     * @param isSignIn       Whether the caller is about to sign in under this guid. If so, whoever registered the
+     *                       existing user without proving to own the email loses access to it.
      */
-    private Optional<UserModel> createOrGet(String projectId, String guid, Supplier<Optional<String>> emailOptSupplier, Supplier<Optional<String>> nameOptSupplier, boolean isMod, Predicate<UserModel> canLinkByEmail) {
+    private Optional<UserModel> createOrGet(String projectId, String guid, Supplier<Optional<String>> emailOptSupplier, Supplier<Optional<String>> nameOptSupplier, boolean isMod, Predicate<UserModel> canLinkByEmail, boolean emailVerified, boolean isSignIn) {
         Optional<UserModel> userOpt = getUserByIdentifier(projectId, IdentifierType.GUID, guid);
         Optional<String> emailOpt = emailOptSupplier.get();
         if (!userOpt.isPresent() && emailOpt.isPresent()) {
@@ -1421,6 +1445,28 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             // A user already exists that was created a different way other than SSO, OAuth, ...
             // So let's associate that user with this GUID
             if (userOpt.isPresent()) {
+                UserModel existingUser = userOpt.get();
+                boolean isUnproven = !existingUser.hasProvenEmail();
+                Map<String, String> nameMap = Maps.newHashMap(Map.of(
+                        "#partitionKey", userSchema.partitionKeyName(),
+                        "#ssoGuid", "ssoGuid"));
+                Map<String, AttributeValue> valMap = Maps.newHashMap(Map.of(
+                        ":ssoGuid", userSchema.toAttrValue("ssoGuid", guid)));
+                String setExpression = "SET #ssoGuid = :ssoGuid";
+                List<String> removeUpdates = Lists.newArrayList();
+                if (isUnproven && emailVerified) {
+                    nameMap.put("#emailVerified", "emailVerified");
+                    valMap.put(":emailVerified", userSchema.toAttrValue("emailVerified", true));
+                    setExpression += ", #emailVerified = :emailVerified";
+                    nameMap.put("#emailLastUpdated", "emailLastUpdated");
+                    removeUpdates.add("#emailLastUpdated");
+                }
+                if (isUnproven && isSignIn) {
+                    nameMap.put("#password", "password");
+                    removeUpdates.add("#password");
+                    // Before linking, as linking happens only once and must not succeed if this fails
+                    revokeUnprovenAccess(existingUser);
+                }
                 try {
                     TransactWriteItemsResult transactWriteItemsResult = dynamo.transactWriteItems(new TransactWriteItemsRequest().withTransactItems(
                             new TransactWriteItem().withPut(new Put()
@@ -1438,19 +1484,24 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                                     .withKey(ItemUtils.toAttributeValueMap(userSchema.primaryKey(Map.of(
                                             "userId", userOpt.get().getUserId(),
                                             "projectId", projectId))))
-                                    .withUpdateExpression("SET #ssoGuid = :ssoGuid")
+                                    .withUpdateExpression(setExpression + (removeUpdates.isEmpty() ? "" : " REMOVE " + String.join(", ", removeUpdates)))
                                     .withConditionExpression("attribute_exists(#partitionKey)")
-                                    .withExpressionAttributeNames(Map.of(
-                                            "#partitionKey", userSchema.partitionKeyName(),
-                                            "#ssoGuid", "ssoGuid"))
-                                    .withExpressionAttributeValues(Map.of(
-                                            ":ssoGuid", userSchema.toAttrValue("ssoGuid", guid))))));
+                                    .withExpressionAttributeNames(nameMap)
+                                    .withExpressionAttributeValues(valMap))));
                 } catch (TransactionCanceledException ex) {
                     if (ex.getCancellationReasons().stream().map(CancellationReason::getCode).anyMatch("ConditionalCheckFailed"::equals)) {
                         throw new ApiException(Response.Status.CONFLICT, "User with your email already exists", ex);
                     }
                     throw ex;
                 }
+                if (isUnproven && isSignIn) {
+                    // The password was still usable until now
+                    revokeSessions(projectId, existingUser.getUserId(), Optional.empty());
+                }
+                if (isMod && existingUser.getIsMod() != Boolean.TRUE) {
+                    updateUser(projectId, existingUser.getUserId(), UserUpdateAdmin.builder().isMod(true).build());
+                }
+                userOpt = getUser(projectId, existingUser.getUserId(), true);
             }
         }
         if (!userOpt.isPresent()) {
@@ -1462,7 +1513,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                     isMod ? Boolean.TRUE : null,
                     nameOpt.orElse(null),
                     emailOpt.orElse(null),
-                    null,
+                    emailOpt.isPresent() && emailVerified ? Boolean.TRUE : null,
                     null,
                     null,
                     null,
@@ -1487,7 +1538,47 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
 
     @Override
     public UserModel accountCreateOrGet(String projectId, AccountStore.Account account) {
-        return createOrGet(projectId, account.getAccountId(), Optional.of(account.getEmail()), Optional.of(account.getName()), true);
+        return createOrGet(projectId, account.getAccountId(), () -> Optional.of(account.getEmail()), () -> Optional.of(account.getName()), true,
+                existingUser -> true, account.getEmailVerified() == Boolean.TRUE, true)
+                .orElseThrow();
+    }
+
+    @Override
+    public UserModel confirmEmail(UserModel user) {
+        if (user.hasProvenEmail()) {
+            return user;
+        }
+        revokeUnprovenAccess(user);
+        UserModel userUpdated = userSchema.fromItem(userSchema.table().updateItem(new UpdateItemSpec()
+                        .withPrimaryKey(userSchema.primaryKey(Map.of(
+                                "projectId", user.getProjectId(),
+                                "userId", user.getUserId())))
+                        .withConditionExpression("attribute_exists(#partitionKey)")
+                        .withUpdateExpression("SET #emailVerified = :emailVerified REMOVE #emailLastUpdated, #password")
+                        .withNameMap(new NameMap()
+                                .with("#partitionKey", userSchema.partitionKeyName())
+                                .with("#emailVerified", "emailVerified")
+                                .with("#emailLastUpdated", "emailLastUpdated")
+                                .with("#password", "password"))
+                        .withValueMap(new ValueMap().withBoolean(":emailVerified", true))
+                        .withReturnValues(ReturnValue.ALL_NEW))
+                .getItem());
+        // The password was still usable until now
+        revokeSessions(user.getProjectId(), user.getUserId(), Optional.empty());
+        return userUpdated;
+    }
+
+    private void revokeUnprovenAccess(UserModel user) {
+        if (!Strings.isNullOrEmpty(user.getIosPushToken())
+                || !Strings.isNullOrEmpty(user.getAndroidPushToken())
+                || !Strings.isNullOrEmpty(user.getBrowserPushToken())) {
+            updateUser(user.getProjectId(), user.getUserId(), UserUpdateAdmin.builder()
+                    .iosPush(false)
+                    .androidPush(false)
+                    .browserPush(false)
+                    .build());
+        }
+        revokeSessions(user.getProjectId(), user.getUserId(), Optional.empty());
     }
 
     @Extern

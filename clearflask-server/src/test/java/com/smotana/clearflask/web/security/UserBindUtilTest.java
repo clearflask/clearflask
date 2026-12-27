@@ -38,15 +38,41 @@ public class UserBindUtilTest {
         verify(userStore).createSession(any(), anyLong());
     }
 
+    @Test
+    public void newSessionIsCreatedIfAuthTokenRevokedTheCurrentOne() throws Exception {
+        UserModel user = mock(UserModel.class);
+        when(user.getProjectId()).thenReturn("mine");
+        when(user.getUserId()).thenReturn("user");
+        when(userStore.verifyToken("token")).thenReturn(Optional.of(user));
+        when(userStore.getUser("mine", "user")).thenReturn(Optional.of(user));
+        when(userStore.createSession(any(), anyLong())).thenReturn(new UserSession("new", "mine", "user", 1L, null));
+        UserSession current = new UserSession("current", "mine", "user", Long.MAX_VALUE, null);
+        ExtendedSecurityContext.ExtendedPrincipal principal = mock(ExtendedSecurityContext.ExtendedPrincipal.class);
+        when(principal.getAuthenticatedUserSessionOpt()).thenReturn(Optional.of(current));
+
+        when(userStore.getSession("current")).thenReturn(Optional.of(current));
+        assertEquals(Optional.of(user), bind("mine", Optional.of(principal)));
+        verify(userStore, never()).createSession(any(), anyLong());
+
+        when(userStore.getSession("current")).thenReturn(Optional.empty());
+        assertEquals(Optional.of(user), bind("mine", Optional.of(principal)));
+        verify(userStore).createSession(any(), anyLong());
+    }
+
     private Optional<UserModel> bind(String projectId) throws Exception {
+        return bind(projectId, Optional.empty());
+    }
+
+    private Optional<UserModel> bind(String projectId, Optional<ExtendedSecurityContext.ExtendedPrincipal> principalOpt) throws Exception {
         UserBindUtil bind = new UserBindUtil();
         UserResource.Config config = mock(UserResource.Config.class);
         when(config.sessionExpiry()).thenReturn(Duration.ofDays(1));
+        when(config.sessionRenewIfExpiringIn()).thenReturn(Duration.ofDays(1));
         inject(bind, "configUserResource", config);
         inject(bind, "userStore", userStore);
         inject(bind, "authCookie", mock(AuthCookie.class));
         return bind.userBind(mock(HttpServletRequest.class), mock(HttpServletResponse.class), projectId,
-                Optional.empty(), Optional.empty(), Optional.of("token"), Optional.empty(), Optional.empty());
+                principalOpt, Optional.empty(), Optional.of("token"), Optional.empty(), Optional.empty());
     }
 
     private static void inject(Object target, String name, Object value) throws Exception {

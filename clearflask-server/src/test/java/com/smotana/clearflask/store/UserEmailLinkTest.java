@@ -12,8 +12,12 @@ import com.google.inject.Inject;
 import com.google.inject.name.Names;
 import com.google.inject.util.Modules;
 import com.kik.config.ice.ConfigSystem;
+import com.smotana.clearflask.api.model.UserUpdate;
+import com.smotana.clearflask.api.model.UserUpdateAdmin;
 import com.smotana.clearflask.store.ProjectStore.SearchEngine;
+import com.smotana.clearflask.store.UserStore.IdentifierType;
 import com.smotana.clearflask.store.UserStore.UserModel;
+import com.smotana.clearflask.store.UserStore.UserSession;
 import com.smotana.clearflask.store.dynamo.InMemoryDynamoDbProvider;
 import com.smotana.clearflask.store.dynamo.SingleTableProvider;
 import com.smotana.clearflask.store.elastic.ElasticUtil;
@@ -48,6 +52,7 @@ import java.util.Optional;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.*;
@@ -168,10 +173,107 @@ public class UserEmailLinkTest extends AbstractTest {
         assertTrue(appender.list.stream().anyMatch(event -> event.getFormattedMessage().contains("past expiration")));
     }
 
+    @Test(timeout = 20_000L)
+    public void ssoLinkRevokesAccessOfUnprovenUser() {
+        UserModel existing = createUserWithPassword(null);
+        UserSession session = store.createSession(existing, Instant.now().plusSeconds(1000).getEpochSecond());
+
+        UserModel linked = sso("guid", EMAIL, null).get();
+        assertEquals(existing.getUserId(), linked.getUserId());
+        assertEquals("guid", linked.getSsoGuid());
+        assertNull(linked.getPassword());
+        assertNull(linked.getBrowserPushToken());
+        assertNull(linked.getEmailVerified());
+        assertEquals(Optional.empty(), store.getSession(session.getSessionId()));
+        assertEquals(Optional.empty(), store.getUserByIdentifier(projectId, IdentifierType.BROWSER_PUSH, "push"));
+
+        // Only happens once
+        session = store.createSession(linked, Instant.now().plusSeconds(1000).getEpochSecond());
+        assertTrue(sso("guid", EMAIL, null).isPresent());
+        assertTrue(store.getSession(session.getSessionId()).isPresent());
+    }
+
+    @Test(timeout = 20_000L)
+    public void ssoLinkKeepsAccessOfProvenUser() {
+        UserModel existing = createUserWithPassword(true);
+        UserSession session = store.createSession(existing, Instant.now().plusSeconds(1000).getEpochSecond());
+        UserModel linked = sso("guid", EMAIL, true).get();
+        assertEquals("hash", linked.getPassword());
+        assertEquals("push", linked.getBrowserPushToken());
+        assertTrue(store.getSession(session.getSessionId()).isPresent());
+    }
+
+    @Test(timeout = 20_000L)
+    public void ssoLinkRevokesAccessIfEmailChangedAfterVerification() {
+        UserModel existing = store.updateUser(projectId, createUserWithPassword(true).getUserId(),
+                UserUpdate.builder().email("changed@example.com").build()).getUser();
+        UserSession session = store.createSession(existing, Instant.now().plusSeconds(1000).getEpochSecond());
+        assertEquals(existing.getUserId(), store.createOrGet(projectId, "integration", Optional.of("changed@example.com"), Optional.empty(), false).getUserId());
+        // Integrations only attribute content, nobody signs in
+        assertTrue(store.getSession(session.getSessionId()).isPresent());
+        accountLogin("account", "changed@example.com", null);
+        assertEquals(Optional.empty(), store.getSession(session.getSessionId()));
+    }
+
+    @Test(timeout = 20_000L)
+    public void accountLinkRevokesAccessAndGrantsModeratorOnce() {
+        UserModel existing = createUserWithPassword(null);
+        UserSession session = store.createSession(existing, Instant.now().plusSeconds(1000).getEpochSecond());
+
+        UserModel linked = accountLogin("account", EMAIL, true);
+        assertEquals(existing.getUserId(), linked.getUserId());
+        assertEquals("account", linked.getSsoGuid());
+        assertEquals(true, linked.getIsMod());
+        assertEquals(true, linked.getEmailVerified());
+        assertNull(linked.getPassword());
+        assertEquals(Optional.empty(), store.getSession(session.getSessionId()));
+
+        store.updateUser(projectId, existing.getUserId(), UserUpdateAdmin.builder().isMod(false).build());
+        assertNull(accountLogin("account", EMAIL, true).getIsMod());
+    }
+
+    @Test(timeout = 20_000L)
+    public void emailedLinkConfirmsEmailOnce() {
+        UserModel existing = createUserWithPassword(null);
+        UserSession session = store.createSession(existing, Instant.now().plusSeconds(1000).getEpochSecond());
+
+        // Other links say nothing about the mailbox
+        assertNull(store.verifyToken(store.createToken(projectId, existing.getUserId(), Duration.ofDays(1))).get().getEmailVerified());
+        assertTrue(store.getSession(session.getSessionId()).isPresent());
+
+        String token = store.createEmailToken(existing, Duration.ofDays(1), false);
+        UserModel confirmed = store.verifyToken(token).get();
+        assertEquals(true, confirmed.getEmailVerified());
+        assertNull(confirmed.getPassword());
+        assertNull(confirmed.getBrowserPushToken());
+        assertEquals(Optional.empty(), store.getSession(session.getSessionId()));
+
+        session = store.createSession(confirmed, Instant.now().plusSeconds(1000).getEpochSecond());
+        assertTrue(store.verifyToken(token).isPresent());
+        assertTrue(store.getSession(session.getSessionId()).isPresent());
+    }
+
+    private UserModel accountLogin(String accountId, String email, Boolean emailVerified) {
+        AccountStore.Account account = mock(AccountStore.Account.class);
+        when(account.getAccountId()).thenReturn(accountId);
+        when(account.getEmail()).thenReturn(email);
+        when(account.getName()).thenReturn("teammate");
+        when(account.getEmailVerified()).thenReturn(emailVerified);
+        return store.accountCreateOrGet(projectId, account);
+    }
+
     private UserModel createUser(boolean isMod) {
+        return createUser(isMod, null, null, null);
+    }
+
+    private UserModel createUserWithPassword(Boolean emailVerified) {
+        return createUser(false, emailVerified, "hash", "push");
+    }
+
+    private UserModel createUser(boolean isMod, Boolean emailVerified, String password, String browserPushToken) {
         return store.createUser(new UserModel(
                 projectId, IdUtil.randomId(), null, isMod ? true : null, "victim", EMAIL,
-                null, null, null, null, true, 0, null, null, null, Instant.now(),
+                emailVerified, null, password, null, true, 0, null, null, browserPushToken, Instant.now(),
                 null, null, null, null, null, null, null, ImmutableSet.of())).getUser();
     }
 

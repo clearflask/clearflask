@@ -469,6 +469,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
                 log.info("Account login incorrect token for email {}", user.getEmail());
                 throw new ApiException(Response.Status.UNAUTHORIZED, "Email or password incorrect");
             }
+            user = userStore.confirmEmail(user);
             log.debug("Successful user login for email {} via token", userLogin.getEmail());
         } else {
             log.warn("Account login attempt without email or token for email {}", user.getEmail());
