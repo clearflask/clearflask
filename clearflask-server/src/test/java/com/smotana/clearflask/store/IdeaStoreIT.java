@@ -577,11 +577,11 @@ public class IdeaStoreIT extends AbstractIT {
         assertEquals(-1.5d, store.getIdea(projectId, idea.getIdeaId()).get().getExpressionsValue(), 0.001);
 
         store.expressIdeaRemove(projectId, idea.getIdeaId(), userId1, e -> 1d, "👀").getIndexingFuture().get();
-        assertEquals(ImmutableMap.of("👀", 0L, "🤪", 2L), store.getIdea(projectId, idea.getIdeaId()).get().getExpressions());
+        assertEquals(ImmutableMap.of("🤪", 2L), store.getIdea(projectId, idea.getIdeaId()).get().getExpressions());
         assertEquals(-2.5d, store.getIdea(projectId, idea.getIdeaId()).get().getExpressionsValue(), 0.001);
 
         store.expressIdeaRemove(projectId, idea.getIdeaId(), userId1, e -> 1d, "👀").getIndexingFuture().get();
-        assertEquals(ImmutableMap.of("👀", 0L, "🤪", 2L), store.getIdea(projectId, idea.getIdeaId()).get().getExpressions());
+        assertEquals(ImmutableMap.of("🤪", 2L), store.getIdea(projectId, idea.getIdeaId()).get().getExpressions());
         assertEquals(-2.5d, store.getIdea(projectId, idea.getIdeaId()).get().getExpressionsValue(), 0.001);
 
         store.expressIdeaSet(projectId, idea.getIdeaId(), userId1, e -> e.equals("👀") ? 2d : 1d, Optional.of("👀")).getIndexingFuture().get();
@@ -593,7 +593,7 @@ public class IdeaStoreIT extends AbstractIT {
         assertEquals(-1.5d, store.getIdea(projectId, idea.getIdeaId()).get().getExpressionsValue(), 0.001);
 
         store.expressIdeaSet(projectId, idea.getIdeaId(), userId2, e -> 1d, Optional.of("👀")).getIndexingFuture().get();
-        assertEquals(ImmutableMap.of("👀", 2L, "🤪", 0L), store.getIdea(projectId, idea.getIdeaId()).get().getExpressions());
+        assertEquals(ImmutableMap.of("👀", 2L), store.getIdea(projectId, idea.getIdeaId()).get().getExpressions());
         assertEquals(-1.5d, store.getIdea(projectId, idea.getIdeaId()).get().getExpressionsValue(), 0.001);
     }
 
