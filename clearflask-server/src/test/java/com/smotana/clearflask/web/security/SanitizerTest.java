@@ -115,8 +115,12 @@ public class SanitizerTest extends AbstractTest {
     @Test(timeout = 10_000L)
     public void testToPlaintext() throws Exception {
         String html = "<div><strong>  a</strong></div><div><s>b</s></div><div><em>c</em></div><div><u>d</u></div><div><br></div><div><br></div><ul><li>e</li><li class=\"ql-indent-1\"><a href=\"http://mock.localhost.com:3000/example.com\" rel=\"noreferrer noopener ugc\" target=\"_blank\"><strong><em><s><u>f</u></s></em></strong></a></li></ul><ol><li>g</li><li class=\"ql-indent-1\"><a href=\"http://mock.localhost.com:3000/example.com\" rel=\"noreferrer noopener ugc\" target=\"_blank\"><strong><em><s><u>h</u></s></em></strong></a></li></ol><ul data-checked=\"false\"><li>i</li></ul><ul data-checked=\"true\"><li class=\"ql-indent-1\"><a href=\"http://mock.localhost.com:3000/example.com\" rel=\"noreferrer noopener ugc\" target=\"_blank\"><strong><em><s><u>j</u></s></em></strong></a></li></ul><blockquote>k</blockquote><blockquote><a href=\"http://mock.localhost.com:3000/example.com\" rel=\"noreferrer noopener ugc\" target=\"_blank\"><strong><em><s><u>l</u></s></em></strong></a></blockquote><pre class=\"ql-syntax\" spellcheck=\"false\">m\nn\n</pre><div><a href=\"http://mock.localhost.com:3000/example.com\" rel=\"noreferrer noopener ugc\" target=\"_blank\">o</a></div><div><br></div><div><br></div>";
-        String expectedPlaintext = "  abcdefghijklm\nn\no";
+        String expectedPlaintext = "  a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm\nn\no";
         assertEquals(expectedPlaintext, sanitizer.richHtmlToPlaintext(html));
+
+        assertEquals("I can't log in & it's \"broken\"\nemail me@x.com, a=b\nc <b>\none\ntwo",
+                sanitizer.richHtmlToPlaintext("<p>I can't log in &amp; it's \"<strong>bro</strong>ken\"</p>\n<p>email me@x.com, a=b<br>c &lt;b&gt;</p><ul><li>one</li><li>two</li></ul><script>x</script>"));
+        assertEquals("", sanitizer.richHtmlToPlaintext(null));
     }
 
     @Test(timeout = 10_000L)
@@ -173,6 +177,37 @@ public class SanitizerTest extends AbstractTest {
         assertSanitize("Should be no change",
                 "<div>a</div>",
                 "<p>a</p>");
+    }
+
+    @Test(timeout = 10_000L)
+    public void testPastedFormatsAreKept() throws Exception {
+        assertSanitize("Unsupported levels should become the closest one",
+                "<h2>a</h2><h2>b</h2><h3>c</h3><h4>d</h4><h4>e</h4>",
+                "<h1>a</h1><h1>b</h1><h3>c</h3><h5>d</h5><h6>e</h6>");
+        assertSanitize("Should be no change",
+                "<blockquote class=\"ql-indent-1\">a</blockquote>",
+                "<blockquote class=\"ql-indent-1\">a</blockquote>");
+    }
+
+    @Test(timeout = 10_000L)
+    public void testExternalLinksAndImages() throws Exception {
+        String attributes = " rel=\"noreferrer noopener ugc\" target=\"_blank\"";
+        assertEquals("<div><a href=\"https://e.com/a?b&#61;1&amp;c&#61;2\"" + attributes + ">docs</a> <a href=\"mailto:a&#64;b.com\"" + attributes + ">mail</a></div>",
+                store("<p><a href=\"https://e.com/a?b=1&amp;c=2\">docs</a> <a href='mailto:a@b.com' target=_top title=x>mail</a></p>"));
+        for (String href : new String[]{"/issues/1", "#a", "//e.com/a", "javascript:alert(1)", "https:a", ""}) {
+            assertEquals(href, "docs", store("<a href=\"" + href + "\">docs</a>"));
+        }
+        assertEquals("<a href=\"https://e.com/1.png\"" + attributes + ">shot &lt;b&gt;</a><a href=\"https://e.com/2.png\"" + attributes + ">image</a>",
+                store("<img alt=\"shot &lt;b&gt;\" src=\"https://e.com/1.png\"><img width=300 src=\"https://e.com/2.png\" />"));
+        assertEquals("<a href=\"https://ci.com\"" + attributes + ">build</a>",
+                store("<a href=\"https://ci.com\"><img alt=\"build\" src=\"https://e.com/badge.svg\"></a>"));
+        assertEquals("shot", store("<img alt=\"shot\" src=\"/1.png\">"));
+        // Only when imported
+        assertSanitize("Should be dropped", "o", "<a href=\"https://e.com\">o</a><img alt=\"a\" src=\"https://e.com/1.png\">");
+    }
+
+    private String store(String html) {
+        return sanitizer.richHtmlToStore(html, "msg", "id", PROJECT_ID, true);
     }
 
     @Test(timeout = 10_000L)
