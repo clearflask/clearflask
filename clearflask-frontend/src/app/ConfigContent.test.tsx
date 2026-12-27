@@ -47,8 +47,9 @@ describe('server-rendered page description', () => {
     windowIso.isSsr = true as any;
     try { return renderToString(page); } finally { windowIso.isSsr = false; }
   };
-  test('is left to the browser on the parent domain', () => {
-    windowIso.parentDomain = window.location.hostname;
+  test.each([['the parent domain', false], ['self-host', true]])('is left to the browser on %s', (_, isSelfHost) => {
+    (isSelfHostLike as jest.Mock).mockReturnValue(isSelfHost);
+    if (!isSelfHost) windowIso.parentDomain = window.location.hostname;
     const html = renderSsr();
     expect(html).toContain('title');
     expect(html).not.toContain('hello');
@@ -63,11 +64,6 @@ describe('server-rendered page description', () => {
     expect(container.innerHTML).not.toContain('onerror');
   });
   test('is kept on the portal', () => {
-    expect(renderSsr()).toContain('<p>hello</p>');
-  });
-  test('is kept on self-host', () => {
-    windowIso.parentDomain = window.location.hostname;
-    (isSelfHostLike as jest.Mock).mockReturnValue(true);
     expect(renderSsr()).toContain('<p>hello</p>');
   });
 });

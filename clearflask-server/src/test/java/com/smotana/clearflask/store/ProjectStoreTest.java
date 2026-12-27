@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.store;
 
+import com.amazonaws.services.dynamodbv2.AmazonDynamoDB;
+import com.amazonaws.services.dynamodbv2.model.TransactWriteItemsRequest;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.AbstractModule;
@@ -640,6 +642,83 @@ public class ProjectStoreTest extends AbstractTest {
         assertResolves("victim", "victim.localhost:8080");
         store.updateConfig("victim", Optional.empty(), config("victim", "victim", "victim.localhost:8080", "v2"), false);
         assertResolves("victim", "victim.localhost:8080");
+    }
+
+    @Test(timeout = 10_000L)
+    public void testSelfHostSlugCannotBeShadowedInAdvance() throws Exception {
+        setSelfHost();
+        store.createProject("other", "other", config("other", "other", "support.localhost:8080", "v1"));
+        assertConflict(() -> store.createProject("account", "first", config("first", "support", null, "v1")));
+        store.createProject("account", "first", config("first", "first", null, "v1"));
+        for (boolean isSuperAdmin : new boolean[]{false, true}) {
+            assertConflict(() -> store.updateConfig("first", Optional.empty(), config("first", "support", null, "v2"), isSuperAdmin));
+        }
+        assertResolves("first", "first");
+
+        // Same account, and same project
+        store.createProject("other", "third", config("third", "support", null, "v1"));
+        store.updateConfig("first", Optional.empty(), config("first", "bar", "bar.localhost:8080", "v2"), false);
+        assertResolves("first", "bar.localhost:8080");
+        // Swaps its slug for the counterpart of the domain it is letting go of
+        store.updateConfig("first", Optional.empty(), config("first", "first", "first.localhost:8080", "v3"), false);
+        store.updateConfig("first", Optional.empty(), config("first", "bar", null, "v4"), false);
+        assertResolves("first", "bar.localhost:8080");
+    }
+
+    @Test(timeout = 10_000L)
+    public void testSelfHostConcurrentClaimsDoNotShadow() throws Exception {
+        setSelfHost();
+        beforeNextTransaction(() -> store.createProject("other", "other", config("other", "other", "support.localhost:8080", "v1")));
+        assertConflict(() -> store.createProject("account", "first", config("first", "support", null, "v1")));
+        assertResolves("other", "support.localhost:8080");
+
+        store.createProject("account", "first", config("first", "first", null, "v1"));
+        beforeNextTransaction(() -> store.updateConfig("first", Optional.empty(), config("first", "victim", null, "v2"), false));
+        assertConflict(() -> store.updateConfig("other", Optional.empty(), config("other", "other", "victim.localhost:8080", "v2"), false));
+        assertResolves("first", "victim.localhost:8080");
+    }
+
+    /** Runs another change after the store has checked its preconditions, but before it writes */
+    private void beforeNextTransaction(Runnable change) throws Exception {
+        java.lang.reflect.Field storeDynamo = DynamoProjectStore.class.getDeclaredField("dynamo");
+        storeDynamo.setAccessible(true);
+        AmazonDynamoDB dynamo = (AmazonDynamoDB) storeDynamo.get(store);
+        AmazonDynamoDB intercepted = mock(AmazonDynamoDB.class);
+        doAnswer(invocation -> {
+            storeDynamo.set(store, dynamo);
+            change.run();
+            return dynamo.transactWriteItems(invocation.<TransactWriteItemsRequest>getArgument(0));
+        }).when(intercepted).transactWriteItems(any());
+        storeDynamo.set(store, intercepted);
+    }
+
+    @Test(timeout = 10_000L)
+    public void testSelfHostTeammateCannotMoveProjectOntoOwnDomain() throws Exception {
+        setSelfHost();
+        AccountStore.Account owner = account("owner", "owner@example.com", 1);
+        AccountStore.Account teammate = account("teammate", "teammate@example.com", 2);
+        doAnswer(invocation -> {
+            java.util.function.Consumer<AccountStore.Account> consumer = invocation.getArgument(0);
+            ImmutableSet.of(teammate, owner).forEach(consumer);
+            return null;
+        }).when(accounts).listAllAccounts(any());
+        store.createProject("owner", "shared", config("shared", "shared", "roadmap.example.com", "v1"));
+        store.createProject("owner", "private", config("private", "private", null, "v1"));
+
+        assertEquals(400, assertThrows(ApiException.class, () -> store.updateConfig("shared", Optional.empty(),
+                config("shared", "shared", "localhost:8080", "v2"), false, Optional.of("teammate"))).getStatus().getStatusCode());
+        assertConflict(() -> store.updateConfig("shared", Optional.empty(),
+                config("shared", "shared", "private.localhost:8080", "v2"), false, Optional.of("teammate")));
+        store.updateConfig("shared", Optional.empty(),
+                config("shared", "shared", "shared.localhost:8080", "v2"), false, Optional.of("teammate"));
+
+        store.updateConfig("shared", Optional.empty(),
+                config("shared", "shared", "localhost:8080", "v3"), false, Optional.of("owner"));
+        assertResolves("shared", "localhost:8080");
+        // Unrelated changes by the teammate keep working
+        store.updateConfig("shared", Optional.empty(),
+                config("shared", "renamed", "localhost:8080", "v4"), false, Optional.of("teammate"));
+        assertResolves("shared", "localhost:8080");
     }
 
     private AccountStore.Account account(String accountId, String email, long createdEpochSec) {

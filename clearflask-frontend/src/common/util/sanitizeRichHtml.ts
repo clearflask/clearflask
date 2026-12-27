@@ -10,8 +10,8 @@ const SANITIZE_OPTIONS = { ADD_ATTR: ['target'], FORBID_TAGS: ['style', 'form'] 
  * Strips anything executable from rich text, whether or not the server sanitized it already.
  *
  * DOMPurify cannot work without a DOM, so during SSR the input is returned as is, and hydration keeps that markup.
- * Content that the server did not sanitize must therefore not be rendered during SSR on the parent domain,
- * see isSharedAccountOrigin.
+ * Content that the server did not sanitize must therefore not be rendered during SSR on a hostname that also serves
+ * the dashboard: the parent domain, see isSharedAccountOrigin, and any hostname on self-host.
  */
 export const sanitizeRichHtml = (html: string): string => windowIso.isSsr
   ? html

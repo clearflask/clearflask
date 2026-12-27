@@ -56,7 +56,14 @@ public interface ProjectStore {
 
     Project createProject(String accountId, String projectId, VersionedConfigAdmin versionedConfigAdmin);
 
-    void updateConfig(String projectId, Optional<String> previousVersion, VersionedConfigAdmin versionedConfigAdmin, boolean isSuperAdmin);
+    default void updateConfig(String projectId, Optional<String> previousVersion, VersionedConfigAdmin versionedConfigAdmin, boolean isSuperAdmin) {
+        updateConfig(projectId, previousVersion, versionedConfigAdmin, isSuperAdmin, Optional.empty());
+    }
+
+    /**
+     * @param callerAccountId account making the change if it may not be the project owner, i.e. a teammate
+     */
+    void updateConfig(String projectId, Optional<String> previousVersion, VersionedConfigAdmin versionedConfigAdmin, boolean isSuperAdmin, Optional<String> callerAccountId);
 
     void addWebhookListener(String projectId, WebhookListener listener);
 

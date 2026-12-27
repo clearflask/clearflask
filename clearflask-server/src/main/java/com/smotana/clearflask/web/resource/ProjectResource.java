@@ -416,7 +416,8 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                 projectId,
                 Optional.ofNullable(Strings.emptyToNull(versionLast)),
                 versionedConfigAdmin,
-                isSuperAdmin);
+                isSuperAdmin,
+                Optional.of(accountId));
 
         // IMPORTANT: Call post-config-save actions AFTER config is in the database
         // so webhook events can find the saved configuration
