@@ -7,7 +7,6 @@ import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.ListeningExecutorService;
 import com.google.common.util.concurrent.MoreExecutors;
@@ -29,6 +28,7 @@ import com.smotana.clearflask.core.push.message.*;
 import com.smotana.clearflask.core.push.message.OnCommentReply.AuthorType;
 import com.smotana.clearflask.core.push.message.OnStatusOrResponseChange.SubscriptionAction;
 import com.smotana.clearflask.core.push.provider.BrowserPushService;
+import com.smotana.clearflask.core.push.provider.BrowserPushService.BrowserPush;
 import com.smotana.clearflask.core.push.provider.EmailService;
 import com.smotana.clearflask.store.AccountStore.Account;
 import com.smotana.clearflask.store.CommentStore.CommentModel;
@@ -44,7 +44,8 @@ import com.smotana.clearflask.store.UserStore.UserModel;
 import com.smotana.clearflask.store.VoteStore;
 import com.smotana.clearflask.store.VoteStore.ListResponse;
 import com.smotana.clearflask.store.VoteStore.TransactionModel;
-import com.smotana.clearflask.util.KeyedConcurrencyLimiter;
+import com.smotana.clearflask.util.KeyedFairExecutor;
+import com.smotana.clearflask.util.LogUtil;
 import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.security.EmailChangeRecovery;
 import com.smotana.clearflask.web.security.ProjectAccess;
@@ -57,13 +58,9 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Queue;
 import java.util.Set;
-import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -104,11 +101,36 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
         @DefaultValue("false")
         boolean notifyPaymentFailedBecauseNoPaymentMethod();
 
-        /** Browser pushes each project may send at once in addition to the one of each notification task */
+        /** Threads notifying about events in projects, across all projects */
+        @DefaultValue("50")
+        int eventMaxThreads();
+
+        @DefaultValue("4")
+        int eventMaxRunningPerProject();
+
+        /** Notifications of further events are dropped */
+        @DefaultValue("1000")
+        int eventMaxPendingPerProject();
+
+        @DefaultValue("5000")
+        int eventMaxPending();
+
+        /** Threads sending browser pushes, across all projects */
+        @DefaultValue("100")
+        int browserPushMaxThreads();
+
+        /** Browser pushes each project may send at once */
         @DefaultValue("8")
         int browserPushParallelism();
 
-        /** Browser pushes of one event that have not started by then are skipped */
+        /** Further browser pushes are dropped */
+        @DefaultValue("10000")
+        int browserPushMaxPendingPerProject();
+
+        @DefaultValue("30000")
+        int browserPushMaxPending();
+
+        /** Browser pushes that have not started by then are skipped */
         @DefaultValue("PT10M")
         Duration browserPushMaxDuration();
     }
@@ -173,11 +195,16 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
     private OnProjectDeletionImminent onProjectDeletionImminent;
 
     private ListeningExecutorService executor;
-    private KeyedConcurrencyLimiter browserPushLimiter;
+    private KeyedFairExecutor eventExecutor;
+    /** Separate from events as endpoints are chosen by the recipients and may be slow on purpose */
+    private KeyedFairExecutor browserPushExecutor;
 
     @Override
     protected void serviceStart() throws Exception {
-        browserPushLimiter = new KeyedConcurrencyLimiter(config.browserPushParallelism(), Duration.ZERO);
+        eventExecutor = new KeyedFairExecutor("NotificationServiceImpl-event", config.eventMaxThreads(),
+                config.eventMaxRunningPerProject(), config.eventMaxPendingPerProject(), config.eventMaxPending());
+        browserPushExecutor = new KeyedFairExecutor("NotificationServiceImpl-push", config.browserPushMaxThreads(),
+                config.browserPushParallelism(), config.browserPushMaxPendingPerProject(), config.browserPushMaxPending());
         executor = MoreExecutors.listeningDecorator(new ThreadPoolExecutor(
                 2, Integer.MAX_VALUE, 60L, TimeUnit.SECONDS, new SynchronousQueue<>(),
                 new ThreadFactoryBuilder().setNameFormat("NotificationServiceImpl-worker-%d").build()));
@@ -185,7 +212,11 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
 
     @Override
     protected void serviceStop() throws Exception {
+        eventExecutor.shutdownNow();
+        browserPushExecutor.shutdownNow();
         executor.shutdownNow();
+        eventExecutor.awaitTermination(30, TimeUnit.SECONDS);
+        browserPushExecutor.awaitTermination(30, TimeUnit.SECONDS);
         executor.awaitTermination(30, TimeUnit.SECONDS);
     }
 
@@ -195,7 +226,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             log.debug("Not enabled, skipping");
             return;
         }
-        submit(() -> {
+        eventExecutor.submit(idea.getProjectId(), () -> {
             checkArgument(statusChanged || responseChanged);
 
             Optional<IdeaStatus> changedStatus;
@@ -230,8 +261,6 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             // Moving a post to a hidden status is not announced to anyone but staff
             Predicate<UserModel> canReceive = getRecipientFilter(idea, !statusChanged);
             Set<String> userSeen = Sets.newHashSet();
-            // Sent last, since each one waits for an endpoint chosen by its recipient
-            List<Runnable> browserPushes = Lists.newArrayList();
             BiConsumer<SubscriptionAction, UserModel> sendToUser = (subscriptionAction, subscriber) -> {
                 if (!canReceive.test(subscriber)) {
                     return;
@@ -273,26 +302,23 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                 } catch (Exception ex) {
                     log.warn("Failed to send email notification", ex);
                 }
-                if (!Strings.isNullOrEmpty(user.getBrowserPushToken())) {
-                    Optional<String> emailAuthTokenOpt = authTokenOpt;
-                    browserPushes.add(() -> {
-                        try {
-                            String authToken = emailAuthTokenOpt.orElseGet(() ->
-                                    userStore.createToken(user.getProjectId(), user.getUserId(), config.autoLoginExpiry()));
-                            browserPushService.send(onStatusOrResponseChange.browserPush(
-                                    user, idea, configAdmin, subscriptionAction,
-                                    link, changedStatus, changedResponse, authToken));
-                        } catch (Exception ex) {
-                            log.warn("Failed to send browser push notification", ex);
+                try {
+                    if (!Strings.isNullOrEmpty(user.getBrowserPushToken())) {
+                        if (!authTokenOpt.isPresent()) {
+                            authTokenOpt = Optional.of(userStore.createToken(user.getProjectId(), user.getUserId(), config.autoLoginExpiry()));
                         }
-                    });
+                        sendBrowserPush(onStatusOrResponseChange.browserPush(
+                                user, idea, configAdmin, subscriptionAction,
+                                link, changedStatus, changedResponse, authTokenOpt.get()));
+                    }
+                } catch (Exception ex) {
+                    log.warn("Failed to send browser push notification", ex);
                 }
             };
             Subscribers subscribers = getSubscribers(idea, senderOpt);
             subscribers.usersExpressed.forEach(user -> sendToUser.accept(EXPRESSED, user));
             subscribers.usersFunded.forEach(user -> sendToUser.accept(FUNDED, user));
             subscribers.usersVoted.forEach(user -> sendToUser.accept(VOTED, user));
-            sendBrowserPushes(configAdmin.getProjectId(), browserPushes);
         });
     }
 
@@ -302,7 +328,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             log.debug("Not enabled, skipping");
             return;
         }
-        submit(() -> {
+        eventExecutor.submit(recipient.getProjectId(), () -> {
             Optional<UserModel> recipientOpt = getRecipient(projectStoreProvider.get().getProject(recipient.getProjectId(), true), recipient);
             if (!recipientOpt.isPresent()) {
                 return;
@@ -339,7 +365,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                     if (!authTokenOpt.isPresent()) {
                         authTokenOpt = Optional.of(userStore.createToken(user.getProjectId(), user.getUserId(), config.autoLoginExpiry()));
                     }
-                    browserPushService.send(onCreditChange.browserPush(configAdmin, user, transaction, link, authTokenOpt.get()));
+                    sendBrowserPush(onCreditChange.browserPush(configAdmin, user, transaction, link, authTokenOpt.get()));
                 }
             } catch (Exception ex) {
                 log.warn("Failed to send browser push notification", ex);
@@ -364,7 +390,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             log.trace("Not sending notification, user is replying to self");
             return;
         }
-        submit(() -> {
+        eventExecutor.submit(idea.getProjectId(), () -> {
             String link = "https://" + Project.getHostname(configAdmin, configApp) + "/post/" + idea.getIdeaId() + "/comment/" + comment.getCommentId();
 
             Optional<UserModel> userOpt = userStore.getUser(idea.getProjectId(), userId);
@@ -415,7 +441,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                     if (!authTokenOpt.isPresent()) {
                         authTokenOpt = Optional.of(userStore.createToken(user.getProjectId(), user.getUserId(), config.autoLoginExpiry()));
                     }
-                    browserPushService.send(onCommentReply.browserPush(user, userAuthorType, sender, idea, comment, link, authTokenOpt.get()));
+                    sendBrowserPush(onCommentReply.browserPush(user, userAuthorType, sender, idea, comment, link, authTokenOpt.get()));
                 }
             } catch (Exception ex) {
                 log.warn("Failed to send browser push notification", ex);
@@ -635,7 +661,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                 .isPresent()) {
             return;
         }
-        submit(() -> {
+        eventExecutor.submit(project.getProjectId(), () -> {
             String projectId = project.getProjectId();
             ConfigAdmin configAdmin = project.getVersionedConfigAdmin().getConfig();
             String link = "https://"
@@ -645,8 +671,6 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
 
             Predicate<UserModel> canReceive = getRecipientFilter(idea, true);
             Optional<String> cursor = Optional.empty();
-            // Sent last, since each one waits for an endpoint chosen by its recipient
-            List<Runnable> browserPushes = Lists.newArrayList();
             do {
                 ListResponse<VoteStore.VoteModel> subscriptionsBatch = voteStore.voteListByTarget(projectId, idea.getCategoryId(), cursor);
                 cursor = subscriptionsBatch.getCursorOpt();
@@ -692,22 +716,19 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                     } catch (Exception ex) {
                         log.warn("Failed to send email notification", ex);
                     }
-                    if (!Strings.isNullOrEmpty(user.getBrowserPushToken())) {
-                        Optional<String> emailAuthTokenOpt = authTokenOpt;
-                        browserPushes.add(() -> {
-                            try {
-                                String authToken = emailAuthTokenOpt.orElseGet(() ->
-                                        userStore.createToken(user.getProjectId(), user.getUserId(), this.config.autoLoginExpiry()));
-                                browserPushService.send(onPostCreated.browserPush(notifySubscribers, configAdmin, user, link, authToken));
-                            } catch (Exception ex) {
-                                log.warn("Failed to send browser push notification", ex);
+                    try {
+                        if (!Strings.isNullOrEmpty(user.getBrowserPushToken())) {
+                            if (!authTokenOpt.isPresent()) {
+                                authTokenOpt = Optional.of(userStore.createToken(user.getProjectId(), user.getUserId(), this.config.autoLoginExpiry()));
                             }
-                        });
+                            sendBrowserPush(onPostCreated.browserPush(notifySubscribers, configAdmin, user, link, authTokenOpt.get()));
+                        }
+                    } catch (Exception ex) {
+                        log.warn("Failed to send browser push notification", ex);
                     }
                 });
 
             } while (cursor.isPresent());
-            sendBrowserPushes(configAdmin.getProjectId(), browserPushes);
         });
     }
 
@@ -717,7 +738,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             log.debug("Not enabled, skipping");
             return;
         }
-        submit(() -> {
+        eventExecutor.submit(project.getProjectId(), () -> {
             if (!getRecipientFilter(idea, true).test(recipient)) {
                 log.trace("Not sending notification, author cannot view the post");
                 return;
@@ -763,7 +784,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                     if (!authTokenOpt.isPresent()) {
                         authTokenOpt = Optional.of(userStore.createToken(author.getProjectId(), author.getUserId(), config.autoLoginExpiry()));
                     }
-                    browserPushService.send(onPostCreatedOnBehalfOf.browserPush(configAdmin, author, idea, link, authTokenOpt.get()));
+                    sendBrowserPush(onPostCreatedOnBehalfOf.browserPush(configAdmin, author, idea, link, authTokenOpt.get()));
                 }
             } catch (Exception ex) {
                 log.warn("Failed to send browser push notification", ex);
@@ -943,43 +964,22 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                         .map(usersById::get).filter(Objects::nonNull).collect(ImmutableSet.toImmutableSet()));
     }
 
-    /**
-     * Endpoints are chosen by the recipients, so a slow one must not hold up the others. Helper threads are limited by
-     * project rather than taken from a shared pool, which would let one project hold up another.
-     */
-    private void sendBrowserPushes(String projectId, List<Runnable> browserPushes) {
-        Queue<Runnable> queue = new ConcurrentLinkedQueue<>(browserPushes);
+    private void sendBrowserPush(BrowserPush browserPush) {
         long start = System.nanoTime();
         long maxDuration = config.browserPushMaxDuration().toNanos();
-        Runnable sendAll = () -> {
-            Runnable browserPush;
-            while (System.nanoTime() - start < maxDuration
-                    && !Thread.currentThread().isInterrupted()
-                    && (browserPush = queue.poll()) != null) {
-                browserPush.run();
-            }
-        };
-        for (int i = 1; i < browserPushes.size(); i++) {
-            Optional<KeyedConcurrencyLimiter.Permit> permitOpt = browserPushLimiter.acquire(projectId);
-            if (permitOpt.isEmpty()) {
-                break;
+        browserPushExecutor.submit(browserPush.getProjectId(), () -> {
+            if (System.nanoTime() - start >= maxDuration) {
+                if (LogUtil.rateLimitAllowLog("notificationservice-push-skipped")) {
+                    log.warn("Skipping browser pushes waiting for too long, projectId {}", browserPush.getProjectId());
+                }
+                return;
             }
             try {
-                executor.submit(() -> {
-                    try (KeyedConcurrencyLimiter.Permit permit = permitOpt.get()) {
-                        sendAll.run();
-                    }
-                });
-            } catch (RejectedExecutionException ex) {
-                permitOpt.get().close();
-                break;
+                browserPushService.send(browserPush);
+            } catch (Exception ex) {
+                log.warn("Failed to send browser push notification", ex);
             }
-        }
-        sendAll.run();
-        if (!queue.isEmpty()) {
-            log.warn("Skipped {} of {} browser pushes taking too long, projectId {}",
-                    queue.size(), browserPushes.size(), projectId);
-        }
+        });
     }
 
     private void submit(Runnable task) {
