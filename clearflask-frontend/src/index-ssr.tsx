@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { ChunkExtractorManager } from '@loadable/server';
 import i18n from 'i18next';
-import fetch from 'node-fetch';
 import React from 'react';
 import { renderToString } from 'react-dom/server';
 import { StaticRouterContext } from 'react-router';
@@ -19,10 +18,11 @@ export const renderIndexSsr = (props: {
   awaitPromises: Array<Promise<any>>;
   renderResult: RenderResult;
   requestedUrl: string;
+  fetch: any;
 }) => renderToString(props.renderResult.muiSheets.collect(
   <ChunkExtractorManager extractor={props.renderResult.extractor}>
     <WindowIsoSsrProvider
-      fetch={fetch}
+      fetch={props.fetch}
       apiBasePath={connectConfig.apiBasePath}
       url={props.requestedUrl}
       setTitle={newTitle => props.renderResult.title = newTitle}
