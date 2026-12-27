@@ -31,6 +31,7 @@ import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext;
 import com.smotana.clearflask.web.security.Role;
+import com.smotana.clearflask.web.security.Sanitizer;
 import com.smotana.clearflask.web.util.WebhookService;
 import lombok.extern.slf4j.Slf4j;
 
@@ -88,7 +89,7 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
     @Limit(requiredPermits = 10, challengeAfter = 50)
     @Override
     public CommentWithVote commentCreate(String projectId, String ideaId, CommentCreate create) {
-        sanitizer.content(create.getContent());
+        String content = sanitizer.content(create.getContent());
 
         String ideaIdOrMergedIdeaId = Strings.isNullOrEmpty(create.getMergedPostId()) ? ideaId : create.getMergedPostId();
 
@@ -116,7 +117,7 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
         CommentModel commentModel = commentStore.createCommentAndUpvote(new CommentModel(
                         projectId,
                         ideaIdOrMergedIdeaId,
-                        commentStore.genCommentId(sanitizer.richHtmlToPlaintext(create.getContent())),
+                        commentStore.genCommentId(sanitizer.richHtmlToPlaintext(content)),
                         parentCommentIds,
                         parentCommentIds.size(),
                         0,
@@ -127,7 +128,7 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
                         user.getPicUrl(),
                         Instant.now(),
                         null,
-                        create.getContent(),
+                        content,
                         0,
                         0))
                 .getCommentModel();
@@ -171,7 +172,7 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
     @Limit(requiredPermits = 10, challengeAfter = 50)
     @Override
     public CommentWithVote commentCreateAdmin(String projectId, String ideaId, CommentCreateAdmin create) {
-        sanitizer.content(create.getContent());
+        String content = sanitizer.content(create.getContent());
 
         // Validate authorUserId
         if (Strings.isNullOrEmpty(create.getAuthorUserId())) {
@@ -199,7 +200,7 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
         CommentModel commentModel = commentStore.createCommentAndUpvote(new CommentModel(
                         projectId,
                         ideaIdOrMergedIdeaId,
-                        commentStore.genCommentId(sanitizer.richHtmlToPlaintext(create.getContent())),
+                        commentStore.genCommentId(sanitizer.richHtmlToPlaintext(content)),
                         parentCommentIds,
                         parentCommentIds.size(),
                         0,
@@ -210,7 +211,7 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
                         user.getPicUrl(),
                         Instant.now(),
                         null,
-                        create.getContent(),
+                        content,
                         0,
                         0))
                 .getCommentModel();
@@ -260,7 +261,9 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
     @Limit(requiredPermits = 1, challengeAfter = 100)
     @Override
     public Comment commentUpdate(String projectId, String ideaId, String commentId, CommentUpdate update) {
-        sanitizer.content(update.getContent());
+        update = update.toBuilder()
+                .content(sanitizer.content(update.getContent()))
+                .build();
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         IdeaStore.IdeaModel idea = assertIdeaVisible(project, ideaStore.getIdea(projectId, ideaId)
@@ -399,11 +402,12 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
                     ), v -> v == null ? null : VoteValue.fromValue(v.getVote()).toVoteOption());
         }
 
+        Sanitizer listSanitizer = sanitizer.forList();
         Set<String> additionalMergedPostIds = Sets.newHashSet();
         Map<String, VoteOption> finalVoteResults = voteResults;
         ImmutableList<CommentWithVote> commentsWithVote = comments.stream().map(comment -> comment.toCommentWithVote(
                         finalVoteResults.get(comment.getCommentId()),
-                        sanitizer,
+                        listSanitizer,
                         // When a post is merged into another one,
                         // top level comments for the other merged posts should be
                         // repointed to a mocked up comment representing the merged post
@@ -432,12 +436,12 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
             return Stream.concat(
                             commentsWithVote.stream(),
                             ideaStore.getIdeas(projectId, ImmutableSet.copyOf(additionalMergedPostIds)).values().stream()
-                                    .map(mergedIdea -> mergedPostAsComment(parentIdeaIdOpt.get(), mergedIdea)))
+                                    .map(mergedIdea -> mergedPostAsComment(parentIdeaIdOpt.get(), mergedIdea, listSanitizer)))
                     .collect(ImmutableList.toImmutableList());
         }
     }
 
-    private CommentWithVote mergedPostAsComment(String parentIdeaId, IdeaStore.IdeaModel idea) {
+    private CommentWithVote mergedPostAsComment(String parentIdeaId, IdeaStore.IdeaModel idea, Sanitizer sanitizer) {
         return new CommentWithVote(
                 parentIdeaId,
                 idea.getIdeaId(),

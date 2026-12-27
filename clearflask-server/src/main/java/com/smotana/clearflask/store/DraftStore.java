@@ -132,11 +132,11 @@ public interface DraftStore {
         }
 
         public String getResponseSanitized(Sanitizer sanitizer) {
-            return sanitizer.richHtml(Sanitizer.limitStoredResponse(getResponse()), "draft", getDraftId(), getProjectId(), false);
+            return sanitizer.richHtml(sanitizer.limitStoredResponse(getResponse()), "draft", getDraftId(), getProjectId(), false);
         }
 
         public String getResponseAsText(Sanitizer sanitizer) {
-            return sanitizer.richHtmlToPlaintext(Sanitizer.limitStoredResponse(getResponse()));
+            return sanitizer.richHtmlToPlaintext(sanitizer.limitStoredResponse(getResponse()));
         }
 
         public IdeaDraftAdmin toIdeaDraftAdmin(Sanitizer sanitizer) {

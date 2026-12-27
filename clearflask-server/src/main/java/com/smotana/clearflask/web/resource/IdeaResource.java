@@ -38,6 +38,7 @@ import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext;
 import com.smotana.clearflask.web.security.Role;
+import com.smotana.clearflask.web.security.Sanitizer;
 import com.smotana.clearflask.web.util.WebhookService;
 import lombok.extern.slf4j.Slf4j;
 
@@ -104,9 +105,11 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     @RolesAllowed({Role.PROJECT_USER})
     @Limit(requiredPermits = 30, challengeAfter = 20)
     @Override
-    public IdeaWithVote ideaCreate(String projectId, IdeaCreate ideaCreate) {
+    public IdeaWithVote ideaCreate(String projectId, IdeaCreate ideaCreateRaw) {
+        IdeaCreate ideaCreate = ideaCreateRaw.toBuilder()
+                .description(sanitizer.content(ideaCreateRaw.getDescription()))
+                .build();
         sanitizer.postTitle(ideaCreate.getTitle());
-        sanitizer.content(ideaCreate.getDescription());
         sanitizer.postTagIds(ideaCreate.getTagIds());
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
@@ -200,10 +203,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     /**
      * Title is not included, it may still be empty in a draft.
      */
-    private void sanitizeIdeaCreateAdmin(IdeaCreateAdmin ideaCreateAdmin) {
-        sanitizer.content(ideaCreateAdmin.getDescription());
-        sanitizer.content(ideaCreateAdmin.getResponse());
-        sanitizer.content(ideaCreateAdmin.getAdminNotes());
+    private IdeaCreateAdmin sanitizeIdeaCreateAdmin(IdeaCreateAdmin ideaCreateAdmin) {
         sanitizer.coverImg(ideaCreateAdmin.getCoverImg());
         sanitizer.id(ideaCreateAdmin.getAuthorUserId());
         sanitizer.id(ideaCreateAdmin.getCategoryId());
@@ -213,13 +213,18 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         if (ideaCreateAdmin.getNotifySubscribers() != null) {
             sanitizer.notifySubscribers(ideaCreateAdmin.getNotifySubscribers());
         }
+        return ideaCreateAdmin.toBuilder()
+                .description(sanitizer.content(ideaCreateAdmin.getDescription()))
+                .response(sanitizer.content(ideaCreateAdmin.getResponse()))
+                .adminNotes(sanitizer.content(ideaCreateAdmin.getAdminNotes()))
+                .build();
     }
 
-    private void sanitizeDraft(IdeaCreateAdmin ideaCreateAdmin) {
+    private IdeaCreateAdmin sanitizeDraft(IdeaCreateAdmin ideaCreateAdmin) {
         if (!Strings.isNullOrEmpty(ideaCreateAdmin.getTitle())) {
             sanitizer.postTitle(ideaCreateAdmin.getTitle());
         }
-        sanitizeIdeaCreateAdmin(ideaCreateAdmin);
+        return sanitizeIdeaCreateAdmin(ideaCreateAdmin);
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN})
@@ -232,9 +237,9 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE, Role.PROJECT_MODERATOR_ACTIVE})
     @Limit(requiredPermits = 1)
     @Override
-    public IdeaWithVote ideaCreateAdmin(String projectId, IdeaCreateAdmin ideaCreateAdmin, @Nullable String deleteDraftId) {
-        sanitizer.postTitle(ideaCreateAdmin.getTitle());
-        sanitizeIdeaCreateAdmin(ideaCreateAdmin);
+    public IdeaWithVote ideaCreateAdmin(String projectId, IdeaCreateAdmin ideaCreateAdminRaw, @Nullable String deleteDraftId) {
+        sanitizer.postTitle(ideaCreateAdminRaw.getTitle());
+        IdeaCreateAdmin ideaCreateAdmin = sanitizeIdeaCreateAdmin(ideaCreateAdminRaw);
 
         // Validate that only admins/mods can set visibility to Private
         // (method is already @RolesAllowed, but extra check for clarity)
@@ -394,11 +399,12 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         ImmutableCollection<IdeaModel> ideaModels = withReadableReferences(project, ideaStore, ideaStore.getIdeas(projectId, postIds).values().stream()
                 .filter(ideaReadableFilter(project))
                 .collect(ImmutableList.toImmutableList()));
+        Sanitizer listSanitizer = sanitizer.forList();
         return new IdeaGetAllResponse(userOpt.map(user -> toIdeasWithVotes(user, ideaModels))
                 .orElseGet(() -> ideaModels.stream()
                         .map(ideaModel -> ideaModel.toIdeaWithVote(
                                 new IdeaVote(null, null, null),
-                                sanitizer))
+                                listSanitizer))
                         .collect(ImmutableList.toImmutableList())));
     }
 
@@ -572,13 +578,14 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         }
 
         ImmutableList<IdeaModel> ideaModels = withReadableReferences(project, ideaStore, ImmutableList.copyOf(visibleIdeas.values()));
+        Sanitizer listSanitizer = sanitizer.forList();
         return new IdeaWithVoteSearchResponse(
                 nextCursorOpt.orElse(null),
                 userOpt.map(user -> toIdeasWithVotes(user, ideaModels))
                         .orElseGet(() -> ideaModels.stream()
                                 .map(ideaModel -> ideaModel.toIdeaWithVote(
                                         new IdeaVote(null, null, null),
-                                        sanitizer))
+                                        listSanitizer))
                                 .collect(ImmutableList.toImmutableList())),
                 // The total of the search index may include posts that are not visible, only count what is returned
                 new Hits(
@@ -609,12 +616,13 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
 
         ImmutableMap<String, IdeaModel> ideasById = ideaStore.getIdeas(projectId, searchResponse.getIdeaIds());
 
+        Sanitizer listSanitizer = sanitizer.forList();
         return new IdeaSearchResponse(
                 searchResponse.getCursorOpt().orElse(null),
                 searchResponse.getIdeaIds().stream()
                         .map(ideasById::get)
                         .filter(Objects::nonNull)
-                        .map(idea -> idea.toIdeaAdmin(sanitizer))
+                        .map(idea -> idea.toIdeaAdmin(listSanitizer))
                         .collect(ImmutableList.toImmutableList()),
                 new Hits(
                         searchResponse.getTotalHits(),
@@ -626,7 +634,9 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     @Override
     public Idea ideaUpdate(String projectId, String ideaId, IdeaUpdate ideaUpdate) {
         sanitizer.postTitle(ideaUpdate.getTitle());
-        sanitizer.content(ideaUpdate.getDescription());
+        ideaUpdate = ideaUpdate.toBuilder()
+                .description(sanitizer.content(ideaUpdate.getDescription()))
+                .build();
 
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
@@ -647,11 +657,13 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE, Role.PROJECT_MODERATOR_ACTIVE})
     @Limit(requiredPermits = 1)
     @Override
-    public Idea ideaUpdateAdmin(String projectId, String ideaId, IdeaUpdateAdmin ideaUpdateAdmin) {
+    public Idea ideaUpdateAdmin(String projectId, String ideaId, IdeaUpdateAdmin ideaUpdateAdminRaw) {
+        IdeaUpdateAdmin ideaUpdateAdmin = ideaUpdateAdminRaw.toBuilder()
+                .description(sanitizer.content(ideaUpdateAdminRaw.getDescription()))
+                .response(sanitizer.content(ideaUpdateAdminRaw.getResponse()))
+                .adminNotes(sanitizer.content(ideaUpdateAdminRaw.getAdminNotes()))
+                .build();
         sanitizer.postTitle(ideaUpdateAdmin.getTitle());
-        sanitizer.content(ideaUpdateAdmin.getDescription());
-        sanitizer.content(ideaUpdateAdmin.getResponse());
-        sanitizer.content(ideaUpdateAdmin.getAdminNotes());
         sanitizer.coverImg(ideaUpdateAdmin.getCoverImg());
         sanitizer.id(ideaUpdateAdmin.getStatusId());
         sanitizer.postTagIds(ideaUpdateAdmin.getTagIds());
@@ -817,7 +829,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     @Limit(requiredPermits = 1)
     @Override
     public IdeaDraftAdmin ideaDraftCreateAdmin(String projectId, IdeaCreateAdmin ideaCreateAdmin) {
-        sanitizeDraft(ideaCreateAdmin);
+        ideaCreateAdmin = sanitizeDraft(ideaCreateAdmin);
         String userId = getExtendedPrincipal()
                 .flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedUserSessionOpt)
                 .map(UserSession::getUserId)
@@ -868,10 +880,11 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
 
         DraftStore.SearchResponse searchResponse = draftStore.searchDrafts(projectId, userId, ideaDraftSearch, Optional.ofNullable(cursor));
 
+        Sanitizer listSanitizer = sanitizer.forList();
         return new IdeaDraftSearchResponse(
                 searchResponse.getCursorOpt().orElse(null),
                 searchResponse.getDrafts().stream()
-                        .map(draftModel -> draftModel.toIdeaDraftAdmin(sanitizer))
+                        .map(draftModel -> draftModel.toIdeaDraftAdmin(listSanitizer))
                         .collect(ImmutableList.toImmutableList()));
     }
 
@@ -879,7 +892,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     @Limit(requiredPermits = 1)
     @Override
     public void ideaDraftUpdateAdmin(String projectId, String draftId, IdeaCreateAdmin ideaCreateAdmin) {
-        sanitizeDraft(ideaCreateAdmin);
+        ideaCreateAdmin = sanitizeDraft(ideaCreateAdmin);
         String userId = getExtendedPrincipal()
                 .flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedUserSessionOpt)
                 .map(UserSession::getUserId)
@@ -979,6 +992,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                 .map(ideaIds -> voteStore.fundSearch(user.getProjectId(), user.getUserId(), ideaIds))
                 .orElse(ImmutableMap.of());
 
+        Sanitizer listSanitizer = sanitizer.forList();
         return ideas.stream()
                 .map(idea -> {
                     IdeaVote.IdeaVoteBuilder voteBuilder = IdeaVote.builder();
@@ -996,7 +1010,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                     }
                     return idea.toIdeaWithVote(
                             voteBuilder.build(),
-                            sanitizer);
+                            listSanitizer);
                 })
                 .collect(ImmutableList.toImmutableList());
     }

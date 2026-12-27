@@ -97,6 +97,8 @@ public class Sanitizer {
      * link it is made from is short.
      */
     private static final int SIGNED_URLS_MAX_LENGTH = 50_000;
+    /** Same, within all contents of one response */
+    private static final int SIGNED_URLS_RESPONSE_MAX_LENGTH = 1_000_000;
     public static final int ID_MAX_LENGTH = 255;
     private static final int POST_TAGS_MAX = 200;
     private static final int POST_LINKS_MAX = 50;
@@ -123,10 +125,13 @@ public class Sanitizer {
     private static final long SEARCH_TEXT_MAX_LENGTH = 200;
     /** Ends at characters and entities that delimit a URL within HTML, CSS, JS or Liquid */
     private static final Pattern EMBEDDED_URL_PATTERN = Pattern.compile("https?://(?:(?!&(?:quot|apos|#39|lt|gt);)[^\\s\"'`<>(){}|\\\\^])++");
+    private static final Pattern IMG_SRC_PATTERN = Pattern.compile("(\\ssrc\\s*+=\\s*+[\"'])([^\"'<>\\s]++)");
     private static final Pattern IS_NUMERIC_PATTERN = Pattern.compile("^[0-9]+$");
 
     private Predicate<String> subdomainPredicate;
     private PolicyFactory richHtmlPolicyFactory;
+    /** Only set by {@link #forList} */
+    private AtomicInteger listSignedUrlsLength;
 
     @Inject
     private void setup() {
@@ -155,6 +160,21 @@ public class Sanitizer {
 
                 .allowElements("div", "br", "a", "strong", "s", "em", "u", "ul", "ol", "li", "pre", "blockquote", "h2", "h3", "h4", "img")
                 .toFactory();
+    }
+
+    /**
+     * Use for a single response with many posts or comments, limits the total length of signed image links within.
+     */
+    public Sanitizer forList() {
+        Sanitizer sanitizer = new Sanitizer();
+        sanitizer.config = config;
+        sanitizer.configApp = configApp;
+        sanitizer.env = env;
+        sanitizer.contentStore = contentStore;
+        sanitizer.subdomainPredicate = subdomainPredicate;
+        sanitizer.richHtmlPolicyFactory = richHtmlPolicyFactory;
+        sanitizer.listSignedUrlsLength = new AtomicInteger();
+        return sanitizer;
     }
 
     public void email(String email) {
@@ -223,10 +243,35 @@ public class Sanitizer {
         }
     }
 
-    public void content(String content) {
-        if (content != null && content.length() > CONTENT_MAX_LENGTH) {
+    /**
+     * Images are sent back with the signature they were displayed with. It is not counted nor stored, as it is longer
+     * than the rest of the link, expires and is added again when displayed.
+     *
+     * @return Content to store
+     */
+    public String content(String content) {
+        String unsigned = removeImageSignatures(content);
+        if (unsigned != null && unsigned.length() > CONTENT_MAX_LENGTH) {
             throw new ApiException(BAD_REQUEST, "Content is too long, must be at most " + CONTENT_MAX_LENGTH + " characters");
         }
+        return unsigned;
+    }
+
+    private String removeImageSignatures(String html) {
+        if (html == null) {
+            return null;
+        }
+        return IMG_SRC_PATTERN.matcher(html).replaceAll(match -> {
+            String url = match.group(2);
+            int queryIndex = url.indexOf('?');
+            // Without the HTML sanitizer, links are not signed again when displayed
+            if (queryIndex == -1
+                    || contentStore.parseContentUrl(url.substring(0, queryIndex)).isEmpty()
+                    || !config.htmlSanitizerEnabled()) {
+                return Matcher.quoteReplacement(match.group());
+            }
+            return Matcher.quoteReplacement(match.group(1) + url.substring(0, queryIndex));
+        });
     }
 
     public void coverImg(String coverImg) {
@@ -239,8 +284,11 @@ public class Sanitizer {
         return truncate(name, NAME_STORED_MAX_LENGTH);
     }
 
-    public static String limitStoredResponse(String response) {
-        return truncate(response, RESPONSE_STORED_MAX_LENGTH);
+    public String limitStoredResponse(String response) {
+        if (response == null || response.length() <= RESPONSE_STORED_MAX_LENGTH) {
+            return response;
+        }
+        return truncate(removeImageSignatures(response), RESPONSE_STORED_MAX_LENGTH);
     }
 
     private static String truncate(String str, int maxLength) {
@@ -514,7 +562,8 @@ public class Sanitizer {
         return new HtmlPolicyBuilder()
                 .allowAttributes("src")
                 .matching((elementName, attributeName, value) -> {
-                    if (signedUrlsLength.get() >= SIGNED_URLS_MAX_LENGTH) {
+                    if (signedUrlsLength.get() >= SIGNED_URLS_MAX_LENGTH
+                            || (listSignedUrlsLength != null && listSignedUrlsLength.get() >= SIGNED_URLS_RESPONSE_MAX_LENGTH)) {
                         // Does not load, but unlike a removed image it is not lost if the content is edited and saved
                         return contentStore.parseContentUrl(value)
                                 .filter(contentUrl -> projectId.equals(contentUrl.getProjectId()))
@@ -522,7 +571,12 @@ public class Sanitizer {
                                 .orElse(null);
                     }
                     Optional<String> signedUrlOpt = signedUrls.computeIfAbsent(value, url -> contentStore.signUrl(projectId, url));
-                    signedUrlOpt.ifPresent(signedUrl -> signedUrlsLength.addAndGet(signedUrl.length()));
+                    signedUrlOpt.ifPresent(signedUrl -> {
+                        signedUrlsLength.addAndGet(signedUrl.length());
+                        if (listSignedUrlsLength != null) {
+                            listSignedUrlsLength.addAndGet(signedUrl.length());
+                        }
+                    });
                     return signedUrlOpt.orElse(null);
                 })
                 .onElements("img")

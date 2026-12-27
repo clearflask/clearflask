@@ -379,11 +379,11 @@ public interface IdeaStore {
         }
 
         public String getResponseSanitized(Sanitizer sanitizer) {
-            return sanitizer.richHtml(Sanitizer.limitStoredResponse(getResponse()), "idea", getIdeaId(), getProjectId(), false);
+            return sanitizer.richHtml(sanitizer.limitStoredResponse(getResponse()), "idea", getIdeaId(), getProjectId(), false);
         }
 
         public String getResponseAsText(Sanitizer sanitizer) {
-            return sanitizer.richHtmlToPlaintext(Sanitizer.limitStoredResponse(getResponse()));
+            return sanitizer.richHtmlToPlaintext(sanitizer.limitStoredResponse(getResponse()));
         }
 
         public boolean hasResponse() {

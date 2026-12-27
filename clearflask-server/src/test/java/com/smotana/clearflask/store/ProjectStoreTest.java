@@ -16,6 +16,8 @@ import com.smotana.clearflask.api.model.EmailSignup;
 import com.smotana.clearflask.api.model.Expressing;
 import com.smotana.clearflask.api.model.Expression;
 import com.smotana.clearflask.api.model.Onboarding;
+import com.smotana.clearflask.api.model.Template;
+import com.smotana.clearflask.api.model.TemplatePages;
 import com.smotana.clearflask.api.model.Users;
 import com.smotana.clearflask.api.model.IdeaStatus;
 import com.smotana.clearflask.api.model.VersionedConfig;
@@ -35,10 +37,13 @@ import com.smotana.clearflask.web.security.SuperAdminPredicate;
 import io.dataspray.singletable.TableSchema;
 import io.dataspray.singletable.SingleTable;
 import lombok.extern.slf4j.Slf4j;
+import org.elasticsearch.ElasticsearchException;
 import org.junit.Test;
 
+import javax.ws.rs.core.Response;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
@@ -60,6 +65,8 @@ public class ProjectStoreTest extends AbstractTest {
     private DnsStubSanitizer sanitizer;
     @Inject
     private Gson gson;
+    @Inject
+    private ProjectUpgrader projectUpgrader;
 
     @Override
     protected void configure() {
@@ -248,6 +255,38 @@ public class ProjectStoreTest extends AbstractTest {
 
         store.updateConfig("duplicate", Optional.empty(), config, false);
         assertEquals(Optional.of(config), store.getProject("duplicate", false).map(Project::getVersionedConfigAdmin));
+    }
+
+    @Test(timeout = 10_000L)
+    public void nullListElementsAreRejectedAndIgnoredWhenStored() throws Exception {
+        VersionedConfigAdmin valid = ModelUtil.createEmptyConfig("nulls");
+        store.createProject("account", "nulls", valid);
+        List<TemplatePages> nullPage = Collections.singletonList(null);
+        VersionedConfigAdmin config = valid.toBuilder().config(valid.getConfig().toBuilder()
+                .style(valid.getConfig().getStyle().toBuilder()
+                        .templates(Template.builder().pages(nullPage).pageFooters(ImmutableList.of()).build()).build())
+                .build()).build();
+        assertBadRequest(() -> store.updateConfig("nulls", Optional.empty(), config, false));
+        assertBadRequest(() -> store.validateConfig(config.getConfig()));
+
+        setStoredConfig("nulls", gson.toJson(config.getConfig()));
+        Project project = store.getProject("nulls", false).get();
+        assertEquals(ImmutableList.of(), project.getVersionedConfigAdmin().getConfig().getStyle().getTemplates().getPages());
+        assertEquals(ImmutableList.of(), project.getVersionedConfig().getConfig().getStyle().getTemplates().getPages());
+        store.updateConfig("nulls", Optional.empty(), project.getVersionedConfigAdmin(), false);
+    }
+
+    @Test(timeout = 10_000L)
+    public void failedUpgradeDoesNotHideProjects() throws Exception {
+        store.createProject("account", "ok", ModelUtil.createEmptyConfig("ok"));
+        for (RuntimeException failure : ImmutableList.of(
+                new ApiException(Response.Status.INTERNAL_SERVER_ERROR, "Failed to upgrade project under maintenance"),
+                new ElasticsearchException("unavailable"))) {
+            doThrow(failure).when(projectUpgrader).upgrade(any());
+            assertSame(failure, assertThrows(RuntimeException.class, () -> store.getProjects(ImmutableSet.of("ok"), false)));
+            assertSame(failure, assertThrows(RuntimeException.class, () -> store.listAllProjects(project -> {
+            })));
+        }
     }
 
     @Test(timeout = 10_000L)

@@ -253,6 +253,63 @@ public class SanitizerTest extends AbstractTest {
     }
 
     @Test(timeout = 10_000L)
+    public void testImgSignedLengthIsLimitedWithinList() throws Exception {
+        Mockito.when(contentStoreMock.signUrl(Mockito.anyString(), Mockito.anyString()))
+                .thenAnswer(i -> Optional.of(i.<String>getArgument(1) + "?" + "s".repeat(2500)));
+        Mockito.when(contentStoreMock.parseContentUrl(Mockito.anyString())).thenAnswer(i -> Optional.of(contentUrl(i.getArgument(0))));
+        StringBuilder html = new StringBuilder();
+        for (int i = 0; i < 100; i++) {
+            html.append("<img src=\"https://upload/").append(i).append(".jpeg\" />");
+        }
+        Sanitizer listSanitizer = sanitizer.forList();
+        long length = 0;
+        String last = "";
+        for (int i = 0; i < 200; i++) {
+            last = listSanitizer.richHtml(html.toString(), "msg", "id", PROJECT_ID, false);
+            length += last.length();
+        }
+        assertTrue("Length " + length, length < 2_000_000);
+        assertEquals(html.toString(), last);
+        // Others are not affected
+        assertTrue(sanitizer.richHtml(html.toString(), "msg", "id", PROJECT_ID, false).contains("?s"));
+        assertTrue(sanitizer.forList().richHtml(html.toString(), "msg", "id", PROJECT_ID, false).contains("?s"));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testContentImageSignaturesAreNotCountedNorStored() throws Exception {
+        Mockito.when(contentStoreMock.parseContentUrl(Mockito.anyString())).thenAnswer(i -> {
+            String url = i.getArgument(0);
+            return url.startsWith("https://upload/") ? Optional.of(contentUrl(url)) : Optional.empty();
+        });
+        String signature = "?X-Amz-Algorithm&#61;AWS4&amp;X-Amz-Security-Token=" + "s$\\".repeat(800);
+        String html = "<div>a?b</div><img src=\"https://upload/%d.jpeg%s\" width=\"5\">";
+        StringBuilder signed = new StringBuilder();
+        StringBuilder unsigned = new StringBuilder();
+        for (int i = 0; i < 6; i++) {
+            signed.append(String.format(html, i, signature));
+            unsigned.append(String.format(html, i, ""));
+        }
+        assertEquals(unsigned.toString(), sanitizer.content(signed.toString()));
+        assertEquals(unsigned.toString(), sanitizer.content(unsigned.toString()));
+        assertNull(sanitizer.content(null));
+
+        String other = "<img src='https://other/a.jpeg?b=c$1'><a href=\"https://upload/a.jpeg?s=t\">https://upload/a.jpeg?s=t</a>";
+        assertEquals(other, sanitizer.content(other));
+        assertThrows(ApiException.class, () -> sanitizer.content("<img src=\"https://other/a.jpeg" + signature.repeat(5) + "\">"));
+        assertThrows(ApiException.class, () -> sanitizer.content(signed + "a".repeat(10_000)));
+
+        // Stored response is short other than the signatures
+        assertEquals(unsigned.toString().repeat(5), sanitizer.limitStoredResponse(signed.toString().repeat(5)));
+        // Does not take quadratic time
+        sanitizer.content("<img src=\"https://upload/a.jpeg\"" + " src=".repeat(500));
+        assertThrows(ApiException.class, () -> sanitizer.content((" src" + " ".repeat(1000)).repeat(2_000)));
+    }
+
+    private static ContentStore.ContentUrl contentUrl(String url) {
+        return new ContentStore.ContentUrl(url, "key", "a.jpeg", null, PROJECT_ID, "user", ContentStore.ContentType.JPEG);
+    }
+
+    @Test(timeout = 10_000L)
     public void testOversizedStoredValuesAreCut() throws Exception {
         Mockito.when(contentStoreMock.signUrl(Mockito.anyString(), Mockito.anyString())).thenReturn(Optional.empty());
         IdeaStore.IdeaModel idea = MockModelUtil.getRandomIdea().toBuilder()

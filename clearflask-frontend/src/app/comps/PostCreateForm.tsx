@@ -36,6 +36,8 @@ import TagSelect from './TagSelect';
 
 /** If changed, also change in Sanitizer.java */
 export const PostTitleMaxLength = 100
+/** If changed, also change in Sanitizer.java */
+export const PostLinksMax = 50;
 
 export type Draft = Partial<Admin.IdeaDraftAdmin>;
 // https://stackoverflow.com/a/67110140
@@ -190,7 +192,10 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
     if (this.props.externalControlRef) {
       this.props.externalControlRef.current = {
         subscription: new Subscription({}),
-        update: draftUpdate => this.setState(draftUpdate),
+        update: draftUpdate => {
+          if (!this.canLinkPosts(draftUpdate.draftFieldLinkedFromPostIds)) return;
+          this.setState(draftUpdate);
+        },
       };
     }
   }
@@ -827,6 +832,7 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
         label={this.props.t('link-to')}
         isMulti
         initialPostIds={draft.linkedFromPostIds}
+        allowChange={postIds => this.canLinkPosts(postIds)}
         onChange={postIds => {
           this.stateAwait.incrementStateChange();
           this.setState({ draftFieldLinkedFromPostIds: postIds }, () => this.stateAwait.decrementStateChange());
@@ -899,10 +905,12 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
           open={!!this.state.connectDialogOpen}
           onClose={() => this.setState({ connectDialogOpen: false })}
           onSubmit={(selectedPostId, action, directionReversed) => {
+            const linkedFromPostIds = [...(new Set([...(this.state.draftFieldLinkedFromPostIds || []), selectedPostId]))];
+            if (!this.canLinkPosts(linkedFromPostIds)) return;
             this.stateAwait.incrementStateChange();
             this.setState({
               connectDialogOpen: false,
-              draftFieldLinkedFromPostIds: [...(new Set([...(this.state.draftFieldLinkedFromPostIds || []), selectedPostId]))],
+              draftFieldLinkedFromPostIds: linkedFromPostIds,
             }, () => this.stateAwait.decrementStateChange());
           }}
           defaultSearch={this.props.defaultConnectSearch}
@@ -1163,6 +1171,15 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
     });
     this.props.onCreated?.(idea.ideaId);
     return idea.ideaId;
+  }
+
+  canLinkPosts(postIds?: string[]): boolean {
+    if (!postIds || postIds.length <= PostLinksMax) return true;
+    // A draft saved with more has to allow removing them one by one
+    const previous = this.state.draftFieldLinkedFromPostIds || this.props.draft?.linkedFromPostIds;
+    if (postIds.length < (previous?.length || 0)) return true;
+    this.props.enqueueSnackbar(`Cannot link more than ${PostLinksMax} posts`, { variant: 'warning', preventDuplicate: true });
+    return false;
   }
 
   showModOptions(): boolean {

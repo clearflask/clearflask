@@ -324,6 +324,41 @@ public class ContentIntegrityTest {
     }
 
     @Test
+    public void contentIsStoredAsReturnedBySanitizer() throws Exception {
+        Sanitizer sanitizer = mockFor(Sanitizer.class);
+        when(sanitizer.content(any())).thenAnswer(i -> i.getArgument(0) == null ? null : i.getArgument(0) + "-stored");
+        when(sanitizer.signCoverImg(any(), any())).thenReturn(Optional.empty());
+        DraftStore draftStore = mockFor(DraftStore.class);
+        IdeaResource ideaResource = init(new IdeaResource());
+        CommentResource commentResource = init(new CommentResource());
+        IdeaCreateAdmin create = IdeaCreateAdmin.builder()
+                .authorUserId(USER_ID).title("title").categoryId("open").tagIds(ImmutableList.of())
+                .description("d").response("r").build();
+        IdeaCreateAdmin stored = create.toBuilder().description("d-stored").response("r-stored").build();
+
+        ideaResource.ideaCreateAdmin(PROJECT_ID, create, null);
+        verify(ideaStore).createIdea(argThat(idea -> "d-stored".equals(idea.getDescriptionAsUnsafeHtml()) && "r-stored".equals(idea.getResponseAsUnsafeHtml())));
+        ideaResource.ideaCreate(PROJECT_ID, IdeaCreate.builder()
+                .authorUserId(USER_ID).title("title").categoryId("open").tagIds(ImmutableList.of()).description("user").build());
+        verify(ideaStore).createIdea(argThat(idea -> "user-stored".equals(idea.getDescriptionAsUnsafeHtml())));
+
+        ideaResource.ideaUpdateAdmin(PROJECT_ID, IDEA_ID, IdeaUpdateAdmin.builder().suppressNotifications(true).response("r").build());
+        verify(ideaStore).updateIdea(eq(PROJECT_ID), eq(IDEA_ID), eq(IdeaUpdateAdmin.builder().suppressNotifications(true).response("r-stored").build()), any());
+        ideaResource.ideaUpdate(PROJECT_ID, IDEA_ID, IdeaUpdate.builder().description("d").build());
+        verify(ideaStore).updateIdea(PROJECT_ID, IDEA_ID, IdeaUpdate.builder().description("d-stored").build());
+
+        assertAllowed(() -> ideaResource.ideaDraftCreateAdmin(PROJECT_ID, create));
+        verify(draftStore).setDraft(PROJECT_ID, USER_ID, Optional.empty(), stored);
+        assertAllowed(() -> ideaResource.ideaDraftUpdateAdmin(PROJECT_ID, "draft", create));
+        verify(draftStore).setDraft(PROJECT_ID, USER_ID, Optional.of("draft"), stored);
+
+        assertAllowed(() -> commentResource.commentUpdate(PROJECT_ID, IDEA_ID, "comment", new CommentUpdate("c")));
+        verify(commentStore).updateComment(eq(PROJECT_ID), eq(IDEA_ID), eq("comment"), any(), eq(new CommentUpdate("c-stored")));
+        assertAllowed(() -> commentResource.commentCreateAdmin(PROJECT_ID, IDEA_ID, CommentCreateAdmin.builder().authorUserId(USER_ID).content("c").build()));
+        verify(commentStore).createCommentAndUpvote(argThat(comment -> "c-stored".equals(comment.getContentAsUnsafeHtml())));
+    }
+
+    @Test
     public void draftWithoutTitleIsAllowed() throws Exception {
         mocks.put(Sanitizer.class, new Sanitizer());
         DraftStore draftStore = mockFor(DraftStore.class);

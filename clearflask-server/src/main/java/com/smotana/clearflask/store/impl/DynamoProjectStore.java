@@ -15,6 +15,7 @@ import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.*;
 import com.google.gson.Gson;
+import com.google.gson.JsonElement;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.Module;
@@ -41,12 +42,14 @@ import io.dataspray.singletable.TableSchema;
 import lombok.EqualsAndHashCode;
 import lombok.ToString;
 import lombok.extern.slf4j.Slf4j;
+import org.elasticsearch.ElasticsearchException;
 
 import javax.ws.rs.core.Response;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -458,6 +461,9 @@ public class DynamoProjectStore implements ProjectStore {
                                 .forEach(expression -> assertUniqueId("expression", expression.getDisplay(), expressions)));
             });
             String configJson = gson.toJson(configAdmin);
+            if (removeNullElements(gson.fromJson(configJson, JsonElement.class))) {
+                throw new ApiException(Response.Status.BAD_REQUEST, "Project configuration has an empty element in a list");
+            }
             configSchemaUpgrader.upgrade(configJson);
             new ProjectImpl(new ProjectModel(
                     "validate",
@@ -475,6 +481,29 @@ public class DynamoProjectStore implements ProjectStore {
         } catch (RuntimeException ex) {
             throw new ApiException(Response.Status.BAD_REQUEST, "Project configuration is invalid", ex);
         }
+    }
+
+    /**
+     * @return Whether any list contained a null
+     */
+    private static boolean removeNullElements(JsonElement element) {
+        boolean removed = false;
+        if (element.isJsonArray()) {
+            for (Iterator<JsonElement> iterator = element.getAsJsonArray().iterator(); iterator.hasNext(); ) {
+                JsonElement child = iterator.next();
+                if (child.isJsonNull()) {
+                    iterator.remove();
+                    removed = true;
+                } else {
+                    removed |= removeNullElements(child);
+                }
+            }
+        } else if (element.isJsonObject()) {
+            for (Map.Entry<String, JsonElement> entry : element.getAsJsonObject().entrySet()) {
+                removed |= removeNullElements(entry.getValue());
+            }
+        }
+        return removed;
     }
 
     private void assertUniqueId(String name, String id, Set<String> seenIds) {
@@ -965,12 +994,13 @@ public class DynamoProjectStore implements ProjectStore {
     }
 
     /**
-     * For loading many projects at once, one that is broken must not take the rest down with it.
+     * For loading many projects at once, one that is broken must not take the rest down with it. Failures that are not
+     * caused by the project itself are thrown, the project would otherwise appear to be gone.
      */
     private Optional<Project> getProjectIfLoadable(ProjectModel projectModel) {
         try {
             return Optional.of(getProjectWithUpgrade(projectModel));
-        } catch (SdkBaseException ex) {
+        } catch (SdkBaseException | ElasticsearchException | ApiException ex) {
             throw ex;
         } catch (RuntimeException ex) {
             if (LogUtil.rateLimitAllowLog("projectStore-notLoadable-" + projectModel.getProjectId())) {
@@ -1037,8 +1067,13 @@ public class DynamoProjectStore implements ProjectStore {
             this.accountId = projectModel.getAccountId();
             this.projectId = projectModel.getProjectId();
             this.version = projectModel.getVersion();
-            this.versionedConfig = new VersionedConfig(gson.fromJson(projectModel.getConfigJson(), com.smotana.clearflask.api.model.Config.class), projectModel.getVersion());
-            this.versionedConfigAdmin = new VersionedConfigAdmin(gson.fromJson(projectModel.getConfigJson(), ConfigAdmin.class), projectModel.getVersion());
+            // Can no longer be saved, but a config saved in the past has to load for it to be corrected
+            JsonElement configJson = gson.fromJson(projectModel.getConfigJson(), JsonElement.class);
+            if (removeNullElements(configJson)) {
+                log.warn("Project {} config has null elements, ignoring them", projectId);
+            }
+            this.versionedConfig = new VersionedConfig(gson.fromJson(configJson, com.smotana.clearflask.api.model.Config.class), projectModel.getVersion());
+            this.versionedConfigAdmin = new VersionedConfigAdmin(gson.fromJson(configJson, ConfigAdmin.class), projectModel.getVersion());
             this.categoryExpressionToWeight = this.versionedConfig.getConfig().getContent().getCategories().stream()
                     .filter(category -> category.getSupport().getExpress() != null)
                     .filter(category -> category.getSupport().getExpress().getLimitEmojiSet() != null)
