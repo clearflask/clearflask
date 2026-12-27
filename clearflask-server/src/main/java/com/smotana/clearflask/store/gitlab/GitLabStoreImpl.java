@@ -1117,7 +1117,8 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
         return userStore.createOrGet(
                 projectId,
                 USER_GUID_GITLAB_PREFIX + glUser.getId(),
-                () -> Optional.ofNullable(Strings.emptyToNull(glUser.getEmail())),
+                // GitLab sends a "[REDACTED]" placeholder for users without a public email
+                () -> Optional.ofNullable(glUser.getEmail()).filter(email -> email.contains("@")),
                 () -> Optional.ofNullable(Strings.emptyToNull(glUser.getName())),
                 false);
     }
