@@ -1,5 +1,6 @@
 #!/bin/bash
 set -ex
+umask 077
 
 aws s3 cp s3://clearflask-secret/clearflask-server-0.1.war /var/lib/tomcat/webapps/150clearflask/ROOT.war &
 aws s3 cp s3://clearflask-secret/config-prod.v2.cfg /opt/clearflask/config-prod.cfg &
@@ -23,6 +24,9 @@ chown tomcat:tomcat /opt/clearflask/config-prod.cfg
 
 chmod go-rwx /opt/clearflask/connect.config.json
 chown connect:connect /opt/clearflask/connect.config.json
+
+chmod go-rwx /var/lib/killbill/killbill.properties /etc/tomcat/conf.d/killbill.conf
+chown tomcat:tomcat /var/lib/killbill/killbill.properties /etc/tomcat/conf.d/killbill.conf
 
 sudo service mariadb start
 sudo service connect start

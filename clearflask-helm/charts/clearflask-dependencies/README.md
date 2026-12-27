@@ -41,8 +41,11 @@ This Helm chart provides optional in-cluster infrastructure components for Clear
 ```bash
 helm install clearflask-deps . \
   --set mysql.enabled=true \
-  --set localstack.enabled=true
+  --set localstack.enabled=true \
+  --set mysql.auth.rootPassword="$MYSQL_PASSWORD"
 ```
+
+Pass the same password to the clearflask chart with `--set externalServices.mysql.password="$MYSQL_PASSWORD"`.
 
 ### With ElasticSearch
 
@@ -91,6 +94,32 @@ helm install clearflask-deps . \
 | `localstack.aws.defaultRegion` | AWS region | `us-east-1` |
 | `localstack.resources.requests.memory` | Memory request | `512Mi` |
 | `localstack.resources.limits.memory` | Memory limit | `1Gi` |
+
+### Network Policy Configuration
+
+| Parameter | Description | Default |
+|-----------|-------------|---------|
+| `networkPolicy.enabled` | Only allow the ClearFlask server to connect. `null` enables it on new installs and leaves existing releases as is on `helm upgrade`; always enabled with `helm template` | `null` |
+| `networkPolicy.serverPodLabels` | Labels of the ClearFlask server pods | `app.kubernetes.io/name: clearflask`, `app.kubernetes.io/component: server` |
+| `networkPolicy.serverNamespaceLabels` | Labels of the server namespace, if different from this release | `{}` |
+| `networkPolicy.extraFrom` | Additional NetworkPolicy peers to allow | `[]` |
+
+LocalStack has no authentication, so any pod that can reach it can read and modify all ClearFlask data. The policy only
+helps on clusters whose network plugin enforces NetworkPolicies.
+
+Releases installed before this option existed are not changed by `helm upgrade`. Turn it on with:
+
+```bash
+helm upgrade clearflask-deps . --reuse-values --set networkPolicy.enabled=true
+```
+
+Set `serverNamespaceLabels` first if ClearFlask runs in another namespace, `serverPodLabels` if it was installed with
+`nameOverride`, and `extraFrom` for any other client such as a backup job.
+
+Tools that render the chart with `helm template`, such as Argo CD or `helm template | kubectl apply`, always count as a
+new install, so updating the chart adds the policy to an existing deployment too. Before updating, set the values above
+if any of them applies to you, or set `networkPolicy.enabled=false` to keep the previous behavior. Otherwise ClearFlask
+can lose access to its database.
 
 ### ElasticSearch Configuration
 
@@ -183,10 +212,9 @@ kubectl get pods -l app.kubernetes.io/instance=clearflask-deps
 kubectl logs -l app.kubernetes.io/component=mysql -f
 ```
 
-**Test connection**:
+**Test connection** (from inside the pod, the network policy blocks other pods):
 ```bash
-kubectl run -it --rm mysql-client --image=mysql:5.7 --restart=Never -- \
-  mysql -h <release-name>-mysql -p
+kubectl exec -it <release-name>-mysql-0 -- mysql -u root -p
 ```
 
 ### LocalStack Issues
@@ -229,12 +257,12 @@ sudo sysctl -w vm.max_map_count=262144
 ## Production Considerations
 
 ### MySQL
-- Use a strong root password (don't use default)
+- Use a strong root password (don't use default) and set the same `externalServices.mysql.password` in the clearflask chart
 - Consider external managed MySQL (Cloud SQL, RDS) for production
 - Regular backups via PVC snapshots or mysqldump
 
 ### LocalStack
-- **Not recommended for production**
+- **Not recommended for production**: it has no authentication
 - Use real AWS services (DynamoDB, S3, SES) for production workloads
 - LocalStack is best for development and testing
 

@@ -5,6 +5,7 @@ import {Integrations} from "@sentry/tracing";
 import cluster from 'cluster';
 import compression from 'compression';
 import cookieParser from 'cookie-parser';
+import {constants} from 'crypto';
 import express from 'express';
 import fs from 'fs';
 import http from 'http';
@@ -443,6 +444,8 @@ if (!connectConfig.disableAutoFetchCertificate) {
     // Https
     const serverHttps = https.createServer({
       SNICallback: sniCallback,
+      // No browser renegotiates, and it has been a way to crash the process.
+      secureOptions: constants.SSL_OP_NO_RENEGOTIATION,
     }, serverApp);
 
     // Http(s)

@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.web.security;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.util.Modules;
 import com.kik.config.ice.ConfigSystem;
 import com.smotana.clearflask.store.ContentStore;
+import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.testutil.AbstractTest;
 import com.smotana.clearflask.web.ApiException;
 import lombok.extern.slf4j.Slf4j;
@@ -14,6 +17,7 @@ import org.junit.Before;
 import org.junit.Test;
 import org.mockito.Mockito;
 
+import java.time.Instant;
 import java.util.Optional;
 
 import static org.junit.Assert.assertEquals;
@@ -107,6 +111,55 @@ public class SanitizerTest extends AbstractTest {
         String html = "<div><strong>  a</strong></div><div><s>b</s></div><div><em>c</em></div><div><u>d</u></div><div><br></div><div><br></div><ul><li>e</li><li class=\"ql-indent-1\"><a href=\"http://mock.localhost.com:3000/example.com\" rel=\"noreferrer noopener ugc\" target=\"_blank\"><strong><em><s><u>f</u></s></em></strong></a></li></ul><ol><li>g</li><li class=\"ql-indent-1\"><a href=\"http://mock.localhost.com:3000/example.com\" rel=\"noreferrer noopener ugc\" target=\"_blank\"><strong><em><s><u>h</u></s></em></strong></a></li></ol><ul data-checked=\"false\"><li>i</li></ul><ul data-checked=\"true\"><li class=\"ql-indent-1\"><a href=\"http://mock.localhost.com:3000/example.com\" rel=\"noreferrer noopener ugc\" target=\"_blank\"><strong><em><s><u>j</u></s></em></strong></a></li></ul><blockquote>k</blockquote><blockquote><a href=\"http://mock.localhost.com:3000/example.com\" rel=\"noreferrer noopener ugc\" target=\"_blank\"><strong><em><s><u>l</u></s></em></strong></a></blockquote><pre class=\"ql-syntax\" spellcheck=\"false\">m\nn\n</pre><div><a href=\"http://mock.localhost.com:3000/example.com\" rel=\"noreferrer noopener ugc\" target=\"_blank\">o</a></div><div><br></div><div><br></div>";
         String expectedPlaintext = "  abcdefghijklm\nn\no";
         assertEquals(expectedPlaintext, sanitizer.richHtmlToPlaintext(html));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testSignImageUrl() throws Exception {
+        Mockito.when(contentStoreMock.signUrl(PROJECT_ID, "https://upload/a.jpeg?sig=old")).thenReturn(Optional.of("https://upload/a.jpeg?sig=new"));
+
+        assertEquals("https://upload/a.jpeg?sig=new", sanitizer.signImageUrl(PROJECT_ID, "https://upload/a.jpeg?sig=old"));
+        assertEquals("https://example.com/b.jpeg", sanitizer.signImageUrl(PROJECT_ID, "https://example.com/b.jpeg"));
+        assertEquals("", sanitizer.signImageUrl(PROJECT_ID, ""));
+        assertNull(sanitizer.signImageUrl(PROJECT_ID, null));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testModelsSignPicUrls() throws Exception {
+        String stored = "https://upload/a.jpeg?sig=old";
+        String signed = "https://upload/a.jpeg?sig=new";
+        Mockito.when(contentStoreMock.signUrl(PROJECT_ID, stored)).thenReturn(Optional.of(signed));
+
+        UserStore.UserModel user = new UserStore.UserModel(
+                PROJECT_ID, "user-id", null, null, null, null, null, null, null, null, false, 0L, null, null, null,
+                Instant.EPOCH, "uploaded", stored, null, null, null, null, null, ImmutableSet.of());
+        assertEquals(signed, user.toUser(sanitizer).getPicUrl());
+        assertEquals(signed, user.toUserMe(email -> null, sanitizer).getPicUrl());
+        assertEquals(signed, user.toUserMeWithBalance(email -> null, sanitizer).getPicUrl());
+        assertEquals(signed, user.toUserAdmin(sanitizer).getPicUrl());
+    }
+
+    @Test(timeout = 10_000L)
+    public void testSignImages() throws Exception {
+        Mockito.when(contentStoreMock.signUrl(PROJECT_ID, "https://upload/a.jpeg?d=1&sig=old")).thenReturn(Optional.of("https://upload/a.jpeg?d=2&sig=$1"));
+
+        assertEquals("<p class=\"x\">a</p><img width=\"3\" src=\"https://upload/a.jpeg?d=2&amp;sig=$1\"><img src=\"https://example.com/b.jpeg?a&amp;b$1\">",
+                sanitizer.signImages(PROJECT_ID, "<p class=\"x\">a</p><img width=\"3\" src=\"https://upload/a.jpeg?d=1&amp;sig=old\"><img src=\"https://example.com/b.jpeg?a&amp;b$1\">"));
+        Mockito.when(contentStoreMock.signUrl(PROJECT_ID, "https://upload/a.jpeg")).thenReturn(Optional.of("https://upload/a.jpeg?d=2&sig=new"));
+        for (String template : ImmutableList.of(
+                "{% if x %}<img src='%s' alt=\"{{ name }}\">{% endif %}",
+                "<img src=%s>",
+                "<img srcset=\"%s 1x, https://example.com/b.jpeg 2x\">",
+                "<style>body { background: url(%s) }</style>",
+                "<div style=\"background: url(&quot;%s&quot;)\"></div>",
+                "<script>const a = \"%s\" && `%s`;</script>",
+                "<a href=\"%s\">%s</a>")) {
+            assertEquals(template.replace("%s", "https://upload/a.jpeg?d=2&sig=new"),
+                    sanitizer.signImages(PROJECT_ID, template.replace("%s", "https://upload/a.jpeg")));
+        }
+        String longUrl = "https://example.com/" + "a".repeat(1_000_000);
+        assertEquals(longUrl, sanitizer.signImages(PROJECT_ID, longUrl));
+        assertEquals("{{TEXT}} src=\"x\"", sanitizer.signImages(PROJECT_ID, "{{TEXT}} src=\"x\""));
+        assertNull(sanitizer.signImages(PROJECT_ID, null));
     }
 
     @Test(timeout = 10_000L)

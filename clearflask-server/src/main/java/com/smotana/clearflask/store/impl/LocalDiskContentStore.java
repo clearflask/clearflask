@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.store.impl;
 
+import com.amazonaws.auth.internal.SignerConstants;
 import com.amazonaws.services.s3.Headers;
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.io.BaseEncoding;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.Module;
@@ -17,17 +19,28 @@ import com.smotana.clearflask.web.Application;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
 
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.core.Response;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.SimpleFileVisitor;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.time.temporal.ChronoUnit;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.Optional;
@@ -39,7 +52,8 @@ import java.util.regex.Pattern;
  *
  * Intended for the lean self-host stack (no localstack). Local disk is not publicly reachable, so
  * content is always served back through the same {@code /api/.../content/proxy/...} endpoint the S3
- * store uses in proxy mode; {@link #signUrl(ContentUrl)} therefore always returns a proxy URL.
+ * store uses in proxy mode; {@link #signUrl(ContentUrl)} therefore always returns a proxy URL. Same as
+ * S3 presigned URLs, it is signed and expires; the signature is carried in the same query parameters.
  *
  * Persisted content URLs use the same {@code scheme://hostname/img/ugc/...} shape and key layout as
  * {@link S3ContentStore} so URL parsing stays consistent across a switch between the two stores.
@@ -53,6 +67,12 @@ public class LocalDiskContentStore extends ManagedService implements ContentStor
     /** Reject any path segment that could escape the base directory or nest into subdirectories. */
     private static final Pattern SAFE_SEGMENT = Pattern.compile("(?!\\.{1,2}$)[A-Za-z0-9._-]+");
 
+    private static final String HMAC_SHA256 = "HmacSHA256";
+    private static final int SIGNING_KEY_BYTES = 32;
+    /** Kept next to the content, outside of {@link #KEY_PREFIX}, so links survive a restart without configuration. */
+    private static final String SIGNING_KEY_FILE_NAME = ".url-signing-key";
+    private static final DateTimeFormatter SIGN_DATE_FORMAT = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'").withZone(ZoneOffset.UTC);
+
     public interface Config {
         @DefaultValue("/opt/clearflask/content")
         String baseDir();
@@ -63,6 +83,10 @@ public class LocalDiskContentStore extends ManagedService implements ContentStor
 
         @DefaultValue("https")
         String scheme();
+
+        /** Links stay valid for up to one hour longer as their expiry is rounded up. */
+        @DefaultValue("P1D")
+        Duration signedUrlExpiry();
     }
 
     @Inject
@@ -70,9 +94,41 @@ public class LocalDiskContentStore extends ManagedService implements ContentStor
     @Inject
     private Config config;
 
+    private byte[] signingKey;
+
     @Override
     protected void serviceStart() throws Exception {
         Files.createDirectories(baseDirPath());
+    }
+
+    /** Loaded on first use as Guice starts a different instance of this class than the one it injects. */
+    private synchronized byte[] getSigningKey() {
+        if (signingKey == null) {
+            signingKey = loadOrCreateSigningKey();
+        }
+        return signingKey;
+    }
+
+    private byte[] loadOrCreateSigningKey() {
+        byte[] key = new byte[SIGNING_KEY_BYTES];
+        new SecureRandom().nextBytes(key);
+        Path keyPath = baseDirPath().resolve(SIGNING_KEY_FILE_NAME);
+        try {
+            if (Files.exists(keyPath)) {
+                byte[] existingKey = Files.readAllBytes(keyPath);
+                if (existingKey.length == SIGNING_KEY_BYTES) {
+                    return existingKey;
+                }
+            }
+            Files.createDirectories(keyPath.getParent());
+            // Temporary files are only accessible by the owner
+            Path tempPath = Files.createTempFile(baseDirPath(), SIGNING_KEY_FILE_NAME, null);
+            Files.write(tempPath, key);
+            Files.move(tempPath, keyPath, StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException ex) {
+            log.warn("Failed to persist content signing key, existing content links will stop working on restart", ex);
+        }
+        return key;
     }
 
     @Override
@@ -93,7 +149,7 @@ public class LocalDiskContentStore extends ManagedService implements ContentStor
         Path filePath = resolveKeyToPath(contentUrl.getKey());
         Files.createDirectories(filePath.getParent());
         try (InputStream in = inputStream) {
-            Files.copy(in, filePath, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            Files.copy(in, filePath, StandardCopyOption.REPLACE_EXISTING);
         }
         return contentUrl;
     }
@@ -110,8 +166,10 @@ public class LocalDiskContentStore extends ManagedService implements ContentStor
 
     @Override
     public void proxy(String projectId, String userId, String object, String xAmzSecurityToken, String xAmzAlgorithm, String xAmzDate, String xAmzSignedHeaders, String xAmzExpires, String xAmzCredential, String xAmzSignature) throws WebApplicationException {
-        // xAmz* signing params are meaningless for local disk and intentionally ignored.
         Path filePath = resolveKeyToPath(getContentKey(projectId, userId, object));
+        if (!isSignatureValid(projectId, userId, object, xAmzDate, xAmzExpires, xAmzSignature)) {
+            throw new WebApplicationException(Response.Status.FORBIDDEN);
+        }
         if (!Files.isRegularFile(filePath)) {
             throw new WebApplicationException(Response.Status.NOT_FOUND);
         }
@@ -205,13 +263,39 @@ public class LocalDiskContentStore extends ManagedService implements ContentStor
     @Override
     @SneakyThrows
     public String signUrl(ContentUrl contentUrl) {
+        // Same link within the hour so that browsers can reuse already loaded images
+        Instant signedAt = Instant.now().truncatedTo(ChronoUnit.HOURS);
+        String date = SIGN_DATE_FORMAT.format(signedAt);
+        String expires = Long.toString(config.signedUrlExpiry().plusHours(1).getSeconds());
+        String signature = sign(contentUrl.getProjectId(), contentUrl.getUserId(), contentUrl.getFileName(), date, expires);
         return new URI(
                 config.scheme(),
                 configApp.domain(),
                 "/api" + Application.RESOURCE_VERSION + "/project/" + contentUrl.getProjectId() + "/content/proxy/userId/" + contentUrl.getUserId() + "/file/" + contentUrl.getFileName(),
-                null,
+                SignerConstants.X_AMZ_DATE + "=" + date
+                        + "&" + SignerConstants.X_AMZ_EXPIRES + "=" + expires
+                        + "&" + SignerConstants.X_AMZ_SIGNATURE + "=" + signature,
                 null)
                 .toString();
+    }
+
+    @SneakyThrows
+    private String sign(String projectId, String userId, String fileName, String date, String expires) {
+        Mac mac = Mac.getInstance(HMAC_SHA256);
+        mac.init(new SecretKeySpec(getSigningKey(), HMAC_SHA256));
+        return BaseEncoding.base16().lowerCase().encode(mac.doFinal(
+                String.join("\n", projectId, userId, fileName, date, expires).getBytes(StandardCharsets.UTF_8)));
+    }
+
+    private boolean isSignatureValid(String projectId, String userId, String fileName, String date, String expires, String signature) {
+        if (date == null || expires == null || signature == null
+                || !MessageDigest.isEqual(
+                sign(projectId, userId, fileName, date, expires).getBytes(StandardCharsets.UTF_8),
+                signature.getBytes(StandardCharsets.UTF_8))) {
+            return false;
+        }
+        // Signed by us, so the format is known to be valid
+        return Instant.now().isBefore(SIGN_DATE_FORMAT.parse(date, Instant::from).plusSeconds(Long.parseLong(expires)));
     }
 
     @Override

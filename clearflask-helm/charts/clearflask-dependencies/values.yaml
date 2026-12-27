@@ -9,7 +9,8 @@ mysql:
     tag: "10.5"
     pullPolicy: IfNotPresent
 
-  # MySQL root password
+  # MySQL root password. Change the default before installing and pass the same value to the clearflask chart as
+  # externalServices.mysql.password. Changing it later does not change the password of an existing data volume.
   auth:
     rootPassword: "clearflask"
     database: "clearflask"
@@ -106,3 +107,24 @@ elasticsearch:
   service:
     type: ClusterIP
     port: 9200
+
+## Network Policy limiting access to the services above to the ClearFlask server.
+## LocalStack has no authentication: without this policy, or on a cluster whose network plugin does not enforce
+## policies, any pod in the cluster can read and modify all ClearFlask data.
+networkPolicy:
+  # true or false. When null, enabled on new installs and left as is on upgrades with "helm upgrade".
+  # Tools that render with "helm template", such as Argo CD, always count as a new install: with those, set this
+  # explicitly, or check the labels below before updating an existing install.
+  enabled: null
+
+  # Labels of the ClearFlask server pods. Adjust if the clearflask chart is installed with nameOverride.
+  serverPodLabels:
+    app.kubernetes.io/name: clearflask
+    app.kubernetes.io/component: server
+
+  # Labels of the namespace the ClearFlask server runs in, e.g. kubernetes.io/metadata.name: clearflask
+  # Leave empty when it is in the same namespace as this release.
+  serverNamespaceLabels: {}
+
+  # Additional NetworkPolicy peers to allow, e.g. a database backup job
+  extraFrom: []

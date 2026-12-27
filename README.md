@@ -497,14 +497,14 @@ Although discouraged, you can run ClearFlask over HTTP only. Ensure these settin
 
 #### Dashboard account
 
-For you to manage the dashboard, you need to whitelist an email to be able to create a super-admin account:
+For you to manage the dashboard, set the email whose account becomes super-admin. This does not restrict who can sign up:
 
 `config-selfhost.cfg:com.smotana.clearflask.web.security.SuperAdminPredicate$Config.superAdminEmailRegex`:
 `^admin@yoursite.com$`
 
 Only the super-admin can view, apply or remove the self-host license key.
 
-After you sign-up, disable further signups using:
+Anyone can create an account until you disable further signups. After you sign-up, do so using:
 
 `config-selfhost.cfg:com.smotana.clearflask.web.resource.AccountResource$Config.signupEnabled`: `false`
 

@@ -247,7 +247,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
 
         return new ConfigBindSlugResult(
                 project.getProjectId(),
-                project.getVersionedConfig(),
+                signImages(project.getVersionedConfig()),
                 null);
     }
 
@@ -305,7 +305,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
 
         return new ConfigAndUserBindSlugResult(
                 project.getProjectId(),
-                project.getVersionedConfig(),
+                signImages(project.getVersionedConfig()),
                 null,
                 loggedInUserOpt.map(loggedInUser -> loggedInUser.toUserMeWithBalance(project.getIntercomEmailToIdentityFun(), sanitizer))
                         .orElse(null));
@@ -319,7 +319,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         if (!projectOpt.isPresent()) {
             throw new ApiException(Response.Status.NOT_FOUND, "Project not found");
         }
-        return projectOpt.get().getVersionedConfigAdmin();
+        return signImages(projectOpt.get().getVersionedConfigAdmin());
     }
 
     @RolesAllowed({Role.ADMINISTRATOR})
@@ -344,7 +344,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         ImmutableMap<String, ConfigAndBindAllResultByProjectId> byProjectId = projects.stream().collect(ImmutableMap.toImmutableMap(
                 Project::getProjectId,
                 project -> new ConfigAndBindAllResultByProjectId(
-                        project.getVersionedConfigAdmin(),
+                        signImages(project.getVersionedConfigAdmin()),
                         AuthenticationFilter.authenticateUserCookie(userStore, authCookie, cookies, project.getProjectId())
                                 .map(UserStore.UserSession::getUserId)
                                 .flatMap(userId -> userStore.getUser(project.getProjectId(), userId))
@@ -424,7 +424,63 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                 Optional.of(project.getVersionedConfigAdmin().getConfig()),
                 configAdmin);
 
-        return versionedConfigAdmin;
+        return signImages(versionedConfigAdmin);
+    }
+
+    private VersionedConfig signImages(VersionedConfig versionedConfig) {
+        com.smotana.clearflask.api.model.Config config = versionedConfig.getConfig();
+        return versionedConfig.toBuilder()
+                .config(config.toBuilder()
+                        .logoUrl(sanitizer.signImageUrl(config.getProjectId(), config.getLogoUrl()))
+                        .layout(signImages(config.getProjectId(), config.getLayout()))
+                        .style(signImages(config.getProjectId(), config.getStyle()))
+                        .build())
+                .build();
+    }
+
+    private VersionedConfigAdmin signImages(VersionedConfigAdmin versionedConfigAdmin) {
+        ConfigAdmin configAdmin = versionedConfigAdmin.getConfig();
+        return versionedConfigAdmin.toBuilder()
+                .config(configAdmin.toBuilder()
+                        .logoUrl(sanitizer.signImageUrl(configAdmin.getProjectId(), configAdmin.getLogoUrl()))
+                        .layout(signImages(configAdmin.getProjectId(), configAdmin.getLayout()))
+                        .style(signImages(configAdmin.getProjectId(), configAdmin.getStyle()))
+                        .build())
+                .build();
+    }
+
+    private Layout signImages(String projectId, Layout layout) {
+        return layout.toBuilder()
+                .pages(layout.getPages().stream()
+                        .map(page -> page.toBuilder()
+                                .description(sanitizer.signImages(projectId, page.getDescription()))
+                                .build())
+                        .collect(ImmutableList.toImmutableList()))
+                .build();
+    }
+
+    private Style signImages(String projectId, Style style) {
+        Template templates = style.getTemplates();
+        if (templates == null) {
+            return style;
+        }
+        return style.toBuilder()
+                .templates(templates.toBuilder()
+                        .header(sanitizer.signImages(projectId, templates.getHeader()))
+                        .menu(sanitizer.signImages(projectId, templates.getMenu()))
+                        .footer(sanitizer.signImages(projectId, templates.getFooter()))
+                        .pages(templates.getPages().stream()
+                                .map(page -> page.toBuilder()
+                                        .template(sanitizer.signImages(projectId, page.getTemplate()))
+                                        .build())
+                                .collect(ImmutableList.toImmutableList()))
+                        .pageFooters(templates.getPageFooters().stream()
+                                .map(pageFooter -> pageFooter.toBuilder()
+                                        .template(sanitizer.signImages(projectId, pageFooter.getTemplate()))
+                                        .build())
+                                .collect(ImmutableList.toImmutableList()))
+                        .build())
+                .build();
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE})

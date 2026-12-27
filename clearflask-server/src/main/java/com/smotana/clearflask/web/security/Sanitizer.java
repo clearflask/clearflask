@@ -37,6 +37,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import static javax.ws.rs.core.Response.Status.BAD_REQUEST;
@@ -104,6 +105,8 @@ public class Sanitizer {
      */
     private static final String SUBDOMAIN_REGEX = "^[a-z0-9](?:[a-z0-9\\-]*[a-z0-9])?$";
     private static final long SEARCH_TEXT_MAX_LENGTH = 200;
+    /** Ends at characters and entities that delimit a URL within HTML, CSS, JS or Liquid */
+    private static final Pattern EMBEDDED_URL_PATTERN = Pattern.compile("https?://(?:(?!&(?:quot|apos|#39|lt|gt);)[^\\s\"'`<>(){}|\\\\^])++");
     private static final Pattern IS_NUMERIC_PATTERN = Pattern.compile("^[0-9]+$");
 
     private Predicate<String> subdomainPredicate;
@@ -465,6 +468,34 @@ public class Sanitizer {
             return null;
         }
         return contentStore.signUrl(projectId, picUrl).orElse(null);
+    }
+
+    /**
+     * Links to images chosen by admins, such as a logo, are stored with the signature they were uploaded with, which
+     * expires. Images not hosted by us are left as is.
+     */
+    public String signImageUrl(String projectId, String imageUrl) {
+        if (Strings.isNullOrEmpty(imageUrl)) {
+            return imageUrl;
+        }
+        return contentStore.signUrl(projectId, imageUrl).orElse(imageUrl);
+    }
+
+    /**
+     * Signs links to uploaded images in otherwise untouched, unsanitized HTML or template, including inline CSS and JS.
+     */
+    public String signImages(String projectId, String html) {
+        if (Strings.isNullOrEmpty(html)) {
+            return html;
+        }
+        return EMBEDDED_URL_PATTERN.matcher(html).replaceAll(match -> {
+            // Only escape if it was already, a script or a stylesheet needs the link as is
+            boolean isEscaped = match.group().contains("&amp;");
+            return Matcher.quoteReplacement(contentStore
+                    .signUrl(projectId, match.group().replace("&amp;", "&"))
+                    .map(signedUrl -> isEscaped ? signedUrl.replace("&", "&amp;") : signedUrl)
+                    .orElseGet(match::group));
+        });
     }
 
     public String richHtmlToPlaintext(String html) {

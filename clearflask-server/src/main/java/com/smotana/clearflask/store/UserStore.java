@@ -12,6 +12,7 @@ import com.smotana.clearflask.api.model.*;
 import com.smotana.clearflask.util.IdUtil;
 import com.smotana.clearflask.web.security.Sanitizer;
 import com.smotana.clearflask.web.ApiException;
+import com.smotana.clearflask.web.security.Sanitizer;
 import io.dataspray.singletable.DynamoTable;
 import lombok.*;
 

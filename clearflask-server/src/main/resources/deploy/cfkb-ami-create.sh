@@ -25,14 +25,23 @@ done
 
 ln -s /usr/share/tomcat ~/tomcat
 sudo ln -s /usr/share/tomcat ~/tomcat
+# JMX gives full control of the JVM, so it listens on loopback only and requires the generated password.
+# Use an SSH tunnel and "sudo cat /etc/tomcat/jmxremote.password". The JVM refuses to start unless the
+# password file is readable by its owner alone.
+echo "ops readwrite" | sudo tee /etc/tomcat/jmxremote.access
+sudo install -m 600 -o tomcat -g tomcat /dev/null /etc/tomcat/jmxremote.password
+sudo sh -c 'echo "ops $(openssl rand -hex 24)" > /etc/tomcat/jmxremote.password'
 sudo tee /etc/tomcat/conf.d/jmx.conf <<"EOF"
 CATALINA_OPTS="$CATALINA_OPTS
                -Dcom.sun.management.jmxremote
+               -Dcom.sun.management.jmxremote.host=127.0.0.1
                -Dcom.sun.management.jmxremote.port=9050
                -Dcom.sun.management.jmxremote.ssl=false
                -Dlog4j2.formatMsgNoLookups=true
-               -Dcom.sun.management.jmxremote.authenticate=false
-               -Dcom.sun.management.jmxremote.local.only=false
+               -Dcom.sun.management.jmxremote.authenticate=true
+               -Dcom.sun.management.jmxremote.access.file=/etc/tomcat/jmxremote.access
+               -Dcom.sun.management.jmxremote.password.file=/etc/tomcat/jmxremote.password
+               -Dcom.sun.management.jmxremote.password.toHashes=false
                -Djava.rmi.server.hostname=localhost
                -Dcom.sun.management.jmxremote.rmi.port=9051"
 EOF
@@ -48,8 +57,8 @@ sudo su - connect <<'EOF'
 set -ex
 curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.37.2/install.sh | bash
 . ~/.nvm/nvm.sh
-nvm install 14.15.1
-nvm use 14.15.1
+nvm install 14.21.3
+nvm use 14.21.3
 nvm alias default
 EOF
 sudo tee /etc/systemd/system/connect.service <<"EOF"
@@ -60,7 +69,7 @@ After=network.target
 [Service]
 Environment=ENV=production
 Environment=NODE_ENV=production
-Environment=NODE_VERSION=14.15.1
+Environment=NODE_VERSION=14.21.3
 Environment=PATH=/usr/bin:/usr/local/bin
 ExecStart=/home/connect/.nvm/nvm-exec ./start.sh
 StandardOutput=syslog
@@ -469,14 +478,7 @@ sudo aws s3 cp s3://killbill-secret/killbill.conf /etc/tomcat/conf.d/killbill.co
 #               -XX:+UseCodeCacheFlushing
 #               -Xms512m
 #               -Xmx1024m
-#               -Dcom.sun.management.jmxremote
-#               -Dcom.sun.management.jmxremote.port=9050
-#               -Dcom.sun.management.jmxremote.ssl=false
 #               -Dlog4j2.formatMsgNoLookups=true
-#               -Dcom.sun.management.jmxremote.authenticate=false
-#               -Dcom.sun.management.jmxremote.local.only=false
-#               -Djava.rmi.server.hostname=localhost
-#               -Dcom.sun.management.jmxremote.rmi.port=9051
 #               -XX:-OmitStackTraceInFastThrow
 #               -XX:NewSize=100m
 #               -XX:MaxNewSize=256m
@@ -612,8 +614,26 @@ EOF
 sudo amazon-linux-extras enable mariadb10.5
 sudo yum install -y mariadb
 
+sudo tee /etc/my.cnf.d/zz-clearflask.cnf <<"EOF"
+[mysqld]
+bind-address=127.0.0.1
+EOF
+
 sudo service mariadb start
 cat ddl-history/*.sql | sudo mariadb
+# The DDL creates its users with well-known passwords, replace them. The application configs in S3 must use the
+# passwords saved here; set these variables to provision with the passwords the configs already have.
+set +x
+CLEARFLASK_DB_PASSWORD="${CLEARFLASK_DB_PASSWORD:-$(openssl rand -hex 24)}"
+KILLBILL_DB_PASSWORD="${KILLBILL_DB_PASSWORD:-$(openssl rand -hex 24)}"
+sudo mariadb <<EOF
+ALTER USER 'clearflask'@'%' IDENTIFIED BY '$CLEARFLASK_DB_PASSWORD';
+ALTER USER 'killbill'@'%' IDENTIFIED BY '$KILLBILL_DB_PASSWORD';
+DROP USER 'admin'@'%';
+EOF
+sudo install -m 600 /dev/null /root/mariadb-passwords
+printf 'clearflask=%s\nkillbill=%s\n' "$CLEARFLASK_DB_PASSWORD" "$KILLBILL_DB_PASSWORD" | sudo tee /root/mariadb-passwords > /dev/null
+set -x
 sudo service mariadb stop
 
 

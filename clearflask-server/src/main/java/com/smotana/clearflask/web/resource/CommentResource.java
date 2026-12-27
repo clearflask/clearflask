@@ -445,7 +445,7 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
                 idea.getAuthorName(),
                 idea.getAuthorIsMod(),
                 idea.getAuthorPic(),
-                idea.getAuthorPicUrl(),
+                sanitizer.signPicUrl(idea.getProjectId(), idea.getAuthorPicUrl()),
                 idea.getCreated(),
                 null,
                 idea.getIdeaId(),

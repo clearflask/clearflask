@@ -10,14 +10,23 @@ sudo yum install -y mc telnet
 sudo amazon-linux-extras install -y tomcat8.5
 ln -s /usr/share/tomcat ~/tomcat
 sudo ln -s /usr/share/tomcat ~/tomcat
+# JMX gives full control of the JVM, so it listens on loopback only and requires the generated password.
+# Use an SSH tunnel and "sudo cat /etc/tomcat/jmxremote.password". The JVM refuses to start unless the
+# password file is readable by its owner alone.
+echo "ops readwrite" | sudo tee /etc/tomcat/jmxremote.access
+sudo install -m 600 -o tomcat -g tomcat /dev/null /etc/tomcat/jmxremote.password
+sudo sh -c 'echo "ops $(openssl rand -hex 24)" > /etc/tomcat/jmxremote.password'
 sudo tee /etc/tomcat/conf.d/jmx.conf <<"EOF"
 CATALINA_OPTS="$CATALINA_OPTS
                -Dcom.sun.management.jmxremote
+               -Dcom.sun.management.jmxremote.host=127.0.0.1
                -Dcom.sun.management.jmxremote.port=9050
                -Dcom.sun.management.jmxremote.ssl=false
                -Dlog4j2.formatMsgNoLookups=true
-               -Dcom.sun.management.jmxremote.authenticate=false
-               -Dcom.sun.management.jmxremote.local.only=false
+               -Dcom.sun.management.jmxremote.authenticate=true
+               -Dcom.sun.management.jmxremote.access.file=/etc/tomcat/jmxremote.access
+               -Dcom.sun.management.jmxremote.password.file=/etc/tomcat/jmxremote.password
+               -Dcom.sun.management.jmxremote.password.toHashes=false
                -Djava.rmi.server.hostname=localhost
                -Dcom.sun.management.jmxremote.rmi.port=9051"
 EOF
@@ -31,8 +40,8 @@ sudo su - connect <<'EOF'
 set -ex
 curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.37.2/install.sh | bash
 . ~/.nvm/nvm.sh
-nvm install 14.15.1
-nvm use 14.15.1
+nvm install 14.21.3
+nvm use 14.21.3
 nvm alias default
 EOF
 sudo tee /etc/systemd/system/connect.service <<"EOF"
@@ -43,7 +52,7 @@ After=network.target
 [Service]
 Environment=ENV=production
 Environment=NODE_ENV=production
-Environment=NODE_VERSION=14.15.1
+Environment=NODE_VERSION=14.21.3
 Environment=PATH=/usr/bin:/usr/local/bin
 ExecStart=/home/connect/.nvm/nvm-exec ./start.sh
 StandardOutput=syslog

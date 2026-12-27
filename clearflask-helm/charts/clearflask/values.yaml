@@ -36,10 +36,11 @@ server:
     # Enable telemetry
     enableTelemetry: true
 
-    # Super admin email regex (users matching this can create accounts)
+    # Super admin email regex: accounts whose verified email matches become super admin.
+    # This does not restrict who can sign up, see signupEnabled.
     superAdminEmail: "^admin@localhost$"
 
-    # Allow user signups
+    # Anyone can create an account while this is true. Set to false to close registration.
     signupEnabled: true
 
     # Secure auth cookies (set to true if using HTTPS)

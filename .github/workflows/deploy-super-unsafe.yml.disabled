@@ -25,6 +25,10 @@ jobs:
         uses: FedericoCarboni/setup-ffmpeg@v1
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Maven build
+        timeout-minutes: 60
+        run: mvn install -DskipTests
+      # Deploy credentials are only written after the build has finished running third-party code.
       - name: Setup SSH key for running instances
         shell: bash
         run: |
@@ -40,9 +44,6 @@ jobs:
             StrictHostKeyChecking no
           EOF
           sudo chmod 600 ~/.ssh/config
-      - name: Maven build
-        timeout-minutes: 60
-        run: mvn install -DskipTests
       - name: Add profile credentials to ~/.aws/credentials
         run: |
           aws configure set aws_access_key_id ${{ secrets.AWS_ACCESS_KEY_ID }} --profile clearflask

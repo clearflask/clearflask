@@ -15,7 +15,7 @@ server:
     searchEngine: "READWRITE_MYSQL"
     startupWaitUntilDeps: true
     createIndexesOnStartup: true
-    superAdminEmail: "^admin@example\\.com$"  # CHANGE THIS - only this email can create account
+    superAdminEmail: "^admin@example\\.com$"  # CHANGE THIS - matching accounts become super admin, does not restrict signups
     signupEnabled: true  # Set to false after creating admin account
     authCookieSecure: true  # Required for HTTPS
     enableTelemetry: false  # Disable if privacy-sensitive

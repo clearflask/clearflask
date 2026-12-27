@@ -384,7 +384,7 @@ helm upgrade clearflask charts/clearflask \
 - [ ] Generate unique secrets (don't use defaults!)
 - [ ] Enable HTTPS (`server.config.authCookieSecure=true`)
 - [ ] Use strong MySQL password
-- [ ] Enable network policies
+- [ ] Enable network policies in both the clearflask and clearflask-dependencies charts
 - [ ] Use IAM roles (not static credentials)
 - [ ] Restrict super admin regex
 - [ ] Disable signup after creating admin

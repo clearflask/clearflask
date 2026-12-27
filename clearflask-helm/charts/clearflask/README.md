@@ -276,7 +276,7 @@ curl http://localhost:8080/api/health
 - [ ] Generate unique secrets (don't use defaults)
 - [ ] Enable TLS/HTTPS (`server.config.authCookieSecure=true`)
 - [ ] Use strong MySQL password
-- [ ] Enable network policies (`networkPolicy.enabled=true`)
+- [ ] Enable network policies (`networkPolicy.enabled=true`) in both the clearflask and clearflask-dependencies charts
 - [ ] Configure pod security contexts
 - [ ] Use IAM roles instead of static credentials (EKS/GKE)
 - [ ] Restrict super admin email regex

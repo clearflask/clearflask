@@ -71,7 +71,7 @@ The project is locked to Java 11 due to:
 | React | 17.0.2 | 18+ |
 | Material-UI | 4.11.4 | 5.x |
 | Webpack | 4.44.2 | 5.x |
-| Node.js | 14.15.1 | 18+ (EOL) |
+| Node.js | 14.21.3 | 18+ (EOL) |
 | TypeScript | 4.1.3 | 5.x |
 
 ### Security Overrides (40+ in package.json)
