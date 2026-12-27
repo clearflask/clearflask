@@ -1314,13 +1314,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
         if (!bloomFilterUpdated) {
             return user;
         }
-        return userSchema.fromItem(userSchema.table().updateItem(new UpdateItemSpec()
-                        .withPrimaryKey(userSchema.primaryKey(Map.of(
-                                "projectId", projectId,
-                                "userId", userId)))
-                        .withAttributeUpdate(new AttributeUpdate("fundBloom").put(BloomFilters.toByteArray(bloomFilter)))
-                        .withReturnValues(ReturnValue.ALL_NEW))
-                .getItem());
+        return updateBloom(projectId, userId, "fundBloom", bloomFilter);
     }
 
     @Override
