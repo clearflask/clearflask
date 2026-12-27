@@ -78,6 +78,7 @@ import {
 import VotingControl from './VotingControl';
 import windowIso from "../../common/windowIso";
 import {getProjectLink} from "../../common/util/projectUtil";
+import {safeLinkUrl} from "../../common/util/safeUrl";
 import VisitIcon from "../../common/icon/VisitIcon";
 
 const EmojiPicker = loadable(() => import(/* webpackChunkName: "EmojiPicker", webpackPreload: true */'../../common/EmojiPicker').then(importSuccess).catch(importFailed), {
@@ -1651,7 +1652,7 @@ class Post extends Component<Props & ConnectProps & WithTranslation<'app'> & Wit
 
         content = (
             <MuiLink
-                href={this.props.idea.linkedGitHubUrl}
+                href={safeLinkUrl(this.props.idea.linkedGitHubUrl)}
                 target='_blank'
                 rel='noopener nofollow'
                 underline='none'
@@ -1709,7 +1710,7 @@ class Post extends Component<Props & ConnectProps & WithTranslation<'app'> & Wit
 
         content = (
             <MuiLink
-                href={this.props.idea.externalUrl}
+                href={safeLinkUrl(this.props.idea.externalUrl)}
                 target='_blank'
                 rel='noopener nofollow'
                 underline='none'

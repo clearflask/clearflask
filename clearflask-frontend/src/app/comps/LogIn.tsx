@@ -47,6 +47,7 @@ import SubmitButton from '../../common/SubmitButton';
 import { saltHashPassword } from '../../common/util/auth';
 import { detectEnv, Environment } from '../../common/util/detectEnv';
 import { OAuthFlow, Unsubscribe } from '../../common/util/oauthUtil';
+import { safeWebUrl } from '../../common/util/safeUrl';
 import windowIso from '../../common/windowIso';
 import DigitsInput from '../utils/DigitsInput';
 
@@ -758,21 +759,36 @@ class LogIn extends Component<Props & ConnectProps & WithStyles<typeof styles, t
   }
 
   onClickOauthNotif(oauthConfig: Client.NotificationMethodsOauth) {
+    if (!this.oauthFlow.open(oauthConfig, 'window')) {
+      this.onExternalBindMisconfigured();
+      return;
+    }
     this.setState({ awaitExternalBind: 'oauth' });
     this.listenForExternalBind();
-    this.oauthFlow.open(oauthConfig, 'window');
   }
 
   onClickSsoNotif() {
     const onboarding = this.props.config?.users.onboarding || this.props.onboardBefore;
     if (!onboarding?.notificationMethods.sso?.redirectUrl) return;
+    const redirectUrl = safeWebUrl(onboarding.notificationMethods.sso.redirectUrl
+      .replace('<return_uri>', `${windowIso.location.protocol}//${windowIso.location.host}${this.props.demoSsoOauthRedirect ? '/sso-demo' : '/sso'}`));
+    if (!redirectUrl) {
+      this.onExternalBindMisconfigured();
+      return;
+    }
     this.listenForExternalBind();
     this.setState({ awaitExternalBind: 'sso' });
-    !windowIso.isSsr && windowIso.open(onboarding.notificationMethods.sso.redirectUrl
-        .replace('<return_uri>', `${windowIso.location.protocol}//${windowIso.location.host}${this.props.demoSsoOauthRedirect ? '/sso-demo' : '/sso'}`),
+    !windowIso.isSsr && windowIso.open(redirectUrl,
       `cf_${this.props.server.getProjectId()}_sso`,
       `width=${windowIso.document.documentElement.clientWidth * 0.9},height=${windowIso.document.documentElement.clientHeight * 0.9}`,
     );
+  }
+
+  onExternalBindMisconfigured() {
+    this.props.enqueueSnackbar('This login option has an invalid URL configured', {
+      variant: 'error',
+      preventDuplicate: true,
+    });
   }
 
   onClickMobileNotif() {

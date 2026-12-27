@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import windowIso from '../windowIso';
 import { isProd } from './detectEnv';
+import { safeWebUrl } from './safeUrl';
 import randomUuid from './uuid';
 
 const SUCCESS_LOCALSTORAGE_EVENT_KEY_PREFIX = 'login-success';
@@ -175,8 +176,10 @@ export class OAuthFlow {
     this.open(SlackProvider, 'self');
   }
 
-  open(provider: OAuthProvider, openTarget: 'window' | 'self', extraData?: string) {
-    if (windowIso.isSsr) return;
+  /** Returns false if the provider is misconfigured and nothing was opened */
+  open(provider: OAuthProvider, openTarget: 'window' | 'self', extraData?: string): boolean {
+    if (windowIso.isSsr) return false;
+    if (!safeWebUrl(`${provider.authorizeUrl}?`)) return false;
 
     const oauthStateStr = this.setState(provider, extraData);
 
@@ -194,6 +197,7 @@ export class OAuthFlow {
     } else {
       windowIso.location.href = link;
     }
+    return true;
   }
 
   setState(provider: OAuthProvider, extraData?: string): string {

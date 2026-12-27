@@ -14,6 +14,7 @@ import DynamicMuiIcon from '../common/icon/DynamicMuiIcon';
 import RichViewer from '../common/RichViewer';
 import { preserveEmbed } from '../common/util/historyUtil';
 import { getProjectLink } from '../common/util/projectUtil';
+import { safeLinkUrl } from '../common/util/safeUrl';
 import IdeaExplorer from './comps/IdeaExplorer';
 import { Direction, PanelTitle } from './comps/Panel';
 import PanelPost from './comps/PanelPost';
@@ -408,7 +409,7 @@ export const LandingLink = (props: {
   var linkToPage = !props.link.linkToPageId ? undefined
     : props.config?.layout.pages.find(p => p.pageId === props.link?.linkToPageId);
   var linkToSlug = linkToPage?.slug;
-  var linkUrl = props.link.url;
+  var linkUrl = safeLinkUrl(props.link.url);
   if (linkToSlug !== undefined && props.openInNew && props.config) {
     linkUrl = `${getProjectLink(props.config)}/${linkToSlug}`;
     linkToSlug = undefined;
