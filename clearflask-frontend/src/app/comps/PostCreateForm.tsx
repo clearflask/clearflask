@@ -23,6 +23,7 @@ import { MutableRef } from '../../common/util/refUtil';
 import { initialWidth } from '../../common/util/screenUtil';
 import StateAwait from '../../common/util/stateAwait';
 import Subscription from '../../common/util/subscriptionUtil';
+import { translateName } from '../../common/util/translateName';
 import PostSelection from '../../site/dashboard/PostSelection';
 import UserSelection from '../../site/dashboard/UserSelection';
 import CategorySelect from './CategorySelect';
@@ -243,9 +244,10 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
       selectedCategory = categoryOptions[0];
       draft.categoryId = selectedCategory.categoryId;
     }
+    const categoryName = translateName(this.props.t, selectedCategory.name);
     if (this.state.draftFieldAuthorId !== undefined) draft.authorUserId = this.state.draftFieldAuthorId;
     if (this.state.draftFieldTitle !== undefined) draft.title = this.state.draftFieldTitle;
-    if (draft.title === undefined && this.props.type === 'post') draft.title = this.props.t('new-category',{category: selectedCategory.name});
+    if (draft.title === undefined && this.props.type === 'post') draft.title = this.props.t('new-category',{ category: categoryName });
     if (this.state.draftFieldDescription !== undefined) draft.description = this.state.draftFieldDescription;
     if (this.state.draftFieldLinkedFromPostIds !== undefined) draft.linkedFromPostIds = this.state.draftFieldLinkedFromPostIds;
     if (this.state.draftFieldCoverImage !== undefined) draft.coverImg = this.state.draftFieldCoverImage;
@@ -257,8 +259,8 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
     if (this.state.draftFieldVisibility !== undefined) draft.visibility = this.state.draftFieldVisibility;
     const notifySubscribers = this.state.draftFieldNotifySubscribers !== undefined ? this.state.draftFieldNotifySubscribers : !!draft.notifySubscribers;
     draft.notifySubscribers = !notifySubscribers ? undefined : {
-      title: this.props.t('new-category',{category: selectedCategory.name}),
-      body: this.props.t('check-out-my-new-post',{post: draft.title || selectedCategory.name}),
+      title: this.props.t('new-category',{ category: categoryName }),
+      body: this.props.t('check-out-my-new-post',{post: draft.title || categoryName}),
       ...draft.notifySubscribers,
       ...(this.state.draftFieldNotifyTitle !== undefined ? {
         title: this.state.draftFieldNotifyTitle,

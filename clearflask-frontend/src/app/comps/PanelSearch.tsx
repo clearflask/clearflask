@@ -4,14 +4,16 @@ import { debounce, isWidthUp, withWidth, WithWidthProps } from '@material-ui/cor
 import { createStyles, Theme, withStyles, WithStyles } from '@material-ui/core/styles';
 import FilterIcon from '@material-ui/icons/TuneSharp';
 import React, { Component } from 'react';
+import { WithTranslation, withTranslation } from 'react-i18next';
 import { connect } from 'react-redux';
 import * as Client from '../../api/client';
 import { ReduxState, Server, StateSettings } from '../../api/server';
 import InViewObserver from '../../common/InViewObserver';
-import { isFilterControllable, PostFilterType, postLabelsToSearch, postSearchToLabels } from '../../common/search/searchUtil';
+import { applyPostLabels, isFilterControllable, PostFilterType, postSearchToLabels } from '../../common/search/searchUtil';
 import { SearchTypeDebounceTime } from '../../common/util/debounce';
 import minmax from '../../common/util/mathutil';
 import { initialWidth } from '../../common/util/screenUtil';
+import { translateName } from '../../common/util/translateName';
 import { animateWrapper } from '../../site/landing/animateUtil';
 import SelectionPicker from './SelectionPicker';
 
@@ -57,7 +59,7 @@ interface State {
   searchValue?: string;
   menuIsOpen?: boolean;
 }
-class PanelSearch extends Component<Props & ConnectProps & WithStyles<typeof styles, true> & WithWidthProps, State> {
+class PanelSearch extends Component<Props & ConnectProps & WithTranslation<'app'> & WithStyles<typeof styles, true> & WithWidthProps, State> {
   state: State = {};
   _isMounted: boolean = false;
   readonly updateSearchText = debounce(
@@ -79,7 +81,7 @@ class PanelSearch extends Component<Props & ConnectProps & WithStyles<typeof sty
   }
 
   render() {
-    const controls = postSearchToLabels(this.props.config, this.props.explorer, this.props.search);
+    const controls = postSearchToLabels(this.props.config, this.props.explorer, this.props.search, undefined, name => translateName(this.props.t, name));
     const isSearchable = isFilterControllable(this.props.explorer, PostFilterType.Search);
     return (
       <InViewObserver ref={this.inViewObserverRef} disabled={!this.props.settings.demoSearchAnimate}>
@@ -109,8 +111,11 @@ class PanelSearch extends Component<Props & ConnectProps & WithStyles<typeof sty
             disableCloseOnSelect
             disableClearOnValueChange
             onValueChange={labels => {
-              const partialSearch = postLabelsToSearch(labels.map(l => l.value));
-              this.props.onSearchChanged(partialSearch);
+              this.props.onSearchChanged(applyPostLabels(
+                this.props.config,
+                this.props.explorer,
+                this.props.search,
+                labels.map(l => l.value)));
             }}
             formatHeader={inputValue => !!inputValue ? `Searching for "${inputValue}"` : `Type to search`}
             dropdownIcon={FilterIcon}
@@ -166,4 +171,4 @@ export default connect<ConnectProps, {}, Props, ReduxState>((state: ReduxState, 
     config: state.conf.conf,
     settings: state.settings,
   }
-}, null, null, { forwardRef: true })(withWidth({ initialWidth })(withStyles(styles, { withTheme: true })(PanelSearch)));
+}, null, null, { forwardRef: true })(withWidth({ initialWidth })(withStyles(styles, { withTheme: true })(withTranslation('app', { withRef: true })(PanelSearch))));

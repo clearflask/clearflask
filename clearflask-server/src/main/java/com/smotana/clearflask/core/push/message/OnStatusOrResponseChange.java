@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.core.push.message;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableMap;
 import com.google.inject.AbstractModule;
@@ -45,6 +46,22 @@ public class OnStatusOrResponseChange {
             return actionString;
         }
     }
+
+    /**
+     * Statuses created from a template are named by a key which is translated by the frontend.
+     */
+    private static final ImmutableMap<String, String> LABEL_BY_TEMPLATE_STATUS_NAME = ImmutableMap.<String, String>builder()
+            .put("new", "New")
+            .put("considering", "Considering")
+            .put("accepted", "Accepted")
+            .put("closed", "Closed")
+            .put("ideas", "Ideas")
+            .put("later", "Later")
+            .put("next", "Next")
+            .put("now", "Now")
+            .put("completed", "Completed")
+            .put("cancelled", "Cancelled")
+            .build();
 
     public interface Config {
         @DefaultValue("'__title__' marked __status__")
@@ -110,7 +127,7 @@ public class OnStatusOrResponseChange {
         subjectValues.put("__title__", StringUtils.abbreviate(title, 20));
 
         if (changedStatus.isPresent()) {
-            String statusName = StringUtils.abbreviate(emailTemplates.sanitize(changedStatus.get().getName()), 50);
+            String statusName = StringUtils.abbreviate(emailTemplates.sanitize(getStatusLabel(changedStatus.get())), 50);
             if (statusName.isEmpty()) {
                 statusName = "unknown";
             }
@@ -197,11 +214,16 @@ public class OnStatusOrResponseChange {
         return renderShortSubject(subject, idea, changedStatus);
     }
 
+    @VisibleForTesting
+    static String getStatusLabel(IdeaStatus status) {
+        return LABEL_BY_TEMPLATE_STATUS_NAME.getOrDefault(status.getName(), status.getName());
+    }
+
     private String renderShortSubject(String subject, IdeaModel idea, Optional<IdeaStatus> changedStatus) {
         ImmutableMap.Builder<String, String> values = ImmutableMap.builder();
         values.put("__title__", StringUtils.abbreviate(emailTemplates.sanitize(idea.getTitle()), 20));
         if (changedStatus.isPresent()) {
-            String statusName = StringUtils.abbreviate(emailTemplates.sanitize(changedStatus.get().getName()), 15);
+            String statusName = StringUtils.abbreviate(emailTemplates.sanitize(getStatusLabel(changedStatus.get())), 15);
             if (statusName.isEmpty()) {
                 statusName = "unknown";
             }

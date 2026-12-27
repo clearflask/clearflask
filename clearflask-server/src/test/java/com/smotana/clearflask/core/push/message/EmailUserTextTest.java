@@ -144,6 +144,13 @@ public class EmailUserTextTest extends AbstractTest {
     }
 
     @Test(timeout = 10_000L)
+    public void statusLabel_onlyTranslatesTemplateNames() {
+        assertEquals("Considering", OnStatusOrResponseChange.getStatusLabel(status("considering")));
+        assertEquals("Under review", OnStatusOrResponseChange.getStatusLabel(status("Under review")));
+        assertEquals("considering it", OnStatusOrResponseChange.getStatusLabel(status("considering it")));
+    }
+
+    @Test(timeout = 10_000L)
     public void billingEmailsHaveNoUnfilledPlaceholders() {
         for (Email email : ImmutableList.of(
                 onInvoicePaymentSuccess.email(LINK, "account", "a@example.com", false),

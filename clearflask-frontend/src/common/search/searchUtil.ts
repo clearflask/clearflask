@@ -24,12 +24,14 @@ export type LabelGroup = {
 export type LabelGroups = Array<LabelGroup>;
 export const groupLabels = (labels: Label[], forceSingleCategory?: boolean): LabelGroups => {
   const results: LabelGroups = [];
-  const groupLookup: { [groupName: string]: LabelGroups[0] } = {};
+  const groupLookup: { [groupKey: string]: LabelGroups[0] } = {};
   labels.forEach(label => {
     const groupName = label.groupBy || '';
-    var group = groupLookup[groupName];
+    const type: PostFilterType = label.value.split(':')[0] as PostFilterType;
+    // A tag group may be named the same as another filter
+    const groupKey = `${type}:${groupName}`;
+    var group = groupLookup[groupKey];
     if (!group) {
-      const type: PostFilterType = label.value.split(':')[0] as PostFilterType;
       var controlType: LabelGroup['controlType'] = 'check';
       if (type === PostFilterType.Search) {
         controlType = 'search';
@@ -44,7 +46,7 @@ export const groupLabels = (labels: Label[], forceSingleCategory?: boolean): Lab
         labels: [label],
         filterType: type,
       };
-      groupLookup[groupName] = group;
+      groupLookup[groupKey] = group;
       results.push(group);
     } else {
       group.labels.push(label);
@@ -68,6 +70,7 @@ export const postSearchToLabels = (
   explorer?: Client.PageExplorer,
   searchModified?: Partial<Client.IdeaSearch>,
   forceSingleCategory?: boolean,
+  translate: (name: string) => string = name => name,
 ): PostLabels => {
   const controls: PostLabels = {
     values: [],
@@ -84,13 +87,13 @@ export const postSearchToLabels = (
     (explorer.search.filterCategoryIds?.map(categoryId => config!.content.categories.find(c => c.categoryId === categoryId)!) || config!.content.categories).forEach(category => {
       if (!category) return;
       searchableCategories.push(category);
-      const label: Label = getLabel(PostFilterType.Category, category.categoryId, category.name, category.color);
+      const label: Label = getLabel(PostFilterType.Category, category.categoryId, translate(category.name), category.color);
       controls.permanent.push(label);
     });
   } else if ((config.content.categories?.length || 0) <= 1) {
     searchableCategories = [...config.content.categories];
     config.content.categories.forEach(category => {
-      const label: Label = getLabel(PostFilterType.Category, category.categoryId, category.name, category.color);
+      const label: Label = getLabel(PostFilterType.Category, category.categoryId, translate(category.name), category.color);
       controls.permanent.push(label);
     });
   } else {
@@ -101,7 +104,7 @@ export const postSearchToLabels = (
     var hasAnyCategoryEnabled = false;
     config.content.categories.forEach(category => {
       hasAnyCategory = true;
-      const label: Label = getLabel(PostFilterType.Category, category.categoryId, category.name, category.color);
+      const label: Label = getLabel(PostFilterType.Category, category.categoryId, translate(category.name), category.color);
       controls.options.push(label);
       if ((!forceSingleCategory || !hasAnyCategoryEnabled) && searchModified?.filterCategoryIds?.includes(category.categoryId)) {
         hasAnyCategoryEnabled = true;
@@ -135,7 +138,7 @@ export const postSearchToLabels = (
     searchableCategories.forEach(category => {
       category.workflow.statuses.forEach(status => {
         if (explorer.search.filterStatusIds && explorer.search.filterStatusIds.includes(status.statusId)) {
-          const label: Label = getLabel(PostFilterType.Status, status.statusId, status.name, status.color);
+          const label: Label = getLabel(PostFilterType.Status, status.statusId, translate(status.name), status.color);
           controls.permanent.push(label);
         }
       })
@@ -146,9 +149,9 @@ export const postSearchToLabels = (
     searchableCategories.forEach(category => {
       category.workflow.statuses.forEach(status => {
         hasAnyStatus = true;
-        const label: Label = getLabel(PostFilterType.Status, status.statusId, status.name, status.color);
+        const label: Label = getLabel(PostFilterType.Status, status.statusId, translate(status.name), status.color);
         if (multipleCategoriesWithStatuses) {
-          label.groupBy = category.name;
+          label.groupBy = translate(category.name);
         }
         controls.options.push(label);
         if (searchModified && searchModified.filterStatusIds && searchModified.filterStatusIds.includes(status.statusId)) {
@@ -164,7 +167,7 @@ export const postSearchToLabels = (
     searchableCategories.forEach(category => {
       category.tagging.tags.forEach(tag => {
         if (explorer.search.filterTagIds && explorer.search.filterTagIds.includes(tag.tagId)) {
-          const label: Label = getLabel(PostFilterType.Tag, tag.tagId, tag.name, tag.color);
+          const label: Label = getLabel(PostFilterType.Tag, tag.tagId, translate(tag.name), tag.color);
           controls.permanent.push(label);
         }
       })
@@ -181,7 +184,8 @@ export const postSearchToLabels = (
         tagGroup.tagIds.forEach(tagId => {
           const tag = category.tagging.tags.find(t => t.tagId === tagId);
           if (!tag) return;
-          const label: Label = getLabel(tagGroup.name, tag.tagId, tag.name, tag.color);
+          const label: Label = getLabel(PostFilterType.Tag, tag.tagId, translate(tag.name), tag.color);
+          label.groupBy = translate(tagGroup.name);
           if (permanent) {
             controls.permanent.push(label);
           } else {
@@ -204,7 +208,9 @@ export const postSearchToLabels = (
 export const postLabelsToSearch = (labelValues: string[], forceSingleCategory?: boolean): Partial<Client.IdeaSearch> => {
   const partialSearch: Partial<Client.IdeaSearch> = {};
   labelValues.forEach(value => {
-    const [type, data] = value.split(':');
+    const separatorIndex = value.indexOf(':');
+    const type = value.substring(0, separatorIndex);
+    const data = value.substring(separatorIndex + 1);
     switch (type) {
       case PostFilterType.Search:
         partialSearch.searchText = data;
@@ -224,13 +230,33 @@ export const postLabelsToSearch = (labelValues: string[], forceSingleCategory?: 
         if (!partialSearch.filterStatusIds) partialSearch.filterStatusIds = [];
         partialSearch.filterStatusIds.push(data);
         break;
-      default:
+      case PostFilterType.Tag:
         if (!partialSearch.filterTagIds) partialSearch.filterTagIds = [];
         partialSearch.filterTagIds.push(data);
         break;
     }
   });
   return partialSearch;
+}
+/** Applies the selected filters while keeping the rest of the search, such as the search text and dates. */
+export const applyPostLabels = (
+  config: Client.Config | undefined,
+  explorer: Client.PageExplorer | undefined,
+  search: Partial<Client.IdeaSearch> | undefined,
+  labelValues: string[],
+  forceSingleCategory?: boolean,
+): Partial<Client.IdeaSearch> => {
+  const { filterCategoryIds, filterStatusIds, filterTagIds, sortBy, ...rest } = search || {};
+  // Statuses and tags of a category that is no longer selected are not offered, so they could not be cleared
+  const applicableValues = new Set(postSearchToLabels(
+    config,
+    explorer,
+    postLabelsToSearch(labelValues, forceSingleCategory),
+    forceSingleCategory).values.map(label => label.value));
+  return {
+    ...rest,
+    ...postLabelsToSearch([...applicableValues], forceSingleCategory),
+  };
 }
 export const isFilterControllable = (explorer: Client.PageExplorer, type: PostFilterType | string): boolean => {
   switch (type) {
@@ -249,7 +275,7 @@ export const isFilterControllable = (explorer: Client.PageExplorer, type: PostFi
   }
 }
 const getLabel = (
-  type: PostFilterType | string,
+  type: PostFilterType,
   data: string,
   name: string,
   color?: string,

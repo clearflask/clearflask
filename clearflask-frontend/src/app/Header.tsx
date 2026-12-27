@@ -16,6 +16,7 @@ import DynamicMuiIcon from '../common/icon/DynamicMuiIcon';
 import InViewObserver from '../common/InViewObserver';
 import { notEmpty } from '../common/util/arrayUtil';
 import { websiteUrl } from '../common/util/safeUrl';
+import { translateName } from '../common/util/translateName';
 import { LanguageSelect } from '../LanguageSelect';
 import { animateWrapper } from '../site/landing/animateUtil';
 import LogIn from './comps/LogIn';
@@ -261,7 +262,7 @@ class Header extends Component<Props & ConnectProps & WithTranslation<'app'> & W
             className={this.props.classes.tab}
             value={menu.menuId}
             selectedValue={this.props.page && this.props.page.slug}
-            label={menu.name}
+            label={translateName(this.props.t, menu.name || '')}
             icon={!menu.icon ? undefined : (<DynamicMuiIcon name={menu.icon} />)}
             links={dropdownItems}
             onDropdownTabSelect={value => this.props.pageChanged(value)}
