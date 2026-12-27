@@ -124,7 +124,7 @@ public class LimiterDynamicFeature implements DynamicFeature {
             switch (targetType) {
                 case IP_RATE:
                 case IP_CHALLENGE:
-                    target = remoteIp;
+                    target = IpUtil.getSource(remoteIp);
                     break;
                 case SESSION_PRINCIPAL:
                     Principal userPrincipal = requestContext.getSecurityContext().getUserPrincipal();

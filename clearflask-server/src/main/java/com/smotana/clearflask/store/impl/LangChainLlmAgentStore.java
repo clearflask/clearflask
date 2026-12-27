@@ -41,8 +41,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.IntStream;
@@ -128,12 +127,16 @@ public class LangChainLlmAgentStore implements LlmAgentStore {
     private final LoadingCache<String, AtomicLong> tokensUsedByOwner = CacheBuilder.newBuilder()
             .expireAfterWrite(Duration.ofDays(1))
             .build(CacheLoader.from(ownerAccountId -> new AtomicLong()));
-    private final ScheduledExecutorService answerTimeoutExecutor = Executors.newSingleThreadScheduledExecutor(new ThreadFactoryBuilder()
+    private final ScheduledThreadPoolExecutor answerTimeoutExecutor = new ScheduledThreadPoolExecutor(1, new ThreadFactoryBuilder()
             .setDaemon(true).setNameFormat("LangChainLlmAgentStore-answer-timeout-%d").build());
     private volatile OpenAiStreamingChatModel model;
 
     @Inject
     public void setup() {
+        // An idle thread would keep this version of the application in memory after it is undeployed
+        answerTimeoutExecutor.setKeepAliveTime(10, TimeUnit.SECONDS);
+        answerTimeoutExecutor.allowCoreThreadTimeOut(true);
+
         Stream.of(
                         config.openAiModelNameObservable(),
                         config.openAiApiKeyObservable(),

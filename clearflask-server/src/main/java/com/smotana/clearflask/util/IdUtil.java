@@ -62,6 +62,7 @@ public class IdUtil {
     private static String contentPart(String content, int maxLength) {
         return StringUtils.left(content, maxLength)
                 .toLowerCase()
+                .replaceAll("[\\r\\n]+", " ")
                 .replaceAll("[^0-9a-z ]+", "")
                 .replaceAll(" +", "-")
                 .trim();

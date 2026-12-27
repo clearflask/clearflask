@@ -308,6 +308,7 @@ public class StripeWebhookResource {
                 account.getAccountId(),
                 account.getEmail(),
                 invoice.getId(),
+                Optional.ofNullable(Strings.emptyToNull(invoice.getHostedInvoiceUrl())),
                 isCardExpiringSoon);
     }
 

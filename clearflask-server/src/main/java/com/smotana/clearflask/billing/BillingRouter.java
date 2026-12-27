@@ -308,7 +308,7 @@ public class BillingRouter implements Billing {
     }
 
     @Override
-    public String getInvoiceHtml(UUID invoiceId, Optional<String> accountIdOpt) {
+    public String getInvoiceHtml(String invoiceId, Optional<String> accountIdOpt) {
         if (accountIdOpt.isPresent()) {
             return pickByCustomer(accountIdOpt.get()).getInvoiceHtml(invoiceId, accountIdOpt);
         }

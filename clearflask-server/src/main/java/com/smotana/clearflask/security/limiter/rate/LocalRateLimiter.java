@@ -42,7 +42,7 @@ public class LocalRateLimiter implements RateLimiter {
 
     @Override
     public boolean tryAcquire(String target, int permits, double prechargedDurationInSeconds, double permitsPerSecond, double capacityInSeconds) {
-        return getRateLimiter(target, permitsPerSecond, prechargedDurationInSeconds, capacityInSeconds).tryAcquire(permits);
+        return tryAcquire(target, permits, prechargedDurationInSeconds, new double[]{permitsPerSecond, capacityInSeconds});
     }
 
     @Override

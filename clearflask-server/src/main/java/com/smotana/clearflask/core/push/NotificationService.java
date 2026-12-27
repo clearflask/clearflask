@@ -34,11 +34,13 @@ public interface NotificationService {
 
     void onAdminForgotPassword(Account account, String resetToken);
 
+    void onAdminForgotPasswordOauth(Account account);
+
     void onTrialEnding(Account account, Instant trialEnd);
 
     void onTrialEnded(Account account, boolean hasPaymentMethod);
 
-    void onInvoicePaymentSuccess(String accountId, String accountEmail, String invoiceIdStr, boolean isCardExpiringSoon);
+    void onInvoicePaymentSuccess(String accountId, String accountEmail, String invoiceIdStr, Optional<String> hostedInvoiceUrlOpt, boolean isCardExpiringSoon);
 
     void onPaymentFailed(String accountId, String accountEmail, long amount, boolean requiresAction, boolean hasPaymentMethod);
 

@@ -24,6 +24,7 @@ import com.google.inject.AbstractModule;
 import com.google.inject.Injector;
 import com.google.inject.Module;
 import com.google.inject.multibindings.Multibinder;
+import com.google.inject.name.Named;
 import com.google.inject.name.Names;
 import com.kik.config.ice.ConfigSystem;
 import com.kik.config.ice.annotations.DefaultValue;
@@ -63,6 +64,7 @@ import com.smotana.clearflask.util.JsonPathUtil;
 import com.smotana.clearflask.util.KeyedConcurrencyLimit;
 import com.smotana.clearflask.util.LogUtil;
 import com.smotana.clearflask.util.OutboundUrlGuard;
+import com.smotana.clearflask.util.ServerSecret;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.filter.ApiExceptionMapperFilter;
@@ -192,6 +194,9 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
 
     @Context
     private HttpHeaders headers;
+    @Inject
+    @Named("cursor")
+    private ServerSecret serverSecret;
     @Inject
     private OutboundUrlGuard outboundUrlGuard;
     @Inject
@@ -655,7 +660,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                 .map(accountId -> accountStore.getAccount(accountId, true))
                 .filter(Optional::isPresent)
                 .map(Optional::get)
-                .map(account -> account.toProjectAdmin(account.getAccountId().equals(project.getAccountId())
+                .map(account -> account.toProjectAdmin(getProjectAdminId(projectId, account.getAccountId()), account.getAccountId().equals(project.getAccountId())
                         ? ProjectAdmin.RoleEnum.OWNER : ProjectAdmin.RoleEnum.ADMIN))
                 .collect(ImmutableList.toImmutableList());
         ImmutableList<InvitationAdmin> invitations = projectStore.getInvitations(projectId).stream()
@@ -672,14 +677,23 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         if (!Strings.isNullOrEmpty(accountId)) {
             Project project = projectStore.getProject(projectId, false)
                     .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
-            if (accountId.equals(project.getAccountId())) {
+            String adminAccountId = Stream.concat(Stream.of(project.getAccountId()), project.getModel().getAdminsAccountIds().stream())
+                    .filter(id -> getProjectAdminId(projectId, id).equals(accountId))
+                    .findAny()
+                    .orElse(accountId);
+            if (adminAccountId.equals(project.getAccountId())) {
                 throw new ApiException(Response.Status.BAD_REQUEST, "The project owner cannot be removed");
             }
-            removeTeammate(projectId, accountId);
+            removeTeammate(projectId, adminAccountId);
         }
         if (!Strings.isNullOrEmpty(invitationId)) {
             projectStore.revokeInvitation(projectId, invitationId);
         }
+    }
+
+    /** Identifies an admin to the other admins, as an account id is also the license key of that account. */
+    private String getProjectAdminId(String projectId, String accountId) {
+        return serverSecret.mac("project-admin/" + projectId + "/" + accountId);
     }
 
     /** Ends all access a teammate has to the project, both through the dashboard and the portal. */
@@ -992,9 +1006,9 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
             @Nullable Boolean includePosts,
             @Nullable Boolean includeUsers,
             @Nullable Boolean includeComments) {
-        String ownerAccountId = projectStore.getProject(projectId, true)
-                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"))
-                .getAccountId();
+        Project project = projectStore.getProject(projectId, true)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
+        String ownerAccountId = project.getAccountId();
         if (!exportLimit.isAvailable(ownerAccountId, config.exportMaxConcurrent())) {
             throw exportBusyException();
         }
@@ -1089,7 +1103,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                         try {
                             csvPrinter.printRecord(
                                     user.getUserId(),
-                                    CsvUtil.escapeFormula(user.getSsoGuid()),
+                                    isAccountGuid(project, user) ? null : CsvUtil.escapeFormula(user.getSsoGuid()),
                                     user.getIsMod(),
                                     CsvUtil.escapeFormula(user.getName()),
                                     CsvUtil.escapeFormula(user.getEmail()),
@@ -1206,6 +1220,19 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         String path = "images/" + contentUrl.getUserId() + "/" + contentUrl.getFileName();
         images.putIfAbsent(path, contentUrl);
         return path;
+    }
+
+    /** Portal users of current and former teammates are identified by their account id, see {@link #getProjectAdminId}. */
+    private boolean isAccountGuid(Project project, UserModel user) {
+        String ssoGuid = user.getSsoGuid();
+        if (Strings.isNullOrEmpty(ssoGuid)) {
+            return false;
+        }
+        return project.isAdmin(ssoGuid)
+                || ssoGuid.equals(user.getFormerAccountId())
+                // Lost access before the account was recorded, the guid may also come from the project's own SSO
+                || ((user.getIsMod() == Boolean.TRUE || ssoGuid.equals(user.getFormerModGuid()))
+                && accountStore.getAccount(ssoGuid, true).isPresent());
     }
 
     private static ApiException exportBusyException() {

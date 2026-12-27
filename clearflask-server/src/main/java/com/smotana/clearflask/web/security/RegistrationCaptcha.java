@@ -70,6 +70,6 @@ public class RegistrationCaptcha {
     }
 
     private static String attemptsTarget(String ip) {
-        return ip + "-registration";
+        return IpUtil.getSource(ip) + "-registration";
     }
 }

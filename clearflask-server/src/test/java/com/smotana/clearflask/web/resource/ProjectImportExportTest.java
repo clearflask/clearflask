@@ -17,6 +17,7 @@ import com.smotana.clearflask.store.ContentStore;
 import com.smotana.clearflask.store.IdeaStore;
 import com.smotana.clearflask.store.IdeaStore.IdeaModel;
 import com.smotana.clearflask.store.ProjectStore;
+import com.smotana.clearflask.store.AccountStore;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.util.ModelUtil;
 import com.smotana.clearflask.util.DateUtil;
@@ -92,6 +93,8 @@ public class ProjectImportExportTest {
         for (String projectId : new String[]{PROJECT_ID, OTHER_PROJECT_ID}) {
             ProjectStore.Project project = PROJECT_ID.equals(projectId) ? this.project : mock(ProjectStore.Project.class);
             when(project.getAccountId()).thenReturn("owner");
+            when(project.isAdmin("owner")).thenReturn(true);
+            when(project.isAdmin("teammate")).thenReturn(true);
             when(project.getCategory(category.getCategoryId())).thenReturn(Optional.of(category));
             when(projectStore.getProject(eq(projectId), anyBoolean())).thenReturn(Optional.of(project));
         }
@@ -103,6 +106,7 @@ public class ProjectImportExportTest {
 
         Sanitizer sanitizer = mock(Sanitizer.class, CALLS_REAL_METHODS);
         doAnswer(call -> call.getArgument(0)).when(sanitizer).richHtml(any(), any(), any(), any(), anyBoolean());
+        doAnswer(call -> call.getArgument(0)).when(sanitizer).richHtmlToStore(any(), any(), any(), any(), anyBoolean());
         resource.sanitizer = sanitizer;
         resource.request = request;
         inject(resource, "contentStore", contentStore);
@@ -128,21 +132,11 @@ public class ProjectImportExportTest {
 
     @Test
     public void importedImagesAreNotSigned() throws Exception {
-        String url = "https://upload/a.jpeg";
-        ContentStore contentStore = mock(ContentStore.class);
-        when(contentStore.parseContentUrl(url)).thenReturn(Optional.of(new ContentStore.ContentUrl(url, "key", "a.jpeg", null, PROJECT_ID, "user", ContentStore.ContentType.JPEG)));
-        Sanitizer.Config sanitizerConfig = mock(Sanitizer.Config.class);
-        when(sanitizerConfig.htmlSanitizerEnabled()).thenReturn(true);
-        for (Map.Entry<String, Object> entry : Map.of("contentStore", contentStore, "config", sanitizerConfig).entrySet()) {
-            Field field = Sanitizer.class.getDeclaredField(entry.getKey());
-            field.setAccessible(true);
-            field.set(resource.sanitizer, entry.getValue());
-        }
-        doAnswer(call -> call.<String>getArgument(0).replace(url, url + "?signature"))
-                .when(resource.sanitizer).richHtml(any(), any(), any(), any(), anyBoolean());
+        doReturn("signed").when(resource.sanitizer).richHtml(any(), any(), any(), any(), anyBoolean());
+        doReturn("unsigned").when(resource.sanitizer).richHtmlToStore(any(), any(), any(), any(), anyBoolean());
 
-        assertNull(importCsv("First,<img src='" + url + "'>\n").getIsError());
-        assertEquals("<img src='" + url + "'>", importedIdeas().get(0).getDescriptionAsUnsafeHtml());
+        assertNull(importCsv("First,<img src='https://upload/a.jpeg'>\n").getIsError());
+        assertEquals("unsigned", importedIdeas().get(0).getDescriptionAsUnsafeHtml());
     }
 
     @Test
@@ -405,6 +399,37 @@ public class ProjectImportExportTest {
     }
 
     @Test
+    public void exportOmitsAccountIds() throws Exception {
+        AccountStore accountStore = mock(AccountStore.class);
+        inject(resource, "accountStore", accountStore);
+        when(accountStore.getAccount("untracked", true)).thenReturn(Optional.of(mock(AccountStore.Account.class)));
+        UserStore.UserModel removed = user("removed", false);
+        when(removed.getFormerAccountId()).thenReturn("removed");
+        UserStore.UserModel untracked = user("untracked", false);
+        when(untracked.getFormerModGuid()).thenReturn("untracked");
+        UserStore.UserModel ssoMod = user("sso-mod", true);
+        when(ssoMod.getFormerModGuid()).thenReturn("sso-mod");
+        List<UserStore.UserModel> users = List.of(user("owner", true), user("teammate", true), removed, untracked,
+                ssoMod, user("sso", false), user(null, false));
+        doAnswer(call -> {
+            users.forEach(call.<Consumer<UserStore.UserModel>>getArgument(1));
+            return null;
+        }).when(userStore).exportAllForProject(anyString(), any());
+
+        assertEquals(List.of("", "", "", "", "sso-mod", "sso", ""), exportAll(resource.projectExportAdmin(PROJECT_ID, false, true, false)).stream()
+                .map(record -> record.get("ssoGuid"))
+                .collect(java.util.stream.Collectors.toList()));
+        verify(accountStore, never()).getAccount(eq("sso"), anyBoolean());
+    }
+
+    private UserStore.UserModel user(String ssoGuid, boolean isMod) {
+        UserStore.UserModel user = mock(UserStore.UserModel.class);
+        when(user.getSsoGuid()).thenReturn(ssoGuid);
+        when(user.getIsMod()).thenReturn(isMod);
+        return user;
+    }
+
+    @Test
     public void allowsOneExportAtATimePerAccount() throws Exception {
         AtomicInteger rejected = new AtomicInteger();
         StreamingOutput prepared = resource.projectExportAdmin(OTHER_PROJECT_ID, true, false, false);
@@ -435,6 +460,10 @@ public class ProjectImportExportTest {
     }
 
     private CSVRecord export(StreamingOutput output) throws Exception {
+        return exportAll(output).get(0);
+    }
+
+    private List<CSVRecord> exportAll(StreamingOutput output) throws Exception {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         output.write(out);
         ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(out.toByteArray()));
@@ -442,7 +471,7 @@ public class ProjectImportExportTest {
         String csv = new String(zip.readAllBytes(), StandardCharsets.UTF_8);
         assertEquals('\uFEFF', csv.charAt(0));
         return CSVParser.parse(csv.substring(1), CSVFormat.DEFAULT.withFirstRecordAsHeader())
-                .getRecords().get(0);
+                .getRecords();
     }
 
     private String[] rolesOf(String methodName) {

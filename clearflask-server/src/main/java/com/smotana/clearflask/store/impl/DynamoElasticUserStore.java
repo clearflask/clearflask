@@ -469,7 +469,8 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                 .or(() -> getUser(projectId, userId, true));
     }
 
-    private Optional<UserModel> getUser(String projectId, String userId, boolean consistentRead) {
+    @Override
+    public Optional<UserModel> getUser(String projectId, String userId, boolean consistentRead) {
         return toUser(userSchema.table().getItem(new GetItemSpec()
                 .withPrimaryKey(userSchema.primaryKey(Map.of(
                         "projectId", projectId,
@@ -919,7 +920,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
 
     @Override
     public UserAndIndexingFuture updateUser(String projectId, String userId, UserUpdateAdmin updatesAdmin) {
-        return updateUser(projectId, userId, updatesAdmin, false, null, null, null);
+        return updateUser(projectId, userId, updatesAdmin, false, null, null, null, Optional.empty());
     }
 
     @FunctionalInterface
@@ -934,6 +935,15 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
 
     @Override
     public UserAndIndexingFuture updateUser(String projectId, String userId, UserUpdate updates, boolean newEmailVerified) {
+        return updateUser(projectId, userId, updates, newEmailVerified, Optional.empty());
+    }
+
+    @Override
+    public UserAndIndexingFuture updateUser(UserModel expectedUser, UserUpdate updates, boolean newEmailVerified) {
+        return updateUser(expectedUser.getProjectId(), expectedUser.getUserId(), updates, newEmailVerified, Optional.of(expectedUser));
+    }
+
+    private UserAndIndexingFuture updateUser(String projectId, String userId, UserUpdate updates, boolean newEmailVerified, Optional<UserModel> expectedUserOpt) {
         return updateUser(projectId, userId, new UserUpdateAdmin(
                         updates.getName(),
                         updates.getEmail(),
@@ -949,7 +959,8 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                 newEmailVerified,
                 updates.getIosPushToken(),
                 updates.getAndroidPushToken(),
-                updates.getBrowserPushToken());
+                updates.getBrowserPushToken(),
+                expectedUserOpt);
     }
 
     private UserAndIndexingFuture updateUser(
@@ -959,7 +970,8 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             boolean newEmailVerified,
             String iosPushToken,
             String androidPushToken,
-            String browserPushToken) {
+            String browserPushToken,
+            Optional<UserModel> expectedUserOpt) {
         UserModel user = getUser(projectId, userId, true).get();
         if (!Strings.isNullOrEmpty(updates.getPassword()) && user.hasSingleSignOn()) {
             throw new ApiException(Response.Status.BAD_REQUEST, "Cannot change password when using Single Sign-On");
@@ -1065,6 +1077,23 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
         }
         if (updates.getPassword() != null) {
             updateAuthTokenValidityStart = true;
+            if (expectedUserOpt.isPresent()) {
+                UserModel expectedUser = expectedUserOpt.get();
+                if (!Objects.equals(expectedUser.getPassword(), user.getPassword())
+                        || !Objects.equals(expectedUser.getEmail(), user.getEmail())
+                        || !Objects.equals(expectedUser.getAuthTokenValidityStart(), user.getAuthTokenValidityStart())) {
+                    throw new ApiException(Response.Status.CONFLICT, "User was changed at the same time, please try again.");
+                }
+                conditions.add(unchangedCondition("password", user.getPassword(), nameMap, valMap));
+                conditions.add(unchangedCondition("email", user.getEmail(), nameMap, valMap));
+                nameMap.put("#authTokenValidityStart", "authTokenValidityStart");
+                if (user.getAuthTokenValidityStart() == null) {
+                    conditions.add("attribute_not_exists(#authTokenValidityStart)");
+                } else {
+                    valMap.put(":authTokenValidityStartUnchanged", userSchema.toAttrValue("authTokenValidityStart", user.getAuthTokenValidityStart()));
+                    conditions.add("#authTokenValidityStart = :authTokenValidityStartUnchanged");
+                }
+            }
             nameMap.put("#password", "password");
             if (updates.getPassword().isEmpty()) {
                 removeUpdates.add("#password");
@@ -1261,19 +1290,25 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
     }
 
     @Override
-    public UserModel rehashPassword(String projectId, String userId, String passwordHash) {
-        return userSchema.fromItem(userSchema.table().updateItem(new UpdateItemSpec()
-                        .withPrimaryKey(userSchema.primaryKey(Map.of(
-                                "projectId", projectId,
-                                "userId", userId)))
-                        .withConditionExpression("attribute_exists(#partitionKey) AND attribute_exists(#password)")
-                        .withUpdateExpression("SET #password = :password")
-                        .withNameMap(new NameMap()
-                                .with("#partitionKey", userSchema.partitionKeyName())
-                                .with("#password", "password"))
-                        .withValueMap(new ValueMap().withString(":password", passwordHash))
-                        .withReturnValues(ReturnValue.ALL_NEW))
-                .getItem());
+    public Optional<UserModel> rehashPassword(String projectId, String userId, String verifiedPasswordHash, String passwordHash) {
+        try {
+            return Optional.of(userSchema.fromItem(userSchema.table().updateItem(new UpdateItemSpec()
+                            .withPrimaryKey(userSchema.primaryKey(Map.of(
+                                    "projectId", projectId,
+                                    "userId", userId)))
+                            .withConditionExpression("attribute_exists(#partitionKey) AND #password = :verifiedPassword")
+                            .withUpdateExpression("SET #password = :password")
+                            .withNameMap(new NameMap()
+                                    .with("#partitionKey", userSchema.partitionKeyName())
+                                    .with("#password", "password"))
+                            .withValueMap(new ValueMap()
+                                    .withString(":password", passwordHash)
+                                    .withString(":verifiedPassword", verifiedPasswordHash))
+                            .withReturnValues(ReturnValue.ALL_NEW))
+                    .getItem()));
+        } catch (ConditionalCheckFailedException ex) {
+            return Optional.empty();
+        }
     }
 
     /**

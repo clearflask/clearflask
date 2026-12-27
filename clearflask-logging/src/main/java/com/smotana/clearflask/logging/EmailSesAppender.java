@@ -23,6 +23,8 @@ public class EmailSesAppender extends SMTPAppender {
     private static final InternetAddress[] EMPTY_IA_ARRAY = new InternetAddress[0];
     private static final String charsetEncoding = "UTF-8";
     private static final Properties defaultProperties = new Properties();
+    /** Well below the 10MB limit of the service, encoding makes it larger */
+    private static final int MAX_EVENTS_LENGTH = 2_000_000;
     private AmazonSimpleEmailServiceClient ses;
 
     InternetAddress getAddress(String addressStr) {
@@ -61,15 +63,53 @@ public class EmailSesAppender extends SMTPAppender {
     protected void sendBuffer(CyclicBuffer<ILoggingEvent> cb, ILoggingEvent lastEventObject) {
         // Note: this code already owns the monitor for this
         // appender. This frees us from needing to synchronize on 'cb'.
-        try {
-            if (ses == null) {
-                synchronized (this) {
-                    if (ses == null) {
-                        ses = new AmazonSimpleEmailServiceClient();
-                    }
+        int eventCount = cb.length();
+        StringBuffer events = new StringBuffer();
+        fillBuffer(cb, events);
+        // The events are gone from the buffer by now
+        if (!send(events, lastEventObject)) {
+            send(new StringBuffer("<tr><td>")
+                    .append(eventCount)
+                    .append(" log events could not be sent, see the log file</td></tr>"), lastEventObject);
+        }
+    }
+
+    /** Keeps the most recent events if there are too many to send. */
+    @Override
+    protected void fillBuffer(CyclicBuffer<ILoggingEvent> cb, StringBuffer sbuf) {
+        Deque<String> events = new ArrayDeque<>();
+        int eventsLength = 0;
+        int omitted = 0;
+        int len = cb.length();
+        for (int i = 0; i < len; i++) {
+            String event = layout.doLayout(cb.get());
+            events.addLast(event);
+            eventsLength += event.length();
+            while (eventsLength > MAX_EVENTS_LENGTH) {
+                eventsLength -= events.removeFirst().length();
+                omitted++;
+            }
+        }
+        if (omitted > 0) {
+            sbuf.append("<tr><td>").append(omitted).append(" log events were omitted, see the log file</td></tr>");
+        }
+        events.forEach(sbuf::append);
+    }
+
+    protected void sendRaw(byte[] mail) {
+        if (ses == null) {
+            synchronized (this) {
+                if (ses == null) {
+                    ses = new AmazonSimpleEmailServiceClient();
                 }
             }
+        }
+        ses.sendRawEmail(new SendRawEmailRequest().withRawMessage(new RawMessage().withData(ByteBuffer.wrap(mail))));
+    }
 
+    /** @return False if sending failed */
+    private boolean send(StringBuffer events, ILoggingEvent lastEventObject) {
+        try {
             MimeBodyPart part = new MimeBodyPart();
 
             StringBuffer sbuf = new StringBuffer();
@@ -82,7 +122,7 @@ public class EmailSesAppender extends SMTPAppender {
             if (presentationHeader != null) {
                 sbuf.append(presentationHeader);
             }
-            fillBuffer(cb, sbuf);
+            sbuf.append(events);
             String presentationFooter = layout.getPresentationFooter();
             if (presentationFooter != null) {
                 sbuf.append(presentationFooter);
@@ -118,7 +158,7 @@ public class EmailSesAppender extends SMTPAppender {
             List<InternetAddress> destinationAddresses = parseAddress(lastEventObject);
             if (destinationAddresses.isEmpty()) {
                 addInfo("Empty destination address. Aborting email transmission");
-                return;
+                return true;
             }
 
             InternetAddress[] toAddressArray = destinationAddresses.toArray(EMPTY_IA_ARRAY);
@@ -141,16 +181,14 @@ public class EmailSesAppender extends SMTPAppender {
 
             try (ByteArrayOutputStream out = new ByteArrayOutputStream()) {
                 mimeMsg.writeTo(out);
-
-                RawMessage rm = new RawMessage();
-                rm.setData(ByteBuffer.wrap(out.toString().getBytes("UTF-8")));
-
-                ses.sendRawEmail(new SendRawEmailRequest().withRawMessage(rm));
+                sendRaw(out.toString().getBytes("UTF-8"));
             }
+            return true;
         } catch (Exception e) {
             System.err.println("Error occurred while sending e-mail notification.");
             e.printStackTrace();
             addError("Error occurred while sending e-mail notification.", e);
+            return false;
         }
     }
 }

@@ -42,6 +42,7 @@ public class MarkdownAndQuillUtil {
             Pattern.MULTILINE);
     /** Every use of a link reference repeats the whole definition in the output */
     private static final int MAX_REFERENCED_LENGTH = 100_000;
+    private static final int LINK_ATTRIBUTES_LENGTH = 70;
 
     @Inject
     private Sanitizer sanitizer;
@@ -93,7 +94,7 @@ public class MarkdownAndQuillUtil {
             if (node instanceof RefNode) {
                 Reference reference = ((RefNode) node).getReferenceNode(document);
                 if (reference != null) {
-                    length += reference.getUrl().length() + reference.getTitle().length();
+                    length += reference.getUrl().length() + reference.getTitle().length() + LINK_ATTRIBUTES_LENGTH;
                 }
             }
         }

@@ -11,6 +11,7 @@ import com.smotana.clearflask.billing.CouponStore.CouponModel;
 import lombok.NonNull;
 import lombok.Value;
 
+import java.util.List;
 import java.util.Optional;
 
 public interface PlanStore {
@@ -108,6 +109,14 @@ public interface PlanStore {
      * If subscription is passed, pricing reflects actual pricing for account
      */
     Optional<Plan> getPlan(String planId, Optional<String> accountIdOpt);
+
+    /**
+     * Plans a coupon can grant. Excludes plans that are paid for, a coupon neither lowers the price nor starts a
+     * subscription.
+     */
+    default List<Plan> getCouponPlans() {
+        return getAllPlans().getPlans();
+    }
 
     /**
      * Gets plan to be applied if given coupon is used. Takes care of stacking

@@ -4,12 +4,15 @@ package com.smotana.clearflask.util;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
+import com.google.common.io.BaseEncoding;
 import com.google.common.net.InetAddresses;
 import com.smotana.clearflask.core.ServiceInjector;
 import lombok.extern.slf4j.Slf4j;
 
 import javax.servlet.http.HttpServletRequest;
 import javax.ws.rs.InternalServerErrorException;
+import java.net.Inet6Address;
+import java.net.InetAddress;
 import java.util.Optional;
 
 /**
@@ -38,6 +41,16 @@ public class IpUtil {
 
     public static String getRemoteIp(HttpServletRequest request, ServiceInjector.Environment env) {
         return getRemoteIp(request, env, System.getenv(ENV_TRUSTED_PROXY_COUNT));
+    }
+
+    /**
+     * What to count requests by. A single IPv6 client typically controls a whole /64, so count it as one.
+     */
+    public static String getSource(String remoteIp) {
+        InetAddress address = InetAddresses.forString(remoteIp);
+        return address instanceof Inet6Address
+                ? BaseEncoding.base16().encode(address.getAddress(), 0, 8)
+                : address.getHostAddress();
     }
 
     @VisibleForTesting

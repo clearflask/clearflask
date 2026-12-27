@@ -96,7 +96,13 @@ public interface AccountStore {
 
     AccountAndIndexingFuture updateName(String accountId, String name);
 
-    Account updatePassword(String accountId, String password, Optional<String> sessionToLeaveOpt);
+    /**
+     * Changes the password and ends all other sessions.
+     *
+     * @return Empty if the password was changed or reset since the given account was loaded, or if the session to leave
+     * is no longer valid
+     */
+    Optional<Account> updatePassword(Account expectedAccount, String password, Optional<String> sessionToLeaveOpt);
 
     /**
      * Updates the verified credentials and invalidates the account's outstanding reset links. Also drops the API key of
@@ -104,8 +110,12 @@ public interface AccountStore {
      */
     Optional<Account> resetPassword(Account expectedAccount, String passwordHash);
 
-    /** Replaces the stored hash without touching sessions; for upgrading the hash scheme after a successful login. */
-    Account rehashPassword(String accountId, String passwordHash);
+    /**
+     * Replaces the stored hash without touching sessions; for upgrading the hash scheme after a successful login.
+     *
+     * @return Empty if the password is no longer the verified one
+     */
+    Optional<Account> rehashPassword(String accountId, String verifiedPasswordHash, String passwordHash);
 
     AccountAndIndexingFuture updateEmail(String accountId, String emailNew, String sessionIdToLeave);
 
@@ -128,7 +138,12 @@ public interface AccountStore {
 
     AccountAndIndexingFuture updateStatus(String accountId, SubscriptionStatus status);
 
-    Account updateAttrs(String accountId, Map<String, String> attrs, boolean overwriteMap);
+    /**
+     * Replaces all attributes.
+     *
+     * @return Empty if the attributes have changed since the given account was loaded
+     */
+    Optional<Account> updateAttrs(Account expectedAccount, Map<String, String> attrs);
 
     Account setWeeklyDigestOptOut(String accountId, ImmutableSet<String> digestOptOutForProjectIds);
 
@@ -187,6 +202,16 @@ public interface AccountStore {
 
         @NonNull
         long ttlInEpochSec;
+
+        /**
+         * {@link Account#getSessionGeneration()} at the time of creation, the session is only valid while they match.
+         * Absent for sessions from before this was recorded, those are only ended by deleting them.
+         */
+        String sessionGeneration;
+
+        public AccountSession(String sessionId, String accountId, String email, long ttlInEpochSec) {
+            this(sessionId, accountId, email, ttlInEpochSec, null);
+        }
     }
 
     @Value
@@ -296,6 +321,12 @@ public interface AccountStore {
         Long emailVerificationResendAfter;
         Instant emailVerificationSentAt;
 
+        /**
+         * Changes whenever sessions of this account are revoked. Existing sessions are looked up in an index that may
+         * not list the latest ones yet, this ends those as well. Absent until sessions are revoked for the first time.
+         */
+        String sessionGeneration;
+
         public Account(String accountId, String email, SubscriptionStatus status, String apiKey,
                 String planid, Instant created, String name, String password,
                 ImmutableSet<String> projectIds, ImmutableSet<String> externalProjectIds,
@@ -306,7 +337,7 @@ public interface AccountStore {
             this(accountId, email, status, apiKey, planid, created, name, password, projectIds,
                     externalProjectIds, oauthGuid, attrs, addons, requestedRecurringPrice,
                     digestOptOutForProjectIds, trialEndingReminderSent, projectDeletionReminderSent,
-                    stripeCustomerId, statusChangedAt, passwordResetGeneration, null, null, null, null, null);
+                    stripeCustomerId, statusChangedAt, passwordResetGeneration, null, null, null, null, null, null);
         }
 
         /**
@@ -362,9 +393,9 @@ public interface AccountStore {
                     !Strings.isNullOrEmpty(getOauthGuid()));
         }
 
-        public ProjectAdmin toProjectAdmin(ProjectAdmin.RoleEnum role) {
+        public ProjectAdmin toProjectAdmin(String projectAdminId, ProjectAdmin.RoleEnum role) {
             return new ProjectAdmin(
-                    getAccountId(),
+                    projectAdminId,
                     getName(),
                     getEmail(),
                     role);

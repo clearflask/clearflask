@@ -4,7 +4,10 @@ package com.smotana.clearflask.util;
 
 import com.google.common.base.Strings;
 import com.smotana.clearflask.store.AccountStore;
+import com.smotana.clearflask.store.UserStore;
 import org.junit.Test;
+
+import java.util.Optional;
 
 import static org.junit.Assert.*;
 import static org.mockito.Mockito.*;
@@ -21,6 +24,14 @@ public class IdUtilTest {
         String longId = store.genAccountId(Strings.repeat("a", 200));
         assertTrue(longId, longId.matches("a{41}-[0-9a-z]{12}"));
         assertEquals(IdUtil.CONTENT_UNIQUE_MAX_LENGTH, longId.length());
+    }
+
+    @Test
+    public void userIdCannotBeObtainedAgainByName() {
+        UserStore store = mock(UserStore.class, CALLS_REAL_METHODS);
+        String userId = store.genUserId(Optional.of("A name of thirty characters ab"));
+        assertTrue(userId, userId.matches("[0-9a-f]{32}"));
+        assertTrue(store.genUserId(Optional.empty()).matches("[0-9a-f]{32}"));
     }
 
     @Test

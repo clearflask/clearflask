@@ -682,8 +682,9 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             }
             if (passwordUtil.needsRehash(user.getPassword())) {
                 // Upgrade legacy hashes now that we have the plaintext
-                user = userStore.rehashPassword(projectId, user.getUserId(),
-                        passwordUtil.saltHashPassword(PasswordUtil.Type.USER, userLogin.getPassword(), user.getUserId()));
+                user = userStore.rehashPassword(projectId, user.getUserId(), user.getPassword(),
+                                passwordUtil.saltHashPassword(PasswordUtil.Type.USER, userLogin.getPassword(), user.getUserId()))
+                        .orElse(user);
             }
             log.debug("Successful user login for email {} via password", userLogin.getEmail());
         } else if (!Strings.isNullOrEmpty(userLogin.getToken())) {
@@ -711,9 +712,27 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
                 user,
                 Instant.now().plus(config.sessionExpiry()).getEpochSecond(),
                 authCookie.isHostCookie(USER_AUTH_COOKIE_NAME_PREFIX + projectId));
+        if (!isLoginCurrent(user, userLogin.getPassword())) {
+            userStore.revokeSession(session);
+            throw new ApiException(Response.Status.UNAUTHORIZED, "Email or password incorrect");
+        }
         authCookie.setAuthCookie(request, response, USER_AUTH_COOKIE_NAME_PREFIX + projectId, session.getSessionId(), session.getTtlInEpochSec());
 
         return user.toUserMeWithBalance(project.getIntercomEmailToIdentityFun(), sanitizer);
+    }
+
+    /**
+     * The email or password may have been changed since it was verified. Must be called after creating a session, as only
+     * the sessions that exist at the time of the change are revoked.
+     */
+    private boolean isLoginCurrent(UserModel userVerified, String password) {
+        return userStore.getUser(userVerified.getProjectId(), userVerified.getUserId(), true)
+                .filter(user -> Objects.equals(user.getEmail(), userVerified.getEmail()))
+                .filter(user -> Strings.isNullOrEmpty(password)
+                        || (!Strings.isNullOrEmpty(user.getPassword())
+                        && (user.getPassword().equals(userVerified.getPassword())
+                        || passwordUtil.verify(PasswordUtil.Type.USER, password, user.getUserId(), user.getPassword()))))
+                .isPresent();
     }
 
     /**
@@ -818,8 +837,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         }
 
         UserModel userUpdated = userStore.updateUser(
-                projectId,
-                userId,
+                user,
                 userUpdate.toBuilder().password(hashPassword(userUpdate.getPassword(), userId)).build(),
                 newEmailVerified).getUser();
         onCredentialsUpdated(project, user, userUpdate.getEmail(), userUpdate.getPassword(), newEmailVerified);

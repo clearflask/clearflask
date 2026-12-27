@@ -5,6 +5,7 @@ package com.smotana.clearflask.web;
 import com.google.inject.Injector;
 import com.google.inject.servlet.GuiceServletContextListener;
 import com.smotana.clearflask.core.ServiceInjector;
+import io.sentry.Sentry;
 import lombok.extern.slf4j.Slf4j;
 
 import javax.servlet.ServletContextEvent;
@@ -34,5 +35,7 @@ public class ContextListener extends GuiceServletContextListener {
         ServiceInjector.INSTANCE.shutdownServices();
         log.info("All services shutdown");
         super.contextDestroyed(servletContextEvent);
+        Sentry.close();
+        ServiceInjector.INSTANCE.release();
     }
 }

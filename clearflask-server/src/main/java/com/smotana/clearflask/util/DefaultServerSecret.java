@@ -3,6 +3,7 @@
 package com.smotana.clearflask.util;
 
 import com.google.common.base.Charsets;
+import com.google.common.hash.Hashing;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.Module;
@@ -121,6 +122,11 @@ public final class DefaultServerSecret implements ServerSecret {
             // Tampered ciphertext or one encrypted under a different key
             throw new ApiException(Response.Status.BAD_REQUEST, "Invalid cursor", ex);
         }
+    }
+
+    @Override
+    public String mac(String text) {
+        return Hashing.hmacSha256(getSharedKey()).hashString(text, Charsets.UTF_8).toString();
     }
 
     private byte[] getRandomInitVector() {

@@ -251,6 +251,24 @@ public class UserEmailLinkTest extends AbstractTest {
     }
 
     @Test(timeout = 20_000L)
+    public void passwordIsOnlyReplacedIfSignInIsUnchanged() {
+        UserModel user = createUserWithPassword(null);
+        assertEquals("upgraded", store.rehashPassword(projectId, user.getUserId(), "hash", "upgraded").get().getPassword());
+        assertEquals(Optional.empty(), store.rehashPassword(projectId, user.getUserId(), "hash", "late"));
+
+        UserModel loaded = reload(user);
+        // Whoever owns the mailbox takes over from whoever set the password
+        store.confirmEmail(loaded, EMAIL);
+        ApiException ex = assertThrows(ApiException.class, () -> store.updateUser(loaded, UserUpdate.builder().password("late").build(), false));
+        assertEquals(Response.Status.CONFLICT, ex.getStatus());
+        assertNull(reload(user).getPassword());
+
+        assertEquals("name", store.updateUser(loaded, UserUpdate.builder().name("name").build(), false).getUser().getName());
+        store.updateUser(reload(user), UserUpdate.builder().password("own").build(), false);
+        assertEquals("own", reload(user).getPassword());
+    }
+
+    @Test(timeout = 20_000L)
     public void ssoLinkRevokesAccessIfEmailChangedAfterVerification() {
         UserModel existing = store.updateUser(projectId, createUserWithPassword(true).getUserId(),
                 UserUpdate.builder().email("changed@example.com").build()).getUser();

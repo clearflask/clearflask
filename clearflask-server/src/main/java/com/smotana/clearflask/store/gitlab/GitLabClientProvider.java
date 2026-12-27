@@ -14,7 +14,7 @@ public interface GitLabClientProvider {
      * @param accessToken OAuth access token
      * @return GitLabClient wrapper with rate limiter
      */
-    GitLabClient getClient(String gitlabInstanceUrl, String accessToken);
+    GitLabClient getClient(String projectId, String gitlabInstanceUrl, String accessToken);
 
     @Value
     class GitLabClient {

@@ -13,4 +13,7 @@ public interface ServerSecret {
     byte[] decryptBytes(EncryptedData encryptedData);
 
     String decryptString(String encryptedData);
+
+    /** Always the same for the same text, and cannot be computed or verified without the key. */
+    String mac(String text);
 }

@@ -39,6 +39,8 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 public class LimiterDynamicFeatureTest {
+    private String remoteIp = "127.0.0.1";
+
     public static class Resource {
         @Limit(requiredPermits = 10, challengeAfter = 0)
         public void publicEndpoint() {}
@@ -103,6 +105,24 @@ public class LimiterDynamicFeatureTest {
     }
 
     @Test
+    public void addressesOfOneIpv6NetworkShareLimits() throws Exception {
+        List<String> rateLimited = new ArrayList<>();
+        CaptchaChallenger challenger = mock(CaptchaChallenger.class);
+        when(challenger.isEnabled()).thenReturn(true);
+        when(challenger.issue(any(), any())).thenReturn("challenge");
+        remoteIp = "2001:db8:0:0:0:0:0:1";
+        // The principal of a caller without account or user is its address
+        ApplicationHandler handler = handler(challenger, rateLimited, remoteIp);
+        assertEquals(200, post(handler, "export", null));
+        assertEquals(200, post(handler, "open", null));
+        remoteIp = "2001:db8:0:0:0:0:0:2";
+        assertEquals(429, post(handler, "open", null));
+        assertEquals(List.of("20010DB800000000", "20010DB800000000", "20010DB800000000"), rateLimited);
+        remoteIp = "2001:db8:0:1:0:0:0:1";
+        assertEquals(200, post(handler, "open", null));
+    }
+
+    @Test
     public void noChallengeIfCaptchaIsTurnedOff() throws Exception {
         ApplicationHandler handler = handler(mock(CaptchaChallenger.class), new ArrayList<>(), "account");
         for (int i = 0; i < 5; i++) {
@@ -110,7 +130,7 @@ public class LimiterDynamicFeatureTest {
         }
     }
 
-    private static ApplicationHandler handler(CaptchaChallenger challenger, List<String> rateLimited, String principalName) throws Exception {
+    private ApplicationHandler handler(CaptchaChallenger challenger, List<String> rateLimited, String principalName) throws Exception {
         LocalChallengeLimiter.Config challengeConfig = mock(LocalChallengeLimiter.Config.class);
         when(challengeConfig.enabled()).thenReturn(true);
         LocalChallengeLimiter challengeLimiter = new LocalChallengeLimiter();
@@ -132,7 +152,7 @@ public class LimiterDynamicFeatureTest {
         }));
 
         HttpServletRequest request = mock(HttpServletRequest.class);
-        when(request.getRemoteAddr()).thenReturn("127.0.0.1");
+        when(request.getRemoteAddr()).thenAnswer(call -> remoteIp);
         LimiterDynamicFeature feature = new LimiterDynamicFeature();
         inject(feature, "limiter", limiter);
         inject(feature, "request", request);

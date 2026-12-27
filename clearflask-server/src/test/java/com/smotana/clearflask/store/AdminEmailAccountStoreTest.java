@@ -20,6 +20,9 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import static org.junit.Assert.*;
 import static org.mockito.Mockito.*;
@@ -68,6 +71,125 @@ public class AdminEmailAccountStoreTest extends AbstractTest {
         catch (ApiException ex) { assertEquals(1, store.getAccount("owner", false).orElseThrow().getProjectIds().size()); }
         store.addProject("owner", "second", Optional.empty());
         assertEquals(2, store.getAccount("owner", false).orElseThrow().getProjectIds().size());
+    }
+    @Test public void verifyingReplacesOriginalSpelling() {
+        seed("owner", "Owner@Example.com", null); seed("other", "other@example.com", true);
+        var schema = singleTable.parseTableSchema(AccountStore.AccountEmail.class);
+        for (String email : new String[]{"Owner@Example.com", "owner@example.com"}) {
+            schema.table().putItem(schema.toItem(new AccountStore.AccountEmail(email, "owner")));
+        }
+        schema.table().putItem(schema.toItem(new AccountStore.AccountEmail("other@example.com", "other")));
+        // Accounts verified earlier have both
+        List<String> listed = new ArrayList<>();
+        store.listAllAccounts(account -> listed.add(account.getAccountId()));
+        assertEquals(ImmutableSet.of("owner", "other"), ImmutableSet.copyOf(listed));
+
+        store.verifyEmail("owner", "Owner@Example.com");
+        assertNull(schema.table().getItem(schema.primaryKey(Map.of("email", "Owner@Example.com"))));
+        assertEquals("owner", store.getAccountByEmail("Owner@Example.com").orElseThrow().getAccountId());
+    }
+    @Test public void passwordIsOnlyReplacedIfUnchanged() {
+        AccountStore.Account account = seed("owner", "owner@example.com", true).toBuilder().password("legacy").build();
+        var schema = singleTable.parseTableSchema(AccountStore.Account.class);
+        schema.table().putItem(schema.toItem(account));
+        assertEquals("upgraded", store.rehashPassword("owner", "legacy", "upgraded").orElseThrow().getPassword());
+        assertFalse(store.rehashPassword("owner", "legacy", "late").isPresent());
+
+        AccountStore.Account loaded = store.getAccount("owner", false).orElseThrow();
+        AccountStore.AccountSession session = store.createSession(loaded, Instant.now().plusSeconds(1000).getEpochSecond());
+        AccountStore.Account reset = store.resetPassword(loaded, "reset").orElseThrow();
+        assertFalse(store.updatePassword(loaded, "late", Optional.of(session.getSessionId())).isPresent());
+        assertFalse(store.updatePassword(reset.toBuilder().passwordResetGeneration(null).build(), "late", Optional.empty()).isPresent());
+        assertEquals("reset", store.getAccount("owner", false).orElseThrow().getPassword());
+        assertEquals("changed", store.updatePassword(reset, "changed", Optional.empty()).orElseThrow().getPassword());
+
+        AccountStore.Account oauth = seed("oauth", "oauth@example.com", true);
+        assertEquals("first", store.updatePassword(oauth, "first", Optional.empty()).orElseThrow().getPassword());
+        assertFalse(store.updatePassword(oauth, "second", Optional.empty()).isPresent());
+    }
+    private long nextDay() { return Instant.now().plusSeconds(86400).getEpochSecond(); }
+    private AccountStore.Account seedWithPassword() {
+        AccountStore.Account account = seed("owner", "owner@example.com", true).toBuilder().password("old").build();
+        var schema = singleTable.parseTableSchema(AccountStore.Account.class);
+        schema.table().putItem(schema.toItem(account)); return account;
+    }
+    /** As left by the index of sessions if it does not list the latest ones yet. */
+    private void restoreSession(AccountStore.AccountSession session) {
+        var schema = singleTable.parseTableSchema(AccountStore.AccountSession.class);
+        schema.table().putItem(schema.toItem(session));
+    }
+    private boolean isValid(AccountStore.AccountSession session) { return store.getSession(session.getSessionId()).isPresent(); }
+    @Test public void sessionMissedByRevocationIsNotValid() {
+        AccountStore.Account account = seedWithPassword();
+        AccountStore.AccountSession early = store.createSession(account, nextDay());
+        assertTrue(isValid(early));
+        account = store.resetPassword(account, "reset").orElseThrow();
+        restoreSession(early);
+        assertFalse(isValid(early));
+
+        AccountStore.AccountSession other = store.createSession(account, nextDay());
+        AccountStore.AccountSession own = store.createSession(account, nextDay());
+        account = store.updatePassword(account, "changed", Optional.of(own.getSessionId())).orElseThrow();
+        restoreSession(other);
+        assertFalse(isValid(other));
+        assertTrue(isValid(own));
+
+        other = store.createSession(account, nextDay());
+        store.revokeSessions("owner", own.getSessionId());
+        restoreSession(other);
+        assertFalse(isValid(other));
+        assertTrue(isValid(own));
+        store.refreshSession(own, nextDay() + 1);
+        assertTrue(isValid(own));
+
+        store.revokeSessions("owner");
+        restoreSession(own);
+        assertFalse(isValid(own));
+        store.revokeSessions("deleted");
+        assertFalse(store.getAccount("deleted", false).isPresent());
+    }
+    @Test public void revokedSessionCannotChangePasswordOrBeKept() {
+        AccountStore.Account account = seedWithPassword();
+        AccountStore.AccountSession revoked = store.createSession(account, nextDay());
+        AccountStore.AccountSession foreign = store.createSession(account.toBuilder().accountId("other").build(), nextDay());
+        account = store.resetPassword(account, "reset").orElseThrow();
+        // Loads the account after the reset
+        assertFalse(store.updatePassword(account, "late", Optional.of(revoked.getSessionId())).isPresent());
+        assertFalse(store.updatePassword(account, "late", Optional.of(foreign.getSessionId())).isPresent());
+        restoreSession(revoked);
+        assertFalse(store.updatePassword(account, "late", Optional.of(revoked.getSessionId())).isPresent());
+        assertEquals("reset", store.getAccount("owner", false).orElseThrow().getPassword());
+        store.revokeSessions("owner", revoked.getSessionId());
+        assertFalse(isValid(revoked));
+    }
+    @Test public void sessionFromBeforeGenerationsKeepsWorking() {
+        AccountStore.Account account = seedWithPassword();
+        AccountStore.AccountSession session = new AccountStore.AccountSession("legacy", "owner", "owner@example.com", nextDay());
+        restoreSession(session);
+        assertTrue(isValid(session));
+        store.revokeSessions("owner", "legacy");
+        assertTrue(isValid(session));
+        account = store.updatePassword(store.getAccount("owner", false).orElseThrow(), "changed", Optional.of("legacy")).orElseThrow();
+        assertTrue(isValid(session));
+        store.resetPassword(account, "reset").orElseThrow();
+        assertFalse(isValid(session));
+    }
+    @Test public void attributesAreOnlyReplacedIfUnchanged() {
+        AccountStore.Account account = seed("owner", "owner@example.com", true);
+        AccountStore.Account first = store.updateAttrs(account, Map.of("a", "1", "3!@#$%^&*()-", "2!@#")).orElseThrow();
+        assertEquals(Map.of("a", "1", "3!@#$%^&*()-", "2!@#"), first.getAttrs());
+        assertFalse(store.updateAttrs(account, Map.of("b", "2")).isPresent());
+        AccountStore.Account second = store.updateAttrs(first, Map.of("a", "2")).orElseThrow();
+        assertFalse(store.updateAttrs(first, Map.of("b", "2")).isPresent());
+        AccountStore.Account empty = store.updateAttrs(second, Map.of()).orElseThrow();
+        assertEquals(Map.of("b", "2"), store.updateAttrs(empty, Map.of("b", "2")).orElseThrow().getAttrs());
+
+        // As created on signup
+        var schema = singleTable.parseTableSchema(AccountStore.Account.class);
+        AccountStore.Account created = account.toBuilder().attrs(com.google.common.collect.ImmutableMap.of()).build();
+        schema.table().putItem(schema.toItem(created));
+        assertTrue(store.updateAttrs(created, Map.of("b", "2")).isPresent());
+        assertFalse(store.updateAttrs(created, Map.of("c", "3")).isPresent());
     }
     @Test public void signupRequirementPersistsWithoutBeingInferredFromVerificationFlag() {
         AccountStore.Account account = seed("owner", "owner@example.com", false).toBuilder()

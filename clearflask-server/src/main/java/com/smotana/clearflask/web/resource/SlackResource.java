@@ -88,7 +88,9 @@ public class SlackResource {
         String timestamp = request.getHeader(SLACK_TIMESTAMP_HEADER);
 
         if (Strings.isNullOrEmpty(config.signingSecret())) {
-            log.error("Slack signing secret not configured, rejecting webhook request");
+            if (LogUtil.rateLimitAllowLog("slack-resource-secret-missing")) {
+                log.error("Slack signing secret not configured, rejecting webhook request");
+            }
             return Response.status(Response.Status.SERVICE_UNAVAILABLE)
                     .entity("Slack integration not properly configured")
                     .build();

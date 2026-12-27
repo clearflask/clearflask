@@ -7,7 +7,9 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.Futures;
 import com.smotana.clearflask.api.model.AccountDeleteSuperAdmin;
+import com.smotana.clearflask.api.model.ProjectAdmin;
 import com.smotana.clearflask.api.model.ProjectOwnerSwapSuperAdmin;
+import com.smotana.clearflask.api.model.SubscriptionStatus;
 import com.smotana.clearflask.api.model.UserUpdateAdmin;
 import com.smotana.clearflask.billing.Billing;
 import com.smotana.clearflask.billing.PlanVerifyStore;
@@ -16,6 +18,7 @@ import com.smotana.clearflask.billing.SelfHostBilling;
 import com.smotana.clearflask.store.AccountStore;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.UserStore;
+import com.smotana.clearflask.util.ServerSecret;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext.ExtendedPrincipal;
 import com.smotana.clearflask.web.security.Sanitizer;
@@ -24,11 +27,13 @@ import org.mockito.InOrder;
 
 import javax.ws.rs.core.Response;
 import java.lang.reflect.Field;
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.*;
 
 public class AccountDeletionTest {
@@ -103,6 +108,42 @@ public class AccountDeletionTest {
         assertThrows(RuntimeException.class, () ->
                 resource.accountDeleteSuperAdmin(new AccountDeleteSuperAdmin(List.of("target"))));
         verify(accounts, never()).deleteAccount(any());
+    }
+
+    @Test
+    public void adminsAreListedAndRemovedWithoutTheirAccountId() throws Exception {
+        ProjectResource resource = new ProjectResource();
+        ProjectStore projectStore = mock(ProjectStore.class);
+        AccountStore accounts = mock(AccountStore.class);
+        ProjectStore.Project project = mock(ProjectStore.Project.class, RETURNS_DEEP_STUBS);
+        when(project.getAccountId()).thenReturn("owner");
+        when(project.getModel().getAdminsAccountIds()).thenReturn(ImmutableSet.of("target"));
+        when(projectStore.getProject(eq("shared"), anyBoolean())).thenReturn(Optional.of(project));
+        when(projectStore.getInvitations("shared")).thenReturn(ImmutableList.of());
+        for (String accountId : List.of("owner", "target")) {
+            AccountStore.Account account = AccountStore.Account.builder().accountId(accountId).email(accountId + "@x.com").name(accountId)
+                    .status(SubscriptionStatus.ACTIVE).planid("plan").created(Instant.EPOCH).projectIds(ImmutableSet.of())
+                    .externalProjectIds(ImmutableSet.of()).digestOptOutForProjectIds(ImmutableSet.of()).build();
+            when(accounts.getAccount(eq(accountId), anyBoolean())).thenReturn(Optional.of(account));
+        }
+        ServerSecret secret = mock(ServerSecret.class);
+        when(secret.mac(any())).thenAnswer(call -> "id" + call.getArgument(0).hashCode());
+        inject(resource, "serverSecret", secret);
+        inject(resource, "projectStore", projectStore);
+        inject(resource, "accountStore", accounts);
+        inject(resource, "userStore", mock(UserStore.class));
+
+        List<ProjectAdmin> admins = resource.projectAdminsListAdmin("shared").getAdmins();
+        assertEquals(2, admins.size());
+        assertTrue(admins.stream().map(ProjectAdmin::getAccountId).noneMatch(List.of("owner", "target")::contains));
+
+        for (String owner : List.of(admins.get(0).getAccountId(), "owner")) {
+            assertThrows(ApiException.class, () -> resource.projectAdminsRemoveAdmin("shared", owner, null));
+        }
+        verify(projectStore, never()).removeAdmin(any(), any());
+        resource.projectAdminsRemoveAdmin("shared", admins.get(1).getAccountId(), null);
+        resource.projectAdminsRemoveAdmin("shared", "target", null);
+        verify(projectStore, times(2)).removeAdmin("shared", "target");
     }
 
     @Test
@@ -216,7 +257,6 @@ public class AccountDeletionTest {
         AccountStore.Account previous = mock(AccountStore.Account.class);
         AccountStore.Account next = mock(AccountStore.Account.class);
         when(previous.getAccountId()).thenReturn("previous");
-        when(previous.getProjectIds()).thenReturn(ImmutableSet.of("project"));
         when(next.getAccountId()).thenReturn("next");
         when(next.getExternalProjectIds()).thenReturn(ImmutableSet.of());
         ProjectStore.Project project = mock(ProjectStore.Project.class, RETURNS_DEEP_STUBS);
@@ -238,11 +278,22 @@ public class AccountDeletionTest {
         resource.projectOwnerSwapSuperAdmin(ProjectOwnerSwapSuperAdmin.builder()
                 .projectId("project").newOwnerAccountId("next").build());
 
-        InOrder order = inOrder(projects);
+        InOrder order = inOrder(accounts, projects, projectStore);
+        order.verify(accounts).addProject("next", "project");
+        order.verify(accounts).removeProject("previous", "project");
         order.verify(projects).revokeInvitations("project", "previous");
         order.verify(projects).removePortalModerator("project", "previous");
+        order.verify(projectStore).changeOwner("project", "next");
         order.verify(projects).restorePortalModerator("project", next);
         verifyNoMoreInteractions(projects);
+
+        // Repeating it must not take the project away
+        when(project.getAccountId()).thenReturn("next");
+        resource.projectOwnerSwapSuperAdmin(ProjectOwnerSwapSuperAdmin.builder()
+                .projectId("project").newOwnerAccountId("next").build());
+        verify(accounts, times(2)).addProject("next", "project");
+        verify(accounts, never()).removeProject("next", "project");
+        verify(projectStore, times(1)).changeOwner(any(), any());
     }
 
     @Test

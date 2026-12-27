@@ -10,8 +10,8 @@ import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.io.BaseEncoding;
-import com.google.common.net.InetAddresses;
+import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
 import com.google.common.primitives.Longs;
 import com.google.gson.Gson;
 import com.google.gson.reflect.TypeToken;
@@ -134,14 +134,14 @@ import javax.ws.rs.Path;
 import javax.ws.rs.core.Response;
 import javax.ws.rs.core.StreamingOutput;
 import java.io.PrintWriter;
-import java.net.Inet6Address;
-import java.net.InetAddress;
 import java.time.Duration;
 import java.time.Instant;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
-import java.util.UUID;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.google.common.base.Preconditions.checkState;
@@ -150,6 +150,14 @@ import static com.google.common.base.Preconditions.checkState;
 @Singleton
 @Path(Application.RESOURCE_VERSION)
 public class AccountResource extends AbstractResource implements AccountApi, AccountAdminApi, AccountSuperAdminApi, PlanAdminApi, PlanSuperAdminApi {
+
+    private static final int PASSWORD_MAX_LENGTH = 1000;
+    private static final int API_KEY_MAX_LENGTH = 200;
+    private static final int ATTRS_MAX_COUNT = 50;
+    private static final int ATTRS_KEY_MAX_LENGTH = 100;
+    private static final int ATTRS_VALUE_MAX_LENGTH = 1000;
+    private static final int ATTRS_MAX_LENGTH = 20_000;
+    private static final int ATTRS_UPDATE_ATTEMPTS = 5;
 
     public interface Config {
         @DefaultValue("P30D")
@@ -290,9 +298,10 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
 
         // TODO OAuth login/signup should be refactored outside of bind into is own separate API
         boolean created = false;
-        if (accountOpt.isEmpty()
-                && accountBindAdmin != null
+        if (accountBindAdmin != null
                 && accountBindAdmin.getOauthToken() != null) {
+            // Whoever just signed in with a provider may not be who is signed in already
+            accountOpt = Optional.empty();
             // Challenge before consuming the provider's one-use OAuth code.
             registrationCaptcha.requireCaptcha(request, getExtendedPrincipal());
             Optional<OAuthUtil.OAuthResult> oauthResult;
@@ -363,6 +372,10 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                             "OAuth provider did not give us your email, please sign up using an email directly."));
                     if (trustEmailVerified) {
                         accountOpt = accountStore.getAccountByEmail(email);
+                        if (accountOpt.isPresent() && !Boolean.TRUE.equals(accountOpt.get().getEmailVerified())
+                                && Strings.isNullOrEmpty(accountOpt.get().getPassword())) {
+                            throw new ApiException(Response.Status.CONFLICT, "This email signs in with a different provider (Google or GitHub). Sign in with that one and verify your email first.");
+                        }
                         if (accountOpt.isPresent() && !Boolean.TRUE.equals(accountOpt.get().getEmailVerified())) {
                             throw new ApiException(Response.Status.CONFLICT, "Sign in with your password and verify your email before linking another sign-in method.");
                         }
@@ -398,6 +411,9 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                     }
                 }
                 if (accountOpt.isPresent()) {
+                    // The lookup by provider may be slightly outdated, a session for an outdated account is not valid
+                    Account accountFound = accountOpt.get();
+                    accountOpt = accountStore.getAccount(accountFound.getAccountId(), false).or(() -> Optional.of(accountFound));
                     AccountStore.AccountSession accountSession = accountStore.createSession(
                             accountOpt.get(),
                             Instant.now().plus(config.sessionExpiry()).getEpochSecond());
@@ -441,7 +457,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
 
         if (Strings.isNullOrEmpty(account.getPassword())) {
             log.info("Account login with password for OAuth account with email {}", credentials.getEmail());
-            throw new ApiException(Response.Status.UNAUTHORIZED, "You must login using OAuth provider.");
+            throw new ApiException(Response.Status.UNAUTHORIZED, "This email signs in with Google or GitHub, not with a password.");
         }
 
         if (!passwordUtil.verify(PasswordUtil.Type.ACCOUNT, credentials.getPassword(), account.getEmail(), account.getPassword())) {
@@ -450,20 +466,37 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         }
         if (passwordUtil.needsRehash(account.getPassword())) {
             // Upgrade legacy hashes now that we have the plaintext
-            account = accountStore.rehashPassword(account.getAccountId(),
-                    passwordUtil.saltHashPassword(PasswordUtil.Type.ACCOUNT, credentials.getPassword(), account.getEmail()));
+            account = accountStore.rehashPassword(account.getAccountId(), account.getPassword(),
+                            passwordUtil.saltHashPassword(PasswordUtil.Type.ACCOUNT, credentials.getPassword(), account.getEmail()))
+                    .orElse(account);
         }
         log.debug("Successful account login for email {}", credentials.getEmail());
 
         AccountStore.AccountSession accountSession = accountStore.createSession(
                 account,
                 Instant.now().plus(config.sessionExpiry()).getEpochSecond());
+        if (!isPasswordCurrent(account, credentials.getPassword())) {
+            accountStore.revokeSession(accountSession.getSessionId());
+            throw new ApiException(Response.Status.UNAUTHORIZED, "Email or password incorrect");
+        }
         authCookie.setAuthCookie(request, response, ACCOUNT_AUTH_COOKIE_NAME, accountSession.getSessionId(), accountSession.getTtlInEpochSec());
         if (superAdminPredicate.isEmailSuperAdmin(account.getEmail()) && !Boolean.FALSE.equals(account.getEmailVerified())) {
             authCookie.setAuthCookie(request, response, SUPER_ADMIN_AUTH_COOKIE_NAME, accountSession.getSessionId(), accountSession.getTtlInEpochSec());
         }
 
         return toAccountAdmin(account);
+    }
+
+    /**
+     * The password may have been changed since it was verified, in which case the session created for it is not valid.
+     */
+    private boolean isPasswordCurrent(Account accountVerified, String password) {
+        return accountStore.getAccount(accountVerified.getAccountId(), false)
+                .filter(account -> Objects.equals(account.getSessionGeneration(), accountVerified.getSessionGeneration()))
+                .map(Account::getPassword)
+                .filter(passwordHash -> passwordHash.equals(accountVerified.getPassword())
+                        || passwordUtil.verify(PasswordUtil.Type.ACCOUNT, password, accountVerified.getEmail(), passwordHash))
+                .isPresent();
     }
 
     @PermitAll
@@ -483,6 +516,9 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         if (Strings.isNullOrEmpty(account.getPassword())) {
             // Account uses OAuth, no password to reset
             log.info("Forgot password request for OAuth account {}", accountForgotPassword.getEmail());
+            if (tokenVerifyStore.tryAcquireRecoveryEmail(account.getEmail())) {
+                notificationService.onAdminForgotPasswordOauth(account);
+            }
             return;
         }
 
@@ -505,9 +541,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         if (Strings.isNullOrEmpty(accountPasswordReset.getPassword())) {
             throw new ApiException(Response.Status.BAD_REQUEST, "Password cannot be empty");
         }
-        if (accountPasswordReset.getPassword().length() > 1000) {
-            throw new ApiException(Response.Status.BAD_REQUEST, "Password is too long");
-        }
+        assertPasswordLength(accountPasswordReset.getPassword());
 
         // Validate token format
         if (Strings.isNullOrEmpty(accountPasswordReset.getToken())) {
@@ -544,6 +578,10 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         AccountStore.AccountSession accountSession = accountStore.createSession(
                 account,
                 Instant.now().plus(config.sessionExpiry()).getEpochSecond());
+        if (!isPasswordCurrent(account, accountPasswordReset.getPassword())) {
+            accountStore.revokeSession(accountSession.getSessionId());
+            throw new ApiException(Response.Status.BAD_REQUEST, "Invalid or expired reset link");
+        }
         authCookie.setAuthCookie(request, response, ACCOUNT_AUTH_COOKIE_NAME, accountSession.getSessionId(), accountSession.getTtlInEpochSec());
         if (superAdminPredicate.isEmailSuperAdmin(account.getEmail()) && !Boolean.FALSE.equals(account.getEmailVerified())) {
             authCookie.setAuthCookie(request, response, SUPER_ADMIN_AUTH_COOKIE_NAME, accountSession.getSessionId(), accountSession.getTtlInEpochSec());
@@ -597,6 +635,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
     @Override
     public AccountAdmin accountSignupAdmin(AccountSignupAdmin signup) {
         antiSpam.onAccountSignup(request, signup);
+        assertPasswordLength(signup.getPassword());
         Account account = createAccount(
                 signup.getEmail(),
                 signup.getName(),
@@ -751,15 +790,19 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                 .flatMap(ExtendedPrincipal::getAuthenticatedAccountIdOpt)
                 .flatMap(accountId -> accountStore.getAccount(accountId, false))
                 .orElseThrow();
+        Account accountAuthenticated = account;
         if (!Strings.isNullOrEmpty(accountUpdateAdmin.getName())) {
             String accountName = sanitizer.accountName(accountUpdateAdmin.getName());
             account = accountStore.updateName(account.getAccountId(), accountName).getAccount();
         }
         if (accountUpdateAdmin.getAttrs() != null && !accountUpdateAdmin.getAttrs().isEmpty()) {
             log.info("{} using deprecated call to update attrs via accountUpdateAdmin", accountUpdateAdmin.getName());
-            account = accountStore.updateAttrs(account.getAccountId(), accountUpdateAdmin.getAttrs(), account.getAttrs() == null || account.getAttrs().isEmpty());
+            account = updateAttrs(account, accountUpdateAdmin.getAttrs());
         }
         if (!Strings.isNullOrEmpty(accountUpdateAdmin.getApiKey())) {
+            if (accountUpdateAdmin.getApiKey().length() > API_KEY_MAX_LENGTH) {
+                throw new ApiException(Response.Status.BAD_REQUEST, "API key is too long");
+            }
             // Check if it already exists
             Optional<Account> accountOtherOpt = accountStore.getAccountByApiKey(accountUpdateAdmin.getApiKey());
             if (accountOtherOpt.isPresent()) {
@@ -782,10 +825,10 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
             account = accountStore.removeApiKey(account.getAccountId());
         }
         if (!Strings.isNullOrEmpty(accountUpdateAdmin.getPassword())) {
+            assertPasswordLength(accountUpdateAdmin.getPassword());
             String passwordHashed = passwordUtil.saltHashPassword(PasswordUtil.Type.ACCOUNT, accountUpdateAdmin.getPassword(), account.getEmail());
-            account = accountStore.updatePassword(account.getAccountId(), passwordHashed, getExtendedPrincipal()
-                    .flatMap(ExtendedPrincipal::getAccountSessionOpt)
-                    .map(AccountSession::getSessionId));
+            account = accountStore.updatePassword(accountAuthenticated, passwordHashed, getSessionId(account.getAccountId()))
+                    .orElseThrow(() -> new ApiException(Response.Status.CONFLICT, "Your password was changed at the same time, please try again"));
         }
         if (accountUpdateAdmin.getUnlinkOauth() == Boolean.TRUE && !Strings.isNullOrEmpty(account.getOauthGuid())) {
             if (Strings.isNullOrEmpty(account.getPassword())) {
@@ -793,11 +836,9 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
             }
             account = accountStore.updateOauthGuid(account.getAccountId(), Optional.empty());
             String accountId = account.getAccountId();
-            getExtendedPrincipal()
-                    .flatMap(ExtendedPrincipal::getAccountSessionOpt)
-                    .ifPresentOrElse(
-                            session -> accountStore.revokeSessions(accountId, session.getSessionId()),
-                            () -> accountStore.revokeSessions(accountId));
+            getSessionId(accountId).ifPresentOrElse(
+                    sessionId -> accountStore.revokeSessions(accountId, sessionId),
+                    () -> accountStore.revokeSessions(accountId));
         }
         if (!Strings.isNullOrEmpty(accountUpdateAdmin.getEmail())) {
             throw new ApiException(Response.Status.BAD_REQUEST, "Email cannot be changed, please contact support");
@@ -897,9 +938,72 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         if (accountUpdateAdmin.getDigestOptOutForProjectIds() != null) {
             log.info("Digest opt out for account {} {} opted out projectIds {}",
                     account.getAccountId(), account.getEmail(), accountUpdateAdmin.getDigestOptOutForProjectIds());
-            account = accountStore.setWeeklyDigestOptOut(account.getAccountId(), ImmutableSet.copyOf(accountUpdateAdmin.getDigestOptOutForProjectIds()));
+            Set<String> projectIds = Sets.union(account.getProjectIds(), account.getExternalProjectIds());
+            account = accountStore.setWeeklyDigestOptOut(account.getAccountId(), accountUpdateAdmin.getDigestOptOutForProjectIds().stream()
+                    .filter(projectIds::contains)
+                    .collect(ImmutableSet.toImmutableSet()));
         }
         return toAccountAdmin(account);
+    }
+
+    /** Session of this request, unless it belongs to another account than the one the request is authenticated for. */
+    private Optional<String> getSessionId(String accountId) {
+        return getExtendedPrincipal().flatMap(principal -> principal.getAccountSessionOpt()
+                .filter(session -> accountId.equals(session.getAccountId()))
+                .or(() -> principal.getSuperAccountSessionOpt()
+                        .filter(session -> accountId.equals(session.getAccountId())))
+                .map(AccountSession::getSessionId));
+    }
+
+    private void assertPasswordLength(String password) {
+        if (password.length() > PASSWORD_MAX_LENGTH) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Password is too long");
+        }
+    }
+
+    private Account updateAttrs(Account account, Map<String, String> attrs) {
+        String accountId = account.getAccountId();
+        for (int attempt = 0; attempt < ATTRS_UPDATE_ATTEMPTS; attempt++) {
+            Optional<Account> accountUpdatedOpt = accountStore.updateAttrs(account, mergeAttrsWithinLimits(account, attrs));
+            if (accountUpdatedOpt.isPresent()) {
+                return accountUpdatedOpt.get();
+            }
+            account = accountStore.getAccount(accountId, false)
+                    .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Account does not exist"));
+        }
+        throw new ApiException(Response.Status.CONFLICT, "Your account was changed at the same time, please try again");
+    }
+
+    /**
+     * Attributes share a database record of limited size with everything else about the account. If that is full, the
+     * account can no longer be updated.
+     */
+    private Map<String, String> mergeAttrsWithinLimits(Account account, Map<String, String> attrs) {
+        Map<String, String> attrsBefore = account.getAttrs() == null ? ImmutableMap.of() : account.getAttrs();
+        Map<String, String> attrsAfter = Maps.newHashMap(attrsBefore);
+        attrs.forEach((key, value) -> {
+            if (Strings.isNullOrEmpty(value)) {
+                attrsAfter.remove(key);
+                return;
+            }
+            if (key.length() > ATTRS_KEY_MAX_LENGTH || value.length() > ATTRS_VALUE_MAX_LENGTH) {
+                throw new ApiException(Response.Status.BAD_REQUEST, "Attribute is too long");
+            }
+            attrsAfter.put(key, value);
+        });
+        // Accounts already above the limit may still remove or shorten attributes
+        if ((attrsAfter.size() > ATTRS_MAX_COUNT && attrsAfter.size() > attrsBefore.size())
+                || (attrsLength(attrsAfter) > ATTRS_MAX_LENGTH && attrsLength(attrsAfter) > attrsLength(attrsBefore))) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Too many attributes");
+        }
+        return attrsAfter;
+    }
+
+    /** In bytes, as counted by the database. */
+    private static long attrsLength(Map<String, String> attrs) {
+        return attrs.entrySet().stream()
+                .mapToLong(attr -> attr.getKey().getBytes(StandardCharsets.UTF_8).length + attr.getValue().getBytes(StandardCharsets.UTF_8).length)
+                .sum();
     }
 
     /** The license belongs to the whole instance, not to whichever account happens to be signed up on it. */
@@ -953,7 +1057,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                 invitation.getIsAcceptedByAccountId() != null);
     }
 
-    @RolesAllowed({Role.ADMINISTRATOR_ACTIVE})
+    @RolesAllowed({Role.ADMINISTRATOR})
     @Limit(requiredPermits = 10, challengeAfter = 15)
     @Override
     public AvailableRepos gitHubGetReposAdmin(String code) {
@@ -964,7 +1068,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         return gitHubStore.getReposForUser(accountId, code);
     }
 
-    @RolesAllowed({Role.ADMINISTRATOR_ACTIVE})
+    @RolesAllowed({Role.ADMINISTRATOR})
     @Limit(requiredPermits = 10, challengeAfter = 15)
     @Override
     public AvailableJiraProjects jiraGetProjectsAdmin(String code) {
@@ -975,7 +1079,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         return jiraStore.getProjectsForUser(accountId, code);
     }
 
-    @RolesAllowed({Role.ADMINISTRATOR_ACTIVE})
+    @RolesAllowed({Role.ADMINISTRATOR})
     @Limit(requiredPermits = 10, challengeAfter = 15)
     @Override
     public JiraIssueTypesResponse jiraGetIssueTypesAdmin(String cloudId, String projectKey) {
@@ -986,7 +1090,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         return jiraStore.getIssueTypesForProject(accountId, cloudId, projectKey);
     }
 
-    @RolesAllowed({Role.ADMINISTRATOR_ACTIVE})
+    @RolesAllowed({Role.ADMINISTRATOR})
     @Limit(requiredPermits = 10, challengeAfter = 15)
     @Override
     public JiraStatusesResponse jiraGetStatusesAdmin(String cloudId, String projectKey) {
@@ -997,7 +1101,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         return jiraStore.getStatusesForProject(accountId, cloudId, projectKey);
     }
 
-    @RolesAllowed({Role.ADMINISTRATOR_ACTIVE})
+    @RolesAllowed({Role.ADMINISTRATOR})
     @Limit(requiredPermits = 10, challengeAfter = 15)
     @Override
     public GitLabAvailableProjects gitLabGetProjectsAdmin(GitLabGetProjectsBody body) {
@@ -1008,7 +1112,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         return gitLabStore.getProjectsForUser(accountId, body.getCode(), body.getGitlabInstanceUrl());
     }
 
-    @RolesAllowed({Role.ADMINISTRATOR_ACTIVE})
+    @RolesAllowed({Role.ADMINISTRATOR})
     @Limit(requiredPermits = 10, challengeAfter = 15)
     @Override
     public com.smotana.clearflask.api.model.SlackWorkspaceInfo slackGetWorkspaceInfoAdmin(String projectId, String code) {
@@ -1016,12 +1120,10 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                 .flatMap(ExtendedPrincipal::getAuthenticatedAccountIdOpt)
                 .get();
 
-        // Verify the caller owns the project the workspace will be associated with;
+        // Verify the caller administers the project the workspace will be associated with;
         // the access token is persisted server-side keyed by projectId, so a missing
         // check here would let one tenant overwrite another tenant's Slack credentials.
-        Account account = accountStore.getAccount(accountId, true)
-                .orElseThrow(() -> new ApiException(Response.Status.UNAUTHORIZED, "Account not found"));
-        if (!account.getProjectIds().contains(projectId)) {
+        if (projectStore.getProject(projectId, false).filter(project -> project.isAdmin(accountId)).isEmpty()) {
             throw new ApiException(Response.Status.FORBIDDEN, "Project does not belong to this account");
         }
 
@@ -1105,6 +1207,9 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
     public StreamingOutput couponGenerateSuperAdmin(CouponGenerateSuperAdmin couponGenerateSuperAdmin) {
         Plan plan = planStore.getPlan(couponGenerateSuperAdmin.getBasePlanId(), Optional.empty())
                 .orElseThrow(() -> new ApiException(Response.Status.BAD_REQUEST, "No plan exists with that ID"));
+        if (!isCouponPlan(plan.getBasePlanId())) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "A coupon cannot grant this plan");
+        }
 
         String fileName = "coupons-" + plan.getBasePlanId() + "-" + couponGenerateSuperAdmin.getAmount() + "-" + DateTime.now().toString("yyyy-MM-dd-HH-mm-ss") + ".txt";
         response.setHeader("content-disposition", "attachment; filename=" + fileName);
@@ -1128,11 +1233,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
     public void projectOwnerSwapSuperAdmin(ProjectOwnerSwapSuperAdmin projectOwnerSwapSuperAdmin) {
         Project project = projectStore.getProject(projectOwnerSwapSuperAdmin.getProjectId(), false).orElseThrow(NotFoundException::new);
         Account ownerNew = accountStore.getAccount(projectOwnerSwapSuperAdmin.getNewOwnerAccountId(), false).orElseThrow(NotFoundException::new);
-        Account ownerOld = accountStore.getAccount(project.getAccountId(), false).orElseThrow();
-
-        // Ensure old owner is an owner
-        checkState(ownerOld.getProjectIds().contains(project.getProjectId()));
-        checkState(project.getAccountId().equals(ownerOld.getAccountId()));
+        String ownerOldAccountId = project.getAccountId();
 
         // First remove new owner as an admin
         if (ownerNew.getExternalProjectIds().contains(project.getProjectId())) {
@@ -1142,14 +1243,17 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
             project = projectStore.removeAdmin(project.getProjectId(), ownerNew.getAccountId());
         }
 
-        // Swap owner
-        ownerOld = accountStore.removeProject(ownerOld.getAccountId(), project.getProjectId()).getAccount();
-        project = projectStore.changeOwner(project.getProjectId(), ownerNew.getAccountId());
+        // Swap owner. The project is changed last, so that an interrupted swap can be repeated.
         ownerNew = accountStore.addProject(ownerNew.getAccountId(), project.getProjectId()).getAccount();
-
-        if (!project.getModel().getAdminsAccountIds().contains(ownerOld.getAccountId())) {
-            projectResource.revokeInvitations(project.getProjectId(), ownerOld.getAccountId());
-            projectResource.removePortalModerator(project.getProjectId(), ownerOld.getAccountId());
+        if (!ownerOldAccountId.equals(ownerNew.getAccountId())) {
+            if (accountStore.getAccount(ownerOldAccountId, false).isPresent()) {
+                accountStore.removeProject(ownerOldAccountId, project.getProjectId());
+            }
+            if (!project.getModel().getAdminsAccountIds().contains(ownerOldAccountId)) {
+                projectResource.revokeInvitations(project.getProjectId(), ownerOldAccountId);
+                projectResource.removePortalModerator(project.getProjectId(), ownerOldAccountId);
+            }
+            projectStore.changeOwner(project.getProjectId(), ownerNew.getAccountId());
         }
         projectResource.restorePortalModerator(project.getProjectId(), ownerNew);
     }
@@ -1158,14 +1262,8 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
     @Limit(requiredPermits = 100)
     @Override
     public InvoiceHtmlResponse invoiceHtmlGetAdmin(String invoiceIdStr) {
-        if (invoiceIdStr == null) {
+        if (invoiceIdStr == null || !invoiceIdStr.matches("[a-zA-Z0-9_-]{1,100}")) {
             throw new ApiException(Response.Status.BAD_REQUEST, "Invalid invoice number");
-        }
-        UUID invoiceId;
-        try {
-            invoiceId = UUID.fromString(invoiceIdStr);
-        } catch (IllegalArgumentException ex) {
-            throw new ApiException(Response.Status.BAD_REQUEST, "Invalid invoice number", ex);
         }
         boolean isSuperAdmin = getExtendedPrincipal()
                 .flatMap(ExtendedPrincipal::getAuthenticatedSuperAccountIdOpt)
@@ -1180,7 +1278,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                     .map(Account::getAccountId);
             checkState(assertInvoiceBelongsToAccountId.isPresent());
         }
-        String invoiceHtml = billing.getInvoiceHtml(invoiceId, assertInvoiceBelongsToAccountId);
+        String invoiceHtml = billing.getInvoiceHtml(invoiceIdStr, assertInvoiceBelongsToAccountId);
         return new InvoiceHtmlResponse(invoiceHtml);
     }
 
@@ -1296,8 +1394,9 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
             throw new ApiException(Response.Status.BAD_REQUEST, "Account is not in good standing, please contact support.");
         }
 
-        Optional<CouponModel> firstRedeemOpt = couponStore.redeemFirst(couponId, account.getAccountId());
         String accountId = account.getAccountId();
+        assertCouponApplies(account, couponId);
+        Optional<CouponModel> firstRedeemOpt = couponStore.redeemFirst(couponId, account.getAccountId());
         CouponModel coupon = firstRedeemOpt
                 .or(() -> couponStore.check(couponId)
                         .filter(c -> accountId.equals(c.getRedeemedAccountId())))
@@ -1316,6 +1415,32 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         account = changePlan(account, planWithAddons.getPlan().getBasePlanId(), addons, Optional.empty());
 
         return toAccountAdmin(account);
+    }
+
+    /** Must be called before redeeming, a coupon that cannot be applied would be used up. */
+    private void assertCouponApplies(Account account, String couponId) {
+        CouponModel coupon = couponStore.check(couponId)
+                .filter(c -> Strings.isNullOrEmpty(c.getRedeemedAccountId())
+                        || account.getAccountId().equals(c.getRedeemedAccountId()))
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Coupon expired or invalid"));
+        boolean isSamePlan = coupon.getBasePlanId().equals(account.getPlanid());
+        if (isSamePlan && !Strings.isNullOrEmpty(coupon.getRedeemedAccountId())) {
+            return;
+        }
+        if (!isCouponPlan(coupon.getBasePlanId())) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "This coupon cannot be applied to your account, please contact support.");
+        }
+        PlanWithAddons planWithAddons = planStore.getCouponPlan(coupon, Optional.of(account.getAccountId()))
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Coupon plan is not available"));
+        if (isSamePlan && planWithAddons.getAddons().isEmpty()) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "You already have the plan of this coupon.");
+        }
+        planVerifyStore.verifyAccountMeetsPlanRestrictions(coupon.getBasePlanId(), account.getAccountId());
+    }
+
+    private boolean isCouponPlan(String planId) {
+        return planStore.getCouponPlans().stream()
+                .anyMatch(plan -> plan.getBasePlanId().equals(planId));
     }
 
     @RolesAllowed({Role.ADMINISTRATOR})
@@ -1353,7 +1478,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                 .get();
 
         if (accountAttrsUpdateAdmin.getAttrs() != null && !accountAttrsUpdateAdmin.getAttrs().isEmpty()) {
-            account = accountStore.updateAttrs(account.getAccountId(), accountAttrsUpdateAdmin.getAttrs(), account.getAttrs() == null || account.getAttrs().isEmpty());
+            account = updateAttrs(account, accountAttrsUpdateAdmin.getAttrs());
         }
 
         return toAccountAdmin(account);
@@ -1652,7 +1777,8 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
     @RolesAllowed({Role.SUPER_ADMIN})
     @Override
     public AllPlansGetResponse plansGetSuperAdmin() {
-        return planStore.getAllPlans();
+        // Only used to choose what a coupon grants
+        return new AllPlansGetResponse(ImmutableList.copyOf(planStore.getCouponPlans()));
     }
 
     @PermitAll
@@ -1660,7 +1786,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
     @Override
     public void licenseCheck(String license) {
         String remoteIp = IpUtil.getRemoteIp(request, env);
-        String source = licenseCheckSource(remoteIp);
+        String source = IpUtil.getSource(remoteIp);
         AtomicInteger failures = licenseCheckFailures.getIfPresent(source);
         if (failures != null && failures.get() >= LICENSE_CHECK_MAX_FAILURES_PER_HOUR) {
             // Must not be a 401, instances treat that as a definite rejection of their license
@@ -1675,14 +1801,6 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
             throw new ApiException(Response.Status.UNAUTHORIZED);
         }
         // All good, return 2xx
-    }
-
-    /** A single IPv6 client typically controls a whole /64, so count it as one. */
-    private static String licenseCheckSource(String remoteIp) {
-        InetAddress address = InetAddresses.forString(remoteIp);
-        return address instanceof Inet6Address
-                ? BaseEncoding.base16().encode(address.getAddress(), 0, 8)
-                : address.getHostAddress();
     }
 
     private boolean canChangeToPlan(Account account, String newPlanid) {

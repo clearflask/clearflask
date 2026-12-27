@@ -110,7 +110,8 @@ public class EmailTemplates {
     }
 
     public String sanitize(String input) {
-        return Strings.nullToEmpty(input).replaceAll(config.sanitizeRegex(), "");
+        // Otherwise line breaks are removed as control characters
+        return Strings.nullToEmpty(input).replaceAll("[\\r\\n]+", " ").replaceAll(config.sanitizeRegex(), "");
     }
 
     /**

@@ -6,6 +6,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.CharMatcher;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.google.common.hash.Hashing;
@@ -33,6 +34,7 @@ import javax.ws.rs.core.Response;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
@@ -130,6 +132,9 @@ public class Sanitizer {
     /** Ends at characters and entities that delimit a URL within HTML, CSS, JS or Liquid */
     private static final Pattern EMBEDDED_URL_PATTERN = Pattern.compile("https?://(?:(?!&(?:quot|apos|#39|lt|gt);)[^\\s\"'`<>(){}|\\\\^])++");
     private static final Pattern IMG_SRC_PATTERN = Pattern.compile("(\\ssrc\\s*+=\\s*+[\"'])([^\"'<>\\s]++)");
+    private static final Pattern WEB_URL_PATTERN = Pattern.compile("https?://", Pattern.CASE_INSENSITIVE);
+    private static final Pattern ABSOLUTE_URL_PATTERN = Pattern.compile("https?://|mailto:|tel:", Pattern.CASE_INSENSITIVE);
+    private static final ImmutableSet<String> REPLACED_ELEMENTS = ImmutableSet.of("p", "h1", "h5", "h6");
     private static final Pattern IS_NUMERIC_PATTERN = Pattern.compile("^[0-9]+$");
 
     private Predicate<String> subdomainPredicate;
@@ -141,7 +146,7 @@ public class Sanitizer {
     private void setup() {
         subdomainPredicate = Pattern.compile(SUBDOMAIN_REGEX).asMatchPredicate();
         richHtmlPolicyFactory = new HtmlPolicyBuilder()
-                .allowAttributes("class").matching(Pattern.compile("ql-indent-[0-9]")).onElements("li")
+                .allowAttributes("class").matching(Pattern.compile("ql-indent-[0-9]")).onElements("li", "blockquote")
                 .allowAttributes("class").matching(false, "ql-syntax").onElements("pre")
                 .allowAttributes("spellcheck").matching(false, "false").onElements("pre")
                 .allowAttributes("data-checked").matching(false, "true", "false").onElements("ul")
@@ -161,6 +166,9 @@ public class Sanitizer {
 
                 // Migration from <p> to <div>
                 .allowElements((elementName, attrs) -> "div", "p")
+                // The editor keeps pasted headings of any level
+                .allowElements((elementName, attrs) -> "h2", "h1")
+                .allowElements((elementName, attrs) -> "h4", "h5", "h6")
 
                 .allowElements("div", "br", "a", "strong", "s", "em", "u", "ul", "ol", "li", "pre", "blockquote", "h2", "h3", "h4", "img")
                 .toFactory();
@@ -544,6 +552,10 @@ public class Sanitizer {
     }
 
     public String richHtml(String html, String identifierType, String identifierId, String projectId, boolean silenceViolations) {
+        return richHtml(html, identifierType, identifierId, projectId, false, silenceViolations);
+    }
+
+    private String richHtml(String html, String identifierType, String identifierId, String projectId, boolean isExternal, boolean silenceViolations) {
         if (!config.htmlSanitizerEnabled()) {
             return html;
         }
@@ -571,14 +583,11 @@ public class Sanitizer {
                     sanitizedHtmlBuilder.append(config.htmlSanitizerInvalidHtmlMessage());
                 });
         PolicyFactory policy = richHtmlPolicyFactory.and(contentSignUrlsPolicy(projectId));
-        HtmlSanitizer.sanitize(html, policy.apply(renderer, htmlChangeListener, discarded));
+        HtmlSanitizer.Policy htmlPolicy = policy.apply(renderer, htmlChangeListener, discarded);
+        HtmlSanitizer.sanitize(html, isExternal ? new ExternalHtmlPolicy(htmlPolicy) : htmlPolicy);
 
-        // Migration from <p> to <div>
-        if (!discarded.isEmpty()
-                && discarded.containsKey("p")
-                && discarded.get("p").isEmpty()) {
-            discarded.remove("p");
-        }
+        // Replaced by another element
+        REPLACED_ELEMENTS.forEach(elementName -> discarded.remove(elementName, ImmutableSet.of()));
 
         if (!discarded.isEmpty()) {
             log.info("HTML Policy violation(s) for {} {} id {}, element-attribute violations(s): {}",
@@ -588,11 +597,11 @@ public class Sanitizer {
     }
 
     /**
-     * Same as {@link #richHtml}, for content that is about to be stored instead of displayed. Images are signed again
-     * when displayed, see {@link #content}.
+     * Same as {@link #richHtml}, for content from elsewhere that is about to be stored instead of displayed. Images are
+     * signed again when displayed, see {@link #content}.
      */
     public String richHtmlToStore(String html, String identifierType, String identifierId, String projectId, boolean silenceViolations) {
-        return removeImageSignatures(richHtml(html, identifierType, identifierId, projectId, silenceViolations));
+        return removeImageSignatures(richHtml(html, identifierType, identifierId, projectId, true, silenceViolations));
     }
 
     /**
@@ -681,14 +690,155 @@ public class Sanitizer {
         });
     }
 
+    /** @return Text as it is displayed, must be escaped before adding it to HTML */
     public String richHtmlToPlaintext(String html) {
-        StringBuilder sanitizedHtmlBuilder = new StringBuilder();
+        PlaintextReceiver receiver = new PlaintextReceiver();
+        HtmlSanitizer.sanitize(html, new ForwardingHtmlPolicy(HtmlToPlaintextPolicyFactory.apply(receiver)) {
+            @Override
+            public void openTag(String elementName, List<String> attrs) {
+                receiver.separate(elementName);
+                super.openTag(elementName, attrs);
+            }
 
-        HtmlStreamRenderer renderer = HtmlStreamRenderer.create(
-                sanitizedHtmlBuilder,
-                Handler.DO_NOTHING);
-        HtmlSanitizer.sanitize(html, HtmlToPlaintextPolicyFactory.apply(renderer));
-        return sanitizedHtmlBuilder.toString();
+            @Override
+            public void closeTag(String elementName) {
+                receiver.separate(elementName);
+                super.closeTag(elementName);
+            }
+        });
+        return receiver.text.toString();
+    }
+
+    private static class PlaintextReceiver implements HtmlStreamEventReceiver {
+        private static final ImmutableSet<String> SEPARATE_ELEMENTS = ImmutableSet.of(
+                "address", "article", "aside", "blockquote", "br", "dd", "div", "dl", "dt", "footer", "form",
+                "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "main", "nav", "ol", "p", "pre",
+                "section", "table", "td", "th", "tr", "ul");
+
+        private final StringBuilder text = new StringBuilder();
+        private boolean isSeparated;
+
+        private void separate(String elementName) {
+            isSeparated |= SEPARATE_ELEMENTS.contains(elementName);
+        }
+
+        @Override
+        public void text(String text) {
+            if (isSeparated) {
+                if (CharMatcher.whitespace().matchesAllOf(text)) {
+                    return;
+                }
+                if (this.text.length() > 0 && this.text.charAt(this.text.length() - 1) != '\n') {
+                    this.text.append('\n');
+                }
+                isSeparated = false;
+            }
+            this.text.append(text);
+        }
+
+        @Override
+        public void openDocument() {
+        }
+
+        @Override
+        public void closeDocument() {
+        }
+
+        @Override
+        public void openTag(String elementName, List<String> attrs) {
+        }
+
+        @Override
+        public void closeTag(String elementName) {
+        }
+    }
+
+    /**
+     * Content from elsewhere has links without the attributes that ours have, links relative to where it came from and
+     * images that are not hosted by us. The latter are replaced with a link.
+     */
+    private class ExternalHtmlPolicy extends ForwardingHtmlPolicy {
+        private boolean isWithinLink;
+
+        private ExternalHtmlPolicy(HtmlSanitizer.Policy policy) {
+            super(policy);
+        }
+
+        @Override
+        public void openTag(String elementName, List<String> attrs) {
+            if ("a".equals(elementName)) {
+                isWithinLink = openLink(getAttribute(attrs, "href"));
+            } else if ("img".equals(elementName) && contentStore.parseContentUrl(getAttribute(attrs, "src")).isEmpty()) {
+                String url = getAttribute(attrs, "src");
+                String alt = getAttribute(attrs, "alt").trim();
+                boolean isLinked = !isWithinLink && WEB_URL_PATTERN.matcher(url).lookingAt() && openLink(url);
+                super.text(alt.isEmpty() ? "image" : alt);
+                if (isLinked) {
+                    super.closeTag("a");
+                }
+            } else {
+                super.openTag(elementName, attrs);
+            }
+        }
+
+        @Override
+        public void closeTag(String elementName) {
+            if ("a".equals(elementName)) {
+                isWithinLink = false;
+            }
+            super.closeTag(elementName);
+        }
+
+        /** Always opens an element, closed by the caller. A link without a valid address only keeps its text. */
+        private boolean openLink(String url) {
+            boolean isAbsolute = ABSOLUTE_URL_PATTERN.matcher(url).lookingAt();
+            super.openTag("a", isAbsolute
+                    ? Lists.newArrayList("href", url, "rel", "noreferrer noopener ugc", "target", "_blank")
+                    : Lists.newArrayList());
+            return isAbsolute;
+        }
+
+        private String getAttribute(List<String> attrs, String name) {
+            for (int i = 0; i + 1 < attrs.size(); i += 2) {
+                if (name.equals(attrs.get(i))) {
+                    return Strings.nullToEmpty(attrs.get(i + 1));
+                }
+            }
+            return "";
+        }
+    }
+
+    private static class ForwardingHtmlPolicy implements HtmlSanitizer.Policy {
+        private final HtmlSanitizer.Policy policy;
+
+        private ForwardingHtmlPolicy(HtmlSanitizer.Policy policy) {
+            this.policy = policy;
+        }
+
+        @Override
+        public void openDocument() {
+            policy.openDocument();
+        }
+
+        @Override
+        public void closeDocument() {
+            policy.closeDocument();
+        }
+
+        @Override
+        public void openTag(String elementName, List<String> attrs) {
+            policy.openTag(elementName, attrs);
+        }
+
+        @Override
+        public void closeTag(String elementName) {
+            policy.closeTag(elementName);
+        }
+
+        @Override
+        public void text(String text) {
+            policy.text(text);
+        }
     }
 
     public static Module module() {

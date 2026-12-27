@@ -168,7 +168,7 @@ public class NotificationServiceTest extends AbstractTest {
                 .emailNotify(true)
                 .browserPushToken("browserPushToken")
                 .build();
-        when(this.mockVoteStore.expressListByTarget(any(), any(), any())).thenReturn(new VoteStore.ListResponse<>(ImmutableList.of(ExpressModel.builder()
+        when(this.mockVoteStore.expressListByTarget(any(), any(), any())).thenReturn(new VoteStore.ListResponse<>(ImmutableList.of(ExpressModel.builder().mergedExpressions(ImmutableSet.of())
                 .userId(user.getUserId())
                 .projectId(projectId)
                 .targetId(idea.getIdeaId())
@@ -180,7 +180,7 @@ public class NotificationServiceTest extends AbstractTest {
                 .targetId(idea.getIdeaId())
                 .fundAmount(400L)
                 .build()), Optional.empty()));
-        when(this.mockVoteStore.voteListByTarget(any(), any(), any())).thenReturn(new VoteStore.ListResponse<>(ImmutableList.of(VoteModel.builder()
+        when(this.mockVoteStore.voteListByTarget(any(), any(), any())).thenReturn(new VoteStore.ListResponse<>(ImmutableList.of(VoteModel.builder().mergedFromPostIds(ImmutableSet.of())
                 .userId(user.getUserId())
                 .projectId(projectId)
                 .targetId(idea.getIdeaId())
@@ -236,7 +236,7 @@ public class NotificationServiceTest extends AbstractTest {
                     .emailNotify(false)
                     .browserPushToken(i < 7 ? "slow" : "fast")
                     .build());
-            votes.add(VoteModel.builder()
+            votes.add(VoteModel.builder().mergedFromPostIds(ImmutableSet.of())
                     .userId(userId)
                     .projectId(projectId)
                     .targetId(idea.getIdeaId())
@@ -404,7 +404,7 @@ public class NotificationServiceTest extends AbstractTest {
         when(mockUserStore.getUser(any(), any())).thenAnswer(call -> Optional.of(users.get(call.<String>getArgument(1))));
         when(mockUserStore.createToken(any(), any(), any())).thenReturn("myAuthToken");
         when(mockVoteStore.voteListByTarget(any(), any(), any())).thenReturn(new VoteStore.ListResponse<>(users.keySet().stream()
-                .map(userId -> VoteModel.builder().userId(userId).projectId(projectId).targetId(idea.getIdeaId()).vote(1).build())
+                .map(userId -> VoteModel.builder().mergedFromPostIds(ImmutableSet.of()).userId(userId).projectId(projectId).targetId(idea.getIdeaId()).vote(1).build())
                 .collect(ImmutableList.toImmutableList()), Optional.empty()));
 
         // Recipients are handled in order, hence by the time the last one arrives the others were too
@@ -957,7 +957,7 @@ public class NotificationServiceTest extends AbstractTest {
         when(project.isAdmin("adminAccountId")).thenReturn(true);
         when(this.mockProjectStore.getProject(any(), anyBoolean())).thenReturn(Optional.of(project));
         when(this.mockVoteStore.voteListByTarget(any(), any(), any())).thenReturn(new VoteStore.ListResponse<>(users.keySet().stream()
-                .map(userId -> VoteModel.builder()
+                .map(userId -> VoteModel.builder().mergedFromPostIds(ImmutableSet.of())
                         .userId(userId)
                         .projectId(projectId)
                         .targetId(idea.getIdeaId())
@@ -1028,6 +1028,29 @@ public class NotificationServiceTest extends AbstractTest {
         assertTrue(email.getContentHtml(), email.getContentHtml().contains("/reset-password#token=myAccount%3AmyToken"));
         assertTrue(email.getContentText(), email.getContentText().contains("/reset-password#token=myAccount%3AmyToken"));
         assertFalse(email.getContentHtml(), email.getContentHtml().contains("?token="));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testOnAdminForgotPasswordOauth() throws Exception {
+        Account account = mock(Account.class);
+        when(account.getAccountId()).thenReturn("myAccount");
+        when(account.getName()).thenReturn("Joe");
+        when(account.getEmail()).thenReturn("joe@email.com");
+
+        service.onAdminForgotPasswordOauth(account);
+
+        Email email = mockEmailService.sent.take();
+        assertTrue(email.getContentHtml(), email.getContentHtml().contains("/login\""));
+        assertTrue(email.getContentText(), email.getContentText().contains("Google or GitHub"));
+        assertFalse(email.getContentText(), email.getContentText().contains("__"));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testInvoiceLink() throws Exception {
+        service.onInvoicePaymentSuccess("myAccount", "joe@email.com", "in_1", Optional.of("https://invoice.stripe.com/i/1"), false);
+        assertTrue(mockEmailService.sent.take().getContentText().contains("https://invoice.stripe.com/i/1"));
+        service.onInvoicePaymentSuccess("myAccount", "joe@email.com", "in_1", Optional.empty(), false);
+        assertTrue(mockEmailService.sent.take().getContentText().contains("/dashboard/billing"));
     }
 
     private KeyPair generateKeyPair() {

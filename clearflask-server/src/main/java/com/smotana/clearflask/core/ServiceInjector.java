@@ -210,11 +210,15 @@ public enum ServiceInjector {
     }
 
     private static volatile Injector injector = null;
+    private static volatile boolean isReleased = false;
 
     public Injector get() {
         if (injector == null) {
             synchronized (ServiceInjector.class) {
                 if (injector == null) {
+                    if (isReleased) {
+                        throw new IllegalStateException("Application is shut down");
+                    }
                     Environment env = detectEnvironment()
                             .orElseThrow(() -> new RuntimeException("Could not determine environment. Did you forget to set env var CLEARFLASK_ENVIRONMENT?"));
                     log.info("Detected environment {}", env.name());
@@ -240,6 +244,14 @@ public enum ServiceInjector {
     public void shutdownServices() {
         log.info("Stopping services");
         get().getInstance(ServiceManager.class).stopAsync().awaitStopped();
+    }
+
+    /** Frees everything the application holds, even if a thread that is still running refers to its classes. */
+    public void release() {
+        synchronized (ServiceInjector.class) {
+            isReleased = true;
+            injector = null;
+        }
     }
 
     private static Module module(Environment env) {

@@ -44,6 +44,16 @@ public class SelfHostPlanStore implements PlanStore {
             ImmutableList.of(),
             false,
             false);
+    /**
+     * Assigned to invited accounts on sign up, cannot be chosen.
+     */
+    public static final Plan TEAMMATE_PLAN = new Plan(
+            TEAMMATE_PLAN_ID,
+            "Teammate",
+            null,
+            ImmutableList.of(),
+            false,
+            false);
 
     @Inject
     private Application.Config configApp;
@@ -79,6 +89,9 @@ public class SelfHostPlanStore implements PlanStore {
 
     @Override
     public Optional<Plan> getPlan(String planId, Optional<String> accountIdOpt) {
+        if (TEAMMATE_PLAN_ID.equals(planId)) {
+            return Optional.of(TEAMMATE_PLAN);
+        }
         return getAllPlans().getPlans().stream()
                 .filter(plan -> plan.getBasePlanId().equals(planId))
                 .findAny();

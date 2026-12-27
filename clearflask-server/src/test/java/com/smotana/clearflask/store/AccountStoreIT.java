@@ -186,9 +186,11 @@ public class AccountStoreIT extends AbstractIT {
         account = account.toBuilder()
                 .password("password2")
                 .build();
-        store.updatePassword(account.getAccountId(), account.getPassword(), Optional.of(accountSession1.getSessionId()));
+        Account passwordUpdated = store.updatePassword(unlinked, account.getPassword(), Optional.of(accountSession1.getSessionId())).orElseThrow();
+        account = account.toBuilder().sessionGeneration(passwordUpdated.getSessionGeneration()).build();
+        assertEquals(account, passwordUpdated);
         assertEquals(Optional.of(account), store.getAccountByEmail(account.getEmail()));
-        assertEquals(Optional.of(accountSession1), store.getSession(accountSession1.getSessionId()));
+        assertTrue(store.getSession(accountSession1.getSessionId()).isPresent());
         assertEquals(Optional.empty(), store.getSession(accountSession2.getSessionId()));
 
         Account beforeReset = account;
@@ -244,7 +246,9 @@ public class AccountStoreIT extends AbstractIT {
                 .email("new@email.com")
                 .emailVerified(false)
                 .build();
-        store.updateEmail(account.getAccountId(), account.getEmail(), "").getIndexingFuture().get();
+        AccountStore.AccountAndIndexingFuture emailUpdated = store.updateEmail(account.getAccountId(), account.getEmail(), "");
+        emailUpdated.getIndexingFuture().get();
+        account = account.toBuilder().sessionGeneration(emailUpdated.getAccount().getSessionGeneration()).build();
         assertEquals(Optional.empty(), store.getAccountByEmail(oldEmail));
         assertEquals(Optional.of(account), store.getAccountByEmail(account.getEmail()));
         assertEquals(Optional.empty(), store.getSession(accountSession.getSessionId()));
@@ -346,58 +350,35 @@ public class AccountStoreIT extends AbstractIT {
 
         attrsExpected = Maps.newHashMap();
         attrsExpected.put("k1", "v1");
-        account = store.updateAttrs(account.getAccountId(),
-                ImmutableMap.of("k1", "v1"),
-                // Same as in AccountResource.accountUpdateAdmin
-                account.getAttrs() == null || account.getAttrs().isEmpty());
+        account = store.updateAttrs(account, attrsExpected).orElseThrow();
         assertEquals(attrsExpected, account.getAttrs());
 
         attrsExpected.put("k2", "v2");
-        account = store.updateAttrs(account.getAccountId(),
-                ImmutableMap.of("k2", "v2"),
-                // Same as in AccountResource.accountUpdateAdmin
-                account.getAttrs() == null || account.getAttrs().isEmpty());
+        account = store.updateAttrs(account, attrsExpected).orElseThrow();
         assertEquals(attrsExpected, account.getAttrs());
 
         attrsExpected.put("k1", "v3");
-        account = store.updateAttrs(account.getAccountId(),
-                ImmutableMap.of("k1", "v3"),
-                // Same as in AccountResource.accountUpdateAdmin
-                account.getAttrs() == null || account.getAttrs().isEmpty());
+        account = store.updateAttrs(account, attrsExpected).orElseThrow();
         assertEquals(attrsExpected, account.getAttrs());
 
-        // Removing by empty string
+        // Removing
         attrsExpected.remove("k2");
-        account = store.updateAttrs(account.getAccountId(),
-                ImmutableMap.of("k2", ""),
-                // Same as in AccountResource.accountUpdateAdmin
-                account.getAttrs() == null || account.getAttrs().isEmpty());
+        account = store.updateAttrs(account, attrsExpected).orElseThrow();
         assertEquals(attrsExpected, account.getAttrs());
 
-        // Removing by null value
+        // Removing the last one
         attrsExpected.remove("k1");
-        HashMap<String, String> attrsUpdate = Maps.newHashMap(); // Hashmap supports null values
-        attrsUpdate.put("k1", null);
-        account = store.updateAttrs(account.getAccountId(),
-                attrsUpdate,
-                // Same as in AccountResource.accountUpdateAdmin
-                account.getAttrs() == null || account.getAttrs().isEmpty());
+        account = store.updateAttrs(account, attrsExpected).orElseThrow();
         assertEquals(attrsExpected, account.getAttrs());
 
-        // Adding first value again (triggers overwrite)
+        // Adding first value again
         attrsExpected.put("k3", "v4");
-        account = store.updateAttrs(account.getAccountId(),
-                ImmutableMap.of("k3", "v4"),
-                // Same as in AccountResource.accountUpdateAdmin
-                account.getAttrs() == null || account.getAttrs().isEmpty());
+        account = store.updateAttrs(account, attrsExpected).orElseThrow();
         assertEquals(attrsExpected, account.getAttrs());
 
         // Key with weird characters
         attrsExpected.put("3!@#$%^&*()-", "2!@#$%^&*()_+");
-        account = store.updateAttrs(account.getAccountId(),
-                ImmutableMap.of("3!@#$%^&*()-", "2!@#$%^&*()_+"),
-                // Same as in AccountResource.accountUpdateAdmin
-                account.getAttrs() == null || account.getAttrs().isEmpty());
+        account = store.updateAttrs(account, attrsExpected).orElseThrow();
         assertEquals(attrsExpected, account.getAttrs());
     }
 

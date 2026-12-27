@@ -67,6 +67,8 @@ public class PortalUserLoginTest {
     private final TokenVerifyStore tokenVerifyStore = mock(TokenVerifyStore.class);
     private final NotificationService notificationService = mock(NotificationService.class);
     private final ProjectStore.Project project = mock(ProjectStore.Project.class, RETURNS_DEEP_STUBS);
+    private final PasswordUtil passwordUtil = mock(PasswordUtil.class);
+    private final AuthCookie authCookie = mock(AuthCookie.class);
     private final NotificationMethods notificationMethods = mock(NotificationMethods.class);
 
     @Before
@@ -75,7 +77,6 @@ public class PortalUserLoginTest {
         when(projectStore.getProject(PROJECT_ID, true)).thenReturn(Optional.of(project));
         when(project.getVersionedConfigAdmin().getConfig().getUsers().getOnboarding().getNotificationMethods()).thenReturn(notificationMethods);
         when(project.getIntercomEmailToIdentityFun()).thenReturn(email -> null);
-        PasswordUtil passwordUtil = mock(PasswordUtil.class);
         when(passwordUtil.verify(any(), anyString(), anyString(), anyString())).thenReturn(true);
         UserResource.Config config = mock(UserResource.Config.class);
         when(config.sessionExpiry()).thenReturn(Duration.ofDays(1));
@@ -98,7 +99,7 @@ public class PortalUserLoginTest {
         inject("notificationService", notificationService);
         inject("passwordUtil", passwordUtil);
         inject("config", config);
-        inject("authCookie", mock(AuthCookie.class));
+        inject("authCookie", authCookie);
         inject("antiSpam", mock(AntiSpam.class));
         inject("authorUpdater", mock(AuthorUpdater.class));
         inject("signupEmailChallenge", mock(SignupEmailChallenge.class));
@@ -186,6 +187,28 @@ public class PortalUserLoginTest {
     }
 
     @Test
+    public void loginIsRefusedIfCredentialsChangedMeanwhile() {
+        email(EmailSignup.ModeEnum.SIGNUPANDLOGIN, null);
+        UserModel user = user(false, true);
+        when(passwordUtil.needsRehash("hash")).thenReturn(true);
+        when(passwordUtil.verify(any(), anyString(), anyString(), eq("new-hash"))).thenReturn(false);
+        when(userStore.rehashPassword(any(), any(), any(), any())).thenReturn(Optional.empty());
+        for (UserModel changed : new UserModel[]{
+                user.toBuilder().password("new-hash").build(),
+                user.toBuilder().password(null).build(),
+                user.toBuilder().email("new@example.com").build()}) {
+            when(userStore.getUser(PROJECT_ID, "user", true)).thenReturn(Optional.of(changed));
+            assertEquals(Response.Status.UNAUTHORIZED, assertThrows(ApiException.class, () ->
+                    resource.userLogin(PROJECT_ID, new UserLogin(EMAIL, "password", null))).getStatus());
+        }
+        verify(userStore, times(3)).revokeSession(any(UserSession.class));
+        verify(authCookie, never()).setAuthCookie(any(), any(), any(), any(), anyLong());
+        // Another login has upgraded the hash of the same password
+        when(userStore.getUser(PROJECT_ID, "user", true)).thenReturn(Optional.of(user.toBuilder().password("upgraded").build()));
+        assertLoginAllowed("password", null);
+    }
+
+    @Test
     public void codeLoginIsRefusedIfEmailChangedMeanwhile() {
         email(EmailSignup.ModeEnum.SIGNUPANDLOGIN, null);
         user(false, false);
@@ -204,17 +227,17 @@ public class PortalUserLoginTest {
         assertEquals(Response.Status.BAD_REQUEST, assertUpdateRefused("", null));
         verifyNoInteractions(notificationService);
         assertEquals(Response.Status.BAD_REQUEST, assertUpdateRefused(newEmail, "wrong"));
-        verify(userStore, never()).updateUser(any(), any(), any(), anyBoolean());
+        verify(userStore, never()).updateUser(any(), any(), anyBoolean());
 
         when(tokenVerifyStore.tryAcquireVerificationEmail("userUpdateEmailVerify", PROJECT_ID, newEmail)).thenReturn(true, false);
         updateEmail(newEmail, null);
         updateEmail(newEmail, null);
         verify(notificationService, times(1)).onEmailVerify(any(), eq(newEmail), any());
-        verify(userStore, times(2)).updateUser(eq(PROJECT_ID), eq("user"), argThat((UserUpdate update) -> update.getEmail() == null), eq(false));
+        verify(userStore, times(2)).updateUser(any(), argThat((UserUpdate update) -> update.getEmail() == null), eq(false));
 
         when(tokenVerifyStore.useToken("code", "userUpdateEmailVerify/" + PROJECT_ID + "/user/" + newEmail)).thenReturn(true);
         updateEmail(newEmail, "code");
-        verify(userStore).updateUser(eq(PROJECT_ID), eq("user"), any(), eq(true));
+        verify(userStore).updateUser(any(), any(), eq(true));
     }
 
     @Test
@@ -227,7 +250,7 @@ public class PortalUserLoginTest {
         // Same email is not a change
         email(EmailSignup.ModeEnum.SIGNUPANDLOGIN, ImmutableList.of("company.com"));
         updateEmail(EMAIL, null);
-        verify(userStore, times(3)).updateUser(eq(PROJECT_ID), eq("user"), any(), eq(false));
+        verify(userStore, times(3)).updateUser(any(), any(), eq(false));
         verify(notificationService, never()).onEmailVerify(any(), any(), any());
     }
 
@@ -309,7 +332,8 @@ public class PortalUserLoginTest {
                 null, null, null, null, null, null, null, ImmutableSet.of());
         when(userStore.getUserByIdentifier(PROJECT_ID, IdentifierType.EMAIL, EMAIL)).thenReturn(Optional.of(user));
         when(userStore.getUser(PROJECT_ID, "user")).thenReturn(Optional.of(user));
-        when(userStore.updateUser(any(), any(), any(), anyBoolean())).thenReturn(new UserStore.UserAndIndexingFuture(user, Futures.immediateFuture(null)));
+        when(userStore.getUser(PROJECT_ID, "user", true)).thenReturn(Optional.of(user));
+        when(userStore.updateUser(any(), any(), anyBoolean())).thenReturn(new UserStore.UserAndIndexingFuture(user, Futures.immediateFuture(null)));
         return user;
     }
 
