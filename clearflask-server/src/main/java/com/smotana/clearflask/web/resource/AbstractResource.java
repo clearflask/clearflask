@@ -9,6 +9,7 @@ import com.google.common.collect.ImmutableCollection;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
+import com.smotana.clearflask.api.model.Idea;
 import com.smotana.clearflask.api.model.IdeaVisibility;
 import com.smotana.clearflask.store.IdeaStore;
 import com.smotana.clearflask.store.IdeaStore.IdeaModel;
@@ -233,6 +234,22 @@ public abstract class AbstractResource {
         return Optional.of(idea)
                 .filter(ideaModel -> isMergedToUnreadable(project, ideaStore, ideaModel))
                 .map(IdeaModel::getMergedToPostTime);
+    }
+
+    /**
+     * Notes are only for moderators, but the portal loads posts of moderators from the same endpoints as everyone else's.
+     */
+    protected Function<IdeaModel, Optional<String>> adminNotesReader() {
+        Supplier<Boolean> isProjectModOrAdmin = Suppliers.memoize(this::isProjectModOrAdmin);
+        return idea -> Optional.ofNullable(Strings.emptyToNull(idea.getAdminNotes()))
+                .filter(adminNotes -> isProjectModOrAdmin.get());
+    }
+
+    protected Idea toIdeaWithReadableNotes(IdeaModel ideaModel) {
+        Idea idea = ideaModel.toIdea(sanitizer);
+        return adminNotesReader().apply(ideaModel)
+                .map(adminNotes -> idea.toBuilder().adminNotes(adminNotes).build())
+                .orElse(idea);
     }
 
     private static ImmutableSet<String> retain(ImmutableSet<String> ids, ImmutableSet<String> retainIds) {

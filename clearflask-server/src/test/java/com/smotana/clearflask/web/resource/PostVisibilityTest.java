@@ -382,25 +382,64 @@ public class PostVisibilityTest {
             resource.ideaCommentSearch(PROJECT_ID, ideaId, search);
             verify(commentStore).getCommentsForPost(any(), eq(ideaId), any(), any(), any(), eq(isReadable ? Optional.empty() : Optional.of(mergedAt)));
             assertEquals(isReadable ? 2 : 1, resource.commentSearch(PROJECT_ID, CommentSearch.builder().filterAuthorId(AUTHOR_ID).build(), null).getResults().size());
+            assertVoteOnComment(before, true);
+            assertVoteOnComment(after, isReadable);
 
             logIn(USER_ID, Role.PROJECT_MODERATOR);
             clearInvocations(commentStore);
             resource.ideaCommentSearch(PROJECT_ID, ideaId, search);
             verify(commentStore).getCommentsForPost(any(), eq(ideaId), any(), any(), any(), eq(Optional.empty()));
             assertEquals(2, resource.commentSearch(PROJECT_ID, CommentSearch.builder().filterAuthorId(AUTHOR_ID).build(), null).getResults().size());
+            assertVoteOnComment(after, true);
+        }
+    }
+
+    private void assertVoteOnComment(CommentModel comment, boolean isAllowed) throws Exception {
+        VoteResource resource = init(new VoteResource());
+        clearInvocations(commentStore);
+        when(commentStore.getComment(PROJECT_ID, comment.getIdeaId(), comment.getCommentId())).thenReturn(Optional.of(comment));
+        when(commentStore.voteComment(any(), any(), any(), any(), any())).thenReturn(new CommentStore.CommentAndIndexingFuture<>(comment, null));
+        ThrowingRunnable vote = () -> resource.commentVoteUpdate(PROJECT_ID, comment.getIdeaId(), comment.getCommentId(), new CommentVoteUpdate(VoteOption.UPVOTE));
+        if (isAllowed) {
+            try {
+                vote.run();
+            } catch (Throwable th) {
+                throw new AssertionError(th);
+            }
+        } else {
+            assertNotFound(vote);
+            verify(commentStore, never()).voteComment(any(), any(), any(), any(), any());
         }
     }
 
     @Test
     public void adminNotesAreShownToModeratorsOnly() throws Exception {
-        IdeaResource resource = init(new IdeaResource());
         add(post("noted").adminNotes("note").build());
         for (String userId : new String[]{null, USER_ID, AUTHOR_ID}) {
             logIn(userId);
-            assertNull(resource.ideaGet(PROJECT_ID, "noted").getAdminNotes());
+            assertAdminNotes(null);
         }
         logIn(USER_ID, Role.PROJECT_MODERATOR);
-        assertEquals("note", resource.ideaGet(PROJECT_ID, "noted").getAdminNotes());
+        assertAdminNotes("note");
+        // Project admin without a user
+        logIn(null, Role.PROJECT_ADMIN);
+        assertAdminNotes("note");
+    }
+
+    private void assertAdminNotes(String expected) throws Exception {
+        IdeaResource resource = init(new IdeaResource());
+        when(ideaStore.searchIdeas(any(), any(IdeaSearch.class), any(), any(), any()))
+                .thenReturn(new SearchResponse(ImmutableList.of("noted"), Optional.empty(), 1L, false));
+        assertEquals(expected, resource.ideaGet(PROJECT_ID, "noted").getAdminNotes());
+        assertEquals(expected, resource.ideaGetAll(PROJECT_ID, new IdeaGetAll(ImmutableList.of("noted"))).getResults().get(0).getAdminNotes());
+        assertEquals(expected, resource.ideaSearch(PROJECT_ID, IdeaSearch.builder().build(), null).getResults().get(0).getAdminNotes());
+        if (securityContext.getUserPrincipal() instanceof ExtendedSecurityContext.ExtendedPrincipal
+                && ((ExtendedSecurityContext.ExtendedPrincipal) securityContext.getUserPrincipal()).getAuthenticatedUserSessionOpt().isPresent()) {
+            VoteResource voteResource = init(new VoteResource());
+            inject(voteResource, "billing", mock(Billing.class));
+            inject(voteResource, "webhookService", mock(WebhookService.class));
+            assertEquals(expected, voteResource.ideaVoteUpdate(PROJECT_ID, "noted", new IdeaVoteUpdate(null, null, null)).getIdea().getAdminNotes());
+        }
     }
 
     @Test

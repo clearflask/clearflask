@@ -375,18 +375,13 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                 .map(UserSession::getUserId)
                 .flatMap(userId -> userStore.getUser(projectId, userId));
         Optional<IdeaModel> ideaOpt = ideaStore.getIdea(projectId, ideaId);
-        // The portal has no other way to load the notes of a post that was opened directly
-        Optional<String> adminNotesOpt = ideaOpt
-                .map(IdeaModel::getAdminNotes)
-                .filter(adminNotes -> isProjectModOrAdmin());
         return ideaOpt
                 .filter(ideaModel -> isIdeaReadable(project, ideaModel))
                 .map(ideaModel -> withReadableReferences(project, ideaStore, ideaModel))
                 .map(ideaModel -> userOpt.map(user -> toIdeaWithVote(user, ideaModel))
-                        .orElseGet(() -> ideaModel.toIdeaWithVote(
+                        .orElseGet(() -> withReadableNotes(ideaModel.toIdeaWithVote(
                                 IdeaVote.builder().build(),
-                                sanitizer)))
-                .map(idea -> adminNotesOpt.isEmpty() ? idea : idea.toBuilder().adminNotes(adminNotesOpt.get()).build())
+                                sanitizer), adminNotesReader().apply(ideaModel))))
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Idea not found"));
     }
 
@@ -410,11 +405,12 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                 .filter(ideaReadableFilter(project))
                 .collect(ImmutableList.toImmutableList()));
         Sanitizer listSanitizer = sanitizer.forList();
+        Function<IdeaModel, Optional<String>> adminNotesReader = adminNotesReader();
         return new IdeaGetAllResponse(userOpt.map(user -> toIdeasWithVotes(user, ideaModels))
                 .orElseGet(() -> ideaModels.stream()
-                        .map(ideaModel -> ideaModel.toIdeaWithVote(
+                        .map(ideaModel -> withReadableNotes(ideaModel.toIdeaWithVote(
                                 new IdeaVote(null, null, null),
-                                listSanitizer))
+                                listSanitizer), adminNotesReader.apply(ideaModel)))
                         .collect(ImmutableList.toImmutableList())));
     }
 
@@ -485,8 +481,8 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         }
         IdeaStore.MergeResponse mergeResponse = ideaStore.mergeIdeas(projectId, ideaId, parentIdeaId, false, project::getCategoryExpressionWeight);
         return new IdeaConnectResponse(
-                withReadableReferences(project, ideaStore, mergeResponse.getIdea()).toIdea(sanitizer),
-                withReadableReferences(project, ideaStore, mergeResponse.getParentIdea()).toIdea(sanitizer));
+                toIdeaWithReadableNotes(withReadableReferences(project, ideaStore, mergeResponse.getIdea())),
+                toIdeaWithReadableNotes(withReadableReferences(project, ideaStore, mergeResponse.getParentIdea())));
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE, Role.PROJECT_MODERATOR_ACTIVE})
@@ -589,13 +585,14 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
 
         ImmutableList<IdeaModel> ideaModels = withReadableReferences(project, ideaStore, ImmutableList.copyOf(visibleIdeas.values()));
         Sanitizer listSanitizer = sanitizer.forList();
+        Function<IdeaModel, Optional<String>> adminNotesReader = adminNotesReader();
         return new IdeaWithVoteSearchResponse(
                 nextCursorOpt.orElse(null),
                 userOpt.map(user -> toIdeasWithVotes(user, ideaModels))
                         .orElseGet(() -> ideaModels.stream()
-                                .map(ideaModel -> ideaModel.toIdeaWithVote(
+                                .map(ideaModel -> withReadableNotes(ideaModel.toIdeaWithVote(
                                         new IdeaVote(null, null, null),
-                                        listSanitizer))
+                                        listSanitizer), adminNotesReader.apply(ideaModel)))
                                 .collect(ImmutableList.toImmutableList())),
                 // The total of the search index may include posts that are not visible, only count what is returned
                 new Hits(
@@ -660,8 +657,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
             throw new ApiException(Response.Status.FORBIDDEN, "Editing is not allowed");
         }
 
-        return withReadableReferences(project, ideaStore, ideaStore.updateIdeaByAuthor(projectId, ideaId, ideaUpdate, Optional.of(isCurrentUserMod(userStore, projectId))).getIdea())
-                .toIdea(sanitizer);
+        return toIdeaWithReadableNotes(withReadableReferences(project, ideaStore, ideaStore.updateIdeaByAuthor(projectId, ideaId, ideaUpdate, Optional.of(isCurrentUserMod(userStore, projectId))).getIdea()));
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE, Role.PROJECT_MODERATOR_ACTIVE})
@@ -991,6 +987,10 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         return toIdeasWithVotes(user, ImmutableList.of(idea)).get(0);
     }
 
+    private static IdeaWithVote withReadableNotes(IdeaWithVote idea, Optional<String> adminNotesOpt) {
+        return adminNotesOpt.isEmpty() ? idea : idea.toBuilder().adminNotes(adminNotesOpt.get()).build();
+    }
+
     private ImmutableList<IdeaWithVote> toIdeasWithVotes(UserModel user, ImmutableCollection<IdeaModel> ideas) {
         ImmutableMap<String, VoteStore.VoteModel> voteResults = voteStore.voteSearch(user.getProjectId(), user.getUserId(),
                 filterIdeaIds(ideas, mightHaveSupported(user, user.getVoteBloom())));
@@ -1000,6 +1000,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                 filterIdeaIds(ideas, mightHaveSupported(user, user.getFundBloom())));
 
         Sanitizer listSanitizer = sanitizer.forList();
+        Function<IdeaModel, Optional<String>> adminNotesReader = adminNotesReader();
         return ideas.stream()
                 .map(idea -> {
                     IdeaVote.IdeaVoteBuilder voteBuilder = IdeaVote.builder();
@@ -1015,9 +1016,9 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                     if (fundModel != null) {
                         voteBuilder.fundAmount(fundModel.getFundAmount());
                     }
-                    return idea.toIdeaWithVote(
+                    return withReadableNotes(idea.toIdeaWithVote(
                             voteBuilder.build(),
-                            listSanitizer);
+                            listSanitizer), adminNotesReader.apply(idea));
                 })
                 .collect(ImmutableList.toImmutableList());
     }
