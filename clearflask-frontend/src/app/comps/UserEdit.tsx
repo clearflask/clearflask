@@ -176,8 +176,8 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
 
     var content;
     if (!userId) {
-      // Create form
-      if (!isModOrAdminLoggedIn) return null;
+      // Create form, moderators are not allowed to create users
+      if (!isAdminLoggedIn) return null;
       content = (
         <div key='create-form' className={this.props.classes.section}>
           <PanelTitle text={this.props.t('create-user')} />
@@ -200,7 +200,7 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
                 visibility:
                   !this.state.displayName ? 'hidden' : undefined
               }} onClick={async () => {
-                if (!this.state.displayName || !isModOrAdminLoggedIn) {
+                if (!this.state.displayName || !isAdminLoggedIn) {
                   return;
                 }
                 const newUserAdmin = await (await this.props.server.dispatchAdmin()).userCreateAdmin({

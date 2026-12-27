@@ -30,7 +30,7 @@ const otherDefault = { userId: 'other', name: 'Other', email: 'other@example.com
 let other: any;
 let container: HTMLDivElement, isAdmin: boolean, userUpdate: jest.Mock, userUpdateAdmin: jest.Mock, userLogout: jest.Mock;
 const flush = async () => { await act(async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); }); };
-const render = async (userId: string) => {
+const render = async (userId?: string) => {
   const state = { conf: { conf: { users: { onboarding: { notificationMethods: {} } }, content: { categories: [] } } }, users: { loggedIn: { user: me }, byId: {} }, credits: { myBalance: {} } };
   const server = {
     getProjectId: () => 'project',
@@ -137,4 +137,10 @@ test('signing out works even if notifications cannot be stopped', async () => {
   mockPush.unsubscribe.mockRejectedValue(new Error('offline')); userUpdate.mockRejectedValue(new Error('offline'));
   await render('me'); await signOut();
   expect(userUpdate).toHaveBeenCalledTimes(1); expect(userLogout).toHaveBeenCalledTimes(1);
+});
+test('only admins are offered to create a user', async () => {
+  await render(); expect(container.textContent).not.toContain('create-user');
+  isAdmin = true;
+  ReactDOM.unmountComponentAtNode(container);
+  await render(); expect(container.textContent).toContain('create-user');
 });
