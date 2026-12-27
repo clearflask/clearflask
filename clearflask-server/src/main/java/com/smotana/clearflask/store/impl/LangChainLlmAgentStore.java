@@ -1,6 +1,7 @@
 package com.smotana.clearflask.store.impl;
 
 import com.google.common.base.Strings;
+import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
 import com.google.common.cache.LoadingCache;
@@ -24,6 +25,7 @@ import com.smotana.clearflask.store.LlmHistoryStore.MessageModel;
 import com.smotana.clearflask.util.LogUtil;
 import com.smotana.clearflask.web.ApiException;
 import dev.langchain4j.agent.tool.ToolExecutionRequest;
+import dev.langchain4j.agent.tool.ToolSpecification;
 import dev.langchain4j.data.message.*;
 import dev.langchain4j.model.StreamingResponseHandler;
 import dev.langchain4j.model.openai.OpenAiChatModelName;
@@ -44,6 +46,7 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -74,7 +77,8 @@ public class LangChainLlmAgentStore implements LlmAgentStore {
 
         Observable<Double> temperatureObservable();
 
-        @DefaultValue("true")
+        /** Logs all questions, answers and the posts they are based on. */
+        @DefaultValue("false")
         Boolean debugLogging();
 
         Observable<Boolean> debugLoggingObservable();
@@ -94,8 +98,29 @@ public class LangChainLlmAgentStore implements LlmAgentStore {
         @DefaultValue("10")
         int maxStreamsPerAccount();
 
+        /**
+         * Questions of one project owner being answered at the same time, zero or less for no limit. The model client only
+         * runs five requests at a time for everyone. Does not apply to self-hosted installs.
+         */
+        @DefaultValue("3")
+        int maxPendingAnswersPerOwner();
+
+        /** Upper bound for the length of each response of the model, zero or less for no limit. */
+        @DefaultValue("4000")
+        int maxResponseTokens();
+
+        Observable<Integer> maxResponseTokensObservable();
+
+        /** How many times tools can be used for an answer. The model then has to answer with what it has. */
+        @DefaultValue("5")
+        int maxToolRounds();
+
         @DefaultValue("3")
         int maxToolCallsPerRound();
+
+        /** Results of tools exceeding this in total are left out, all of them have to fit into the context of the model. */
+        @DefaultValue("60000")
+        int maxToolTokensPerAnswer();
 
         /**
          * Tokens usable per day by all projects of one project owner, zero or less for no limit. Counted in memory.
@@ -128,6 +153,10 @@ public class LangChainLlmAgentStore implements LlmAgentStore {
     private final LoadingCache<String, AtomicLong> tokensUsedByOwner = CacheBuilder.newBuilder()
             .expireAfterWrite(Duration.ofDays(1))
             .build(CacheLoader.from(ownerAccountId -> new AtomicLong()));
+    /** Project owner account id by answer being generated. Expires in case the model never reports back. */
+    private final Cache<Object, String> generatingByOwner = CacheBuilder.newBuilder()
+            .expireAfterWrite(Duration.ofMinutes(30))
+            .build();
     private final ScheduledExecutorService answerTimeoutExecutor = Executors.newSingleThreadScheduledExecutor(new ThreadFactoryBuilder()
             .setDaemon(true).setNameFormat("LangChainLlmAgentStore-answer-timeout-%d").build());
     private volatile OpenAiStreamingChatModel model;
@@ -140,7 +169,8 @@ public class LangChainLlmAgentStore implements LlmAgentStore {
                         config.openAiBaseUrlObservable(),
                         config.temperatureObservable(),
                         config.debugLoggingObservable(),
-                        config.timeoutObservable()
+                        config.timeoutObservable(),
+                        config.maxResponseTokensObservable()
                 )
                 .forEach(o -> o.subscribe(v -> setupModel()));
         setupModel();
@@ -155,7 +185,8 @@ public class LangChainLlmAgentStore implements LlmAgentStore {
                 .logResponses(config.debugLogging())
                 .temperature(config.temperature())
                 .timeout(config.timeout())
-                .parallelToolCalls(true)
+                .maxTokens(config.maxResponseTokens() > 0 ? config.maxResponseTokens() : null)
+                // Parallel tool calls are on by default, setting it is refused for requests without tools
                 .build();
     }
 
@@ -171,12 +202,43 @@ public class LangChainLlmAgentStore implements LlmAgentStore {
                 && getTokensUsed(projectId).map(AtomicLong::get).orElse(0L) >= maxTokens) {
             throw new ApiException(javax.ws.rs.core.Response.Status.TOO_MANY_REQUESTS, "Daily AI usage limit reached, please try again tomorrow");
         }
+
+        getOwnerAccountId(projectId).ifPresent(this::checkPendingAnswers);
     }
 
     @Override
     public CreateMessageResponse ask(String projectId, String accountId, String convoId, String question, Optional<String> promptOverrideOpt) {
 
         checkCanAsk(projectId);
+
+        Object generation = new Object();
+        getOwnerAccountId(projectId).ifPresent(ownerAccountId -> {
+            synchronized (generatingByOwner) {
+                checkPendingAnswers(ownerAccountId);
+                generatingByOwner.put(generation, ownerAccountId);
+            }
+        });
+        try {
+            return ask(projectId, accountId, convoId, question, promptOverrideOpt, () -> generatingByOwner.invalidate(generation));
+        } catch (RuntimeException ex) {
+            generatingByOwner.invalidate(generation);
+            throw ex;
+        }
+    }
+
+    private void checkPendingAnswers(String ownerAccountId) {
+        int maxPendingAnswers = config.maxPendingAnswersPerOwner();
+        if (maxPendingAnswers > 0
+                && !env.isSelfHostLike()
+                && generatingByOwner.asMap().values().stream().filter(ownerAccountId::equals).count() >= maxPendingAnswers) {
+            throw new ApiException(javax.ws.rs.core.Response.Status.TOO_MANY_REQUESTS, "Too many questions asked at the same time, please wait for an answer");
+        }
+    }
+
+    /**
+     * @param onGenerated Called once the model is no longer used for this answer
+     */
+    private CreateMessageResponse ask(String projectId, String accountId, String convoId, String question, Optional<String> promptOverrideOpt, Runnable onGenerated) {
 
         UserMessage newMessage = UserMessage.from(question);
         MessageModel questionMessageModel = llmHistoryStore.putMessage(llmHistoryStore.genMessageId(), convoId, ConvoMessage.AuthorTypeEnum.USER, question);
@@ -196,12 +258,13 @@ public class LangChainLlmAgentStore implements LlmAgentStore {
 
         String responseMessageId = llmHistoryStore.genMessageId();
 
-        AtomicLong recursionCounter = new AtomicLong(0);
+        AtomicInteger toolRounds = new AtomicInteger();
+        AtomicLong toolTokens = new AtomicLong();
 
-        log.info("User message request, project {} account {}: {}",
-                projectId, accountId, question);
+        log.info("User message request, project {} account {} convo {} length {}",
+                projectId, accountId, convoId, question.length());
 
-        PendingAnswer pendingAnswer = new PendingAnswer(ImmutableList.of(projectId, convoId, responseMessageId));
+        PendingAnswer pendingAnswer = new PendingAnswer(ImmutableList.of(projectId, convoId, responseMessageId), onGenerated);
         pendingAnswers.put(pendingAnswer.getKey(), pendingAnswer);
 
         StreamingResponseHandler<AiMessage> handler = new StreamingResponseHandler<>() {
@@ -226,13 +289,12 @@ public class LangChainLlmAgentStore implements LlmAgentStore {
                             response.tokenUsage().totalTokenCount(),
                             response.tokenUsage().inputTokenCount(),
                             response.tokenUsage().outputTokenCount());
-                    log.info("LLM message response: {}", response.content().text());
                     recordTokensUsed(projectId, response.tokenUsage());
 
                     // The convo may have been deleted in the meantime, do not write any of it back
                     if (llmHistoryStore.getConvo(projectId, accountId, convoId).isEmpty()) {
                         log.info("Convo deleted while producing llm message, project {} convo {}", projectId, convoId);
-                        pendingAnswer.close();
+                        pendingAnswer.finish();
                         return;
                     }
 
@@ -240,7 +302,7 @@ public class LangChainLlmAgentStore implements LlmAgentStore {
                     if (response.content().hasToolExecutionRequests()) {
 
                         // Recursion safeguard
-                        if (recursionCounter.getAndAdd(1) > getMaxRecursions()) {
+                        if (toolRounds.incrementAndGet() > config.maxToolRounds()) {
                             if (LogUtil.rateLimitAllowLog("LangChainLlmAgentStore-recursion-limit")) {
                                 log.error("Recursion limit reached, stopping execution");
                             }
@@ -256,13 +318,19 @@ public class LangChainLlmAgentStore implements LlmAgentStore {
                                 .mapToObj(i -> i < maxToolCalls
                                         ? runTool(projectId, toolRequests.get(i))
                                         // The model requires a result for each of its requests
-                                        : ToolExecutionResultMessage.from(toolRequests.get(i), "Not executed, limit of tool calls reached"))
+                                        : ToolExecutionResultMessage.from(toolRequests.get(i), "Not executed, only the first " + maxToolCalls
+                                        + " tool calls at a time are. Repeat this call if you still need its result."))
+                                .collect(ImmutableList.toImmutableList())
+                                .stream()
+                                .map(result -> toolTokens.addAndGet(LangChainLlmToolingStore.TOKENIZER.estimateTokenCountInText(result.text())) <= config.maxToolTokensPerAnswer()
+                                        ? result
+                                        : new ToolExecutionResultMessage(result.id(), result.toolName(), "Left out, too much data was requested in total. Answer with what you have."))
                                 .collect(ImmutableList.toImmutableList());
                         messages.add(response.content());
                         messages.addAll(toolResponseMessages);
 
                         // Re-run the model with the results
-                        LangChainLlmAgentStore.this.model.generate(messages, llmToolingStore.getTools(), this);
+                        LangChainLlmAgentStore.this.model.generate(messages, getTools(toolRounds.get()), this);
                         llmMemoryStore.addAll(convoId, ImmutableList.<ChatMessage>builder()
                                 .add(response.content())
                                 .addAll(toolResponseMessages)
@@ -297,13 +365,13 @@ public class LangChainLlmAgentStore implements LlmAgentStore {
                         log.warn("Error handling error message write", ex);
                     }
                 } finally {
-                    pendingAnswer.close();
+                    pendingAnswer.finish();
                 }
             }
         };
         try {
             answerTimeoutExecutor.schedule(pendingAnswer::close, getAnswerTimeout().toMillis(), TimeUnit.MILLISECONDS);
-            this.model.generate(messages, llmToolingStore.getTools(), handler);
+            this.model.generate(messages, getTools(0), handler);
         } catch (Exception ex) {
             pendingAnswer.close();
             throw ex;
@@ -315,13 +383,13 @@ public class LangChainLlmAgentStore implements LlmAgentStore {
                 responseMessageId);
     }
 
-    private int getMaxRecursions() {
-        return Math.min(10, llmToolingStore.getTools().size());
+    private ImmutableList<ToolSpecification> getTools(int toolRounds) {
+        return toolRounds < config.maxToolRounds() ? llmToolingStore.getTools() : ImmutableList.of();
     }
 
     private Duration getAnswerTimeout() {
         // The first generation, one after each round of tools, and as much time as one more for the tools themselves
-        Duration generationsTimeout = config.timeout().multipliedBy(getMaxRecursions() + 3L);
+        Duration generationsTimeout = config.timeout().multipliedBy(config.maxToolRounds() + 2L);
         return generationsTimeout.compareTo(config.answerTimeout()) > 0 ? generationsTimeout : config.answerTimeout();
     }
 
@@ -330,9 +398,13 @@ public class LangChainLlmAgentStore implements LlmAgentStore {
         return ToolExecutionResultMessage.from(toolExecution.request(), toolExecution.result());
     }
 
-    private Optional<AtomicLong> getTokensUsed(String projectId) {
+    private Optional<String> getOwnerAccountId(String projectId) {
         return projectStore.getProject(projectId, true)
-                .map(ProjectStore.Project::getAccountId)
+                .map(ProjectStore.Project::getAccountId);
+    }
+
+    private Optional<AtomicLong> getTokensUsed(String projectId) {
+        return getOwnerAccountId(projectId)
                 .map(tokensUsedByOwner::getUnchecked);
     }
 
@@ -340,6 +412,14 @@ public class LangChainLlmAgentStore implements LlmAgentStore {
         if (tokenUsage.totalTokenCount() != null) {
             getTokensUsed(projectId).ifPresent(tokensUsed -> tokensUsed.addAndGet(tokenUsage.totalTokenCount()));
         }
+    }
+
+    @Override
+    public Optional<String> getPendingMessageId(String projectId, String convoId) {
+        return pendingAnswers.keySet().stream()
+                .filter(key -> projectId.equals(key.get(0)) && convoId.equals(key.get(1)))
+                .map(key -> key.get(2))
+                .findAny();
     }
 
     @Override
@@ -370,6 +450,7 @@ public class LangChainLlmAgentStore implements LlmAgentStore {
     private class PendingAnswer {
         @Getter
         private final List<String> key;
+        private final Runnable onGenerated;
         private final StringBuilder tokens = new StringBuilder();
         /** Account id by subscriber. Whoever removes the entry is responsible for closing the subscriber. */
         private final ConcurrentMap<AnswerSubscriber, String> subscribers = new ConcurrentHashMap<>();
@@ -411,6 +492,12 @@ public class LangChainLlmAgentStore implements LlmAgentStore {
                 done = true;
                 subscribers.keySet().forEach(subscriber -> send(subscriber, () -> subscriber.onComplete(messageModel)));
             }
+            finish();
+        }
+
+        /** Unlike closing on timeout, nothing is being generated anymore. */
+        void finish() {
+            onGenerated.run();
             close();
         }
 

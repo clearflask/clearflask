@@ -93,13 +93,19 @@ public class LlmResource extends AbstractResource implements LlmAdminApi, LlmSup
                         convoId)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Convo not found"));
 
+        // Looked up first as it is stored by the time it is no longer pending
+        Optional<String> pendingMessageIdOpt = llmAgentStore.getPendingMessageId(projectId, convoId);
+
         // Fetch messages
         ImmutableList<MessageModel> messageModels = llmHistoryStore.getMessages(
                 convoId);
 
         return new ConvoDetailsResponse(messageModels.stream()
                 .map(MessageModel::toConvoMessage)
-                .collect(ImmutableList.toImmutableList()));
+                .collect(ImmutableList.toImmutableList()),
+                pendingMessageIdOpt
+                        .filter(pendingMessageId -> messageModels.stream().noneMatch(message -> pendingMessageId.equals(message.getMessageId())))
+                        .orElse(null));
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN})
@@ -172,7 +178,7 @@ public class LlmResource extends AbstractResource implements LlmAdminApi, LlmSup
                 public void onNext(String nextToken) {
                     log.trace("Sending token {}", nextToken);
                     if (eventSink.isClosed()) {
-                        log.info("Event sink closed, not sending token {}", nextToken);
+                        log.debug("Event sink closed, not sending token");
                         return;
                     }
                     eventSink.send(sse.newEventBuilder()
@@ -184,7 +190,7 @@ public class LlmResource extends AbstractResource implements LlmAdminApi, LlmSup
                 @Override
                 public void onComplete(MessageModel messageModel) {
                     if (eventSink.isClosed()) {
-                        log.info("Event sink closed, not sending message {}", messageModel);
+                        log.info("Event sink closed, not sending message {}", messageModel.getMessageId());
                         return;
                     }
                     log.trace("Message complete {}", messageModel);

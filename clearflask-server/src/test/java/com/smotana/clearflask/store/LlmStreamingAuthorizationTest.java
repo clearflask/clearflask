@@ -45,6 +45,7 @@ public class LlmStreamingAuthorizationTest {
         inject(store, "llmPromptStore", prompts);
         inject(store, "llmMemoryStore", memory);
         inject(store, "llmToolingStore", tooling);
+        inject(store, "projectStore", mock(ProjectStore.class));
         inject(store, "model", model);
 
         store.ask("project", "account", "conversation", "hello", Optional.empty());

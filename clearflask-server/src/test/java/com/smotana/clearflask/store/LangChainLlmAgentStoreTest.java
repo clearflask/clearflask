@@ -11,6 +11,7 @@ import com.smotana.clearflask.store.LlmHistoryStore.MessageModel;
 import com.smotana.clearflask.store.impl.LangChainLlmAgentStore;
 import com.smotana.clearflask.web.ApiException;
 import dev.langchain4j.agent.tool.ToolExecutionRequest;
+import dev.langchain4j.agent.tool.ToolSpecification;
 import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.data.message.SystemMessage;
@@ -56,6 +57,8 @@ public class LangChainLlmAgentStoreTest {
         when(config.timeout()).thenReturn(Duration.ofMillis(10));
         when(config.maxStreamsPerAccount()).thenReturn(2);
         when(config.maxToolCallsPerRound()).thenReturn(3);
+        when(config.maxToolRounds()).thenReturn(1);
+        when(config.maxToolTokensPerAnswer()).thenReturn(1000);
         when(config.maxTokensPerDayPerOwner()).thenReturn(100L);
 
         AtomicInteger nextMessageId = new AtomicInteger();
@@ -229,6 +232,79 @@ public class LangChainLlmAgentStoreTest {
                 .filter(ToolExecutionResultMessage.class::isInstance)
                 .map(message -> ((ToolExecutionResultMessage) message).id())
                 .collect(Collectors.toList()));
+    }
+
+    @Test
+    public void modelAnswersWithoutToolsAfterLastRound() {
+        when(config.maxToolRounds()).thenReturn(2);
+        ToolSpecification tool = ToolSpecification.builder().name("searchPosts").build();
+        when(tooling.getTools()).thenReturn(ImmutableList.of(tool));
+        String messageId = ask();
+        AiMessage toolRequest = AiMessage.from(ToolExecutionRequest.builder().id("id").name("searchPosts").arguments("{}").build());
+        handler().onComplete(response(toolRequest, 1));
+        handler().onComplete(response(toolRequest, 1));
+        ArgumentCaptor<List<ToolSpecification>> tools = ArgumentCaptor.forClass(List.class);
+        verify(model, times(3)).generate(anyList(), tools.capture(), any(StreamingResponseHandler.class));
+        assertEquals(List.of(List.of(tool), List.of(tool), List.of()), tools.getAllValues());
+
+        handler().onComplete(response(AiMessage.from("answer"), 1));
+        verify(history).putMessage(eq(messageId), eq("convo"), eq(AuthorTypeEnum.AI), eq("answer"), any(), any());
+    }
+
+    @Test
+    public void toolResultsAreLimitedInTotal() {
+        when(config.maxToolTokensPerAnswer()).thenReturn(150);
+        when(tooling.runTool(any(), any())).thenAnswer(i -> ToolExecution.builder()
+                .request(i.getArgument(1)).result("word ".repeat(100)).build());
+        ask();
+        handler().onComplete(response(AiMessage.from(IntStream.range(0, 2)
+                .mapToObj(i -> ToolExecutionRequest.builder().id("id" + i).name("searchPosts").arguments("{}").build())
+                .collect(Collectors.toList())), 1));
+        List<String> results = sentMessages(2).stream()
+                .filter(ToolExecutionResultMessage.class::isInstance)
+                .map(ChatMessage::text)
+                .collect(Collectors.toList());
+        assertEquals("word ".repeat(100), results.get(0));
+        assertTrue(results.get(1), results.get(1).startsWith("Left out"));
+    }
+
+    @Test(timeout = 10_000L)
+    public void pendingAnswersOfProjectOwnerAreLimitedUntilGenerated() throws Exception {
+        when(config.maxPendingAnswersPerOwner()).thenReturn(2);
+        when(config.answerTimeout()).thenReturn(Duration.ofMillis(50));
+        ask();
+        StreamingResponseHandler<AiMessage> first = handler();
+        String messageId = ask();
+        StreamingResponseHandler<AiMessage> second = handler();
+        // Still generating after streams have timed out
+        AnswerSubscriber subscriber = subscribe(messageId);
+        verify(subscriber, timeout(5000)).onClose();
+        assertEquals(429, assertThrows(ApiException.class, this::ask).getStatus().getStatusCode());
+        assertEquals(429, assertThrows(ApiException.class, () -> store.checkCanAsk("project")).getStatus().getStatusCode());
+
+        first.onComplete(response(AiMessage.from("answer"), 1));
+        ask();
+        assertThrows(ApiException.class, this::ask);
+        second.onError(new RuntimeException("expected"));
+        doThrow(new RuntimeException("expected")).when(memory).add(any(), any());
+        assertThrows(RuntimeException.class, this::ask);
+        doNothing().when(memory).add(any(), any());
+        ask();
+        assertThrows(ApiException.class, this::ask);
+
+        inject("env", Environment.PRODUCTION_SELF_HOST);
+        ask();
+    }
+
+    @Test
+    public void pendingMessageIsFoundByConvo() {
+        assertEquals(Optional.empty(), store.getPendingMessageId("project", "convo"));
+        String messageId = ask();
+        assertEquals(Optional.of(messageId), store.getPendingMessageId("project", "convo"));
+        assertEquals(Optional.empty(), store.getPendingMessageId("project", "other"));
+        assertEquals(Optional.empty(), store.getPendingMessageId("other", "convo"));
+        handler().onComplete(response(AiMessage.from("answer"), 1));
+        assertEquals(Optional.empty(), store.getPendingMessageId("project", "convo"));
     }
 
     @Test

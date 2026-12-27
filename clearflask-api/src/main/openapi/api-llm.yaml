@@ -126,6 +126,9 @@ components:
                   type: array
                   items:
                     $ref: 'api-llm.yaml#/components/schemas/ConvoMessage'
+                pendingMessageId:
+                  description: Response that is still being generated, if any
+                  type: string
   delete:
     operationId: convoDeleteAdmin
     tags: [ LlmAdmin ]
