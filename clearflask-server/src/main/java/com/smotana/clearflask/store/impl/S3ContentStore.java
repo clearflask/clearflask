@@ -243,6 +243,9 @@ public class S3ContentStore extends ManagedService implements ContentStore {
 
     @Override
     public Optional<InputStream> read(ContentUrl contentUrl) {
+        if (!contentUrl.isValidName()) {
+            return Optional.empty();
+        }
         try {
             return Optional.of(s3.getObject(config.bucketName(), contentUrl.getKey()).getObjectContent());
         } catch (AmazonS3Exception ex) {

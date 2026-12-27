@@ -196,6 +196,9 @@ public class LocalDiskContentStore extends ManagedService implements ContentStor
     @Override
     @SneakyThrows
     public Optional<InputStream> read(ContentUrl contentUrl) {
+        if (!contentUrl.isValidName()) {
+            return Optional.empty();
+        }
         try {
             return Optional.of(Files.newInputStream(resolveKeyToPath(contentUrl.getKey())));
         } catch (NoSuchFileException ex) {

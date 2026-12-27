@@ -49,6 +49,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
 import java.util.zip.ZipInputStream;
 
 import static com.smotana.clearflask.testutil.InjectUtil.inject;
@@ -235,7 +236,7 @@ public class ProjectImportExportTest {
     @Test
     public void exportsImagesAndAllFields() throws Exception {
         String url = "https://upload/a.jpeg";
-        ContentStore.ContentUrl contentUrl = new ContentStore.ContentUrl(url, "key", "a.jpeg", null, PROJECT_ID, "../user", ContentStore.ContentType.JPEG);
+        ContentStore.ContentUrl contentUrl = new ContentStore.ContentUrl(url, "key", "a.jpeg", null, PROJECT_ID, "user", ContentStore.ContentType.JPEG);
         when(contentStore.parseContentUrl(any())).thenReturn(Optional.empty());
         when(contentStore.parseContentUrl(url)).thenReturn(Optional.of(contentUrl));
         when(contentStore.read(contentUrl)).thenReturn(Optional.of(new ByteArrayInputStream("image".getBytes(StandardCharsets.UTF_8))));
@@ -268,7 +269,7 @@ public class ProjectImportExportTest {
         output.write(out);
         CSVRecord record = export(stream -> stream.write(out.toByteArray()));
         assertEquals("P\u0159\u00edli\u0161", record.get("title"));
-        assertEquals("<img src=\"images/__user/a.jpeg\"><img src=\"https://other/b.png\">", record.get("description"));
+        assertEquals("<img src=\"images/user/a.jpeg\"><img src=\"https://other/b.png\">", record.get("description"));
         assertEquals("merged", record.get("mergedToPostId"));
         assertEquals("Private", record.get("visibility"));
         assertEquals("notes", record.get("adminNotes"));
@@ -280,6 +281,63 @@ public class ProjectImportExportTest {
         assertEquals(record.get("coverImg"), zip.getNextEntry().getName());
         assertEquals("image", new String(zip.readAllBytes(), StandardCharsets.UTF_8));
         assertNull(zip.getNextEntry());
+    }
+
+    @Test
+    public void unreadableImagesDoNotFailExport() throws Exception {
+        ContentStore.ContentUrl tooLong = contentUrl("user", "a".repeat(300) + ".jpeg");
+        ContentStore.ContentUrl traversal = contentUrl("..", "a.jpeg");
+        ContentStore.ContentUrl failing = contentUrl("user", "failing.jpeg");
+        ContentStore.ContentUrl missing = contentUrl("user", "missing.jpeg");
+        ContentStore.ContentUrl existing = contentUrl("user", "existing.jpeg");
+        List<ContentStore.ContentUrl> contentUrls = List.of(tooLong, traversal, failing, missing, existing);
+        for (ContentStore.ContentUrl contentUrl : contentUrls) {
+            when(contentStore.parseContentUrl(contentUrl.getUrl())).thenReturn(Optional.of(contentUrl));
+        }
+        when(contentStore.read(any())).thenThrow(new RuntimeException("Must not be read"));
+        doThrow(new RuntimeException("Unavailable")).when(contentStore).read(failing);
+        doReturn(Optional.empty()).when(contentStore).read(missing);
+        doReturn(Optional.of(new ByteArrayInputStream("image".getBytes(StandardCharsets.UTF_8)))).when(contentStore).read(existing);
+        Field field = Sanitizer.class.getDeclaredField("contentStore");
+        field.setAccessible(true);
+        field.set(resource.sanitizer, contentStore);
+        doAnswer(call -> {
+            call.<Consumer<IdeaModel>>getArgument(1).accept(IdeaModel.builder()
+                    .projectId(PROJECT_ID)
+                    .ideaId("idea")
+                    .authorUserId("author")
+                    .created(Instant.EPOCH)
+                    .title("title")
+                    .description(contentUrls.stream().map(url -> "<img src=\"" + url.getUrl() + "\">").collect(Collectors.joining()))
+                    .categoryId("category")
+                    .tagIds(ImmutableSet.of())
+                    .linkedToPostIds(ImmutableSet.of())
+                    .linkedFromPostIds(ImmutableSet.of())
+                    .mergedPostIds(ImmutableSet.of())
+                    .build());
+            return null;
+        }).when(ideaStore).exportAllForProject(anyString(), any());
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        resource.projectExportAdmin(PROJECT_ID, true, false, false).write(out);
+        String description = export(stream -> stream.write(out.toByteArray())).get("description");
+        assertTrue(description, description.contains(tooLong.getUrl()));
+        assertTrue(description, description.contains(traversal.getUrl()));
+        assertTrue(description, description.contains("\"images/user/existing.jpeg\""));
+
+        ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(out.toByteArray()));
+        zip.getNextEntry();
+        assertEquals("images/user/existing.jpeg", zip.getNextEntry().getName());
+        assertEquals("images-not-exported.txt", zip.getNextEntry().getName());
+        String notExported = new String(zip.readAllBytes(), StandardCharsets.UTF_8);
+        assertTrue(notExported, notExported.endsWith(":\nimages/user/failing.jpeg\n"));
+        assertNull(zip.getNextEntry());
+        verify(request, never()).setAttribute(eq(ApiExceptionMapperFilter.ABORT_RESPONSE_ATTRIBUTE), any());
+    }
+
+    private static ContentStore.ContentUrl contentUrl(String userId, String fileName) {
+        String key = "img/ugc/" + PROJECT_ID + "/" + userId + "/" + fileName;
+        return new ContentStore.ContentUrl("https://upload/" + key, key, fileName, null, PROJECT_ID, userId, ContentStore.ContentType.JPEG);
     }
 
     @Test

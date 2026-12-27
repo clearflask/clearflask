@@ -11,6 +11,8 @@ import java.io.InputStream;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Optional;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 public interface ContentStore {
 
@@ -111,5 +113,17 @@ public interface ContentStore {
         String userId;
         @NonNull
         ContentType contentType;
+
+        /**
+         * Links are user supplied and may contain names that no upload ever has, including ones the storage cannot
+         * handle.
+         */
+        public boolean isValidName() {
+            return Stream.of(projectId, userId, fileName)
+                    .allMatch(segment -> segment.length() <= NAME_MAX_LENGTH && NAME_PATTERN.matcher(segment).matches());
+        }
+
+        private static final int NAME_MAX_LENGTH = 255;
+        private static final Pattern NAME_PATTERN = Pattern.compile("(?!\\.{1,2}$)[A-Za-z0-9._-]+");
     }
 }

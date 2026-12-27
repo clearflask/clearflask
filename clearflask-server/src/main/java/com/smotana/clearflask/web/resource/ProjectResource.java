@@ -61,6 +61,7 @@ import com.smotana.clearflask.util.DateUtil;
 import com.smotana.clearflask.util.Extern;
 import com.smotana.clearflask.util.JsonPathUtil;
 import com.smotana.clearflask.util.KeyedConcurrencyLimit;
+import com.smotana.clearflask.util.LogUtil;
 import com.smotana.clearflask.util.OutboundUrlGuard;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
@@ -106,6 +107,7 @@ import java.time.Instant;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -1114,9 +1116,20 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                     csvPrinter.flush();
                     zos.closeEntry();
                 }
+                List<String> unreadableImages = new ArrayList<>();
                 for (Map.Entry<String, ContentUrl> image : images.entrySet()) {
                     limiter.acquire();
-                    Optional<InputStream> contentOpt = contentStore.read(image.getValue());
+                    Optional<InputStream> contentOpt;
+                    try {
+                        contentOpt = contentStore.read(image.getValue());
+                    } catch (Exception ex) {
+                        // Must not prevent everything else from being exported
+                        if (LogUtil.rateLimitAllowLog("export-image-unreadable")) {
+                            log.warn("Failed to read image {} for export of project {}", image.getValue().getKey(), projectId, ex);
+                        }
+                        unreadableImages.add(image.getKey());
+                        continue;
+                    }
                     if (contentOpt.isEmpty()) {
                         continue;
                     }
@@ -1125,6 +1138,12 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                         content.transferTo(zos);
                         zos.closeEntry();
                     }
+                }
+                if (!unreadableImages.isEmpty()) {
+                    zos.putNextEntry(new ZipEntry("images-not-exported.txt"));
+                    zos.write(("These images could not be read, try to export again:\n"
+                            + String.join("\n", unreadableImages) + "\n").getBytes(StandardCharsets.UTF_8));
+                    zos.closeEntry();
                 }
                 // Only if everything was written, an incomplete file must not pass for a complete one
                 zos.close();
@@ -1135,10 +1154,6 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                 exportLimit.release(ownerAccountId);
             }
         };
-    }
-
-    private static String toExportFileName(String name) {
-        return name.replaceAll("[^A-Za-z0-9._-]", "_").replace("..", "_");
     }
 
     private static CSVPrinter newCsvPrinter(OutputStream out, String... header) throws IOException {
@@ -1162,8 +1177,10 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
     }
 
     private static String exportImage(ContentUrl contentUrl, Map<String, ContentUrl> images) {
-        // Links are user supplied
-        String path = "images/" + toExportFileName(contentUrl.getUserId()) + "/" + toExportFileName(contentUrl.getFileName());
+        if (!contentUrl.isValidName()) {
+            return contentUrl.getUrl();
+        }
+        String path = "images/" + contentUrl.getUserId() + "/" + contentUrl.getFileName();
         images.putIfAbsent(path, contentUrl);
         return path;
     }
