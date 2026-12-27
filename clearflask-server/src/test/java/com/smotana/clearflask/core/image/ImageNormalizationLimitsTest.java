@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.core.image;
 
+import com.google.common.collect.Multiset;
 import com.google.common.primitives.Bytes;
 import com.google.inject.Inject;
 import com.smotana.clearflask.testutil.AbstractTest;
@@ -24,6 +25,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
+import java.util.Random;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -132,9 +135,7 @@ public class ImageNormalizationLimitsTest extends AbstractTest {
     @Test(timeout = 30_000L)
     public void pendingUploadsAreLimitedPerProject() throws Exception {
         byte[] png = png(100, 100);
-        Field field = ImageNormalizationImpl.class.getDeclaredField("decodeSemaphore");
-        field.setAccessible(true);
-        Semaphore decodeSemaphore = (Semaphore) field.get(normalization);
+        Semaphore decodeSemaphore = semaphore("decodeSemaphore");
         decodeSemaphore.acquire(2);
         ExecutorService executor = Executors.newCachedThreadPool();
         try {
@@ -142,7 +143,8 @@ public class ImageNormalizationLimitsTest extends AbstractTest {
             for (int i = 0; i < 4; i++) {
                 busy.add(executor.submit(() -> normalization.normalize("busy", png)));
             }
-            assertBusyEventually("busy", png);
+            awaitPending(4);
+            assertRejected(Response.Status.SERVICE_UNAVAILABLE, "busy", png);
             Future<ImageNormalization.Image> other = executor.submit(() -> normalization.normalize("other", png));
             Thread.sleep(200);
             assertFalse(other.isDone());
@@ -157,6 +159,132 @@ public class ImageNormalizationLimitsTest extends AbstractTest {
             executor.shutdownNow();
         }
         assertEquals("image/jpeg", normalization.normalize("busy", png).getMediaType());
+    }
+
+    @Test(timeout = 30_000L)
+    public void busyProjectsLeaveRoomForOthers() throws Exception {
+        byte[] png = png(100, 100);
+        Semaphore decodeSemaphore = semaphore("decodeSemaphore");
+        decodeSemaphore.acquire(2);
+        ExecutorService executor = Executors.newCachedThreadPool();
+        try {
+            List<Future<ImageNormalization.Image>> pending = new ArrayList<>();
+            for (int i = 0; i < 4; i++) {
+                pending.add(executor.submit(() -> normalization.normalize("busy1", png)));
+            }
+            awaitPending(4);
+            pending.add(executor.submit(() -> normalization.normalize("busy2", png)));
+            awaitPending(5);
+            assertRejected(Response.Status.SERVICE_UNAVAILABLE, "busy2", png);
+            for (int i = 0; i < 5; i++) {
+                String projectId = "other" + i;
+                pending.add(executor.submit(() -> normalization.normalize(projectId, png)));
+            }
+            awaitPending(10);
+            assertRejected(Response.Status.SERVICE_UNAVAILABLE, "another", png);
+
+            decodeSemaphore.release(2);
+            for (Future<ImageNormalization.Image> future : pending) {
+                assertEquals("image/jpeg", future.get().getMediaType());
+            }
+            awaitPending(0);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test(timeout = 30_000L)
+    public void slowJpegsLeaveRoomForOthers() throws Exception {
+        configSet(ImageNormalizationImpl.Config.class, "slowJpegScannedPixels", "10000");
+        byte[] slow = progressiveJpeg(100, 100);
+        Semaphore slowDecodeSemaphore = semaphore("slowDecodeSemaphore");
+        slowDecodeSemaphore.acquire();
+        ExecutorService executor = Executors.newCachedThreadPool();
+        try {
+            List<Future<ImageNormalization.Image>> pending = new ArrayList<>();
+            pending.add(executor.submit(() -> normalization.normalize("slow0", slow)));
+            awaitPending(1);
+            assertRejected(Response.Status.SERVICE_UNAVAILABLE, "slow0", slow);
+            pending.add(executor.submit(() -> normalization.normalize("slow1", slow)));
+            pending.add(executor.submit(() -> normalization.normalize("slow2", slow)));
+            awaitPending(3);
+            assertRejected(Response.Status.SERVICE_UNAVAILABLE, "other", slow);
+            // Neither place for decoding is taken by those waiting
+            assertEquals(2, semaphore("decodeSemaphore").availablePermits());
+            assertEquals("image/jpeg", normalization.normalize("other", png(100, 100)).getMediaType());
+
+            slowDecodeSemaphore.release();
+            for (Future<ImageNormalization.Image> future : pending) {
+                assertEquals("image/jpeg", future.get().getMediaType());
+            }
+            assertEquals("image/jpeg", normalization.normalize("other", slow).getMediaType());
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test(timeout = 60_000L)
+    public void ignoresScansAfterTheImage() throws Exception {
+        ByteArrayOutputStream photo = new ByteArrayOutputStream();
+        ImageIO.write(new BufferedImage(4032, 3024, BufferedImage.TYPE_INT_RGB), "jpg", photo);
+        byte[] video = new byte[2 * 1024 * 1024];
+        new Random(1).nextBytes(video);
+        byte[] motionPhoto = Bytes.concat(photo.toByteArray(), video);
+        assertTrue("Not enough markers for this test", 4032L * 3024 * countScans(motionPhoto) > 150_000_000L);
+        assertEquals("image/jpeg", normalization.normalize("project", motionPhoto).getMediaType());
+    }
+
+    @Test(timeout = 10_000L)
+    public void countsScansOfImageAfterTables() throws Exception {
+        byte[] jpeg = progressiveJpeg(100, 100);
+        int scans = countScans(jpeg);
+        // Tables only, followed by what looks like a segment hiding the image
+        byte[] tables = {(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xD9};
+        byte[] fakeSegment = {(byte) 0xFF, (byte) 0xE1, (byte) 0xFF, (byte) 0xFF};
+        // Fill bytes before a marker
+        byte[] withFill = Bytes.concat(Arrays.copyOf(jpeg, 2), new byte[]{(byte) 0xFF, (byte) 0xFF}, Arrays.copyOfRange(jpeg, 2, jpeg.length));
+        configSet(ImageNormalizationImpl.Config.class, "maxJpegScans", String.valueOf(scans - 1));
+        assertTooComplex(jpeg);
+        assertTooComplex(withFill);
+        assertTooComplex(Bytes.concat(tables, jpeg));
+        assertTooComplex(Bytes.concat(tables, fakeSegment, jpeg));
+        configSet(ImageNormalizationImpl.Config.class, "maxJpegScans", String.valueOf(scans));
+        assertEquals("image/jpeg", normalization.normalize("project", jpeg).getMediaType());
+        assertEquals("image/jpeg", normalization.normalize("project", withFill).getMediaType());
+    }
+
+    @Test(timeout = 20_000L)
+    public void manyTinyPartsAreParsedQuickly() throws Exception {
+        int size = 20 * 1024 * 1024;
+        byte[] gif = animatedGif(8, 8);
+        byte[] emptyComment = {0x21, (byte) 0xFE, 0};
+        assertEquals("image/jpeg", normalization.normalize("project",
+                padWith(Arrays.copyOf(gif, gif.length - 1), emptyComment, size), 250, 250).getMediaType());
+        assertUnsupported(padWith(Arrays.copyOf(png(8, 8), 33), chunk("tEXt", new byte[0]), size));
+        byte[] emptyJpeg = {(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xD9};
+        assertEquals("image/jpeg", normalization.normalize("project",
+                padWith(progressiveJpeg(8, 8), emptyJpeg, size)).getMediaType());
+        assertUnsupported(padWith(emptyJpeg, emptyJpeg, size));
+        assertUnsupported(Arrays.copyOf(emptyJpeg, 3));
+        assertUnsupported(emptyJpeg);
+    }
+
+    private static byte[] padWith(byte[] start, byte[] part, int size) {
+        byte[] bytes = Arrays.copyOf(start, start.length + (size - start.length) / part.length * part.length);
+        for (int i = start.length; i < bytes.length; i += part.length) {
+            System.arraycopy(part, 0, bytes, i, part.length);
+        }
+        return bytes;
+    }
+
+    private void assertTooComplex(byte[] imgBytes) {
+        try {
+            normalization.normalize("project", imgBytes);
+        } catch (ApiException ex) {
+            assertEquals(Optional.of("Image is too complex"), ex.getUserFacingMessageOpt());
+            return;
+        }
+        fail("Expected image to be rejected");
     }
 
     @Test(timeout = 10_000L)
@@ -174,13 +302,25 @@ public class ImageNormalizationLimitsTest extends AbstractTest {
         assertRejected(Response.Status.REQUEST_ENTITY_TOO_LARGE, "project", padded);
     }
 
-    private void assertBusyEventually(String projectId, byte[] imgBytes) throws Exception {
-        Field field = ImageNormalizationImpl.class.getDeclaredField("pendingSemaphore");
+    /** Simulates decodes taking long */
+    private Semaphore semaphore(String name) throws Exception {
+        Field field = ImageNormalizationImpl.class.getDeclaredField(name);
         field.setAccessible(true);
-        while (((Semaphore) field.get(normalization)).availablePermits() > 4) {
+        return (Semaphore) field.get(normalization);
+    }
+
+    private void awaitPending(int size) throws Exception {
+        Field field = ImageNormalizationImpl.class.getDeclaredField("pendingProjects");
+        field.setAccessible(true);
+        Multiset<?> pendingProjects = (Multiset<?>) field.get(normalization);
+        while (true) {
+            synchronized (pendingProjects) {
+                if (pendingProjects.size() == size) {
+                    return;
+                }
+            }
             Thread.sleep(10);
         }
-        assertRejected(Response.Status.SERVICE_UNAVAILABLE, projectId, imgBytes);
     }
 
     private static int countScans(byte[] jpeg) {
