@@ -43,8 +43,10 @@ const HOSTED_DOMAIN = 'clearflask.com';
  * one we serve. The policy without includeSubDomains is still sent, as it replaces a wider one stored earlier.
  */
 export function getHstsPolicy(hostname: string, config: Pick<ConnectConfig, 'parentDomain'> = connectConfig): string {
+  // A trailing dot does not make it another host
+  const name = hostname.replace(/\.+$/, '');
   const isOwn = config.parentDomain === HOSTED_DOMAIN
-    && (hostname === HOSTED_DOMAIN || hostname.endsWith('.' + HOSTED_DOMAIN));
+    && (name === HOSTED_DOMAIN || name.endsWith('.' + HOSTED_DOMAIN));
   return isOwn ? 'max-age=31536000; includeSubDomains; preload' : 'max-age=31536000';
 }
 

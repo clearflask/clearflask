@@ -65,9 +65,10 @@ test('getHstsPolicy covers subdomains of our own domain only', () => {
   const plain = 'max-age=31536000';
   const wide = 'max-age=31536000; includeSubDomains; preload';
   const hosted = { parentDomain: 'clearflask.com' };
-  expect(getHstsPolicy('clearflask.com', hosted)).toBe(wide);
-  expect(getHstsPolicy('foo.clearflask.com', hosted)).toBe(wide);
-  for (const hostname of ['customer.org', 'feedback.customer.org', 'notclearflask.com', '']) {
+  for (const hostname of ['clearflask.com', 'foo.clearflask.com', 'clearflask.com.', 'foo.clearflask.com.']) {
+    expect(getHstsPolicy(hostname, hosted)).toBe(wide);
+  }
+  for (const hostname of ['customer.org', 'feedback.customer.org', 'feedback.customer.org.', 'notclearflask.com.', 'notclearflask.com', '']) {
     expect(getHstsPolicy(hostname, hosted)).toBe(plain);
   }
   expect(getHstsPolicy('example.com', config)).toBe(plain);
