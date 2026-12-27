@@ -63,18 +63,16 @@ public interface SlackStore {
     Optional<String> getAccessTokenForProject(Project project);
 
     /**
-     * Get available Slack channels that can be linked.
+     * Get available Slack channels that can be linked. A private channel is only included if it is already linked or if
+     * whoever authorized the workspace is known to be a member.
      */
     List<SlackChannel> getAvailableChannels(String projectId);
 
     /**
-     * Get the project ID associated with a Slack team ID.
-     * Used by webhooks to route events to the correct project.
-     *
-     * @param teamId Slack team/workspace ID
-     * @return Optional projectId if mapping exists
+     * Projects that events of a Slack team are routed to, all that have it configured and are authorized for it. Each one
+     * only imports from the channels it links.
      */
-    Optional<String> getProjectIdByTeamId(String teamId);
+    List<Project> getAuthorizedProjects(String teamId);
 
     /**
      * Whether the project's configured workspace is the given one and the project holds an authorization for it.
@@ -83,13 +81,8 @@ public interface SlackStore {
     boolean isAuthorizedForTeam(Project project, String teamId);
 
     /**
-     * Route events of a Slack team to this project. Must only be called if {@link #isAuthorizedForTeam}.
-     */
-    void storeTeamMapping(Project project, String teamId);
-
-    /**
-     * Reject a config linking a workspace the project was not recently authorized for via OAuth. Has no side effects
-     * other than forgetting an outdated authorization that is not in use.
+     * Reject a config linking a workspace the project was not recently authorized for via OAuth, or newly linking a
+     * private channel that whoever authorized it is not a member of. Has no side effects on the linked workspace.
      */
     void validateConfig(Optional<ConfigAdmin> configPrevious, ConfigAdmin configAdmin);
 
@@ -274,8 +267,8 @@ public interface SlackStore {
     }
 
     /**
-     * Mapping between Slack team ID and ClearFlask project.
-     * Used to quickly look up which project a webhook event belongs to without scanning all projects.
+     * The first ClearFlask project of a Slack team ID. Before {@link SlackTeamProjectMapping} it was the only one to
+     * receive events.
      */
     @Value
     @Builder(toBuilder = true)
@@ -288,6 +281,29 @@ public interface SlackStore {
 
         @NonNull
         String accountId;
+
+        @NonNull
+        String projectId;
+
+        @NonNull
+        Long updatedEpochMs;
+
+        /** Whether projects connected before {@link SlackTeamProjectMapping} existed have been added to it. */
+        Boolean allProjectsMapped;
+    }
+
+    /**
+     * Mapping between Slack team ID and all ClearFlask projects that have it configured.
+     * Used to quickly look up which projects a webhook event belongs to without scanning all projects.
+     * Does not mean that the project is authorized, see {@link #isAuthorizedForTeam}.
+     */
+    @Value
+    @Builder(toBuilder = true)
+    @AllArgsConstructor
+    @DynamoTable(type = Primary, partitionKeys = "teamId", rangePrefix = "slackTeamProject", rangeKeys = "projectId")
+    class SlackTeamProjectMapping {
+        @NonNull
+        String teamId;
 
         @NonNull
         String projectId;
@@ -326,5 +342,11 @@ public interface SlackStore {
 
         @NonNull
         Long updatedEpochMs;
+
+        /** Slack user that authorized the app. Unknown for older authorizations. */
+        String authedUserId;
+
+        /** Channel picked during OAuth, Slack only offers those the user has access to. */
+        String selectedChannelId;
     }
 }

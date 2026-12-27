@@ -3,8 +3,6 @@
 package com.smotana.clearflask.web.resource;
 
 import com.google.common.base.Strings;
-import com.google.common.cache.Cache;
-import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.gson.Gson;
@@ -15,7 +13,6 @@ import com.google.inject.multibindings.Multibinder;
 import com.google.inject.name.Names;
 import com.kik.config.ice.ConfigSystem;
 import com.kik.config.ice.annotations.DefaultValue;
-import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.SlackStore;
 import com.smotana.clearflask.store.SlackStore.SlackMessageEvent;
@@ -35,8 +32,7 @@ import javax.ws.rs.core.Context;
 import javax.ws.rs.core.MediaType;
 import javax.ws.rs.core.Response;
 import java.io.IOException;
-import java.time.Duration;
-import java.util.Optional;
+import java.util.List;
 
 /**
  * Handles incoming webhooks from Slack.
@@ -71,15 +67,7 @@ public class SlackResource {
     @Inject
     private SlackStore slackStore;
     @Inject
-    private ProjectStore projectStore;
-    @Inject
     private Gson gson;
-
-    /** Avoids scanning all projects on every event of a workspace no project is authorized for. */
-    private final Cache<String, Boolean> teamIdsWithoutProject = CacheBuilder.newBuilder()
-            .expireAfterWrite(Duration.ofMinutes(5L))
-            .maximumSize(1000L)
-            .build();
 
     /**
      * Handle Slack Events API webhook.
@@ -140,32 +128,36 @@ public class SlackResource {
             String eventType = event.has("type") ? event.get("type").getAsString() : null;
             String subtype = event.has("subtype") ? event.get("subtype").getAsString() : null;
 
-            // Find project by Slack team ID
-            Optional<Project> projectOpt = getProjectBySlackTeamId(teamId)
-                    .filter(project -> slackStore.isAuthorizedForTeam(project, teamId));
-            if (projectOpt.isEmpty()) {
-                // Fallback: Migration for existing projects that don't have the mapping yet
-                // This is a one-time scan - once the mapping is created, subsequent webhooks will be fast
-                projectOpt = findAndCreateMappingForTeamId(teamId);
-                if (projectOpt.isEmpty()) {
-                    log.warn("Received Slack event for unknown team ID: {} - project not found even after fallback search", teamId);
-                    return Response.ok().build();
-                }
+            // Several projects may be connected to the same workspace, each imports from the channels it links
+            List<Project> projects = slackStore.getAuthorizedProjects(teamId);
+            if (projects.isEmpty()) {
+                log.warn("Received Slack event for unknown team ID: {}", teamId);
+                return Response.ok().build();
             }
 
-            Project project = projectOpt.get();
-            log.info("Found project {} for Slack team ID {}", project.getProjectId(), teamId);
-
-            // Route to appropriate handler
-            switch (Strings.nullToEmpty(eventType)) {
-                case "message":
-                    handleMessageEvent(project, event, subtype);
-                    break;
-                default:
-                    if (LogUtil.rateLimitAllowLog("slack-resource-uninteresting-event")) {
-                        log.debug("Received uninteresting Slack event type: {}", eventType);
+            RuntimeException failure = null;
+            for (Project project : projects) {
+                log.info("Found project {} for Slack team ID {}", project.getProjectId(), teamId);
+                try {
+                    // Route to appropriate handler
+                    switch (Strings.nullToEmpty(eventType)) {
+                        case "message":
+                            handleMessageEvent(project, event, subtype);
+                            break;
+                        default:
+                            if (LogUtil.rateLimitAllowLog("slack-resource-uninteresting-event")) {
+                                log.debug("Received uninteresting Slack event type: {}", eventType);
+                            }
+                            break;
                     }
-                    break;
+                } catch (RuntimeException ex) {
+                    log.warn("Failed to handle Slack event for project {}", project.getProjectId(), ex);
+                    failure = ex;
+                }
+            }
+            if (failure != null) {
+                // Slack delivers the event again
+                throw failure;
             }
         }
 
@@ -241,47 +233,6 @@ public class SlackResource {
         }
         // For bot messages, user might be in bot_id
         return message.has("bot_id") ? message.get("bot_id").getAsString() : null;
-    }
-
-    /**
-     * Find a project by its Slack team ID using the teamId -> projectId mapping table.
-     * This is efficient and scales to any number of projects.
-     */
-    private Optional<Project> getProjectBySlackTeamId(String teamId) {
-        return slackStore.getProjectIdByTeamId(teamId)
-                .flatMap(projectId -> projectStore.getProject(projectId, false));
-    }
-
-    /**
-     * Fallback method to find project by scanning all projects and create the mapping.
-     * This is only called once for existing projects that don't have the mapping yet (migration).
-     */
-    private Optional<Project> findAndCreateMappingForTeamId(String teamId) {
-        if (teamIdsWithoutProject.getIfPresent(teamId) != null) {
-            return Optional.empty();
-        }
-        log.info("Performing one-time fallback search for teamId {}, will create mapping if found", teamId);
-        final Project[] foundProject = new Project[1];
-        projectStore.listAllProjects(project -> {
-            if (foundProject[0] != null) {
-                return; // Already found
-            }
-            com.smotana.clearflask.api.model.Slack slackConfig =
-                    project.getVersionedConfigAdmin().getConfig().getSlack();
-            if (slackConfig != null
-                    && teamId.equals(slackConfig.getTeamId())
-                    && slackStore.isAuthorizedForTeam(project, teamId)) {
-                foundProject[0] = project;
-                // Create the mapping so we don't need to scan next time
-                slackStore.storeTeamMapping(project, teamId);
-                log.info("Created missing Slack team mapping during fallback for teamId {} -> projectId {}",
-                        teamId, project.getProjectId());
-            }
-        });
-        if (foundProject[0] == null) {
-            teamIdsWithoutProject.put(teamId, Boolean.TRUE);
-        }
-        return Optional.ofNullable(foundProject[0]);
     }
 
     public static Module module() {

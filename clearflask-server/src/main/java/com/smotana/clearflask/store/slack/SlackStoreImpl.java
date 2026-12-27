@@ -17,6 +17,7 @@ import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListeningExecutorService;
@@ -34,7 +35,9 @@ import com.slack.api.methods.SlackApiException;
 import com.slack.api.methods.response.auth.AuthTestResponse;
 import com.slack.api.methods.response.chat.ChatPostMessageResponse;
 import com.slack.api.methods.response.chat.ChatUpdateResponse;
+import com.slack.api.methods.response.conversations.ConversationsInfoResponse;
 import com.slack.api.methods.response.conversations.ConversationsListResponse;
+import com.slack.api.methods.response.users.UsersConversationsResponse;
 import com.slack.api.methods.response.users.UsersInfoResponse;
 import com.slack.api.model.Conversation;
 import com.slack.api.model.ConversationType;
@@ -78,6 +81,7 @@ import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
@@ -92,6 +96,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
     /** How long after the OAuth step a workspace can be linked. */
     @VisibleForTesting
     static final Duration AUTH_LINK_EXPIRY = Duration.ofDays(1L);
+    private static final int USER_CHANNELS_MAX_PAGES = 10;
 
     public interface Config {
         @DefaultValue("true")
@@ -130,10 +135,17 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
     private TableSchema<SlackCommentMapping> commentMappingSchema;
     private IndexSchema<SlackCommentMapping> commentMappingByCommentIdSchema;
     private TableSchema<SlackTeamMapping> teamMappingSchema;
+    private TableSchema<SlackTeamProjectMapping> teamProjectMappingSchema;
     private TableSchema<SlackAuth> authSchema;
     private ListeningExecutorService executor;
     /** Projects whose legacy token recently failed verification, so that inbound events don't keep calling Slack. */
     private final Cache<String, Boolean> legacyTokenRejected = CacheBuilder.newBuilder()
+            .expireAfterWrite(Duration.ofMinutes(5L))
+            .maximumSize(1000L)
+            .build();
+
+    /** Avoids scanning all projects on every event of a workspace no project is connected to. */
+    private final Cache<String, Boolean> teamIdsScanned = CacheBuilder.newBuilder()
             .expireAfterWrite(Duration.ofMinutes(5L))
             .maximumSize(1000L)
             .build();
@@ -145,6 +157,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         commentMappingSchema = singleTable.parseTableSchema(SlackCommentMapping.class);
         commentMappingByCommentIdSchema = singleTable.parseGlobalSecondaryIndexSchema(1, SlackCommentMapping.class);
         teamMappingSchema = singleTable.parseTableSchema(SlackTeamMapping.class);
+        teamProjectMappingSchema = singleTable.parseTableSchema(SlackTeamProjectMapping.class);
         authSchema = singleTable.parseTableSchema(SlackAuth.class);
 
         executor = MoreExecutors.listeningDecorator(new ThreadPoolExecutor(
@@ -206,14 +219,17 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
             }
 
             // Persist the access token server-side so it never leaves the backend.
-            authSchema.table().putItem(authSchema.toItem(SlackAuth.builder()
+            SlackAuth auth = SlackAuth.builder()
                     .projectId(projectId)
                     .accountId(accountId)
                     .teamId(teamId)
                     .accessToken(accessToken)
                     .botUserId(botUserId)
                     .updatedEpochMs(Instant.now().toEpochMilli())
-                    .build()));
+                    .authedUserId(oauthResponse.getAuthedUser() == null ? null : oauthResponse.getAuthedUser().getId())
+                    .selectedChannelId(selectedChannelId)
+                    .build();
+            authSchema.table().putItem(authSchema.toItem(auth));
             // Drop any cached client built from a stale token.
             if (slackClientProvider instanceof SlackClientProviderImpl) {
                 ((SlackClientProviderImpl) slackClientProvider).invalidateClient(projectId);
@@ -221,7 +237,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
 
             // Get available channels using the access token
             MethodsClient client = slackClientProvider.getClientWithToken(accessToken);
-            List<SlackChannel> channels = fetchChannels(client);
+            List<SlackChannel> channels = fetchChannels(client, Optional.of(auth), ImmutableSet.of());
 
             log.info("Successfully exchanged Slack OAuth code for account {} project {}: teamId={}, teamName={}, channelCount={}, selectedChannel={}",
                     accountId, projectId, teamId, teamName, channels.size(), selectedChannelId);
@@ -265,7 +281,9 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                 return ImmutableList.of();
             }
 
-            return fetchChannels(client.getClient());
+            return fetchChannels(client.getClient(), getAuth(projectId), projectStore.getProject(projectId, false)
+                    .map(project -> getLinkedChannelIds(project.getVersionedConfigAdmin().getConfig()))
+                    .orElse(ImmutableSet.of()));
 
         } catch (IOException | SlackApiException e) {
             log.warn("Error fetching Slack channels for project {}", projectId, e);
@@ -275,8 +293,11 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
 
     /**
      * Fetch channels from Slack API.
+     * <p>
+     * The bot is shared by all projects connected to the workspace and may have been invited to a private channel by
+     * someone else, so its own membership says nothing about what the project may see.
      */
-    private List<SlackChannel> fetchChannels(MethodsClient client) throws IOException, SlackApiException {
+    private List<SlackChannel> fetchChannels(MethodsClient client, Optional<SlackAuth> authOpt, Set<String> linkedChannelIds) throws IOException, SlackApiException {
         ConversationsListResponse response = client.conversationsList(r -> r
                 .types(List.of(ConversationType.PUBLIC_CHANNEL, ConversationType.PRIVATE_CHANNEL))
                 .excludeArchived(true)
@@ -304,8 +325,23 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                     "Failed to fetch Slack channels: " + response.getError());
         }
 
+        Predicate<Conversation> isKnownToProject = conv -> !conv.isPrivate()
+                || linkedChannelIds.contains(conv.getId())
+                || authOpt.filter(auth -> conv.getId().equals(auth.getSelectedChannelId())).isPresent();
+        Set<String> privateChannelIds = ImmutableSet.of();
+        if (authOpt.isPresent() && !response.getChannels().stream().allMatch(isKnownToProject)) {
+            try {
+                privateChannelIds = fetchPrivateChannelIdsOfUser(client, authOpt.get());
+            } catch (IOException | SlackApiException ex) {
+                log.warn("Failed to list private Slack channels of user for project {}", authOpt.get().getProjectId(), ex);
+            }
+        }
+
         List<SlackChannel> channels = new ArrayList<>();
         for (Conversation conv : response.getChannels()) {
+            if (!isKnownToProject.test(conv) && !privateChannelIds.contains(conv.getId())) {
+                continue;
+            }
             channels.add(new SlackChannel(
                     conv.getId(),
                     conv.getName(),
@@ -313,6 +349,42 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                     conv.isMember()));
         }
         return channels;
+    }
+
+    /** Private channels that both the bot and whoever authorized it are members of. */
+    private Set<String> fetchPrivateChannelIdsOfUser(MethodsClient client, SlackAuth auth) throws IOException, SlackApiException {
+        if (Strings.isNullOrEmpty(auth.getAuthedUserId())) {
+            return ImmutableSet.of();
+        }
+        ImmutableSet.Builder<String> channelIdsBuilder = ImmutableSet.builder();
+        String cursor = null;
+        for (int page = 0; page < USER_CHANNELS_MAX_PAGES; page++) {
+            String pageCursor = cursor;
+            UsersConversationsResponse response = client.usersConversations(r -> r
+                    .user(auth.getAuthedUserId())
+                    .types(List.of(ConversationType.PRIVATE_CHANNEL))
+                    .excludeArchived(true)
+                    .cursor(pageCursor)
+                    .limit(200));
+            if (!response.isOk()) {
+                throw new IOException("Slack failed to list channels of a user: " + response.getError());
+            }
+            response.getChannels().stream().map(Conversation::getId).forEach(channelIdsBuilder::add);
+            cursor = response.getResponseMetadata() == null ? null : response.getResponseMetadata().getNextCursor();
+            if (Strings.isNullOrEmpty(cursor)) {
+                break;
+            }
+        }
+        return channelIdsBuilder.build();
+    }
+
+    private Set<String> getLinkedChannelIds(ConfigAdmin configAdmin) {
+        if (configAdmin.getSlack() == null || configAdmin.getSlack().getChannelLinks() == null) {
+            return ImmutableSet.of();
+        }
+        return configAdmin.getSlack().getChannelLinks().stream()
+                .map(SlackChannelLink::getChannelId)
+                .collect(Collectors.toSet());
     }
 
     @Override
@@ -369,12 +441,12 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         if (legacyTokenRejected.getIfPresent(cacheKey) != null) {
             return false;
         }
-        // A config token is weaker proof than an OAuth authorization, never let it displace one
-        boolean isTeamOwnedByAnother = getProjectIdByTeamId(teamId)
+        // A config token is weaker proof than an OAuth authorization, never let it join the workspace of another account
+        boolean isTeamOwnedByAnother = getProjectIdsByTeamId(teamId).stream()
                 .filter(ownerProjectId -> !ownerProjectId.equals(projectId))
-                .flatMap(this::getAuth)
-                .filter(auth -> teamId.equals(auth.getTeamId()))
-                .isPresent();
+                .flatMap(ownerProjectId -> getAuth(ownerProjectId).stream())
+                .anyMatch(auth -> teamId.equals(auth.getTeamId())
+                        && !auth.getAccountId().equals(project.getAccountId()));
         if (!isTeamOwnedByAnother) {
             try {
                 AuthTestResponse authTest = slackClientProvider.getClientWithToken(accessToken).authTest(r -> r);
@@ -407,10 +479,61 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
     }
 
     @Override
-    public Optional<String> getProjectIdByTeamId(String teamId) {
+    public List<Project> getAuthorizedProjects(String teamId) {
+        if (getTeamMapping(teamId).map(SlackTeamMapping::getAllProjectsMapped).orElse(null) != Boolean.TRUE) {
+            mapAllProjects(teamId);
+        }
+        return getProjectIdsByTeamId(teamId).stream()
+                .flatMap(projectId -> projectStore.getProject(projectId, false).stream())
+                .filter(project -> isAuthorizedForTeam(project, teamId))
+                .collect(ImmutableList.toImmutableList());
+    }
+
+    private Optional<SlackTeamMapping> getTeamMapping(String teamId) {
         return Optional.ofNullable(teamMappingSchema.fromItem(
-                        teamMappingSchema.table().getItem(teamMappingSchema.primaryKey(Map.of("teamId", teamId)))))
-                .map(SlackTeamMapping::getProjectId);
+                teamMappingSchema.table().getItem(teamMappingSchema.primaryKey(Map.of("teamId", teamId)))));
+    }
+
+    private Set<String> getProjectIdsByTeamId(String teamId) {
+        return Stream.concat(
+                        getTeamMapping(teamId).map(SlackTeamMapping::getProjectId).stream(),
+                        StreamSupport.stream(teamProjectMappingSchema.table().query(new QuerySpec()
+                                        .withHashKey(teamProjectMappingSchema.partitionKey(Map.of("teamId", teamId)))
+                                        .withRangeKeyCondition(new RangeKeyCondition(teamProjectMappingSchema.rangeKeyName())
+                                                .beginsWith(teamProjectMappingSchema.rangeValuePartial(Map.of()))))
+                                .spliterator(), false)
+                                .map(teamProjectMappingSchema::fromItem)
+                                .map(SlackTeamProjectMapping::getProjectId))
+                .collect(ImmutableSet.toImmutableSet());
+    }
+
+    /**
+     * Projects connected before {@link SlackTeamProjectMapping} existed are not in it. Search for them once, or every so
+     * often as long as there are none.
+     */
+    private void mapAllProjects(String teamId) {
+        if (teamIdsScanned.asMap().putIfAbsent(teamId, Boolean.TRUE) != null) {
+            return;
+        }
+        log.info("Searching all projects for teamId {}", teamId);
+        try {
+            List<Project> projects = new ArrayList<>();
+            projectStore.listAllProjects(project -> {
+                com.smotana.clearflask.api.model.Slack slackConfig =
+                        project.getVersionedConfigAdmin().getConfig().getSlack();
+                if (slackConfig != null && teamId.equals(slackConfig.getTeamId())) {
+                    storeTeamMapping(project, teamId);
+                    projects.add(project);
+                }
+            });
+            if (!projects.isEmpty()) {
+                getTeamMapping(teamId).ifPresent(mapping -> teamMappingSchema.table().putItem(teamMappingSchema.toItem(
+                        mapping.toBuilder().allProjectsMapped(true).build())));
+            }
+        } catch (RuntimeException ex) {
+            teamIdsScanned.invalidate(teamId);
+            throw ex;
+        }
     }
 
     @Override
@@ -422,11 +545,23 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         String previousTeamId = configPrevious.map(ConfigAdmin::getSlack)
                 .map(com.smotana.clearflask.api.model.Slack::getTeamId)
                 .orElse(null);
+        Optional<SlackAuth> authOpt = getAuth(configAdmin.getProjectId());
         // Unchanged values are not rejected so that projects connected before SlackAuth existed can still be saved
         if (teamId.equals(previousTeamId)) {
+            Set<String> newChannelIds = Sets.difference(
+                    getLinkedChannelIds(configAdmin),
+                    configPrevious.map(this::getLinkedChannelIds).orElse(ImmutableSet.of()));
+            if (newChannelIds.isEmpty()) {
+                return;
+            }
+            if (authOpt.isEmpty() && projectStore.getProject(configAdmin.getProjectId(), false)
+                    .filter(project -> isAuthorizedForTeam(project, teamId))
+                    .isPresent()) {
+                authOpt = getAuth(configAdmin.getProjectId());
+            }
+            validateNewChannels(teamId, authOpt, newChannelIds);
             return;
         }
-        Optional<SlackAuth> authOpt = getAuth(configAdmin.getProjectId());
         // An older authorization that is not in use was left behind by a disconnect or an unfinished setup
         if (authOpt.isPresent()
                 && !authOpt.get().getTeamId().equals(previousTeamId)
@@ -434,8 +569,41 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
             deleteAuth(configAdmin.getProjectId());
             authOpt = Optional.empty();
         }
-        if (authOpt.filter(auth -> teamId.equals(auth.getTeamId())).isEmpty()) {
-            throw new ApiException(Response.Status.BAD_REQUEST, "Slack workspace is not authorized for this project, please re-authorize Slack");
+        validateNewChannels(teamId, authOpt, getLinkedChannelIds(configAdmin));
+    }
+
+    private void validateNewChannels(String teamId, Optional<SlackAuth> authOpt, Set<String> channelIds) {
+        SlackAuth auth = authOpt
+                .filter(a -> teamId.equals(a.getTeamId()))
+                .orElseThrow(() -> new ApiException(Response.Status.BAD_REQUEST, "Slack workspace is not authorized for this project, please re-authorize Slack"));
+        MethodsClient client = slackClientProvider.getClientWithToken(auth.getAccessToken());
+        try {
+            Set<String> privateChannelIds = null;
+            for (String channelId : channelIds) {
+                if (channelId.equals(auth.getSelectedChannelId())) {
+                    continue;
+                }
+                ConversationsInfoResponse response = client.conversationsInfo(r -> r.channel(channelId));
+                if (response.isOk()
+                        && !response.getChannel().isPrivate()
+                        && !response.getChannel().isIm()
+                        && !response.getChannel().isMpim()) {
+                    continue;
+                }
+                if (!response.isOk() && !"channel_not_found".equals(response.getError())) {
+                    throw new IOException("Slack failed to describe a channel: " + response.getError());
+                }
+                if (privateChannelIds == null) {
+                    privateChannelIds = fetchPrivateChannelIdsOfUser(client, auth);
+                }
+                if (!privateChannelIds.contains(channelId)) {
+                    throw new ApiException(Response.Status.BAD_REQUEST, "To link a private Slack channel, invite ClearFlask to it"
+                            + " and connect Slack again using an account that is a member of the channel");
+                }
+            }
+        } catch (IOException | SlackApiException ex) {
+            log.warn("Failed to verify new Slack channels of project {}", auth.getProjectId(), ex);
+            throw new ApiException(Response.Status.SERVICE_UNAVAILABLE, "Could not verify the Slack channel, please try again or re-authorize Slack", ex);
         }
     }
 
@@ -458,7 +626,6 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                 .ifPresent(previousTeamId -> deleteTeamMapping(previousTeamId, projectId));
         if (!Strings.isNullOrEmpty(teamId)) {
             projectStore.getProject(projectId, false)
-                    .filter(project -> isAuthorizedForTeam(project, teamId))
                     .ifPresent(project -> storeTeamMapping(project, teamId));
         }
 
@@ -467,18 +634,32 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         autoJoinNewChannels(configPrevious, configAdmin);
     }
 
-    @Override
-    public void storeTeamMapping(Project project, String teamId) {
-        teamMappingSchema.table().putItem(teamMappingSchema.toItem(SlackTeamMapping.builder()
+    private void storeTeamMapping(Project project, String teamId) {
+        teamProjectMappingSchema.table().putItem(teamProjectMappingSchema.toItem(SlackTeamProjectMapping.builder()
                 .teamId(teamId)
-                .accountId(project.getAccountId())
                 .projectId(project.getProjectId())
                 .updatedEpochMs(Instant.now().toEpochMilli())
                 .build()));
-        log.info("Updated Slack team mapping for teamId {} -> projectId {}", teamId, project.getProjectId());
+        try {
+            teamMappingSchema.table().putItem(new PutItemSpec()
+                    .withItem(teamMappingSchema.toItem(SlackTeamMapping.builder()
+                            .teamId(teamId)
+                            .accountId(project.getAccountId())
+                            .projectId(project.getProjectId())
+                            .updatedEpochMs(Instant.now().toEpochMilli())
+                            .build()))
+                    .withConditionExpression("attribute_not_exists(#partitionKey)")
+                    .withNameMap(Map.of("#partitionKey", teamMappingSchema.partitionKeyName())));
+            log.info("Added Slack team mapping for teamId {} -> projectId {}", teamId, project.getProjectId());
+        } catch (ConditionalCheckFailedException ex) {
+            // Already mapped, possibly to another project linked to the same workspace
+        }
     }
 
     private void deleteTeamMapping(String teamId, String projectId) {
+        teamProjectMappingSchema.table().deleteItem(teamProjectMappingSchema.primaryKey(Map.of(
+                "teamId", teamId,
+                "projectId", projectId)));
         try {
             teamMappingSchema.table().deleteItem(new DeleteItemSpec()
                     .withPrimaryKey(teamMappingSchema.primaryKey(Map.of("teamId", teamId)))
@@ -1016,10 +1197,14 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
             return Futures.immediateFuture(Optional.empty());
         }
 
-        // Find channel link
-        Optional<SlackChannelLink> channelLinkOpt = slackConfig.getChannelLinks().stream()
-                .filter(link -> idea.getCategoryId().equals(link.getCategoryId()))
-                .findFirst();
+        // Find the Slack message for this post
+        Optional<SlackMessageMapping> mappingOpt = getMessageMappingByPostId(project.getProjectId(), idea.getIdeaId());
+        if (mappingOpt.isEmpty()) {
+            return Futures.immediateFuture(Optional.empty());
+        }
+
+        // Find link of the channel the message is in
+        Optional<SlackChannelLink> channelLinkOpt = findChannelLink(slackConfig, mappingOpt.get().getChannelId(), idea.getCategoryId());
 
         if (channelLinkOpt.isEmpty()) {
             return Futures.immediateFuture(Optional.empty());
@@ -1029,12 +1214,6 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
 
         // Check if syncCommentsToReplies is enabled
         if (link.getSyncCommentsToReplies() == Boolean.FALSE) {
-            return Futures.immediateFuture(Optional.empty());
-        }
-
-        // Find the Slack message for this post
-        Optional<SlackMessageMapping> mappingOpt = getMessageMappingByPostId(project.getProjectId(), idea.getIdeaId());
-        if (mappingOpt.isEmpty()) {
             return Futures.immediateFuture(Optional.empty());
         }
 
@@ -1115,10 +1294,14 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
             return Futures.immediateFuture(Optional.empty());
         }
 
-        // Find channel link
-        Optional<SlackChannelLink> channelLinkOpt = slackConfig.getChannelLinks().stream()
-                .filter(link -> idea.getCategoryId().equals(link.getCategoryId()))
-                .findFirst();
+        // Find the Slack message for this post
+        Optional<SlackMessageMapping> postMappingOpt = getMessageMappingByPostId(project.getProjectId(), idea.getIdeaId());
+        if (postMappingOpt.isEmpty()) {
+            return Futures.immediateFuture(Optional.empty());
+        }
+
+        // Find link of the channel the message is in
+        Optional<SlackChannelLink> channelLinkOpt = findChannelLink(slackConfig, postMappingOpt.get().getChannelId(), idea.getCategoryId());
 
         if (channelLinkOpt.isEmpty()) {
             return Futures.immediateFuture(Optional.empty());
@@ -1128,12 +1311,6 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
 
         // Check if syncCommentsToReplies is enabled
         if (link.getSyncCommentsToReplies() == Boolean.FALSE) {
-            return Futures.immediateFuture(Optional.empty());
-        }
-
-        // Find the Slack message for this post
-        Optional<SlackMessageMapping> postMappingOpt = getMessageMappingByPostId(project.getProjectId(), idea.getIdeaId());
-        if (postMappingOpt.isEmpty()) {
             return Futures.immediateFuture(Optional.empty());
         }
 
@@ -1224,10 +1401,14 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
             return Futures.immediateFuture(Optional.empty());
         }
 
-        // Find channel link
-        Optional<SlackChannelLink> channelLinkOpt = slackConfig.getChannelLinks().stream()
-                .filter(link -> idea.getCategoryId().equals(link.getCategoryId()))
-                .findFirst();
+        // Find existing Slack message
+        Optional<SlackMessageMapping> mappingOpt = getMessageMappingByPostId(project.getProjectId(), idea.getIdeaId());
+        if (mappingOpt.isEmpty()) {
+            return Futures.immediateFuture(Optional.empty());
+        }
+
+        // Find link of the channel the message is in
+        Optional<SlackChannelLink> channelLinkOpt = findChannelLink(slackConfig, mappingOpt.get().getChannelId(), idea.getCategoryId());
 
         if (channelLinkOpt.isEmpty()) {
             return Futures.immediateFuture(Optional.empty());
@@ -1237,12 +1418,6 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
 
         // Check if syncStatusUpdates is enabled
         if (link.getSyncStatusUpdates() == Boolean.FALSE) {
-            return Futures.immediateFuture(Optional.empty());
-        }
-
-        // Find existing Slack message
-        Optional<SlackMessageMapping> mappingOpt = getMessageMappingByPostId(project.getProjectId(), idea.getIdeaId());
-        if (mappingOpt.isEmpty()) {
             return Futures.immediateFuture(Optional.empty());
         }
 
@@ -1313,10 +1488,14 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
             return Futures.immediateFuture(Optional.empty());
         }
 
-        // Find channel link
-        Optional<SlackChannelLink> channelLinkOpt = slackConfig.getChannelLinks().stream()
-                .filter(link -> idea.getCategoryId().equals(link.getCategoryId()))
-                .findFirst();
+        // Find existing Slack message
+        Optional<SlackMessageMapping> mappingOpt = getMessageMappingByPostId(project.getProjectId(), idea.getIdeaId());
+        if (mappingOpt.isEmpty()) {
+            return Futures.immediateFuture(Optional.empty());
+        }
+
+        // Find link of the channel the message is in
+        Optional<SlackChannelLink> channelLinkOpt = findChannelLink(slackConfig, mappingOpt.get().getChannelId(), idea.getCategoryId());
 
         if (channelLinkOpt.isEmpty()) {
             return Futures.immediateFuture(Optional.empty());
@@ -1326,12 +1505,6 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
 
         // Check if syncResponseUpdates is enabled
         if (link.getSyncResponseUpdates() == Boolean.FALSE) {
-            return Futures.immediateFuture(Optional.empty());
-        }
-
-        // Find existing Slack message
-        Optional<SlackMessageMapping> mappingOpt = getMessageMappingByPostId(project.getProjectId(), idea.getIdeaId());
-        if (mappingOpt.isEmpty()) {
             return Futures.immediateFuture(Optional.empty());
         }
 
@@ -1385,6 +1558,14 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         }
         return slackConfig.getChannelLinks().stream()
                 .filter(link -> channelId.equals(link.getChannelId()))
+                .findFirst();
+    }
+
+    /** An earlier channel of the post may since have been unlinked, or linked to another category. */
+    private Optional<SlackChannelLink> findChannelLink(com.smotana.clearflask.api.model.Slack slackConfig, String channelId, String categoryId) {
+        return slackConfig.getChannelLinks().stream()
+                .filter(link -> channelId.equals(link.getChannelId()))
+                .filter(link -> categoryId.equals(link.getCategoryId()))
                 .findFirst();
     }
 
