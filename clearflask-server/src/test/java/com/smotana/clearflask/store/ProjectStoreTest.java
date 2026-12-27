@@ -9,6 +9,9 @@ import com.google.inject.Inject;
 import com.google.inject.util.Modules;
 import com.kik.config.ice.ConfigSystem;
 import com.smotana.clearflask.api.model.ConfigAdmin;
+import com.smotana.clearflask.api.model.EmailSignup;
+import com.smotana.clearflask.api.model.Onboarding;
+import com.smotana.clearflask.api.model.Users;
 import com.smotana.clearflask.api.model.VersionedConfig;
 import com.smotana.clearflask.api.model.VersionedConfigAdmin;
 import com.smotana.clearflask.store.ProjectStore.Project;
@@ -23,6 +26,7 @@ import io.dataspray.singletable.SingleTable;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.Test;
 
+import java.time.Instant;
 import java.util.Optional;
 
 import static org.junit.Assert.*;
@@ -106,6 +110,40 @@ public class ProjectStoreTest extends AbstractTest {
                         .build()).build();
         assertEquals(Optional.of(c1), store.getProject(newProject, true).map(Project::getVersionedConfig));
         assertEquals(Optional.of(c1), store.getProject(newProject, false).map(Project::getVersionedConfig));
+    }
+
+    @Test(timeout = 10_000L)
+    public void recordsWhenSignInRulesAreNarrowed() throws Exception {
+        String projectId = "restricted";
+        VersionedConfigAdmin config = ModelUtil.createEmptyConfig(projectId);
+        store.createProject(IdUtil.randomId(), projectId, config);
+        EmailSignup email = new EmailSignup(EmailSignup.ModeEnum.SIGNUPANDLOGIN, EmailSignup.PasswordEnum.NONE,
+                EmailSignup.VerificationEnum.NONE, null);
+
+        assertNull(restrictedAtAfter(projectId, config, Onboarding.VisibilityEnum.PUBLIC, email));
+        Instant madePrivate = restrictedAtAfter(projectId, config, Onboarding.VisibilityEnum.PRIVATE, email);
+        assertNotNull(madePrivate);
+        assertEquals(madePrivate, restrictedAtAfter(projectId, config, Onboarding.VisibilityEnum.PRIVATE, email));
+        Instant domainLimited = restrictedAtAfter(projectId, config, Onboarding.VisibilityEnum.PRIVATE,
+                email.toBuilder().allowedDomains(ImmutableList.of("a.com")).build());
+        assertTrue(domainLimited.isAfter(madePrivate));
+        assertEquals(domainLimited, restrictedAtAfter(projectId, config, Onboarding.VisibilityEnum.PRIVATE,
+                email.toBuilder().allowedDomains(ImmutableList.of("a.com", "b.com")).build()));
+        Instant domainRemoved = restrictedAtAfter(projectId, config, Onboarding.VisibilityEnum.PRIVATE,
+                email.toBuilder().allowedDomains(ImmutableList.of("b.com")).build());
+        assertTrue(domainRemoved.isAfter(domainLimited));
+        assertTrue(restrictedAtAfter(projectId, config, Onboarding.VisibilityEnum.PRIVATE, null).isAfter(domainRemoved));
+    }
+
+    private Instant restrictedAtAfter(String projectId, VersionedConfigAdmin config, Onboarding.VisibilityEnum visibility, EmailSignup email) throws Exception {
+        Thread.sleep(5);
+        Users users = config.getConfig().getUsers();
+        store.updateConfig(projectId, Optional.empty(), config.toBuilder().config(config.getConfig().toBuilder()
+                .users(users.toBuilder().onboarding(users.getOnboarding().toBuilder()
+                        .visibility(visibility)
+                        .notificationMethods(users.getOnboarding().getNotificationMethods().toBuilder().email(email).build())
+                        .build()).build()).build()).build(), false);
+        return store.getProject(projectId, false).get().getModel().getAccessRestrictedAt();
     }
 
     @Test(timeout = 10_000L)

@@ -58,6 +58,7 @@ import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.security.AuthCookie;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext.ExtendedPrincipal;
+import com.smotana.clearflask.web.security.ProjectAccess;
 import com.smotana.clearflask.web.security.Role;
 import com.smotana.clearflask.web.security.UserBindUtil;
 import lombok.extern.slf4j.Slf4j;
@@ -318,7 +319,8 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
 
         UserSession session = userStore.createSession(
                 user,
-                Instant.now().plus(config.sessionExpiry()).getEpochSecond());
+                Instant.now().plus(config.sessionExpiry()).getEpochSecond(),
+                authCookie.isHostCookie(USER_AUTH_COOKIE_NAME_PREFIX + projectId));
         authCookie.setAuthCookie(request, response, USER_AUTH_COOKIE_NAME_PREFIX + projectId, session.getSessionId(), session.getTtlInEpochSec());
 
         if (balance > 0L) {
@@ -475,13 +477,24 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             throw new ApiException(Response.Status.BAD_REQUEST, "Password or token must be supplied");
         }
 
-        UserSession session = userStore.createSession(
-                user,
-                Instant.now().plus(config.sessionExpiry()).getEpochSecond());
-        authCookie.setAuthCookie(request, response, USER_AUTH_COOKIE_NAME_PREFIX + projectId, session.getSessionId(), session.getTtlInEpochSec());
-
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
+        ProjectAccess.Admission admission = ProjectAccess.check(project, user);
+        if (admission == ProjectAccess.Admission.REFUSED) {
+            throw new ApiException(Response.Status.UNAUTHORIZED, "This project no longer allows you to sign in this way");
+        } else if (admission == ProjectAccess.Admission.EMAIL_UNVERIFIED) {
+            if (!Strings.isNullOrEmpty(userLogin.getPassword())) {
+                throw new ApiException(Response.Status.UNAUTHORIZED, "Verify your email by signing in with a code sent to it");
+            }
+            user = userStore.claimVerifiedEmail(projectId, user.getUserId(), user.getEmail());
+        }
+
+        UserSession session = userStore.createSession(
+                user,
+                Instant.now().plus(config.sessionExpiry()).getEpochSecond(),
+                authCookie.isHostCookie(USER_AUTH_COOKIE_NAME_PREFIX + projectId));
+        authCookie.setAuthCookie(request, response, USER_AUTH_COOKIE_NAME_PREFIX + projectId, session.getSessionId(), session.getTtlInEpochSec());
+
         return user.toUserMeWithBalance(project.getIntercomEmailToIdentityFun());
     }
 

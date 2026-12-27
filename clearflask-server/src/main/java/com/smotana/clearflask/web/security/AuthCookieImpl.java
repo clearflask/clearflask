@@ -11,6 +11,7 @@ import com.kik.config.ice.annotations.DefaultValue;
 import com.smotana.clearflask.util.RealCookie;
 import com.smotana.clearflask.util.RealCookie.SameSite;
 import com.smotana.clearflask.web.resource.AccountResource;
+import com.smotana.clearflask.web.resource.UserResource;
 import lombok.NonNull;
 import lombok.extern.slf4j.Slf4j;
 
@@ -27,7 +28,7 @@ import javax.servlet.http.HttpServletResponse;
  *     <li>Cookies are host-only (no {@code Domain} attribute). A cookie set with {@code Domain=clearflask.com} is
  *     sent to every {@code *.clearflask.com} subdomain, which handed the dashboard session to any project's custom
  *     JS via same-origin {@code /api} calls.</li>
- *     <li>Account-level cookies use the {@code __Host-} prefix on secure deployments so a subdomain cannot plant a
+ *     <li>All auth cookies use the {@code __Host-} prefix on secure deployments so a subdomain cannot plant a
  *     same-named cookie (session fixation / login CSRF / lockout) that would shadow the real one.</li>
  *     <li>Account-level cookies are {@code SameSite=Lax}: the dashboard is never embedded cross-site, so there is no
  *     reason to send them on cross-site requests. User cookies stay {@code SameSite=None} because project portals
@@ -53,7 +54,8 @@ public class AuthCookieImpl implements AuthCookie {
 
     @Override
     public String wireName(String cookieName) {
-        if (config.authCookieSecure() && ACCOUNT_LEVEL_COOKIE_NAMES.contains(cookieName)) {
+        if (config.authCookieSecure()
+                && (ACCOUNT_LEVEL_COOKIE_NAMES.contains(cookieName) || isUserCookie(cookieName))) {
             return HOST_PREFIX + cookieName;
         }
         return cookieName;
@@ -95,6 +97,10 @@ public class AuthCookieImpl implements AuthCookie {
         expireLegacyDomainCookie(request, response, cookieName);
     }
 
+    private boolean isUserCookie(String cookieName) {
+        return cookieName.startsWith(UserResource.USER_AUTH_COOKIE_NAME_PREFIX);
+    }
+
     private SameSite sameSiteFor(String cookieName) {
         if (!config.authCookieSecure()) {
             // SameSite=None requires Secure, fall back to the strictest mode
@@ -124,6 +130,19 @@ public class AuthCookieImpl implements AuthCookie {
                 .sameSite(config.authCookieSecure() ? SameSite.NONE : SameSite.STRICT)
                 .build()
                 .addToResponse(response);
+        // User cookies were also issued host-only under their plain name
+        if (isUserCookie(cookieName) && isHostCookie(cookieName)) {
+            RealCookie.builder()
+                    .name(cookieName)
+                    .value("")
+                    .path("/")
+                    .secure(true)
+                    .httpOnly(true)
+                    .ttlInEpochSec(0L)
+                    .sameSite(SameSite.NONE)
+                    .build()
+                    .addToResponse(response);
+        }
     }
 
     public static Module module() {

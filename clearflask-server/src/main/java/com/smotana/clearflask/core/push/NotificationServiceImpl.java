@@ -32,6 +32,7 @@ import com.smotana.clearflask.store.CommentStore.CommentModel;
 import com.smotana.clearflask.store.IdeaStore.IdeaModel;
 import com.smotana.clearflask.store.NotificationStore;
 import com.smotana.clearflask.store.NotificationStore.NotificationModel;
+import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.ProjectStore.InvitationModel;
 import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.UserStore;
@@ -40,6 +41,7 @@ import com.smotana.clearflask.store.VoteStore;
 import com.smotana.clearflask.store.VoteStore.ListResponse;
 import com.smotana.clearflask.store.VoteStore.TransactionModel;
 import com.smotana.clearflask.web.Application;
+import com.smotana.clearflask.web.security.ProjectAccess;
 import com.smotana.clearflask.web.security.Sanitizer;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
@@ -102,6 +104,8 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
     private VoteStore voteStore;
     @Inject
     private UserStore userStore;
+    @Inject
+    private ProjectStore projectStore;
     @Inject
     private OnCommentReply onCommentReply;
     @Inject
@@ -197,10 +201,15 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             String link = "https://" + Project.getHostname(configAdmin, configApp) + "/post/" + idea.getIdeaId();
 
             Set<String> userSeen = Sets.newHashSet();
-            BiConsumer<SubscriptionAction, UserModel> sendToUser = (subscriptionAction, user) -> {
-                if (!userSeen.add(user.getUserId())) {
+            BiConsumer<SubscriptionAction, UserModel> sendToUser = (subscriptionAction, subscriber) -> {
+                if (!userSeen.add(subscriber.getUserId())) {
                     return;
                 }
+                Optional<UserModel> recipientOpt = getRecipient(projectStore.getProject(idea.getProjectId(), true), subscriber);
+                if (!recipientOpt.isPresent()) {
+                    return;
+                }
+                UserModel user = recipientOpt.get();
 
                 try {
                     notificationStore.notificationCreate(new NotificationModel(
@@ -251,12 +260,17 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
     }
 
     @Override
-    public void onCreditChanged(ConfigAdmin configAdmin, UserModel user, TransactionModel transaction) {
+    public void onCreditChanged(ConfigAdmin configAdmin, UserModel recipient, TransactionModel transaction) {
         if (!config.enabled()) {
             log.debug("Not enabled, skipping");
             return;
         }
         submit(() -> {
+            Optional<UserModel> recipientOpt = getRecipient(projectStore.getProject(recipient.getProjectId(), true), recipient);
+            if (!recipientOpt.isPresent()) {
+                return;
+            }
+            UserModel user = recipientOpt.get();
             String link = "https://" + Project.getHostname(configAdmin, configApp) + "/transaction";
 
             try {
@@ -322,7 +336,11 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                         userId, comment.getCommentId());
                 return;
             }
-            UserModel user = userOpt.get();
+            Optional<UserModel> recipientOpt = getRecipient(projectStore.getProject(idea.getProjectId(), true), userOpt.get());
+            if (!recipientOpt.isPresent()) {
+                return;
+            }
+            UserModel user = recipientOpt.get();
             AuthorType userAuthorType = parentCommentOpt.isPresent()
                     ? AuthorType.COMMENT_REPLY
                     : AuthorType.IDEA_REPLY;
@@ -586,14 +604,17 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                 ListResponse<VoteStore.VoteModel> subscriptionsBatch = voteStore.voteListByTarget(projectId, idea.getCategoryId(), cursor);
                 cursor = subscriptionsBatch.getCursorOpt();
 
-                ImmutableMap<String, UserModel> subscribersBatch = userStore.getUsers(
+                ImmutableList<UserModel> subscribersBatch = userStore.getUsers(
                         projectId,
                         subscriptionsBatch.getItems().stream()
                                 .map(VoteStore.VoteModel::getUserId)
-                                .collect(ImmutableList.toImmutableList()));
+                                .collect(ImmutableList.toImmutableList()))
+                        .values().stream()
+                        .flatMap(user -> getRecipient(Optional.of(project), user).stream())
+                        .collect(ImmutableList.toImmutableList());
 
                 try {
-                    notificationStore.notificationsCreate(subscribersBatch.values().stream()
+                    notificationStore.notificationsCreate(subscribersBatch.stream()
                             .map(user -> new NotificationModel(
                                     projectId,
                                     user.getUserId(),
@@ -608,7 +629,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                     log.warn("Failed to send in-app notification", ex);
                 }
 
-                subscribersBatch.values().forEach(user -> {
+                subscribersBatch.forEach(user -> {
                     Optional<String> authTokenOpt = Optional.empty();
                     try {
                         if (user.isEmailNotify() && !Strings.isNullOrEmpty(user.getEmail())) {
@@ -637,12 +658,17 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
     }
 
     @Override
-    public void onPostCreatedOnBehalfOf(Project project, IdeaModel idea, UserModel author) {
+    public void onPostCreatedOnBehalfOf(Project project, IdeaModel idea, UserModel recipient) {
         if (!config.enabled()) {
             log.debug("Not enabled, skipping");
             return;
         }
         submit(() -> {
+            Optional<UserModel> recipientOpt = getRecipient(Optional.of(project), recipient);
+            if (!recipientOpt.isPresent()) {
+                return;
+            }
+            UserModel author = recipientOpt.get();
             ConfigAdmin configAdmin = project.getVersionedConfigAdmin().getConfig();
             String link = "https://"
                     + Project.getHostname(configAdmin, configApp)
@@ -753,6 +779,22 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                 log.warn("Failed to send email notification", ex);
             }
         });
+    }
+
+    /** Content of a private project is only sent to users that may access it. */
+    private Optional<UserModel> getRecipient(Optional<Project> projectOpt, UserModel user) {
+        ProjectAccess.Admission admission = projectOpt.map(project -> ProjectAccess.check(project, user))
+                .orElse(ProjectAccess.Admission.ADMITTED);
+        switch (admission) {
+            case ADMITTED:
+                return Optional.of(user);
+            case EMAIL_UNVERIFIED:
+                // Whoever reads that email could sign in, but the subscribed browser may be someone else's
+                return Optional.of(user.toBuilder().browserPushToken(null).build());
+            default:
+                log.debug("Not notifying user without access, projectId {} userId {}", user.getProjectId(), user.getUserId());
+                return Optional.empty();
+        }
     }
 
     private Subscribers getSubscribers(IdeaModel idea, Optional<UserModel> senderOpt) {

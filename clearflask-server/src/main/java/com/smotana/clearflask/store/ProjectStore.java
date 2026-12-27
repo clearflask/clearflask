@@ -13,6 +13,7 @@ import com.smotana.clearflask.web.Application;
 import io.dataspray.singletable.DynamoTable;
 import lombok.*;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Consumer;
@@ -199,6 +200,12 @@ public interface ProjectStore {
          * Currently only for ElasticSearch schema updates
          */
         Long projectVersion;
+
+        /**
+         * Last time the project became private or a private project narrowed who may sign in. Users that joined before
+         * then have to satisfy the current sign-in rules. Null if it has not happened since this is recorded.
+         */
+        Instant accessRestrictedAt;
     }
 
     @Value

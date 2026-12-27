@@ -1418,6 +1418,10 @@ const ProjectSettingsUsersOnboardingInternal = (props: {
             />
             <Collapse mountOnEnter in={visibility === Admin.OnboardingVisibilityEnum.Private}
                       classes={{ wrapperInner: classes.usersOnboardOptions }}>
+              <Typography variant="caption" component="p">
+                Existing guests and email users who do not match these options lose access. Moderators, SSO and OAuth
+                users keep it, others may be asked to verify their email.
+              </Typography>
               <FormControlLabel
                 label={(
                   <span className={classes.usersInlineTextField}>

@@ -24,7 +24,6 @@ import javax.ws.rs.core.UriInfo;
 import javax.ws.rs.sse.SseEventSink;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.util.Collections;
 import java.util.Optional;
 
 import static org.junit.Assert.*;
@@ -136,7 +135,7 @@ public class LlmAuthorizationTest {
         path.putSingle("projectId", "project");
         when(uri.getPathParameters()).thenReturn(path);
         when(context.getUriInfo()).thenReturn(uri);
-        when(context.getCookies()).thenReturn(Collections.emptyMap());
+        when(context.getHeaders()).thenReturn(new MultivaluedHashMap<>());
         when(context.getHeaderString(AuthenticationFilter.EXTERNAL_API_AUTH_HEADER_NAME_TOKEN)).thenReturn("test-key");
         filter.filter(context);
         ArgumentCaptor<SecurityContext> security = ArgumentCaptor.forClass(SecurityContext.class);

@@ -63,6 +63,12 @@ public interface UserStore {
     /** Replaces the stored password hash without any other side effect; for upgrading the hash scheme after a successful login. */
     UserModel rehashPassword(String projectId, String userId, String passwordHash);
 
+    /**
+     * Records that the user proved ownership of their email. Whoever used the account before that did not, so their
+     * sessions, emailed links, push subscriptions and password stop working.
+     */
+    UserModel claimVerifiedEmail(String projectId, String userId, String email);
+
     UserModel userCommentVoteUpdateBloom(String projectId, String userId, String commentId);
 
     UserModel userExpressUpdateBloom(String projectId, String userId, String ideaId);
@@ -101,12 +107,22 @@ public interface UserStore {
 
     UserModel createOrGet(String projectId, String guid, Supplier<Optional<String>> emailOptSupplier, Supplier<Optional<String>> nameOptSupplier, boolean isMod);
 
+    /**
+     * Marks sessions that were issued for a cookie with the {@code __Host-} prefix. A marked session is refused when it
+     * arrives in a cookie without that prefix, which a sibling subdomain could have planted.
+     */
+    String HOST_COOKIE_SESSION_ID_PREFIX = "h";
+
     /** Session ids are bearer secrets: they must be unpredictable, never time-ordered like the other ids. */
-    default String genUserSessionId() {
-        return IdUtil.randomId();
+    default String genUserSessionId(boolean isHostCookie) {
+        return (isHostCookie ? HOST_COOKIE_SESSION_ID_PREFIX : "") + IdUtil.randomId();
     }
 
-    UserSession createSession(UserModel user, long ttlInEpochSec);
+    /**
+     * @param isHostCookie Whether the session will be sent in a cookie with the {@code __Host-} prefix, see
+     *                     {@link com.smotana.clearflask.web.security.AuthCookie#isHostCookie}
+     */
+    UserSession createSession(UserModel user, long ttlInEpochSec, boolean isHostCookie);
 
     Optional<UserSession> getSession(String sessionId);
 

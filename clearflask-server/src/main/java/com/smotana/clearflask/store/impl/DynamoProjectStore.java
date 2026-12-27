@@ -27,6 +27,7 @@ import com.smotana.clearflask.store.VoteStore.VoteValue;
 import com.smotana.clearflask.util.*;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
+import com.smotana.clearflask.web.security.ProjectAccess;
 import com.smotana.clearflask.web.security.Sanitizer;
 import io.dataspray.singletable.IndexSchema;
 import io.dataspray.singletable.ShardPageResult;
@@ -260,7 +261,8 @@ public class DynamoProjectStore implements ProjectStore {
                 versionedConfigAdmin.getConfig().getSchemaVersion(),
                 ImmutableSet.of(),
                 gson.toJson(versionedConfigAdmin.getConfig()),
-                PROJECT_VERSION_LATEST);
+                PROJECT_VERSION_LATEST,
+                null);
         try {
             ImmutableList.Builder<TransactWriteItem> transactionsBuilder = ImmutableList.<TransactWriteItem>builder()
                     .add(new TransactWriteItem().withPut(new Put()
@@ -362,6 +364,12 @@ public class DynamoProjectStore implements ProjectStore {
             nameMap.put("#schemaVersion", "schemaVersion");
             valMap.put(":schemaVersion", versionedConfigAdmin.getConfig().getSchemaVersion());
             setUpdates.add("#schemaVersion = :schemaVersion");
+
+            if (ProjectAccess.isRestricted(project.getVersionedConfigAdmin().getConfig(), versionedConfigAdmin.getConfig())) {
+                nameMap.put("#accessRestrictedAt", "accessRestrictedAt");
+                valMap.put(":accessRestrictedAt", projectSchema.toDynamoValue("accessRestrictedAt", Instant.now()));
+                setUpdates.add("#accessRestrictedAt = :accessRestrictedAt");
+            }
 
             if (previousVersionOpt.isPresent()) {
                 valMap.put(":previousVersion", previousVersionOpt.get());
