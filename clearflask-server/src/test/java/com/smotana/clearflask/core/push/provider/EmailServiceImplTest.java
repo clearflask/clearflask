@@ -1,0 +1,181 @@
+// SPDX-FileCopyrightText: 2026 Matus Faro <matus@matus.io>
+// SPDX-License-Identifier: Apache-2.0
+package com.smotana.clearflask.core.push.provider;
+
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
+import com.amazonaws.services.simpleemailv2.AmazonSimpleEmailServiceV2;
+import com.amazonaws.services.simpleemailv2.model.SendEmailRequest;
+import com.amazonaws.services.simpleemailv2.model.SendEmailResult;
+import com.google.common.io.Resources;
+import com.google.common.util.concurrent.GuavaRateLimiters;
+import com.google.inject.Inject;
+import com.smotana.clearflask.core.ServiceInjector.Environment;
+import com.smotana.clearflask.core.push.provider.EmailService.Email;
+import com.smotana.clearflask.testutil.AbstractTest;
+import org.junit.Test;
+import org.mockito.ArgumentCaptor;
+import org.slf4j.LoggerFactory;
+
+import javax.mail.internet.InternetAddress;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.stream.Collectors;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.atLeast;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+public class EmailServiceImplTest extends AbstractTest {
+
+    @Inject
+    private EmailServiceImpl service;
+
+    private final AmazonSimpleEmailServiceV2 ses = mock(AmazonSimpleEmailServiceV2.class);
+    private final Environment env = Environment.PRODUCTION_AWS;
+
+    @Override
+    protected void configure() {
+        super.configure();
+        when(ses.sendEmail(any())).thenReturn(new SendEmailResult().withMessageId("id"));
+        bind(Environment.class).toInstance(env);
+        bind(AmazonSimpleEmailServiceV2.class).toInstance(ses);
+        install(GuavaRateLimiters.module());
+        install(EmailServiceImpl.module());
+    }
+
+    @Test(timeout = 30_000L)
+    public void testExhaustedEmailsLeaveOtherKindsWorking() throws Exception {
+        configSet(EmailServiceImpl.Config.class, "projectRateLimitShare", "0");
+        configSet(EmailServiceImpl.Config.class, "recipientLoginHourlyLimit", "0");
+        for (int i = 0; i < 200; i++) {
+            service.send(email("EMAIL_VERIFY", "project", "user" + i + "@example.test"));
+            service.send(email("COMMENT_REPLY", "project", "user" + i + "@example.test"));
+        }
+        int sent = sent().size();
+        assertTrue("Sent " + sent, sent < 200);
+
+        service.send(email("ADMIN_FORGOT_PASSWORD", "account", "admin@example.test"));
+        service.send(email("ADMIN_EMAIL_VERIFICATION", "account", "admin@example.test"));
+        assertEquals(2, sentTo("admin@example.test"));
+    }
+
+    @Test(timeout = 30_000L)
+    public void testLoginEmailsPerRecipientAreCapped() throws Exception {
+        configSet(EmailServiceImpl.Config.class, "rateLimitPerSecond", "1000");
+        for (int i = 0; i < 50; i++) {
+            service.send(email("EMAIL_VERIFY", "project" + i, i % 2 == 0 ? "victim@example.test" : "VICTIM@example.test"));
+        }
+        assertTrue("Sent " + sent().size(), sent().size() >= 10 && sent().size() <= 11);
+        service.send(email("EMAIL_VERIFY", "project", "other@example.test"));
+        assertEquals(1, sentTo("other@example.test"));
+    }
+
+    @Test(timeout = 30_000L)
+    public void testBroadcastsAreCappedPerProject() throws Exception {
+        configSet(EmailServiceImpl.Config.class, "rateLimitPerSecond", "1000");
+        configSet(EmailServiceImpl.Config.class, "projectBroadcastDailyLimit", "5");
+        for (int i = 0; i < 20; i++) {
+            service.send(email("POST_CREATED", "project", "user" + i + "@example.test"));
+        }
+        assertTrue("Sent " + sent().size(), sent().size() >= 5 && sent().size() <= 6);
+        service.send(email("POST_CREATED", "other", "other@example.test"));
+        service.send(email("COMMENT_REPLY", "project", "reply@example.test"));
+        assertEquals(1, sentTo("other@example.test"));
+        assertEquals(1, sentTo("reply@example.test"));
+    }
+
+    @Test(timeout = 30_000L)
+    public void testSingleProjectCannotUseWholeAllowance() throws Exception {
+        configSet(EmailServiceImpl.Config.class, "projectRateLimitShare", "0.0001");
+        for (int i = 0; i < 40; i++) {
+            service.send(email("COMMENT_REPLY", "project", "user" + i + "@example.test"));
+        }
+        assertTrue("Sent " + sent().size(), sent().size() < 5);
+        service.send(email("COMMENT_REPLY", "other", "other@example.test"));
+        assertEquals(1, sentTo("other@example.test"));
+    }
+
+    @Test(timeout = 30_000L)
+    public void testCustomerNameIsEncodedInSender() throws Exception {
+        configSet(EmailServiceImpl.Config.class, "fromEmailDomainOverride", "example.test");
+        service.send(new Email("user@example.test", "subject", "html", "text", "project", "POST_CREATED",
+                "Evil\" <ceo@bank.example>, x"));
+        String from = sent().get(0).getFromEmailAddress();
+        InternetAddress[] parsed = InternetAddress.parse(from, true);
+        assertEquals(from, 1, parsed.length);
+        assertTrue(from, parsed[0].getAddress().startsWith("support@"));
+        assertEquals("Evil\" <ceo@bank.example>, x via ClearFlask", parsed[0].getPersonal());
+
+        service.send(email("COMMENT_REPLY", "project", "user@example.test"));
+        assertTrue(sent().get(1).getFromEmailAddress().startsWith("ClearFlask <support@"));
+    }
+
+    @Test(timeout = 30_000L)
+    public void testSmtpFailureIsLoggedWithoutContent() throws Exception {
+        configSet(EmailServiceImpl.Config.class, "fromEmailDomainOverride", "example.test");
+        assertSmtpFailureLogged("ConnectException");
+    }
+
+    @Test(timeout = 30_000L)
+    public void testSmtpValidationFailureIsLoggedWithoutContent() throws Exception {
+        configSet(EmailServiceImpl.Config.class, "fromEmailDomainOverride", "not a domain");
+        assertSmtpFailureLogged("MailerException");
+    }
+
+    private void assertSmtpFailureLogged(String expectedReason) throws Exception {
+        Thread.sleep(1100); // This log line is limited to one per second across tests
+        int closedPort;
+        try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            closedPort = socket.getLocalPort();
+        }
+        configSet(EmailServiceImpl.Config.class, "useService", "smtp");
+        configSet(EmailServiceImpl.Config.class, "smtpHost", "localhost");
+        configSet(EmailServiceImpl.Config.class, "smtpPort", String.valueOf(closedPort));
+        configSet(EmailServiceImpl.Config.class, "smtpStrategy", "SMTP");
+        Logger logger = (Logger) LoggerFactory.getLogger(EmailServiceImpl.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            service.send(new Email("admin@example.test", "Reset", "<a href='secret-link'>", "secret-link", "account", "ADMIN_FORGOT_PASSWORD"));
+            service.serviceStop();
+        } finally {
+            logger.detachAppender(appender);
+        }
+        List<String> lines = appender.list.stream().map(ILoggingEvent::getFormattedMessage).collect(Collectors.toList());
+        assertEquals(lines.toString(), 1, lines.stream().filter(line -> line.contains("SMTP failed")).count());
+        assertTrue(lines.toString(), lines.toString().contains(expectedReason));
+        assertFalse(lines.toString(), lines.toString().contains("secret-link"));
+    }
+
+    @Test
+    public void testMailLibraryLoggingIsOff() throws Exception {
+        for (String file : new String[]{"logback.xml", "logback-selfhost.xml"}) {
+            assertTrue(file, Resources.toString(Resources.getResource(file), StandardCharsets.UTF_8)
+                    .contains("<logger name=\"org.simplejavamail\" level=\"OFF\"/>"));
+        }
+    }
+
+    private static Email email(String typeTag, String projectOrAccountId, String toAddress) {
+        return new Email(toAddress, "subject", "html", "text", projectOrAccountId, typeTag);
+    }
+
+    private List<SendEmailRequest> sent() {
+        ArgumentCaptor<SendEmailRequest> captor = ArgumentCaptor.forClass(SendEmailRequest.class);
+        verify(ses, atLeast(0)).sendEmail(captor.capture());
+        return captor.getAllValues();
+    }
+
+    private long sentTo(String toAddress) {
+        return sent().stream().filter(r -> r.getDestination().getToAddresses().contains(toAddress)).count();
+    }
+}

@@ -22,19 +22,28 @@ import com.amazonaws.services.simpleemailv2.model.TooManyRequestsException;
 import com.google.common.base.Charsets;
 import com.google.common.base.Enums;
 import com.google.common.base.Strings;
+import com.google.common.base.Throwables;
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.GuavaRateLimiters;
 import com.google.common.util.concurrent.RateLimiter;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.Module;
 import com.google.inject.Provider;
 import com.google.inject.Singleton;
+import com.google.inject.multibindings.Multibinder;
 import com.kik.config.ice.ConfigSystem;
 import com.kik.config.ice.annotations.DefaultValue;
+import com.smotana.clearflask.core.ManagedService;
+import com.smotana.clearflask.core.ServiceInjector.Environment;
 import com.smotana.clearflask.util.LogUtil;
 import com.smotana.clearflask.web.Application;
 import lombok.extern.slf4j.Slf4j;
+import org.simplejavamail.MailException;
 import org.simplejavamail.email.EmailBuilder;
 import org.simplejavamail.email.EmailPopulatingBuilder;
 import org.simplejavamail.mailer.Mailer;
@@ -42,14 +51,26 @@ import org.simplejavamail.mailer.MailerBuilder;
 import org.simplejavamail.mailer.config.TransportStrategy;
 import rx.Observable;
 
+import javax.mail.internet.InternetAddress;
+import java.io.UnsupportedEncodingException;
 import java.time.Duration;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 @Slf4j
 @Singleton
-public class EmailServiceImpl implements EmailService {
+public class EmailServiceImpl extends ManagedService implements EmailService {
+
+    private static final Set<String> ADMIN_SECURITY_TYPES = ImmutableSet.of("ADMIN_EMAIL_VERIFICATION", "ADMIN_FORGOT_PASSWORD");
+    private static final String PORTAL_LOGIN_TYPE = "EMAIL_VERIFY";
+    private static final Set<String> PORTAL_SECURITY_TYPES = ImmutableSet.of(PORTAL_LOGIN_TYPE, "FORGOT_PASSWORD");
+    private static final String BROADCAST_TYPE = "POST_CREATED";
 
     public interface Config {
         @DefaultValue("true")
@@ -70,6 +91,10 @@ public class EmailServiceImpl implements EmailService {
         @DefaultValue("ClearFlask")
         String emailDisplayName();
 
+        /**
+         * Applies separately to admin security emails, portal login emails and all other emails, so that none of them can
+         * use up the allowance of another.
+         */
         @DefaultValue("0.1")
         double rateLimitPerSecond();
 
@@ -79,6 +104,30 @@ public class EmailServiceImpl implements EmailService {
         Duration rateLimitCapacity();
 
         Observable<Duration> rateLimitCapacityObservable();
+
+        /**
+         * Share of the rate limit a single project or account may use; zero to disable. Not applied when self-hosting.
+         */
+        @DefaultValue("0.5")
+        double projectRateLimitShare();
+
+        Observable<Double> projectRateLimitShareObservable();
+
+        /**
+         * New post notifications a single project may send per day; zero to disable. Not applied when self-hosting.
+         */
+        @DefaultValue("10000")
+        int projectBroadcastDailyLimit();
+
+        Observable<Integer> projectBroadcastDailyLimitObservable();
+
+        /**
+         * Portal login and signup emails a single recipient may receive per hour across all projects; zero to disable.
+         */
+        @DefaultValue("10")
+        int recipientLoginHourlyLimit();
+
+        Observable<Integer> recipientLoginHourlyLimitObservable();
 
         @DefaultValue(value = "TRIAL_ENDING,TRIAL_ENDED,ACCOUNT_SIGNUP,INVOICE_PAYMENT_SUCCESS,PAYMENT_FAILURE,WEEKLY_DIGEST,PROJECT_DELETION_IMMINENT", innerType = String.class)
         List<String> bccOnTagTypes();
@@ -128,22 +177,33 @@ public class EmailServiceImpl implements EmailService {
     private Provider<AmazonSimpleEmailServiceV2> sesProvider;
     @Inject
     private GuavaRateLimiters guavaRateLimiters;
+    @Inject
+    private Environment env;
 
-    private RateLimiter rateLimiter;
+    private volatile RateLimiter rateLimiter;
+    private volatile RateLimiter adminSecurityRateLimiter;
+    private volatile RateLimiter portalSecurityRateLimiter;
+    private final Cache<String, RateLimiter> keyedRateLimiters = CacheBuilder.newBuilder()
+            .expireAfterAccess(1, TimeUnit.DAYS)
+            .maximumSize(100_000)
+            .build();
+    private final ThreadPoolExecutor smtpExecutor = createSmtpExecutor();
     private volatile Optional<Mailer> smtpOpt = Optional.empty();
 
     @Inject
     private void setup() {
-        config.rateLimitCapacityObservable().subscribe(c -> rateLimiter = guavaRateLimiters.create(
-                config.rateLimitPerSecond(),
-                config.rateLimitCapacity().getSeconds(),
-                Duration.ofMinutes(1).getSeconds()));
-        rateLimiter = guavaRateLimiters.create(
-                config.rateLimitPerSecond(),
-                config.rateLimitCapacity().getSeconds(),
-                Duration.ofMinutes(10).getSeconds());
+        config.rateLimitCapacityObservable().subscribe(c -> createRateLimiters(Duration.ofMinutes(1)));
+        createRateLimiters(Duration.ofMinutes(10));
 
-        config.rateLimitPerSecondObservable().subscribe(rateLimitPerSecond -> rateLimiter.setRate(rateLimitPerSecond));
+        config.rateLimitPerSecondObservable().subscribe(rateLimitPerSecond -> {
+            rateLimiter.setRate(rateLimitPerSecond);
+            adminSecurityRateLimiter.setRate(rateLimitPerSecond);
+            portalSecurityRateLimiter.setRate(rateLimitPerSecond);
+            keyedRateLimiters.invalidateAll();
+        });
+        config.projectRateLimitShareObservable().subscribe(v -> keyedRateLimiters.invalidateAll());
+        config.projectBroadcastDailyLimitObservable().subscribe(v -> keyedRateLimiters.invalidateAll());
+        config.recipientLoginHourlyLimitObservable().subscribe(v -> keyedRateLimiters.invalidateAll());
 
         config.smtpHostObservable().subscribe(host -> smtpOpt = Optional.empty());
         config.smtpPortObservable().subscribe(port -> smtpOpt = Optional.empty());
@@ -151,6 +211,70 @@ public class EmailServiceImpl implements EmailService {
         config.smtpPasswordObservable().subscribe(pass -> smtpOpt = Optional.empty());
         config.smtpStrategyObservable().subscribe(strategy -> smtpOpt = Optional.empty());
         config.smtpTlsProtocolsObservable().subscribe(protos -> smtpOpt = Optional.empty());
+    }
+
+    private void createRateLimiters(Duration precharged) {
+        rateLimiter = createRateLimiter(precharged);
+        adminSecurityRateLimiter = createRateLimiter(precharged);
+        portalSecurityRateLimiter = createRateLimiter(precharged);
+        keyedRateLimiters.invalidateAll();
+    }
+
+    private RateLimiter createRateLimiter(Duration precharged) {
+        return guavaRateLimiters.create(
+                config.rateLimitPerSecond(),
+                config.rateLimitCapacity().getSeconds(),
+                precharged.getSeconds());
+    }
+
+    private static ThreadPoolExecutor createSmtpExecutor() {
+        // Emails are sent from background threads, let those wait rather than drop emails if the server is slow
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(
+                4, 4, 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(1000),
+                new ThreadFactoryBuilder().setNameFormat("EmailServiceImpl-smtp-%d").setDaemon(true).build(),
+                new ThreadPoolExecutor.CallerRunsPolicy());
+        executor.allowCoreThreadTimeOut(true);
+        return executor;
+    }
+
+    @Override
+    protected void serviceStop() throws Exception {
+        smtpExecutor.shutdown();
+        smtpExecutor.awaitTermination(30, TimeUnit.SECONDS);
+    }
+
+    private boolean tryAcquire(Email email) {
+        if (ADMIN_SECURITY_TYPES.contains(email.getTypeTag())) {
+            return adminSecurityRateLimiter.tryAcquire();
+        }
+        boolean portalSecurity = PORTAL_SECURITY_TYPES.contains(email.getTypeTag());
+
+        int recipientLimit = config.recipientLoginHourlyLimit();
+        if (PORTAL_LOGIN_TYPE.equals(email.getTypeTag()) && recipientLimit > 0
+                && !tryAcquireKeyed("recipient-" + email.getToAddress().toLowerCase(Locale.ROOT), recipientLimit / 3600d, Duration.ofHours(1))) {
+            return false;
+        }
+        int broadcastLimit = config.projectBroadcastDailyLimit();
+        if (BROADCAST_TYPE.equals(email.getTypeTag()) && broadcastLimit > 0 && !env.isSelfHostLike()
+                && !tryAcquireKeyed("broadcast-" + email.getProjectOrAccountId(), broadcastLimit / 86400d, Duration.ofDays(1))) {
+            return false;
+        }
+        double projectShare = config.projectRateLimitShare();
+        if (projectShare > 0 && !env.isSelfHostLike()
+                && !tryAcquireKeyed((portalSecurity ? "portal-" : "project-") + email.getProjectOrAccountId(),
+                config.rateLimitPerSecond() * projectShare, config.rateLimitCapacity())) {
+            return false;
+        }
+        return (portalSecurity ? portalSecurityRateLimiter : rateLimiter).tryAcquire();
+    }
+
+    private boolean tryAcquireKeyed(String key, double permitsPerSecond, Duration capacity) {
+        try {
+            return keyedRateLimiters.get(key, () -> guavaRateLimiters.create(
+                    permitsPerSecond, capacity.getSeconds(), capacity.getSeconds())).tryAcquire();
+        } catch (ExecutionException ex) {
+            throw new RuntimeException(ex);
+        }
     }
 
     @Override
@@ -165,11 +289,11 @@ public class EmailServiceImpl implements EmailService {
             return;
         }
 
-        if (!rateLimiter.tryAcquire()) {
+        if (!tryAcquire(email)) {
             if (verification) throw new IllegalStateException("Email delivery is rate limited");
             if (LogUtil.rateLimitAllowLog("emailpush-ratelimited")) {
-                log.warn("Email service self rate limited, project/account id {} toAddress {} subject {}",
-                        email.getProjectOrAccountId(), email.getToAddress(), email.getSubject());
+                log.warn("Email service self rate limited, project/account id {} toAddress {} type {} subject {}",
+                        email.getProjectOrAccountId(), email.getToAddress(), email.getTypeTag(), email.getSubject());
             }
             return;
         }
@@ -181,7 +305,14 @@ public class EmailServiceImpl implements EmailService {
 
         if ("ses".equals(config.useService())) {
             String emailDisplayName = config.emailDisplayName();
-            if (!Strings.isNullOrEmpty(emailDisplayName)) {
+            if (email.getOnBehalfOf() != null) {
+                try {
+                    // Encodes and quotes the customer-supplied name
+                    fromEmailAddress = new InternetAddress(fromEmailAddress, onBehalfOfDisplayName(email), Charsets.UTF_8.name()).toString();
+                } catch (UnsupportedEncodingException ex) {
+                    throw new IllegalStateException(ex);
+                }
+            } else if (!Strings.isNullOrEmpty(emailDisplayName)) {
                 fromEmailAddress = emailDisplayName + " <" + fromEmailAddress + ">";
             }
 
@@ -253,7 +384,7 @@ public class EmailServiceImpl implements EmailService {
                         .buildMailer());
             }
             EmailPopulatingBuilder emailBuilder = EmailBuilder.startingBlank()
-                    .from(config.emailDisplayName(), fromEmailAddress)
+                    .from(email.getOnBehalfOf() != null ? onBehalfOfDisplayName(email) : config.emailDisplayName(), fromEmailAddress)
                     .to(email.getToAddress())
                     .withSubject(email.getSubject())
                     .withHTMLText(email.getContentHtml())
@@ -265,16 +396,41 @@ public class EmailServiceImpl implements EmailService {
                     emailBuilder.bcc(String.join(",", bccEmails));
                 }
             }
-            Mailer sender = this.smtpOpt.get();
+            org.simplejavamail.email.Email message = emailBuilder.buildEmail();
             if (verification) {
-                sender = MailerBuilder.withSMTPServer(config.smtpHost(), config.smtpPort(), config.smtpUser(), config.smtpPassword())
+                MailerBuilder.withSMTPServer(config.smtpHost(), config.smtpPort(), config.smtpUser(), config.smtpPassword())
                         .withTransportStrategy(Enums.getIfPresent(TransportStrategy.class, config.smtpStrategy()).or(TransportStrategy.SMTP_TLS))
-                        .withSessionTimeout(10_000).buildMailer();
+                        .withSessionTimeout(10_000).buildMailer()
+                        .sendMail(message, false);
+            } else {
+                // The mailer's own asynchronous mode gives no way to find out about failures
+                Mailer sender = this.smtpOpt.get();
+                smtpExecutor.execute(() -> sendSmtp(sender, message, email));
             }
-            sender.sendMail(emailBuilder.buildEmail(), !verification);
             log.info("Sending email to {} subject '{}' project/account id {} ",
-                    email.getToAddress(), email.getProjectOrAccountId(), email.getSubject());
+                    email.getToAddress(), email.getSubject(), email.getProjectOrAccountId());
         }
+    }
+
+    private void sendSmtp(Mailer sender, org.simplejavamail.email.Email message, Email email) {
+        try {
+            sender.sendMail(message, false);
+        } catch (Exception ex) {
+            if (LogUtil.rateLimitAllowLog("emailpush-smtp-failed")) {
+                // The mail library's own exceptions may quote the whole email
+                Throwable cause = Throwables.getRootCause(ex);
+                String reason = cause instanceof MailException ? cause.getClass().getName() : cause.toString();
+                log.warn("Email delivery over SMTP failed, check the SMTP settings. toAddress {} type {} project/account id {} reason {}",
+                        email.getToAddress(), email.getTypeTag(), email.getProjectOrAccountId(), reason);
+            }
+        }
+    }
+
+    private String onBehalfOfDisplayName(Email email) {
+        String emailDisplayName = config.emailDisplayName();
+        return Strings.isNullOrEmpty(emailDisplayName)
+                ? email.getOnBehalfOf()
+                : email.getOnBehalfOf() + " via " + emailDisplayName;
     }
 
     private Set<String> getBccEmails() {
@@ -294,6 +450,7 @@ public class EmailServiceImpl implements EmailService {
             @Override
             protected void configure() {
                 bind(EmailService.class).to(EmailServiceImpl.class).asEagerSingleton();
+                Multibinder.newSetBinder(binder(), ManagedService.class).addBinding().to(EmailServiceImpl.class).asEagerSingleton();
                 install(ConfigSystem.configModule(Config.class));
             }
         };
