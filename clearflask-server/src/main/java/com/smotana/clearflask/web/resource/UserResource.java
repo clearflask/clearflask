@@ -6,6 +6,8 @@ import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Sets;
 import com.google.inject.AbstractModule;
 import com.google.inject.Module;
 import com.google.inject.multibindings.Multibinder;
@@ -52,6 +54,7 @@ import com.smotana.clearflask.store.UserStore.UserModel;
 import com.smotana.clearflask.store.UserStore.UserSession;
 import com.smotana.clearflask.store.VoteStore;
 import com.smotana.clearflask.store.VoteStore.TransactionModel;
+import com.smotana.clearflask.store.dynamo.DefaultDynamoDbProvider;
 import com.smotana.clearflask.util.OutboundUrlGuard;
 import com.smotana.clearflask.util.PasswordUtil;
 import com.smotana.clearflask.web.ApiException;
@@ -73,6 +76,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 @Slf4j
 @Singleton
@@ -419,16 +423,22 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
     public void userDeleteBulkAdmin(String projectId, UserSearchAdmin userSearchAdmin) {
         sanitizer.searchText(userSearchAdmin.getSearchText());
 
-        UserStore.SearchUsersResponse searchResponse = null;
+        // Find all matches before deleting, deleting between pages shifts offset-based cursors
+        Set<String> userIds = Sets.newLinkedHashSet();
+        Optional<String> cursorOpt = Optional.empty();
+        boolean hasProgress;
         do {
-            searchResponse = userStore.searchUsers(
+            UserStore.SearchUsersResponse searchResponse = userStore.searchUsers(
                     projectId,
                     userSearchAdmin,
                     true,
-                    searchResponse == null ? Optional.empty() : searchResponse.getCursorOpt(),
+                    cursorOpt,
                     Optional.empty());
-            userStore.deleteUsers(projectId, searchResponse.getUserIds());
-        } while (!searchResponse.getCursorOpt().isPresent());
+            hasProgress = userIds.addAll(searchResponse.getUserIds());
+            cursorOpt = searchResponse.getCursorOpt();
+        } while (cursorOpt.isPresent() && hasProgress);
+        Iterables.partition(userIds, DefaultDynamoDbProvider.DYNAMO_WRITE_BATCH_MAX_SIZE).forEach(userIdsBatch ->
+                userStore.deleteUsers(projectId, ImmutableList.copyOf(userIdsBatch)));
     }
 
     @PermitAll
@@ -549,6 +559,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         sanitizer.email(userUpdateAdmin.getEmail());
 
         if (userUpdateAdmin.getTransactionCreate() != null) {
+            assertCreditAmountInRange(userUpdateAdmin.getTransactionCreate().getAmount());
             TransactionModel transaction = voteStore.balanceAdjustTransaction(
                     projectId,
                     userId,
