@@ -182,7 +182,7 @@ public class UserBindUtilTest {
         when(tokenVerifyStore.createTokenWithExpiry(any(Duration.class), anyString()))
                 .thenReturn(new TokenVerifyStore.Token("target", "se-cr_et", 1L));
         when(tokenVerifyStore.useToken("se-cr_et", "userEmailChangeRecovery/mine/john-doe-1")).thenReturn(true, false);
-        String authToken = EmailChangeRecovery.createAuthToken(tokenVerifyStore, "mine", "john-doe-1", true, Duration.ofDays(7));
+        String authToken = EmailChangeRecovery.createAuthToken(tokenVerifyStore, "mine", "john-doe-1", false, true, Duration.ofDays(7));
 
         assertEquals(Optional.empty(), bind("other", authToken));
         assertEquals(Optional.of(user), bind("mine", authToken));
@@ -196,7 +196,7 @@ public class UserBindUtilTest {
         UserModel user = mock(UserModel.class);
         when(user.getProjectId()).thenReturn("mine");
         when(user.getUserId()).thenReturn("user");
-        when(user.getSsoGuid()).thenReturn("guid");
+        when(user.hasSingleSignOn()).thenReturn(true);
         when(userStore.getUser("mine", "user")).thenReturn(Optional.of(user));
         when(tokenVerifyStore.useToken("token", "userEmailChangeRecovery/mine/user")).thenReturn(true);
 
@@ -214,13 +214,33 @@ public class UserBindUtilTest {
         when(tokenVerifyStore.createTokenWithExpiry(any(), eq("userEmailChangeRecovery/mine/u.user"))).thenReturn(new TokenVerifyStore.Token("target", "token", 1L));
         when(tokenVerifyStore.useToken("token", "userEmailChangeRecovery/mine/user")).thenReturn(true);
         when(tokenVerifyStore.useToken("token", "userEmailChangeRecovery/mine/u.user")).thenReturn(true);
-        String unverified = EmailChangeRecovery.createAuthToken(tokenVerifyStore, "mine", "user", false, Duration.ofDays(7));
+        String unverified = EmailChangeRecovery.createAuthToken(tokenVerifyStore, "mine", "user", false, false, Duration.ofDays(7));
 
         assertEquals(Optional.of(user), bind("mine", unverified));
         when(user.hasProvenEmail()).thenReturn(true);
         assertEquals(Optional.empty(), bind("mine", unverified));
         // Verified by whoever changed it
         assertEquals(Optional.of(user), bind("mine", "emailchange.user.token"));
+    }
+
+    @Test
+    public void emailChangeRecoveryIsRefusedOnceMadeModerator() throws Exception {
+        UserModel user = mock(UserModel.class);
+        when(user.getProjectId()).thenReturn("mine");
+        when(user.getUserId()).thenReturn("user");
+        when(user.getIsMod()).thenReturn(true);
+        when(userStore.getUser("mine", "user")).thenReturn(Optional.of(user));
+        when(userStore.createSession(any(), anyLong(), anyBoolean())).thenReturn(session("hnew", "mine"));
+        when(tokenVerifyStore.createTokenWithExpiry(any(), any())).thenReturn(new TokenVerifyStore.Token("target", "token", 1L));
+        when(tokenVerifyStore.useToken("token", "userEmailChangeRecovery/mine/u.user")).thenReturn(true);
+        when(tokenVerifyStore.useToken("token", "userEmailChangeRecovery/mine/m.user")).thenReturn(true);
+
+        assertEquals(Optional.empty(), bind("mine", EmailChangeRecovery.createAuthToken(tokenVerifyStore, "mine", "user", false, false, Duration.ofDays(7))));
+        // Already was one when the email changed
+        String moderator = EmailChangeRecovery.createAuthToken(tokenVerifyStore, "mine", "user", true, false, Duration.ofDays(7));
+        assertEquals(Optional.of(user), bind("mine", moderator));
+        when(user.hasProvenEmail()).thenReturn(true);
+        assertEquals(Optional.empty(), bind("mine", moderator));
     }
 
     @Test

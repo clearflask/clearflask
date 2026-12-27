@@ -154,6 +154,36 @@ public class PortalUserLoginTest {
     }
 
     @Test
+    public void singleSignOnUserCanLoginByCodeOnly() {
+        email(EmailSignup.ModeEnum.SIGNUPANDLOGIN, null);
+        UserModel user = user(false, true);
+        when(userStore.getUserByIdentifier(PROJECT_ID, IdentifierType.EMAIL, EMAIL))
+                .thenReturn(Optional.of(user.toBuilder().ssoGuid("guid").build()));
+        assertLoginRefused("password", null);
+        assertLoginAllowed(null, "code");
+        resource.forgotPassword(PROJECT_ID, new ForgotPassword(EMAIL));
+        verifyNoInteractions(notificationService);
+        // Matched by an import, not a way to sign in
+        when(userStore.getUserByIdentifier(PROJECT_ID, IdentifierType.EMAIL, EMAIL))
+                .thenReturn(Optional.of(user.toBuilder().ssoGuid("gh-123").build()));
+        assertLoginAllowed("password", null);
+        resource.forgotPassword(PROJECT_ID, new ForgotPassword(EMAIL));
+        verify(notificationService).onForgotPassword(any(), any());
+    }
+
+    @Test
+    public void formerTeammateIsNotAMemberIfSignupsAreClosed() {
+        email(EmailSignup.ModeEnum.LOGINONLY, null);
+        UserModel user = user(false, true);
+        when(userStore.getUserByIdentifier(PROJECT_ID, IdentifierType.EMAIL, EMAIL))
+                .thenReturn(Optional.of(user.toBuilder().ssoGuid("account").formerAccountId("account").build()));
+        assertLoginRefused(null, "code");
+        assertEquals(Response.Status.UNAUTHORIZED, assertThrows(ApiException.class, () ->
+                resource.userCreate(PROJECT_ID, UserCreate.builder().email(EMAIL).build())).getStatus());
+        verifyNoInteractions(notificationService);
+    }
+
+    @Test
     public void codeLoginIsRefusedIfEmailChangedMeanwhile() {
         email(EmailSignup.ModeEnum.SIGNUPANDLOGIN, null);
         user(false, false);

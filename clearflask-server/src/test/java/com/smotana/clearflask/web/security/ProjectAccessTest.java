@@ -54,6 +54,20 @@ public class ProjectAccessTest {
     }
 
     @Test
+    public void formerTeammateWithoutRecordedAccountNeedsToSatisfySignupRules() {
+        UserModel former = user(AFTER).email("a@a.com").ssoGuid("account").formerModGuid("account").build();
+        Project closed = project(VisibilityEnum.PRIVATE, methods(null, false, null), null);
+        assertEquals(Admission.REFUSED, ProjectAccess.check(closed, former));
+        assertEquals(Admission.ADMITTED, ProjectAccess.check(closed, former.toBuilder().ssoGuid("other").build()));
+        // It may as well have been the id of their SSO
+        when(closed.getVersionedConfigAdmin().getConfig().getSsoSecretKey()).thenReturn("secret");
+        assertEquals(Admission.ADMITTED, ProjectAccess.check(closed, former));
+        assertEquals(Admission.REFUSED, ProjectAccess.check(closed, former.toBuilder().formerAccountId("account").build()));
+        when(closed.isAdmin("account")).thenReturn(true);
+        assertEquals(Admission.ADMITTED, ProjectAccess.check(closed, former.toBuilder().formerAccountId("account").build()));
+    }
+
+    @Test
     public void emailUsersFromBeforeTheRestrictionNeedToSatisfyIt() {
         UserModel user = user(BEFORE).email("a@Company.com").build();
         assertEquals(Admission.REFUSED, ProjectAccess.check(

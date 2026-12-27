@@ -80,7 +80,13 @@ public interface ProjectStore {
         return IdUtil.randomId();
     }
 
-    InvitationModel createInvitation(String projectId, String invitedEmail, String inviteeName);
+    /**
+     * Creates an invitation, or renews the one still pending for the same email.
+     *
+     * @param inviteeName      Name of who is inviting
+     * @param inviterAccountId Account that is inviting, it can only be accepted while that account is an admin
+     */
+    InvitationModel createInvitation(String projectId, String invitedEmail, String inviteeName, String inviterAccountId);
 
     Optional<InvitationModel> getInvitation(String invitationId);
 
@@ -332,6 +338,11 @@ public interface ProjectStore {
 
         @NonNull
         Long ttlInEpochSec;
+
+        /**
+         * Null for invitations created before this was tracked
+         */
+        String inviterAccountId;
 
         public String getProjectNameNonNull() {
             return Strings.isNullOrEmpty(projectName) ? projectId : projectName;

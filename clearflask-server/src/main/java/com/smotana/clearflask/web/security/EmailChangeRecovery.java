@@ -19,13 +19,15 @@ public class EmailChangeRecovery {
     private static final String PREFIX = "emailchange.";
     /** Marks a change to an email that was not verified, see {@link #use} */
     private static final String UNVERIFIED = "u.";
+    /** Same as {@link #UNVERIFIED}, changed by a moderator */
+    private static final String UNVERIFIED_MODERATOR = "m.";
     private static final String PURPOSE = "userEmailChangeRecovery";
 
     private EmailChangeRecovery() {
     }
 
-    public static String createAuthToken(TokenVerifyStore tokenVerifyStore, String projectId, String userId, boolean newEmailVerified, Duration expiry) {
-        String marker = newEmailVerified ? "" : UNVERIFIED;
+    public static String createAuthToken(TokenVerifyStore tokenVerifyStore, String projectId, String userId, boolean isModerator, boolean newEmailVerified, Duration expiry) {
+        String marker = newEmailVerified ? "" : isModerator ? UNVERIFIED_MODERATOR : UNVERIFIED;
         return PREFIX + marker + userId + "." + tokenVerifyStore.createTokenWithExpiry(expiry, targetId(projectId, marker + userId)).getToken();
     }
 
@@ -49,11 +51,14 @@ public class EmailChangeRecovery {
             return Optional.empty();
         }
         // User ids contain no dots
-        boolean isUnverified = markedUserId.startsWith(UNVERIFIED);
-        return userStore.getUser(projectId, isUnverified ? markedUserId.substring(UNVERIFIED.length()) : markedUserId)
+        boolean isUnverifiedRegular = markedUserId.startsWith(UNVERIFIED);
+        boolean isUnverified = isUnverifiedRegular || markedUserId.startsWith(UNVERIFIED_MODERATOR);
+        return userStore.getUser(projectId, isUnverified ? markedUserId.substring(markedUserId.indexOf('.') + 1) : markedUserId)
                 // Since signed in through a provider, which is how the owner gets back in
-                .filter(user -> Strings.isNullOrEmpty(user.getSsoGuid()))
+                .filter(user -> !user.hasSingleSignOn())
                 // Since taken over by someone who proved to own the new email, the change may have been to a stranger's
-                .filter(user -> !isUnverified || !user.hasProvenEmail());
+                .filter(user -> !isUnverified || !user.hasProvenEmail())
+                // Since made a moderator, which was meant for the owner of the new email
+                .filter(user -> !isUnverifiedRegular || user.getIsMod() != Boolean.TRUE);
     }
 }

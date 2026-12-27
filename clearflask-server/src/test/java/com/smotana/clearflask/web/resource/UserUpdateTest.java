@@ -3,6 +3,7 @@
 package com.smotana.clearflask.web.resource;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.Futures;
 import com.smotana.clearflask.api.model.EmailSignup;
@@ -25,6 +26,7 @@ import com.smotana.clearflask.web.security.SignupEmailChallenge;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 
 import javax.ws.rs.core.Response;
 import java.lang.reflect.Field;
@@ -268,6 +270,79 @@ public class UserUpdateTest {
         loginAs(Role.PROJECT_ADMIN);
         resource.userUpdateAdmin(PROJECT_ID, "other", UserUpdateAdmin.builder().isMod(true).build());
         assertEquals(Boolean.TRUE, updateAdmin("other").getIsMod());
+    }
+
+    @Test
+    public void appointingModeratorRevokesUnprovenAccessFirst() {
+        loginAs(Role.PROJECT_ADMIN);
+        when(userStore.revokeUnprovenAccess(any())).thenAnswer(call -> Optional.of(call.getArgument(0)));
+        resource.userUpdateAdmin(PROJECT_ID, "other", UserUpdateAdmin.builder().isMod(true).build());
+        InOrder order = inOrder(userStore, notificationService);
+        order.verify(userStore).revokeUnprovenAccess(any());
+        order.verify(userStore).updateUser(eq(PROJECT_ID), eq("other"), any(UserUpdateAdmin.class));
+        order.verify(notificationService).onModInvite(any(), any());
+
+        user("guest", null, null);
+        resource.userUpdateAdmin(PROJECT_ID, "guest", UserUpdateAdmin.builder().isMod(true).build());
+        resource.userUpdateAdmin(PROJECT_ID, "other", UserUpdateAdmin.builder().name("name").build());
+        resource.userUpdateAdmin(PROJECT_ID, "other", UserUpdateAdmin.builder().isMod(false).build());
+        verify(userStore, times(1)).revokeUnprovenAccess(any());
+    }
+
+    @Test
+    public void appointingModeratorUnderNewEmailRevokesAfterEmailChange() {
+        loginAs(Role.PROJECT_ADMIN);
+        UserModel changed = userStore.getUser(PROJECT_ID, "other").get().toBuilder().email("new@example.com").build();
+        when(userStore.updateUser(anyString(), anyString(), any(UserUpdateAdmin.class)))
+                .thenReturn(new UserStore.UserAndIndexingFuture(changed, Futures.immediateFuture(null)));
+        when(userStore.revokeUnprovenAccess(changed)).thenReturn(Optional.of(changed));
+        resource.userUpdateAdmin(PROJECT_ID, "other", UserUpdateAdmin.builder().isMod(true).email("new@example.com").password("pw").build());
+        InOrder order = inOrder(userStore, notificationService);
+        order.verify(userStore).updateUser(PROJECT_ID, "other", UserUpdateAdmin.builder().email("new@example.com").build());
+        order.verify(userStore).revokeUnprovenAccess(changed);
+        order.verify(userStore).updateUser(eq(PROJECT_ID), eq("other"), argThat((UserUpdateAdmin u) -> u.getIsMod() == Boolean.TRUE && u.getPassword() != null));
+        order.verify(notificationService).onModInvite(any(), eq(changed));
+    }
+
+    @Test
+    public void moderatorCannotDeleteOtherModeratorsOrTeammates() {
+        loginAs(Role.PROJECT_MODERATOR);
+        UserModel other = userStore.getUser(PROJECT_ID, "other").get();
+        when(userStore.getUser(PROJECT_ID, "other")).thenReturn(Optional.of(other.toBuilder().isMod(true).build()));
+        user("teammate", "account", "teammate@example.com");
+        when(projectStore.getProject(PROJECT_ID, true).get().isAdmin("account")).thenReturn(true);
+        assertStatus(Response.Status.FORBIDDEN, () -> resource.userDeleteAdmin(PROJECT_ID, "other"));
+        assertStatus(Response.Status.FORBIDDEN, () -> resource.userDeleteAdmin(PROJECT_ID, "teammate"));
+        verify(userStore, never()).deleteUsers(any(), any());
+
+        user("spammer", "guid", "spam@example.com");
+        resource.userDeleteAdmin(PROJECT_ID, "spammer");
+        verify(userStore).deleteUsers(PROJECT_ID, ImmutableList.of("spammer"));
+        UserModel me = userStore.getUser(PROJECT_ID, "me").get();
+        when(userStore.getUser(PROJECT_ID, "me")).thenReturn(Optional.of(me.toBuilder().isMod(true).build()));
+        resource.userDeleteAdmin(PROJECT_ID, "me");
+        verify(userStore).deleteUsers(PROJECT_ID, ImmutableList.of("me"));
+        loginAs(Role.PROJECT_ADMIN);
+        resource.userDeleteAdmin(PROJECT_ID, "other");
+        verify(userStore).deleteUsers(PROJECT_ID, ImmutableList.of("other"));
+    }
+
+    @Test
+    public void deletedUserIsUnsubscribedFromCategories() {
+        loginAs(Role.PROJECT_ADMIN);
+        UserModel other = userStore.getUser(PROJECT_ID, "other").get().toBuilder().subscribedCategoryIds(ImmutableSet.of("category")).build();
+        when(userStore.getUsers(PROJECT_ID, ImmutableList.of("other"))).thenReturn(ImmutableMap.of("other", other));
+        resource.userDeleteAdmin(PROJECT_ID, "other");
+        verify(voteStore).vote(PROJECT_ID, "other", "category", VoteStore.VoteValue.None);
+    }
+
+    @Test
+    public void memberMatchedByImportCanChangeCredentials() {
+        user("me", "gh-123", OWN_EMAIL);
+        resource.userUpdate(PROJECT_ID, "me", UserUpdate.builder().name("name").email("new@example.com").password("pw").build());
+        assertEquals("new@example.com", update("me").getEmail());
+        user("me", "guid", OWN_EMAIL);
+        assertStatus(Response.Status.BAD_REQUEST, () -> resource.userUpdate(PROJECT_ID, "me", UserUpdate.builder().password("pw").build()));
     }
 
     @Test

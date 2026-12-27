@@ -30,6 +30,7 @@ import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.ProjectStore.WebhookListener.ResourceType;
 import com.smotana.clearflask.store.VoteStore.VoteValue;
 import com.smotana.clearflask.util.*;
+import com.smotana.clearflask.util.AdminEmailIdentity;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.security.ProjectAccess;
@@ -809,23 +810,29 @@ public class DynamoProjectStore implements ProjectStore {
     }
 
     @Override
-    public InvitationModel createInvitation(String projectId, String invitedEmail, String inviteeName) {
+    public InvitationModel createInvitation(String projectId, String invitedEmail, String inviteeName, String inviterAccountId) {
         Project project = getProject(projectId, true).orElseThrow();
         InvitationModel invitation = new InvitationModel(
-                genInvitationId(),
+                getInvitations(projectId).stream()
+                        .filter(Predicate.not(InvitationModel::isAccepted))
+                        .filter(pending -> AdminEmailIdentity.canonical(pending.getInvitedEmail()).equals(AdminEmailIdentity.canonical(invitedEmail)))
+                        .map(InvitationModel::getInvitationId)
+                        .findFirst()
+                        .orElseGet(this::genInvitationId),
                 projectId,
                 invitedEmail,
                 inviteeName,
                 projectUtil.getProjectName(project.getVersionedConfigAdmin().getConfig()),
                 null,
-                Instant.now().plus(config.invitationExpireAfterCreation()).getEpochSecond());
+                Instant.now().plus(config.invitationExpireAfterCreation()).getEpochSecond(),
+                inviterAccountId);
         try {
             invitationSchema.table().putItem(new PutItemSpec()
                     .withItem(invitationSchema.toItem(invitation))
-                    .withConditionExpression("attribute_not_exists(#partitionKey)")
-                    .withNameMap(new NameMap().with("#partitionKey", invitationSchema.partitionKeyName())));
+                    .withConditionExpression("attribute_not_exists(#isAcceptedByAccountId)")
+                    .withNameMap(new NameMap().with("#isAcceptedByAccountId", "isAcceptedByAccountId")));
         } catch (ConditionalCheckFailedException ex) {
-            throw new ApiException(Response.Status.CONFLICT, "Invitation already exists for this email", ex);
+            throw new ApiException(Response.Status.CONFLICT, "Invitation was just accepted", ex);
         }
         return invitation;
     }
@@ -877,9 +884,15 @@ public class DynamoProjectStore implements ProjectStore {
         if (!Boolean.TRUE.equals(acceptingAccount.getEmailVerified())) {
             throw new ApiException(Response.Status.FORBIDDEN, "Verify your email address before accepting a project invitation.");
         }
+        if (invitation.getInviterAccountId() != null
+                && !getProject(invitation.getProjectId(), false)
+                .filter(project -> project.isAdmin(invitation.getInviterAccountId()))
+                .isPresent()) {
+            throw new ApiException(Response.Status.NOT_FOUND, "Invitation expired");
+        }
         // Read the proven identity from storage; never trust a caller-supplied email claim.
-        if (!com.smotana.clearflask.util.AdminEmailIdentity.canonical(invitation.getInvitedEmail())
-                .equals(com.smotana.clearflask.util.AdminEmailIdentity.canonical(acceptingAccount.getEmail()))) {
+        if (!AdminEmailIdentity.canonical(invitation.getInvitedEmail())
+                .equals(AdminEmailIdentity.canonical(acceptingAccount.getEmail()))) {
             throw new ApiException(Response.Status.FORBIDDEN, "Sign in with the invited email address");
         }
         dynamo.transactWriteItems(new TransactWriteItemsRequest().withTransactItems(ImmutableList.<TransactWriteItem>builder()

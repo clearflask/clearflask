@@ -1487,8 +1487,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                 null, // isTracked
                 ImmutableSet.of(), // subscribedCategoryIds
                 null, // formerModGuid
-                true, // importedOnly
-                null // emailChangedAt
+                true // importedOnly
         ));
     }
 

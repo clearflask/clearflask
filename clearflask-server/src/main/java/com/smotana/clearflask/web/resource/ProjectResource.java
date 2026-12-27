@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.web.resource;
 
+import com.amazonaws.services.dynamodbv2.model.ConditionalCheckFailedException;
 import com.github.rholder.retry.RetryException;
 import com.github.rholder.retry.RetryerBuilder;
 import com.github.rholder.retry.StopStrategies;
@@ -50,6 +51,7 @@ import com.smotana.clearflask.store.impl.DynamoElasticCommentStore;
 import com.smotana.clearflask.store.impl.DynamoElasticIdeaStore;
 import com.smotana.clearflask.store.impl.DynamoElasticUserStore;
 import com.smotana.clearflask.store.mysql.DefaultMysqlProvider;
+import com.smotana.clearflask.util.AdminEmailIdentity;
 import com.smotana.clearflask.util.CsvUtil;
 import com.smotana.clearflask.util.DateUtil;
 import com.smotana.clearflask.util.Extern;
@@ -487,7 +489,15 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
     @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE})
     @Limit(requiredPermits = 10, challengeAfter = 15)
     @Override
-    public ProjectAdminsInviteResult projectAdminsInviteAdmin(String projectId, String email) {
+    public ProjectAdminsInviteResult projectAdminsInviteAdmin(String projectId, String emailUntrimmed) {
+        String email = emailUntrimmed.trim();
+        sanitizer.email(email);
+        String emailCanonical = AdminEmailIdentity.canonical(email);
+        Account account = accountStore.getAccount(getExtendedPrincipal().flatMap(ExtendedPrincipal::getAuthenticatedAccountIdOpt).get(), true).get();
+        // May have just been removed, which the cached project of the role check doesn't know yet
+        if (projectStore.getProject(projectId, false).filter(project -> project.isAdmin(account.getAccountId())).isEmpty()) {
+            throw new ApiException(Response.Status.FORBIDDEN, "Only project admins can invite teammates");
+        }
         Account projectAccount = projectStore.getProject(projectId, true)
                 .map(Project::getAccountId)
                 .flatMap(accountId -> accountStore.getAccount(accountId, true))
@@ -504,20 +514,28 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                 // and prevents a single stale id from 500ing every invite on the project.
                 .flatMap(accountId -> accountStore.getAccount(accountId, true).stream())
                 .map(Account::getEmail)
-                .anyMatch(email::equalsIgnoreCase)) {
+                .map(AdminEmailIdentity::canonical)
+                .anyMatch(emailCanonical::equals)) {
             throw new ApiException(Response.Status.CONFLICT, "An admin with the same email already exists");
         }
 
-        try {
-            planVerifyStore.verifyTeammateInviteMeetsPlanRestrictions(projectAccount.getPlanid(), projectAccount.getAccountId(), true);
-        } catch (RequiresUpgradeException ex) {
-            if (!billing.tryAutoUpgradePlan(projectAccount, ex.getRequiredPlanId())) {
-                throw ex;
+        // Sending a pending invitation again does not add a teammate
+        boolean isPending = projectStore.getInvitations(projectId).stream()
+                .filter(Predicate.not(InvitationModel::isAccepted))
+                .map(InvitationModel::getInvitedEmail)
+                .map(AdminEmailIdentity::canonical)
+                .anyMatch(emailCanonical::equals);
+        if (!isPending) {
+            try {
+                planVerifyStore.verifyTeammateInviteMeetsPlanRestrictions(projectAccount.getPlanid(), projectAccount.getAccountId(), true);
+            } catch (RequiresUpgradeException ex) {
+                if (!billing.tryAutoUpgradePlan(projectAccount, ex.getRequiredPlanId())) {
+                    throw ex;
+                }
             }
         }
 
-        Account account = accountStore.getAccount(getExtendedPrincipal().flatMap(ExtendedPrincipal::getAuthenticatedAccountIdOpt).get(), true).get();
-        InvitationModel invitation = projectStore.createInvitation(projectId, email, account.getName());
+        InvitationModel invitation = projectStore.createInvitation(projectId, email, account.getName(), account.getAccountId());
 
         notificationService.onTeammateInvite(invitation);
 
@@ -587,15 +605,34 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
     /** Ends all access a teammate has to the project, both through the dashboard and the portal. */
     public void removeTeammate(String projectId, String accountId) {
         projectStore.removeAdmin(projectId, accountId);
+        revokeInvitations(projectId, accountId);
         // This is a critical time, if something happens here, there will be inconsistent state in ownership
         removePortalModerator(projectId, accountId);
         // Last, so that deleting the account again after a failure still finds this project
         accountStore.removeExternalProject(accountId, projectId);
     }
 
+    /** Pending invitations sent to or by an account that lost access to the project would be a way back in. */
+    public void revokeInvitations(String projectId, String accountId) {
+        Optional<String> emailCanonicalOpt = accountStore.getAccount(accountId, false)
+                .map(Account::getEmail)
+                .map(AdminEmailIdentity::canonical);
+        projectStore.getInvitations(projectId).stream()
+                .filter(Predicate.not(InvitationModel::isAccepted))
+                .filter(invitation -> accountId.equals(invitation.getInviterAccountId())
+                        || emailCanonicalOpt.equals(Optional.of(AdminEmailIdentity.canonical(invitation.getInvitedEmail()))))
+                .forEach(invitation -> {
+                    try {
+                        projectStore.revokeInvitation(projectId, invitation.getInvitationId());
+                    } catch (ConditionalCheckFailedException ex) {
+                        log.debug("Invitation {} already revoked", invitation.getInvitationId());
+                    }
+                });
+    }
+
     /**
-     * An account's auto-created portal user is a moderator; strip that and end its sessions, otherwise an account that
-     * lost access to the project keeps moderating through the portal.
+     * An account's auto-created portal user is a moderator; strip that and end its sessions and links, otherwise an
+     * account that lost access to the project keeps moderating or reading a private project through the portal.
      */
     public void removePortalModerator(String projectId, String accountId) {
         Optional<UserModel> userOpt;
@@ -606,14 +643,13 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
             log.warn("No portal user behind identifier of account {} in project {}", accountId, projectId, ex);
             return;
         }
-        userOpt.filter(user -> user.getIsMod() == Boolean.TRUE)
-                .ifPresent(user -> {
-                    if (!Strings.isNullOrEmpty(user.getSsoGuid())) {
-                        userStore.setFormerModGuid(projectId, user.getUserId(), user.getSsoGuid());
-                    }
-                    userStore.updateUser(projectId, user.getUserId(), UserUpdateAdmin.builder().isMod(false).build());
-                    userStore.revokeSessions(projectId, user.getUserId(), Optional.empty());
-                });
+        userOpt.ifPresent(user -> {
+            userStore.setFormerTeammate(user, accountId);
+            if (user.getIsMod() == Boolean.TRUE) {
+                userStore.updateUser(projectId, user.getUserId(), UserUpdateAdmin.builder().isMod(false).build());
+            }
+            userStore.revokeSessions(projectId, user.getUserId(), Optional.empty());
+        });
     }
 
     /**

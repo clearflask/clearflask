@@ -1135,6 +1135,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         ownerNew = accountStore.addProject(ownerNew.getAccountId(), project.getProjectId()).getAccount();
 
         if (!project.getModel().getAdminsAccountIds().contains(ownerOld.getAccountId())) {
+            projectResource.revokeInvitations(project.getProjectId(), ownerOld.getAccountId());
             projectResource.removePortalModerator(project.getProjectId(), ownerOld.getAccountId());
         }
         projectResource.restorePortalModerator(project.getProjectId(), ownerNew);

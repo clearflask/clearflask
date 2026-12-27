@@ -25,7 +25,8 @@ jest.mock('react-i18next', () => ({
 }));
 
 const me = { userId: 'me', name: 'Me', email: 'me@example.com', isMod: true };
-const other = { userId: 'other', name: 'Other', email: 'other@example.com' };
+const otherDefault = { userId: 'other', name: 'Other', email: 'other@example.com' };
+let other: any;
 let container: HTMLDivElement, isAdmin: boolean, userUpdate: jest.Mock, userUpdateAdmin: jest.Mock;
 const flush = async () => { await act(async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); }); };
 const render = async (userId: string) => {
@@ -54,6 +55,7 @@ const saveInput = async (id: string, value: string) => {
 };
 beforeEach(() => {
   isAdmin = false;
+  other = otherDefault;
   userUpdate = jest.fn().mockResolvedValue(me);
   userUpdateAdmin = jest.fn().mockResolvedValue(other);
   (ServerAdmin.get as jest.Mock).mockReturnValue({ isAdminLoggedIn: () => isAdmin });
@@ -82,4 +84,29 @@ test('new email is saved again with the code when verification is required', asy
   await saveInput('email', 'new@example.com');
   expect(userUpdate.mock.calls[1][0].userUpdate).toEqual({ email: 'new@example.com', emailVerification: 'code' });
   expect(input('emailVerification')).toBeNull();
+});
+test('moderator cannot delete another moderator', async () => {
+  await render('other'); expect(container.textContent).toContain('delete-account');
+  other = { ...otherDefault, isMod: true };
+  ReactDOM.unmountComponentAtNode(container);
+  await render('other'); expect(container.textContent).toContain('is-moderator'); expect(container.textContent).not.toContain('delete-account');
+  isAdmin = true;
+  ReactDOM.unmountComponentAtNode(container);
+  await render('other'); expect(container.textContent).toContain('delete-account');
+});
+test('admin is told that the email of a future moderator is not verified', async () => {
+  isAdmin = true;
+  for (const [user, isShown] of [
+    [otherDefault, true],
+    [{ ...otherDefault, emailVerified: true }, false],
+    [{ ...otherDefault, isExternal: true }, false],
+    [{ ...otherDefault, isExternal: true, emailVerified: false }, true],
+    [{ ...otherDefault, isMod: true }, false],
+  ] as const) {
+    other = user;
+    await render('other');
+    expect(container.textContent!.includes('Email is not verified')).toBe(isShown);
+    expect(container.textContent!.includes('removes their password')).toBe(isShown && !(user as any).isExternal);
+    ReactDOM.unmountComponentAtNode(container);
+  }
 });

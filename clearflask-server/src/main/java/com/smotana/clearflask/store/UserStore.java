@@ -75,8 +75,11 @@ public interface UserStore {
     /** @param newEmailVerified Whether the user proved to own the email in the update, ignored if email is unchanged */
     UserAndIndexingFuture updateUser(String projectId, String userId, UserUpdate updates, boolean newEmailVerified);
 
-    /** Remembers that the user behind this guid was a moderator, see {@link UserModel#getFormerModGuid()}. */
-    UserModel setFormerModGuid(String projectId, String userId, String guid);
+    /**
+     * Call once an account lost access to the project. Revokes links sent earlier and remembers what the account's user
+     * was, see {@link UserModel#getFormerModGuid()} and {@link UserModel#getFormerAccountId()}.
+     */
+    void setFormerTeammate(UserModel user, String accountId);
 
     UserModel userVoteUpdateBloom(String projectId, String userId, String ideaId);
 
@@ -125,6 +128,16 @@ public interface UserStore {
      * @param email The email that was proven. Empty is returned if it is no longer the user's email.
      */
     Optional<UserModel> confirmEmail(UserModel user, String email);
+
+    /**
+     * Call before making an existing user a moderator. The admin only sees an email, so if neither the user nor the
+     * project's SSO ever proved to own it, existing access is lost as in {@link #confirmEmail}, except for the SSO or
+     * OAuth identity: not every provider tells whether an email is verified, so it could not be linked again. The email
+     * remains unproven.
+     *
+     * @return User if access was revoked, empty if there was no need to.
+     */
+    Optional<UserModel> revokeUnprovenAccess(UserModel user);
 
     /**
      * Create or return existing user.
@@ -334,6 +347,12 @@ public interface UserStore {
          */
         Instant emailChangedAt;
 
+        /**
+         * The account that lost access to the project while it was the ssoGuid of this user. As long as it still is,
+         * nobody vouches for this user, see {@link com.smotana.clearflask.web.security.ProjectAccess}.
+         */
+        String formerAccountId;
+
         public UserModel(
                 String projectId,
                 String userId,
@@ -363,7 +382,46 @@ public interface UserStore {
                     emailVerified, emailLastUpdated, password, authTokenValidityStart, emailNotify, balance,
                     iosPushToken, androidPushToken, browserPushToken, created, pic, picUrl,
                     expressBloom, fundBloom, voteBloom, commentVoteBloom, isTracked, subscribedCategoryIds,
-                    null, null, null);
+                    null, null, null, null);
+        }
+
+        public UserModel(
+                String projectId,
+                String userId,
+                String ssoGuid,
+                Boolean isMod,
+                String name,
+                String email,
+                Boolean emailVerified,
+                Instant emailLastUpdated,
+                String password,
+                Instant authTokenValidityStart,
+                boolean emailNotify,
+                long balance,
+                String iosPushToken,
+                String androidPushToken,
+                String browserPushToken,
+                Instant created,
+                String pic,
+                String picUrl,
+                byte[] expressBloom,
+                byte[] fundBloom,
+                byte[] voteBloom,
+                byte[] commentVoteBloom,
+                Boolean isTracked,
+                ImmutableSet<String> subscribedCategoryIds,
+                String formerModGuid,
+                Boolean importedOnly) {
+            this(projectId, userId, ssoGuid, isMod, name, email,
+                    emailVerified, emailLastUpdated, password, authTokenValidityStart, emailNotify, balance,
+                    iosPushToken, androidPushToken, browserPushToken, created, pic, picUrl,
+                    expressBloom, fundBloom, voteBloom, commentVoteBloom, isTracked, subscribedCategoryIds,
+                    formerModGuid, importedOnly, null, null);
+        }
+
+        /** Whether the user signs in by SSO, OAuth or an account. Nobody signs in with a guid given by an import. */
+        public boolean hasSingleSignOn() {
+            return !Strings.isNullOrEmpty(ssoGuid) && !IMPORTED_SSO_GUID_PATTERN.matcher(ssoGuid).matches();
         }
 
         /**
@@ -419,7 +477,7 @@ public interface UserStore {
                     getCreated(),
                     getPic(),
                     sanitizer.signPicUrl(getProjectId(), getPicUrl()),
-                    getSsoGuid() != null ? true : null,
+                    hasSingleSignOn() ? true : null,
                     getEmail(),
                     getEmailVerified(),
                     isEmailNotify(),
@@ -439,7 +497,7 @@ public interface UserStore {
                     getCreated(),
                     getPic(),
                     sanitizer.signPicUrl(getProjectId(), getPicUrl()),
-                    getSsoGuid() != null ? true : null,
+                    hasSingleSignOn() ? true : null,
                     getEmail(),
                     getEmailVerified(),
                     isEmailNotify(),
@@ -460,7 +518,7 @@ public interface UserStore {
                     getCreated(),
                     getPic(),
                     sanitizer.signPicUrl(getProjectId(), getPicUrl()),
-                    getSsoGuid() != null ? true : null,
+                    hasSingleSignOn() ? true : null,
                     getEmail(),
                     getEmailVerified(),
                     isEmailNotify(),
@@ -493,7 +551,7 @@ public interface UserStore {
             }
             // Don't let unverified emails be verified in Intercom, it allows impersonation
             // and snooping on existing communication with Intercom
-            if (getEmailVerified() == null ? Strings.isNullOrEmpty(getSsoGuid()) : !hasProvenEmail()) {
+            if (getEmailVerified() == null ? !hasSingleSignOn() : !hasProvenEmail()) {
                 return null;
             }
 
@@ -518,6 +576,18 @@ public interface UserStore {
 
         @NonNull
         String userId;
+
+        /**
+         * Tells apart guids with a colliding identifierHash, which is not a cryptographic hash. Null for other types,
+         * where the user itself has the value to compare with, and for guids stored before this was tracked.
+         */
+        String identifierDigest;
+
+        /**
+         * True for a guid attached to an existing user by an import or credit income. Whether its holder may use that
+         * user is decided when they first sign in.
+         */
+        Boolean attachedWithoutLogin;
     }
 
     @Value
