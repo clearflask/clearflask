@@ -33,7 +33,7 @@ public class RegistrationAbusePolicy {
         Settings settings = schema.fromItem(schema.table().getItem(new GetItemSpec()
                 .withPrimaryKey(schema.primaryKey(Map.of("policyId", "global")))
                 .withConsistentRead(true)));
-        // Suspicious traffic is still challenged by the rate limiter. A mandatory CAPTCHA is opt-in, self-hosted
+        // Repeated registrations from one IP are still challenged, see RegistrationCaptcha. A mandatory CAPTCHA is opt-in, self-hosted
         // installs have no CAPTCHA provider configured and could not register their first account otherwise.
         return settings == null ? new RegistrationAbuseSettings(true, false)
                 : new RegistrationAbuseSettings(settings.isRegistrationsEnabled(), settings.isRegistrationCaptchaEnabled());

@@ -1385,7 +1385,8 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
                 null, // isTracked
                 ImmutableSet.of(), // subscribedCategoryIds
                 null, // formerModGuid
-                true); // importedOnly
+                true, // importedOnly
+                null); // emailChangedAt
 
         return userStore.createIntegrationUser(user);
     }

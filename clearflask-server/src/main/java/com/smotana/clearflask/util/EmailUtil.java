@@ -2,10 +2,38 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.util;
 
+import com.google.common.base.CharMatcher;
+
+import javax.mail.internet.AddressException;
+import javax.mail.internet.InternetAddress;
+
 public class EmailUtil {
+
+    /** Quoting, comments, display names, routes, groups and address lists */
+    private static final CharMatcher ADDRESS_SYNTAX = CharMatcher.anyOf("<>(),;:\"\\");
 
     private EmailUtil() {
         // Disallow ctor
+    }
+
+    /**
+     * Whether this is nothing but a single address. Mail software reads {@code <a@evil.com>@company.com} as an address
+     * at evil.com, while the text after the last {@code @} says company.com.
+     */
+    public static boolean isPlainAddress(String email) {
+        if (email == null
+                || hasWhitespaceOrControl(email)
+                || ADDRESS_SYNTAX.matchesAnyOf(email)
+                || CharMatcher.is('@').countIn(email) != 1) {
+            return false;
+        }
+        try {
+            InternetAddress address = new InternetAddress(email);
+            address.validate();
+            return email.equals(address.getAddress());
+        } catch (AddressException ex) {
+            return false;
+        }
     }
 
     /**

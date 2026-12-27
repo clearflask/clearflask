@@ -273,6 +273,9 @@ components:
           type: array
           items:
             type: string
+        oauthLinked:
+          type: boolean
+          description: Whether this account can be signed in to through an OAuth provider.
     SubscriptionStatus:
       type: string
       enum:
@@ -335,6 +338,9 @@ components:
           type: array
           items:
             type: string
+        # Stops the linked OAuth provider from signing in to this account
+        unlinkOauth:
+          type: boolean
     AccountUpdateSuperAdmin:
       type: object
       properties:

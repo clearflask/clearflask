@@ -78,7 +78,7 @@ public class OnEmailChanged {
                 templateHtml,
                 templateText,
                 configAdmin.getProjectId(),
-                "FORGOT_PASSWORD"
+                "EMAIL_CHANGED"
         );
     }
 

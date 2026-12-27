@@ -23,7 +23,7 @@ public class VerificationEmailDeliveryTest {
         EmailServiceImpl.Config config = mock(EmailServiceImpl.Config.class);
         RateLimiter limiter = mock(RateLimiter.class);
         inject(service, "config", config);
-        inject(service, "rateLimiters", ImmutableMap.of(EmailServiceImpl.Allowance.ADMIN_SECURITY, limiter, EmailServiceImpl.Allowance.OTHER, limiter));
+        inject(service, "rateLimiters", ImmutableMap.of(EmailServiceImpl.Allowance.ADMIN_VERIFICATION, limiter, EmailServiceImpl.Allowance.OTHER, limiter));
         for (boolean enabled : new boolean[]{false, true}) {
             when(config.enabled()).thenReturn(enabled);
             try { service.send(message("ADMIN_EMAIL_VERIFICATION")); fail("Delivery must fail explicitly"); }
@@ -60,7 +60,7 @@ public class VerificationEmailDeliveryTest {
                 when(config.smtpStrategy()).thenReturn("SMTP"); when(config.smtpTlsProtocols()).thenReturn("TLSv1.2");
                 when(config.smtpUser()).thenReturn(""); when(config.smtpPassword()).thenReturn("");
                 when(config.emailDisplayName()).thenReturn("ClearFlask"); when(config.fromEmailLocalPart()).thenReturn("support"); when(config.fromEmailDomainOverride()).thenReturn("example.test");
-                inject(service, "config", config); inject(service, "configApp", app); inject(service, "rateLimiters", ImmutableMap.of(EmailServiceImpl.Allowance.ADMIN_SECURITY, limiter));
+                inject(service, "config", config); inject(service, "configApp", app); inject(service, "rateLimiters", ImmutableMap.of(EmailServiceImpl.Allowance.ADMIN_VERIFICATION, limiter));
                 service.send(message("ADMIN_EMAIL_VERIFICATION"));
                 assertTrue("SMTP must accept the message before signup records it as sent", received.isDone());
                 assertTrue(received.get().contains("Confirm ownership"));

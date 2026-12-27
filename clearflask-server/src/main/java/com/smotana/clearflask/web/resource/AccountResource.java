@@ -366,6 +366,11 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                         if (accountOpt.isPresent() && !Boolean.TRUE.equals(accountOpt.get().getEmailVerified())) {
                             throw new ApiException(Response.Status.CONFLICT, "Sign in with your password and verify your email before linking another sign-in method.");
                         }
+                        if (accountOpt.isPresent() && accountOpt.get().getPasswordResetGeneration() != null) {
+                            // The provider may still list a mailbox that has since been handed over to someone else
+                            throw new ApiException(Response.Status.CONFLICT, "Sign in with your email and password. Signing in through "
+                                    + providerName + " was removed from this account or its password has been reset.");
+                        }
                         if (accountOpt.isPresent()) {
                             log.debug("Associating OAuth login with verified email {} with an existing account {}",
                                     email, accountOpt.get().getAccountId());
@@ -396,6 +401,15 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                     AccountStore.AccountSession accountSession = accountStore.createSession(
                             accountOpt.get(),
                             Instant.now().plus(config.sessionExpiry()).getEpochSecond());
+                    // The link may have been removed since it was looked up, after which existing sessions were revoked
+                    String oauthGuid = oauthResult.get().getGuid();
+                    if (accountStore.getAccount(accountOpt.get().getAccountId(), false)
+                            .filter(account -> oauthGuid.equals(account.getOauthGuid()))
+                            .isEmpty()) {
+                        accountStore.revokeSession(accountSession.getSessionId());
+                        throw new ApiException(Response.Status.CONFLICT, "Sign in with your email and password. Signing in through "
+                                + providerName + " was removed from this account or its password has been reset.");
+                    }
                     authCookie.setAuthCookie(request, response, ACCOUNT_AUTH_COOKIE_NAME, accountSession.getSessionId(), accountSession.getTtlInEpochSec());
                     if (superAdminPredicate.isEmailSuperAdmin(accountOpt.get().getEmail()) && !Boolean.FALSE.equals(accountOpt.get().getEmailVerified())) {
                         authCookie.setAuthCookie(request, response, SUPER_ADMIN_AUTH_COOKIE_NAME, accountSession.getSessionId(), accountSession.getTtlInEpochSec());
@@ -578,7 +592,8 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
     }
 
     @PermitAll
-    @Limit(requiredPermits = 10)
+    @Limit(requiredPermits = 100)
+    // CAPTCHA after repeated attempts is handled by RegistrationCaptcha together with registrations through OAuth
     @Override
     public AccountAdmin accountSignupAdmin(AccountSignupAdmin signup) {
         antiSpam.onAccountSignup(request, signup);
@@ -759,6 +774,18 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                     .flatMap(ExtendedPrincipal::getAccountSessionOpt)
                     .map(AccountSession::getSessionId));
         }
+        if (accountUpdateAdmin.getUnlinkOauth() == Boolean.TRUE && !Strings.isNullOrEmpty(account.getOauthGuid())) {
+            if (Strings.isNullOrEmpty(account.getPassword())) {
+                throw new ApiException(Response.Status.BAD_REQUEST, "Set a password first, otherwise you could no longer sign in");
+            }
+            account = accountStore.updateOauthGuid(account.getAccountId(), Optional.empty());
+            String accountId = account.getAccountId();
+            getExtendedPrincipal()
+                    .flatMap(ExtendedPrincipal::getAccountSessionOpt)
+                    .ifPresentOrElse(
+                            session -> accountStore.revokeSessions(accountId, session.getSessionId()),
+                            () -> accountStore.revokeSessions(accountId));
+        }
         if (!Strings.isNullOrEmpty(accountUpdateAdmin.getEmail())) {
             throw new ApiException(Response.Status.BAD_REQUEST, "Email cannot be changed, please contact support");
             // TODO Fix bug in email update requires password to be rehashed
@@ -892,7 +919,8 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
     }
 
     @PermitAll
-    @Limit(requiredPermits = 10, challengeAfter = 15)
+    // No CAPTCHA, server-side rendering cannot solve one and loads this for all visitors from the same IP
+    @Limit(requiredPermits = 10)
     @Override
     public InvitationResult accountViewInvitationAdmin(String invitationId) {
         Optional<String> accountIdOpt = getExtendedPrincipal().flatMap(ExtendedPrincipal::getAuthenticatedAccountIdOpt);

@@ -844,24 +844,33 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
         // This is "yet another" rare case where the attribute to update is also a partition key.
         // Explicitly set it here to update GSI
         if (oauthGuidOpt.isPresent()) {
-            expressionBuilder.set("oauthGuid", oauthGuidOpt.get())
+            // Neither a reset nor an unlink may be undone by a sign-in that started before it
+            expressionBuilder.conditionFieldNotExists("passwordResetGeneration")
+                    .set("oauthGuid", oauthGuidOpt.get())
                     .set(accountByOauthGuidSchema.partitionKeyName(), accountByOauthGuidSchema.partitionKey(Map.of("oauthGuid", oauthGuidOpt.get())).getValue())
                     .set(accountByOauthGuidSchema.rangeKeyName(), accountByOauthGuidSchema.rangeKey(Map.of()).getValue());
         } else {
-            expressionBuilder.remove("oauthGuid")
+            // Otherwise signing in with a provider that lists this email would link it right back
+            expressionBuilder.set("passwordResetGeneration", UUID.randomUUID().toString())
+                    .remove("oauthGuid")
                     .remove(accountByOauthGuidSchema.partitionKeyName())
                     .remove(accountByOauthGuidSchema.rangeKeyName());
         }
         Expression expression = expressionBuilder.build();
         log.trace("update oauth guid expression {}", expression);
-        Account account = accountSchema.fromItem(accountSchema.table().updateItem(new UpdateItemSpec()
-                        .withPrimaryKey(accountSchema.primaryKey(Map.of("accountId", accountId)))
-                        .withConditionExpression(expression.conditionExpression().orElse(null))
-                        .withUpdateExpression(expression.updateExpression().orElse(null))
-                        .withNameMap(expression.nameMap().orElse(null))
-                        .withValueMap(expression.valMap().orElse(null))
-                        .withReturnValues(ReturnValue.ALL_NEW))
-                .getItem());
+        Account account;
+        try {
+            account = accountSchema.fromItem(accountSchema.table().updateItem(new UpdateItemSpec()
+                            .withPrimaryKey(accountSchema.primaryKey(Map.of("accountId", accountId)))
+                            .withConditionExpression(expression.conditionExpression().orElse(null))
+                            .withUpdateExpression(expression.updateExpression().orElse(null))
+                            .withNameMap(expression.nameMap().orElse(null))
+                            .withValueMap(expression.valMap().orElse(null))
+                            .withReturnValues(ReturnValue.ALL_NEW))
+                    .getItem());
+        } catch (ConditionalCheckFailedException ex) {
+            throw new ApiException(Response.Status.CONFLICT, "Sign-in methods of this account have changed, please sign in with your email and password", ex);
+        }
         accountCache.put(accountId, Optional.of(account));
         return account;
     }
@@ -960,13 +969,18 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
             generationCondition = "#generation = :expectedGeneration";
         }
 
-        String updateExpression = "SET #password = :password, #generation = :generation";
+        // Whoever linked a provider while they had access to the mailbox would otherwise keep access to the account
+        String updateExpression = "SET #password = :password, #generation = :generation"
+                + " REMOVE #oauthGuid, #oauthGuidIndexPk, #oauthGuidIndexSk";
         NameMap names = new NameMap()
                 .with("#password", "password")
                 .with("#email", "email")
-                .with("#generation", "passwordResetGeneration");
+                .with("#generation", "passwordResetGeneration")
+                .with("#oauthGuid", "oauthGuid")
+                .with("#oauthGuidIndexPk", accountByOauthGuidSchema.partitionKeyName())
+                .with("#oauthGuidIndexSk", accountByOauthGuidSchema.rangeKeyName());
         if (Boolean.FALSE.equals(expectedAccount.getEmailVerified())) {
-            updateExpression += REMOVE_API_KEY_EXPRESSION;
+            updateExpression += ", " + API_KEY_ATTRIBUTES;
             names.putAll(removeApiKeyNames());
         }
 
@@ -1083,7 +1097,7 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
                 "#pk", accountSchema.partitionKeyName(), "#email", "email", "#verified", "emailVerified"));
         // Legacy accounts have no flag; those keep the API key their integrations use
         if (getAccount(accountId, false).map(Account::getEmailVerified).filter(Boolean.FALSE::equals).isPresent()) {
-            updateExpression += REMOVE_API_KEY_EXPRESSION;
+            updateExpression += " REMOVE " + API_KEY_ATTRIBUTES;
             names.putAll(removeApiKeyNames());
         }
         try {
@@ -1167,7 +1181,7 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
         return account;
     }
 
-    private static final String REMOVE_API_KEY_EXPRESSION = " REMOVE #apiKey, #apiKeyIndexPk, #apiKeyIndexSk";
+    private static final String API_KEY_ATTRIBUTES = "#apiKey, #apiKeyIndexPk, #apiKeyIndexSk";
 
     /** The index attributes have to go too, otherwise the key keeps resolving to the account */
     private Map<String, String> removeApiKeyNames() {

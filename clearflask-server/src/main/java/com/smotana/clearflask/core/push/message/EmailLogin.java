@@ -67,7 +67,7 @@ public class EmailLogin {
                 templateHtml,
                 templateText,
                 configAdmin.getProjectId(),
-                "EMAIL_VERIFY"
+                "EMAIL_LOGIN"
         );
     }
 

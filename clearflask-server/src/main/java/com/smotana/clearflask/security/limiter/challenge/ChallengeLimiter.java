@@ -7,12 +7,24 @@ import java.util.Optional;
 public interface ChallengeLimiter {
 
     /**
-     * Tracks attempts, issues challenges and validates responses.
+     * Counts an attempt.
      *
-     * @param challengeAfter    Amount of challenge-free attempts to allow.
-     * @param target            Unique target identification such as username or IP.
+     * @param challengeAfter Amount of challenge-free attempts to allow.
+     * @param target         Unique target identification such as username or IP.
+     * @return Whether a challenge has to be solved for this attempt.
+     */
+    boolean attempt(long challengeAfter, String target);
+
+    /**
+     * Whether {@link #attempt} would ask for a challenge if it was called now.
+     */
+    boolean isNextChallenged(long challengeAfter, String target);
+
+    /**
+     * Validates the response to a challenge or issues a new one. A response can only be validated once.
+     *
      * @param challengeResponse Challenge response string.
      * @return If present, deny this request and ask user to solve given challenge.
      */
-    Optional<String> process(long challengeAfter, String remoteIp, String target, Optional<String> challengeResponse);
+    Optional<String> challenge(String remoteIp, String target, Optional<String> challengeResponse);
 }

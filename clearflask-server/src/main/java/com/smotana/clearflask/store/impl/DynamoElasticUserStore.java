@@ -866,6 +866,10 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                 valMap.put(":emailLastUpdated", userSchema.toAttrValue("emailLastUpdated", emailLastUpdated));
                 setUpdates.add("#emailLastUpdated = :emailLastUpdated");
             }
+            Instant emailChangedAt = Instant.now();
+            nameMap.put("#emailChangedAt", "emailChangedAt");
+            valMap.put(":emailChangedAt", userSchema.toAttrValue("emailChangedAt", emailChangedAt));
+            setUpdates.add("#emailChangedAt = :emailChangedAt");
             indexUpdates.put("email", updates.getEmail());
             mysqlUpdates.setEmail(updates.getEmail());
             updateIdentifier.apply(IdentifierType.EMAIL, user.getEmail(), updates.getEmail());
@@ -881,7 +885,8 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                 userUpdatedBuilder.emailVerified(null);
             }
             userUpdatedBuilder.email(updates.getEmail())
-                    .emailLastUpdated(emailLastUpdated);
+                    .emailLastUpdated(emailLastUpdated)
+                    .emailChangedAt(emailChangedAt);
         }
         if (updates.getPassword() != null) {
             updateAuthTokenValidityStart = true;
@@ -1690,7 +1695,8 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                     null,  // isTracked
                     ImmutableSet.of(),
                     null,  // formerModGuid
-                    isImport))
+                    isImport,
+                    null))  // emailChangedAt
                     .getUser());
         }
         return userOpt;

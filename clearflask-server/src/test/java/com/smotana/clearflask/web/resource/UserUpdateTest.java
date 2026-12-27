@@ -21,6 +21,7 @@ import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext;
 import com.smotana.clearflask.web.security.Role;
 import com.smotana.clearflask.web.security.Sanitizer;
+import com.smotana.clearflask.web.security.SignupEmailChallenge;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
@@ -47,6 +48,7 @@ public class UserUpdateTest {
     private final TokenVerifyStore tokenVerifyStore = mock(TokenVerifyStore.class);
     private final NotificationService notificationService = mock(NotificationService.class);
     private final ExtendedSecurityContext securityContext = mock(ExtendedSecurityContext.class);
+    private final SignupEmailChallenge signupEmailChallenge = mock(SignupEmailChallenge.class);
     private final PasswordUtil passwordUtil = new PasswordUtil();
     private final UserResource resource = new UserResource();
     private EmailSignup emailSignup;
@@ -71,7 +73,7 @@ public class UserUpdateTest {
                 .thenAnswer(call -> new UserStore.UserAndIndexingFuture(userStore.getUser(PROJECT_ID, call.getArgument(1)).get(), Futures.immediateFuture(null)));
         when(userStore.updateUser(anyString(), anyString(), any(UserUpdateAdmin.class)))
                 .thenAnswer(call -> new UserStore.UserAndIndexingFuture(userStore.getUser(PROJECT_ID, call.getArgument(1)).get(), Futures.immediateFuture(null)));
-        when(tokenVerifyStore.tryAcquireRecoveryEmail(anyString())).thenReturn(true);
+        when(tokenVerifyStore.tryAcquireVerificationEmail(eq("userUpdateEmailVerify"), eq(PROJECT_ID), anyString())).thenReturn(true);
         when(tokenVerifyStore.createToken(anyString())).thenReturn(new TokenVerifyStore.Token("target", "code", 1L));
 
         UserResource.Config config = mock(UserResource.Config.class);
@@ -85,6 +87,7 @@ public class UserUpdateTest {
         inject("tokenVerifyStore", tokenVerifyStore);
         inject("notificationService", notificationService);
         inject("passwordUtil", passwordUtil);
+        inject("signupEmailChallenge", signupEmailChallenge);
     }
 
     @Test
@@ -162,11 +165,46 @@ public class UserUpdateTest {
     }
 
     @Test
+    public void undoingARecentEmailChangeGivesTheReplacedAddressNoWayBack() {
+        emailSignup(EmailSignup.VerificationEnum.REQUIRED, null);
+        UserModel hijacked = userStore.getUser(PROJECT_ID, "me").get().toBuilder()
+                .email("hijacker@example.com").emailVerified(true).emailChangedAt(Instant.now().minus(Duration.ofDays(1))).build();
+        when(userStore.getUser(PROJECT_ID, "me")).thenReturn(Optional.of(hijacked));
+        when(tokenVerifyStore.useToken("code", "userUpdateEmailVerify/" + PROJECT_ID + "/me/" + OWN_EMAIL)).thenReturn(true);
+        UserUpdate undo = UserUpdate.builder().email(OWN_EMAIL).emailVerification("code").build();
+        resource.userUpdate(PROJECT_ID, "me", undo);
+        verify(notificationService).onEmailChanged(any(), any(), eq("hijacker@example.com"), eq(false), eq(true));
+
+        when(userStore.getUser(PROJECT_ID, "me")).thenReturn(Optional.of(hijacked.toBuilder()
+                .emailChangedAt(Instant.now().minus(Duration.ofDays(8))).build()));
+        resource.userUpdate(PROJECT_ID, "me", undo);
+        verify(notificationService).onEmailChanged(any(), any(), eq("hijacker@example.com"), eq(true), eq(true));
+    }
+
+    @Test
     public void codeIsNotSentAgainWithinCooldown() {
         emailSignup(EmailSignup.VerificationEnum.REQUIRED, null);
-        when(tokenVerifyStore.tryAcquireRecoveryEmail("new@example.com")).thenReturn(false);
+        when(tokenVerifyStore.tryAcquireVerificationEmail("userUpdateEmailVerify", PROJECT_ID, "new@example.com")).thenReturn(false);
         resource.userUpdate(PROJECT_ID, "me", UserUpdate.builder().email("new@example.com").build());
         assertNull(update("me").getEmail());
+        verifyNoInteractions(notificationService);
+    }
+
+    @Test
+    public void codeForNewEmailLeavesAccountRecoveryAlone() {
+        emailSignup(EmailSignup.VerificationEnum.REQUIRED, null);
+        resource.userUpdate(PROJECT_ID, "me", UserUpdate.builder().email("new@example.com").build());
+        verify(notificationService).onEmailVerify(any(), eq("new@example.com"), any());
+        verify(tokenVerifyStore, never()).tryAcquireRecoveryEmail(any());
+    }
+
+    @Test
+    public void refusedChallengeDoesNotUseUpTheCooldown() {
+        emailSignup(EmailSignup.VerificationEnum.REQUIRED, null);
+        doThrow(new ApiException(Response.Status.TOO_MANY_REQUESTS)).when(signupEmailChallenge).require(any(), eq(PROJECT_ID));
+        assertStatus(Response.Status.TOO_MANY_REQUESTS, () -> resource.userUpdate(PROJECT_ID, "me",
+                UserUpdate.builder().email("new@example.com").build()));
+        verify(tokenVerifyStore, never()).tryAcquireVerificationEmail(any(), any(), any());
         verifyNoInteractions(notificationService);
     }
 

@@ -67,7 +67,9 @@ import com.smotana.clearflask.core.push.provider.MockEmailService;
 import com.smotana.clearflask.security.CertFetcherImpl;
 import com.smotana.clearflask.security.ClearFlaskSso;
 import com.smotana.clearflask.security.SimpleEmailValidator;
+import com.smotana.clearflask.security.limiter.TieredWebLimiter;
 import com.smotana.clearflask.security.limiter.challenge.CaptchaChallenger;
+import com.smotana.clearflask.security.limiter.challenge.LocalChallengeLimiter;
 import com.smotana.clearflask.security.limiter.rate.LocalRateLimiter;
 import com.smotana.clearflask.store.AccountStore;
 import com.smotana.clearflask.store.CloudLocalLicenseStore;
@@ -281,6 +283,8 @@ public abstract class AbstractBlackboxIT extends AbstractIT {
                 MockEmailService.module(),
                 LocalRateLimiter.module(),
                 CaptchaChallenger.module(),
+                LocalChallengeLimiter.module(),
+                TieredWebLimiter.module(),
                 ResourceLegalStore.module(),
                 CommonPlanVerifyStore.module(),
                 SuperAdminPredicate.module(),
@@ -328,6 +332,9 @@ public abstract class AbstractBlackboxIT extends AbstractIT {
                 }));
                 install(ConfigSystem.overrideModule(com.smotana.clearflask.web.security.AdminEmailVerification.Config.class, om -> {
                     om.override(om.id().mode()).withValue("off");
+                }));
+                install(ConfigSystem.overrideModule(CaptchaChallenger.Config.class, om -> {
+                    om.override(om.id().enabled()).withValue(Boolean.FALSE);
                 }));
                 install(ConfigSystem.overrideModule(AccountResource.Config.class, om -> {
                     om.override(om.id().enableNonPublicPlans()).withValue(Boolean.TRUE);

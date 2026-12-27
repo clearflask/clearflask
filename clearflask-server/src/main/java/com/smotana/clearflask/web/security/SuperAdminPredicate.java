@@ -43,8 +43,7 @@ public class SuperAdminPredicate {
     }
 
     public boolean isEmailSuperAdmin(String email) {
-        return email != null
-                && !EmailUtil.hasWhitespaceOrControl(email)
+        return EmailUtil.isPlainAddress(email)
                 && superAdminEmailPredicate.test(email);
     }
 

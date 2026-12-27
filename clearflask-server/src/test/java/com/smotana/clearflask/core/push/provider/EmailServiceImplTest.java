@@ -27,6 +27,7 @@ import java.util.stream.Collectors;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.atLeast;
@@ -78,6 +79,101 @@ public class EmailServiceImplTest extends AbstractTest {
         assertTrue("Sent " + sent().size(), sent().size() < 60);
         service.send(email("FORGOT_PASSWORD", "project", "member@example.test"));
         assertEquals(1, sentTo("member@example.test"));
+    }
+
+    @Test(timeout = 30_000L)
+    public void testAdminSignupsLeaveAdminPasswordResetWorking() throws Exception {
+        assertThrows(IllegalStateException.class, () -> {
+            for (int i = 0; i < 200; i++) {
+                service.send(email("ADMIN_EMAIL_VERIFICATION", "account" + i, "user" + i + "@example.test"));
+            }
+        });
+        service.send(email("ADMIN_FORGOT_PASSWORD", "account", "admin@example.test"));
+        assertEquals(1, sentTo("admin@example.test"));
+    }
+
+    @Test(timeout = 30_000L)
+    public void testExhaustedSignupsOfProjectLeaveLoginWorking() throws Exception {
+        for (int i = 0; i < 200; i++) {
+            service.send(email("EMAIL_VERIFY", "project", "user" + i + "@example.test"));
+        }
+        service.send(email("EMAIL_LOGIN", "project", "member@example.test"));
+        assertEquals(1, sentTo("member@example.test"));
+    }
+
+    @Test(timeout = 30_000L)
+    public void testUnchallengedSignupsLeavePartOfProjectAllowance() throws Exception {
+        int unchallenged = 0;
+        for (int i = 0; i < 200; i++) {
+            if (service.tryAcquireUnchallengedSignup("project")) {
+                unchallenged++;
+                service.send(email("EMAIL_VERIFY", "project", "user" + i + "@example.test"));
+            }
+        }
+        assertEquals(unchallenged, sent().size());
+        assertTrue("Unchallenged " + unchallenged, unchallenged >= 10 && unchallenged <= 20);
+        assertTrue(service.tryAcquireUnchallengedSignup("other"));
+        service.send(email("EMAIL_VERIFY", "project", "member@example.test"));
+        assertEquals(1, sentTo("member@example.test"));
+    }
+
+    @Test(timeout = 30_000L)
+    public void testUnchallengedLoginsLeavePartOfAllowance() throws Exception {
+        while (service.tryAcquireUnchallengedSignup("project")) ;
+        int unchallenged = 0;
+        for (int i = 0; i < 200; i++) {
+            if (service.tryAcquireUnchallengedLogin("project")) {
+                unchallenged++;
+                service.send(email("EMAIL_LOGIN", "project", "user" + i + "@example.test"));
+            }
+        }
+        assertEquals(unchallenged, sent().size());
+        assertTrue("Unchallenged " + unchallenged, unchallenged >= 10 && unchallenged <= 20);
+        assertTrue(service.tryAcquireUnchallengedLogin("other"));
+        service.send(email("EMAIL_LOGIN", "project", "member@example.test"));
+        assertEquals(1, sentTo("member@example.test"));
+    }
+
+    @Test(timeout = 30_000L)
+    public void testUnchallengedRequestsOfManyProjectsLeavePartOfAllowance() throws Exception {
+        for (String type : new String[]{"EMAIL_VERIFY", "EMAIL_LOGIN"}) {
+            int unchallenged = 0;
+            for (int i = 0; i < 400; i++) {
+                String project = "project" + i % 20;
+                if ("EMAIL_VERIFY".equals(type) ? service.tryAcquireUnchallengedSignup(project) : service.tryAcquireUnchallengedLogin(project)) {
+                    unchallenged++;
+                    service.send(email(type, project, type + i + "@example.test"));
+                }
+            }
+            assertTrue("Unchallenged " + unchallenged, unchallenged >= 25 && unchallenged <= 35);
+            service.send(email(type, "other", type + "-member@example.test"));
+            assertEquals(1, sentTo(type + "-member@example.test"));
+        }
+    }
+
+    @Test(timeout = 30_000L)
+    public void testPasswordResetsLeaveEmailChangeNoticeWorking() throws Exception {
+        for (int i = 0; i < 200; i++) {
+            service.send(email("FORGOT_PASSWORD", i % 2 == 0 ? "project" : "attacker" + i, "victim@example.test"));
+        }
+        long before = sentTo("victim@example.test");
+        assertTrue("Sent " + before, before < 70);
+        service.send(email("EMAIL_CHANGED", "project", "victim@example.test"));
+        assertEquals(before + 1, sentTo("victim@example.test"));
+    }
+
+    @Test(timeout = 30_000L)
+    public void testPasswordResetsPerRecipientAreCapped() throws Exception {
+        configSet(EmailServiceImpl.Config.class, "rateLimitPerSecond", "1000");
+        for (int i = 0; i < 100; i++) {
+            service.send(email("FORGOT_PASSWORD", "attacker" + i % 2, "victim@example.test"));
+        }
+        assertTrue("Sent " + sent().size(), sent().size() <= 23);
+        // Does not hold back the emails of other projects or kinds
+        long before = sentTo("victim@example.test");
+        service.send(email("FORGOT_PASSWORD", "project", "victim@example.test"));
+        service.send(email("EMAIL_LOGIN", "attacker0", "victim@example.test"));
+        assertEquals(before + 2, sentTo("victim@example.test"));
     }
 
     @Test(timeout = 30_000L)

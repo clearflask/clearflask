@@ -162,6 +162,7 @@ public class UserStoreIT extends AbstractIT {
         UserModel userUpdatedWithToken = userUpdated.toBuilder()
                 .authTokenValidityStart(updateResult.getUser().getAuthTokenValidityStart())
                 .emailLastUpdated(updateResult.getUser().getEmailLastUpdated())
+                .emailChangedAt(updateResult.getUser().getEmailChangedAt())
                 .build();
         assertEquals(userUpdatedWithToken, updateResult.getUser());
         assertEquals(userUpdatedWithToken, store.getUser(userUpdatedWithToken.getProjectId(), userUpdatedWithToken.getUserId()).get());

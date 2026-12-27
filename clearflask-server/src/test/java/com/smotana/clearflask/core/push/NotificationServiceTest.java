@@ -551,6 +551,8 @@ public class NotificationServiceTest extends AbstractTest {
 
         email = mockEmailService.sent.take();
         assertEquals("oldEmail@email.com", email.getToAddress());
+        // Must not share a limit with emails that anyone can request for this address
+        assertEquals("EMAIL_CHANGED", email.getTypeTag());
         assertFalse(email.getContentHtml(), email.getContentHtml().contains("authToken"));
         assertFalse(email.getContentText(), email.getContentText().contains("authToken"));
         assertTrue(email.getContentText(), email.getContentText().contains("/account"));

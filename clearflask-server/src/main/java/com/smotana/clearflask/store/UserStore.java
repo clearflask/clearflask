@@ -328,6 +328,12 @@ public interface UserStore {
          */
         Boolean importedOnly;
 
+        /**
+         * Time of the last email change whether or not the new email was proven, unlike emailLastUpdated. Null if it
+         * never changed or did so before this was tracked.
+         */
+        Instant emailChangedAt;
+
         public UserModel(
                 String projectId,
                 String userId,
@@ -357,7 +363,7 @@ public interface UserStore {
                     emailVerified, emailLastUpdated, password, authTokenValidityStart, emailNotify, balance,
                     iosPushToken, androidPushToken, browserPushToken, created, pic, picUrl,
                     expressBloom, fundBloom, voteBloom, commentVoteBloom, isTracked, subscribedCategoryIds,
-                    null, null);
+                    null, null, null);
         }
 
         /**
