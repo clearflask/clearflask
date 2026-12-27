@@ -49,7 +49,6 @@ import { detectEnv, Environment } from '../../common/util/detectEnv';
 import { OAuthFlow, Unsubscribe } from '../../common/util/oauthUtil';
 import { safeWebUrl } from '../../common/util/safeUrl';
 import windowIso from '../../common/windowIso';
-import DigitsInput from '../utils/DigitsInput';
 
 type WithMobileDialogProps = InjectedProps & Partial<WithWidth>;
 
@@ -146,9 +145,9 @@ interface State {
   awaitExternalBind?: 'recovery' | 'sso' | 'oauth';
   isSubmitting?: boolean;
   emailLoginDialog?: (userId?: string) => void;
-  emailLoginToken?: (number | undefined)[];
+  emailLoginToken?: string;
   emailVerifyDialog?: (userId?: string) => void;
-  emailVerification?: (number | undefined)[];
+  emailVerification?: string;
 }
 
 class LogIn extends Component<Props & ConnectProps & WithStyles<typeof styles, true> & WithSnackbarProps & WithMobileDialogProps, State> {
@@ -231,7 +230,7 @@ class LogIn extends Component<Props & ConnectProps & WithStyles<typeof styles, t
       && (selectedNotificationType !== NotificationType.Browser || this.state.notificationDataBrowser)
       && (!isDisplayNameRequired || this.state.displayName)
       && (selectedNotificationType !== NotificationType.Email || (emailValid && emailAllowedDomain))
-      && (!isPasswordRequired || this.state.pass);
+      && (selectedNotificationType !== NotificationType.Email || !isPasswordRequired || this.state.pass);
 
     const onlySingleOptionRequiresAllow = onlySingleOption &&
       ((selectedNotificationType === NotificationType.Android && !this.state.notificationDataAndroid)
@@ -261,6 +260,7 @@ class LogIn extends Component<Props & ConnectProps & WithStyles<typeof styles, t
             this.setState({
               isSubmitting: false,
               emailLoginDialog: resolve,
+              emailLoginToken: undefined,
             });
           });
         } else if (userCreateResponse.requiresEmailVerification) {
@@ -268,6 +268,7 @@ class LogIn extends Component<Props & ConnectProps & WithStyles<typeof styles, t
             this.setState({
               isSubmitting: false,
               emailVerifyDialog: resolve,
+              emailVerification: undefined,
             });
           });
         } else {
@@ -587,37 +588,18 @@ class LogIn extends Component<Props & ConnectProps & WithStyles<typeof styles, t
             <DialogContentText>The email <span className={this.props.classes.bold}>{this.state.email}</span> is
               associated with an account.</DialogContentText>
             <DialogContentText>Open the link from the email or copy the verification token here:</DialogContentText>
-            <DigitsInput
-              digits={6}
-              value={this.state.emailLoginToken}
+            <TextField
+              id='emailLoginToken'
+              variant='outlined'
+              size='small'
+              margin='normal'
+              fullWidth
+              autoFocus
+              label='Verification token'
+              value={this.state.emailLoginToken || ''}
               disabled={this.state.isSubmitting}
-              onChange={(val, isComplete) => {
-                if (isComplete) {
-                  this.setState({
-                    emailLoginToken: val,
-                    isSubmitting: true,
-                  }, () => setTimeout(() => {
-                    this.props.server.dispatch().then(d => d.userLogin({
-                      projectId: this.props.server.getProjectId(),
-                      userLogin: {
-                        email: this.state.email!,
-                        token: val.join(''),
-                      },
-                    })).then(user => {
-                      this.state.emailLoginDialog?.(user.userId);
-                      this.setState({
-                        isSubmitting: false,
-                        emailLoginDialog: undefined,
-                      });
-                      this.props.onLoggedInAndClose(user.userId);
-                    }).catch(() => {
-                      this.setState({ isSubmitting: false });
-                    });
-                  }, 1));
-                } else {
-                  this.setState({ emailLoginToken: val });
-                }
-              }}
+              onChange={e => this.setState({ emailLoginToken: e.target.value.trim() })}
+              onKeyPress={e => e.key === 'Enter' && this.submitEmailLogin()}
             />
           </DialogContent>
           <DialogActions>
@@ -625,6 +607,12 @@ class LogIn extends Component<Props & ConnectProps & WithStyles<typeof styles, t
               this.state.emailLoginDialog?.();
               this.setState({ emailLoginDialog: undefined });
             }}>Cancel</Button>
+            <SubmitButton
+              color='primary'
+              isSubmitting={this.state.isSubmitting}
+              disabled={!this.state.emailLoginToken}
+              onClick={() => this.submitEmailLogin()}
+            >Continue</SubmitButton>
           </DialogActions>
         </Dialog>
         <Dialog
@@ -640,43 +628,18 @@ class LogIn extends Component<Props & ConnectProps & WithStyles<typeof styles, t
             <DialogContentText>We sent a verification email to <span
               className={this.props.classes.bold}>{this.state.email}</span>. Please copy the verification token from the
               email here:</DialogContentText>
-            <DigitsInput
-              digits={6}
-              value={this.state.emailVerification}
+            <TextField
+              id='emailVerification'
+              variant='outlined'
+              size='small'
+              margin='normal'
+              fullWidth
+              autoFocus
+              label='Verification token'
+              value={this.state.emailVerification || ''}
               disabled={this.state.isSubmitting}
-              onChange={(val, isComplete) => {
-                if (isComplete) {
-                  this.setState({
-                    emailVerification: val,
-                    isSubmitting: true,
-                  }, () => setTimeout(() => {
-                    this.props.server.dispatch().then(d => d.userCreate({
-                      projectId: this.props.server.getProjectId(),
-                      userCreate: {
-                        name: this.state.displayName,
-                        email: this.state.email!,
-                        emailVerification: val.join(''),
-                        password: this.state.pass ? saltHashPassword(this.state.pass) : undefined,
-                      },
-                    })).then(userCreateResponse => {
-                      if (userCreateResponse.requiresEmailVerification || !userCreateResponse.user) {
-                        this.setState({ isSubmitting: false });
-                      } else {
-                        this.state.emailVerifyDialog?.(userCreateResponse.user.userId);
-                        this.setState({
-                          isSubmitting: false,
-                          emailVerifyDialog: undefined,
-                        });
-                        this.props.onLoggedInAndClose(userCreateResponse.user.userId);
-                      }
-                    }).catch(() => {
-                      this.setState({ isSubmitting: false });
-                    });
-                  }, 1));
-                } else {
-                  this.setState({ emailVerification: val });
-                }
-              }}
+              onChange={e => this.setState({ emailVerification: e.target.value.trim() })}
+              onKeyPress={e => e.key === 'Enter' && this.submitEmailVerification()}
             />
           </DialogContent>
           <DialogActions>
@@ -684,6 +647,12 @@ class LogIn extends Component<Props & ConnectProps & WithStyles<typeof styles, t
               this.state.emailVerifyDialog?.();
               this.setState({ emailVerifyDialog: undefined });
             }}>Cancel</Button>
+            <SubmitButton
+              color='primary'
+              isSubmitting={this.state.isSubmitting}
+              disabled={!this.state.emailVerification}
+              onClick={() => this.submitEmailVerification()}
+            >Continue</SubmitButton>
           </DialogActions>
         </Dialog>
       </>
@@ -710,6 +679,54 @@ class LogIn extends Component<Props & ConnectProps & WithStyles<typeof styles, t
         {dialogContent}
       </Dialog>
     );
+  }
+
+  async submitEmailLogin() {
+    const token = this.state.emailLoginToken;
+    if (!token || this.state.isSubmitting) return;
+    this.setState({ isSubmitting: true });
+    try {
+      const user = await (await this.props.server.dispatch()).userLogin({
+        projectId: this.props.server.getProjectId(),
+        userLogin: {
+          email: this.state.email!,
+          token,
+        },
+      });
+      this.state.emailLoginDialog?.(user.userId);
+      this.setState({ isSubmitting: false, emailLoginDialog: undefined });
+      this.props.onLoggedInAndClose(user.userId);
+    } catch (e) {
+      // Shown by ServerErrorNotifier
+      this.setState({ isSubmitting: false });
+    }
+  }
+
+  async submitEmailVerification() {
+    const emailVerification = this.state.emailVerification;
+    if (!emailVerification || this.state.isSubmitting) return;
+    this.setState({ isSubmitting: true });
+    try {
+      const userCreateResponse = await (await this.props.server.dispatch()).userCreate({
+        projectId: this.props.server.getProjectId(),
+        userCreate: {
+          name: this.state.displayName,
+          email: this.state.email!,
+          emailVerification,
+          password: this.state.pass ? saltHashPassword(this.state.pass) : undefined,
+        },
+      });
+      if (!userCreateResponse.requiresEmailVerification && userCreateResponse.user) {
+        this.state.emailVerifyDialog?.(userCreateResponse.user.userId);
+        this.setState({ isSubmitting: false, emailVerifyDialog: undefined });
+        this.props.onLoggedInAndClose(userCreateResponse.user.userId);
+      } else {
+        this.setState({ isSubmitting: false });
+      }
+    } catch (e) {
+      // Shown by ServerErrorNotifier
+      this.setState({ isSubmitting: false });
+    }
   }
 
   isEmailValid(email?: string): boolean {
