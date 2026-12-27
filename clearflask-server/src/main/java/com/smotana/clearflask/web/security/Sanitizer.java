@@ -90,6 +90,8 @@ public class Sanitizer {
      */
     public static final long POST_TITLE_MAX_LENGTH = 100;
     public static final long CONTENT_MAX_LENGTH = 10_000;
+    /** Fits imported descriptions, which are longer than what users may post and grow when converted to HTML */
+    public static final long CONTENT_ADMIN_EDIT_MAX_LENGTH = 60_000;
     public static final long NAME_MAX_LENGTH = 30;
     /** Longest that can receive mail */
     public static final int EMAIL_MAX_LENGTH = 254;
@@ -260,9 +262,13 @@ public class Sanitizer {
      * @return Content to store
      */
     public String content(String content) {
+        return content(content, CONTENT_MAX_LENGTH);
+    }
+
+    public String content(String content, long maxLength) {
         String unsigned = removeImageSignatures(content);
-        if (unsigned != null && unsigned.length() > CONTENT_MAX_LENGTH) {
-            throw new ApiException(BAD_REQUEST, "Content is too long, must be at most " + CONTENT_MAX_LENGTH + " characters");
+        if (unsigned != null && unsigned.length() > maxLength) {
+            throw new ApiException(BAD_REQUEST, "Content is too long, must be at most " + maxLength + " characters");
         }
         return unsigned;
     }

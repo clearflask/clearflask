@@ -53,6 +53,7 @@ import com.smotana.clearflask.web.security.Sanitizer;
 import io.dataspray.singletable.SingleTable;
 import io.dataspray.singletable.TableSchema;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang.StringUtils;
 import org.apache.http.client.config.RequestConfig;
 import org.apache.http.client.entity.UrlEncodedFormEntity;
 import org.apache.http.client.methods.CloseableHttpResponse;
@@ -66,8 +67,10 @@ import org.kohsuke.github.GHEventPayload.Issue;
 import org.kohsuke.github.GitHub;
 import org.kohsuke.github.GHEventPayload.IssueComment;
 
+import javax.annotation.Nullable;
 import javax.ws.rs.core.Response;
 import java.awt.*;
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.net.MalformedURLException;
 import java.net.URL;
@@ -291,8 +294,8 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
         Optional<com.smotana.clearflask.api.model.GitHub> integrationOpt = Optional.ofNullable(configAdmin.getGithub());
         Optional<com.smotana.clearflask.api.model.GitHub> integrationPreviousOpt = configPrevious.flatMap(c -> Optional.ofNullable(c.getGithub()));
 
-        // Skip if GitHub integration config hasn't changed
-        if (integrationOpt.equals(integrationPreviousOpt)) {
+        // Skip if the same repository is still linked, how it is synced is up to us
+        if (integrationOpt.isEmpty() || isSameRepository(integrationOpt, integrationPreviousOpt)) {
             return;
         }
 
@@ -301,32 +304,42 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
             throw new ApiException(Response.Status.SERVICE_UNAVAILABLE, "GitHub integration is disabled");
         }
 
-        // Authorize new
-        Optional<GitHubAuthorization> authorizationOpt = Optional.empty();
-        if (integrationOpt.isPresent()) {
-            authorizationOpt = Optional.of(getAccountAuthorizationForRepo(accountId,
-                    integrationOpt.get().getRepositoryId(),
-                    integrationOpt.get().getInstallationId())
-                    .orElseThrow(() -> new ApiException(Response.Status.UNAUTHORIZED, "Your access to this repository is expired, please refresh.")));
-        }
+        GitHubAuthorization authorization = getAccountAuthorizationForRepo(accountId,
+                integrationOpt.get().getRepositoryId(),
+                integrationOpt.get().getInstallationId())
+                .orElseThrow(() -> new ApiException(Response.Status.UNAUTHORIZED, "Your access to this repository is expired, please refresh."));
 
-        // Uninstall old
-        if (integrationPreviousOpt.isPresent()) {
+        // Remove first in case it was created previously
+        removeIntegrationWebhook(
+                configAdmin.getProjectId(),
+                integrationOpt.get().getInstallationId(),
+                integrationOpt.get().getRepositoryId());
+        linkRepository(configAdmin.getProjectId(), authorization);
+    }
+
+    @Override
+    public void removePreviousGitHubIntegration(Optional<ConfigAdmin> configPrevious, ConfigAdmin configAdmin) {
+        Optional<com.smotana.clearflask.api.model.GitHub> integrationPreviousOpt = configPrevious.flatMap(c -> Optional.ofNullable(c.getGithub()));
+        if (!config.enabled()
+                || integrationPreviousOpt.isEmpty()
+                || isSameRepository(Optional.ofNullable(configAdmin.getGithub()), integrationPreviousOpt)) {
+            return;
+        }
+        try {
             removeIntegrationWebhook(
                     configAdmin.getProjectId(),
                     integrationPreviousOpt.get().getInstallationId(),
                     integrationPreviousOpt.get().getRepositoryId());
+        } catch (Exception ex) {
+            log.warn("Failed to remove webhook of previously linked repository, it is removed with its next event. projectId {} repositoryId {}",
+                    configAdmin.getProjectId(), integrationPreviousOpt.get().getRepositoryId(), ex);
         }
+    }
 
-        // Install new
-        if (authorizationOpt.isPresent()) {
-            // Remove first in case it was created previously
-            removeIntegrationWebhook(
-                    configAdmin.getProjectId(),
-                    integrationOpt.get().getInstallationId(),
-                    integrationOpt.get().getRepositoryId());
-            linkRepository(configAdmin.getProjectId(), authorizationOpt.get());
-        }
+    private boolean isSameRepository(Optional<com.smotana.clearflask.api.model.GitHub> leftOpt, Optional<com.smotana.clearflask.api.model.GitHub> rightOpt) {
+        return leftOpt.isPresent() && rightOpt.isPresent()
+                && leftOpt.get().getRepositoryId().equals(rightOpt.get().getRepositoryId())
+                && leftOpt.get().getInstallationId().equals(rightOpt.get().getInstallationId());
     }
 
     @Override
@@ -359,8 +372,12 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                 log.info("Removing webhook with url {}", webhookUrl);
                 hook.delete();
             }
+        } catch (FileNotFoundException ex) {
+            // How the client reports a 404
+            log.info("Failed to remove webhook, app was uninstalled or repository is gone for project {} installation {} repository {}",
+                    projectId, installationId, repositoryId);
         } catch (HttpException ex) {
-            if (ex.getResponseCode() == 403) {
+            if (ex.getResponseCode() == 403 || ex.getResponseCode() == 404 || ex.getResponseCode() == 410) {
                 log.info("Failed to remove webhook, no permission to do so for project {} installation {} repository {}",
                         projectId, installationId, repositoryId);
                 return;
@@ -506,6 +523,10 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                         null))); // externalUrl
             case "reopened":
             case "closed":
+                // Follows a change of status on the portal, which may have changed again by now
+                if (isSentByOurApp(ghIssue)) {
+                    break;
+                }
                 Optional<String> switchToStatusOpt = Optional.ofNullable(integration.getStatusSync())
                         .map("reopened".equals(ghIssue.getAction())
                                 ? GitHubStatusSync::getOpenStatus
@@ -514,8 +535,13 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                     Optional<IdeaModel> ideaOpt = ideaStore.getIdea(project.getProjectId(), ideaId);
                     if (ideaOpt.isPresent()
                             && !switchToStatusOpt.get().equals(ideaOpt.get().getStatusId())
-                            // Post may be in another category than the one configured now
-                            && project.getStatus(ideaOpt.get().getCategoryId(), switchToStatusOpt.get()).isPresent()) {
+                            && !isIssueStateOfStatus(integration.getStatusSync(), "closed".equals(ghIssue.getAction()), ideaOpt.get().getStatusId())) {
+                        // Post may be from before issues were created in another category
+                        if (project.getStatus(ideaOpt.get().getCategoryId(), switchToStatusOpt.get()).isEmpty()) {
+                            log.info("Not syncing status of GitHub issue, category of the post doesn't have it. projectId {} ideaId {} statusId {}",
+                                    project.getProjectId(), ideaId, switchToStatusOpt.get());
+                            break;
+                        }
                         return Optional.of(ideaStore.updateIdea(project.getProjectId(), ideaId, IdeaUpdateAdmin.builder()
                                 .statusId(switchToStatusOpt.get())
                                 .build(), Optional.empty()));
@@ -526,7 +552,7 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                 boolean updated = false;
                 IdeaUpdateAdmin.IdeaUpdateAdminBuilder updateBuilder = IdeaUpdateAdmin.builder();
                 if (ghIssue.getChanges().getTitle() != null) {
-                    updateBuilder.description(ghIssue.getIssue().getTitle());
+                    updateBuilder.title(ghIssue.getIssue().getTitle());
                     updated = true;
                 }
                 if (ghIssue.getChanges().getBody() != null) {
@@ -632,17 +658,26 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
             return Optional.empty();
         }
         com.smotana.clearflask.api.model.GitHub integration = project.getGitHubIntegration().get();
+        // Name is optional, in which case GitHub shows the tag
+        String title = StringUtils.defaultIfBlank(ghRelease.getRelease().getName(), ghRelease.getRelease().getTagName());
         String ideaId = ideaStore.genDeterministicIdeaIdForGithubRelease(ghRelease.getRelease().getId(), ghRelease.getRepository().getId());
         switch (ghRelease.getAction()) {
             case "published":
             case "released":
             case "edited":
-                Optional<IdeaModel> ideaOpt = ideaStore.getIdea(project.getProjectId(), ideaId);
-                if (ideaOpt.isEmpty() && ideaStore.isImportedIdeaDeleted(project.getProjectId(), ideaId)) {
+                // Changes to a draft are sent too
+                if (ghRelease.getRelease().isDraft()) {
                     break;
                 }
-                UserModel user = getCfUserFromGhUser(project.getProjectId(), ghRelease.getSender());
+                Optional<IdeaModel> ideaOpt = ideaStore.getIdea(project.getProjectId(), ideaId);
                 if (ideaOpt.isEmpty()) {
+                    // Release may be from long before the repository was linked if it is only edited now
+                    if ("edited".equals(ghRelease.getAction())
+                            || Strings.isNullOrEmpty(integration.getCreateReleaseWithCategoryId())
+                            || ideaStore.isImportedIdeaDeleted(project.getProjectId(), ideaId)) {
+                        break;
+                    }
+                    UserModel user = getCfUserFromGhUser(project.getProjectId(), ghRelease.getSender());
                     IdeaAndIndexingFuture ideaAndIndexingFuture = ideaStore.createIdeaAndUpvote(new IdeaModel(
                             project.getProjectId(),
                             ideaId,
@@ -652,7 +687,7 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                             user.getPic(),
                             user.getPicUrl(),
                             Instant.now(),
-                            ghRelease.getRelease().getName(),
+                            title,
                             markdownAndQuillUtil.markdownToQuill(project.getProjectId(), "gh-new-post", ideaId, ghRelease.getRelease().getBody(), MarkdownAndQuillUtil.RELEASE_MAX_LENGTH),
                             null,
                             null,
@@ -702,7 +737,7 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                     // https://github.com/hub4j/github-api/issues/1243
                     // Need to extract it ourselves here
                     if (jsonPathExists(changesNameJsonPath, payload)) {
-                        updateBuilder.title(ghRelease.getRelease().getName());
+                        updateBuilder.title(title);
                         updated = true;
                     }
                     String bodyQuill = markdownAndQuillUtil.markdownToQuill(project.getProjectId(), "gh-new-post", ideaId, ghRelease.getRelease().getBody(), MarkdownAndQuillUtil.RELEASE_MAX_LENGTH);
@@ -761,16 +796,17 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                 throw ex;
             }
 
+            String postUrl = getPostUrl(project, idea);
             String commentContent = "";
             if (parentCommentOpt.isPresent()) {
                 commentContent += markdownAndQuillUtil.markdownQuote(
-                        markdownAndQuillUtil.quillToMarkdown(
-                                parentCommentOpt.get().getContentSanitized(sanitizer)));
+                        markdownAndQuillUtil.quillToIssueMarkdown(
+                                parentCommentOpt.get().getContentSanitized(sanitizer), postUrl));
             }
             commentContent += markdownAndQuillUtil.markdownSign(
                     comment.getAuthorName(),
                     "wrote",
-                    markdownAndQuillUtil.quillToMarkdown(comment.getContentSanitized(sanitizer)));
+                    markdownAndQuillUtil.quillToIssueMarkdown(comment.getContentSanitized(sanitizer), postUrl));
 
             GHIssueComment ghIssueComment = repository.getIssue((int) gitHubIssueMetadataOpt.get().getIssueNumber())
                     .comment(commentContent);
@@ -837,7 +873,7 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                         markdownAndQuillUtil.markdownSign(
                                 idea.getResponseAuthorName(),
                                 "wrote",
-                                markdownAndQuillUtil.quillToMarkdown(idea.getResponseSanitized(sanitizer))));
+                                markdownAndQuillUtil.quillToIssueMarkdown(idea.getResponseSanitized(sanitizer), getPostUrl(project, idea))));
                 responseCommentOpt = Optional.of(ghComment);
             }
             if (statusChanged
@@ -888,6 +924,24 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
         });
     }
 
+    /**
+     * Issue is closed and re-opened also by us following a change of the post status. The post must then keep the
+     * status it was given rather than be switched to the one for issues closed and re-opened in GitHub.
+     */
+    private boolean isIssueStateOfStatus(GitHubStatusSync statusSync, boolean isClosed, @Nullable String statusId) {
+        if (statusId == null || statusSync.getClosedStatuses() == null || statusSync.getClosedStatuses().isEmpty()) {
+            return false;
+        }
+        boolean isClosedStatus = statusSync.getClosedStatuses().contains(statusId);
+        return isClosed
+                ? isClosedStatus
+                : !isClosedStatus && !statusId.equals(statusSync.getClosedStatus());
+    }
+
+    private String getPostUrl(Project project, IdeaModel idea) {
+        return "https://" + project.getHostname() + "/post/" + idea.getIdeaId();
+    }
+
     private Optional<IdeaStore.GitHubIssueMetadata> getMetadataFromLinkedIdea(Project project, IdeaModel idea) {
         Optional<IdeaStore.GitHubIssueMetadata> gitHubIssueMetadataOpt = ideaStore.extractGitHubIssueFromIdeaId(idea.getIdeaId());
         if (gitHubIssueMetadataOpt.isEmpty()) {
@@ -934,6 +988,19 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                 throw th;
             }
         }, executorByInstallationId.getUnchecked(installationId));
+    }
+
+    private boolean isSentByOurApp(GHEventPayload event) {
+        String login = event.getSender() == null ? null : event.getSender().getLogin();
+        if (login == null || !login.endsWith(GitHubClientProvider.BOT_LOGIN_SUFFIX)) {
+            return false;
+        }
+        try {
+            return login.equalsIgnoreCase(gitHubClientProvider.getAppUserLogin());
+        } catch (Exception ex) {
+            log.warn("Failed to look up our GitHub app, cannot tell whether event was sent by {}", login, ex);
+            return false;
+        }
     }
 
     private boolean isPostedByOurApp(String payload) {

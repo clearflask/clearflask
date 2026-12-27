@@ -49,6 +49,7 @@ import com.smotana.clearflask.web.security.Sanitizer;
 import io.dataspray.singletable.SingleTable;
 import io.dataspray.singletable.TableSchema;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang.StringUtils;
 import org.apache.http.client.entity.UrlEncodedFormEntity;
 import org.apache.http.client.methods.CloseableHttpResponse;
 import org.apache.http.client.methods.HttpPost;
@@ -56,9 +57,11 @@ import org.apache.http.impl.client.CloseableHttpClient;
 import org.apache.http.message.BasicNameValuePair;
 import org.gitlab4j.api.GitLabApi;
 import org.gitlab4j.api.GitLabApiException;
+import org.gitlab4j.api.models.AccessLevel;
 import org.gitlab4j.api.models.Issue;
 import org.gitlab4j.api.models.Label;
 import org.gitlab4j.api.models.Note;
+import org.gitlab4j.api.models.ProjectFilter;
 import org.gitlab4j.api.models.ProjectHook;
 import org.gitlab4j.api.models.User;
 import org.gitlab4j.api.webhook.IssueEvent;
@@ -79,7 +82,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
-import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
@@ -162,9 +165,12 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
     protected void serviceStart() throws Exception {
         gitLabAuthorizationSchema = singleTable.parseTableSchema(GitLabAuthorization.class);
 
-        executor = MoreExecutors.listeningDecorator(new ThreadPoolExecutor(
-                2, Integer.MAX_VALUE, 60L, TimeUnit.SECONDS, new SynchronousQueue<>(),
-                new ThreadFactoryBuilder().setNameFormat("GitLabStoreImpl-worker-%d").build()));
+        // Pool only grows past its core size once the queue is full, so the core size is the limit
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                20, 20, 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(),
+                new ThreadFactoryBuilder().setNameFormat("GitLabStoreImpl-worker-%d").build());
+        pool.allowCoreThreadTimeOut(true);
+        executor = MoreExecutors.listeningDecorator(pool);
     }
 
     @Override
@@ -257,9 +263,13 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
             // Get projects the user has access to (maintainer or higher for webhook creation)
             log.info("Attempting to fetch GitLab projects for account {} from instance {}", accountId, instanceUrl);
             try {
-                // Use getMemberProjects() with Pager to avoid hanging on large datasets
+                // Use Pager to avoid hanging on large datasets
                 // Filter to projects where user has at least maintainer access (for webhook creation)
-                org.gitlab4j.api.Pager<org.gitlab4j.api.models.Project> pager = gitLabApi.getProjectApi().getMemberProjects(30);
+                org.gitlab4j.api.Pager<org.gitlab4j.api.models.Project> pager = gitLabApi.getProjectApi().getProjects(
+                        new ProjectFilter()
+                                .withMembership(true)
+                                .withMinAccessLevel(AccessLevel.MAINTAINER),
+                        30);
                 while (pager.hasNext()) {
                     for (org.gitlab4j.api.models.Project project : pager.next()) {
                     if (project == null || project.getId() == null) {
@@ -449,8 +459,8 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
         Optional<GitLab> integrationOpt = Optional.ofNullable(configAdmin.getGitlab());
         Optional<GitLab> integrationPreviousOpt = configPrevious.flatMap(c -> Optional.ofNullable(c.getGitlab()));
 
-        // Skip if GitLab integration config hasn't changed
-        if (integrationOpt.equals(integrationPreviousOpt)) {
+        // Skip if the same project is still linked, how it is synced is up to us
+        if (integrationOpt.isEmpty() || isSameProject(integrationOpt, integrationPreviousOpt)) {
             return;
         }
 
@@ -459,35 +469,47 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
             throw new ApiException(Response.Status.SERVICE_UNAVAILABLE, "GitLab integration is disabled");
         }
 
-        // Authorize new
-        Optional<GitLabAuthorization> authorizationOpt = Optional.empty();
-        if (integrationOpt.isPresent()) {
-            String instanceUrl = resolveInstanceUrl(integrationOpt.get().getGitlabInstanceUrl());
-            authorizationOpt = Optional.of(getAccountAuthorizationForProject(accountId,
-                    instanceUrl,
-                    integrationOpt.get().getProjectId())
-                    .orElseThrow(() -> new ApiException(Response.Status.UNAUTHORIZED, "Your access to this project is expired, please refresh.")));
-        }
+        String instanceUrl = resolveInstanceUrl(integrationOpt.get().getGitlabInstanceUrl());
+        GitLabAuthorization authorization = getAccountAuthorizationForProject(accountId,
+                instanceUrl,
+                integrationOpt.get().getProjectId())
+                .orElseThrow(() -> new ApiException(Response.Status.UNAUTHORIZED, "Your access to this project is expired, please refresh."));
 
-        // Uninstall old
-        if (integrationPreviousOpt.isPresent()) {
-            String instanceUrl = resolveInstanceUrl(integrationPreviousOpt.get().getGitlabInstanceUrl());
+        // Remove first in case it was created previously
+        removeIntegrationWebhook(
+                configAdmin.getProjectId(),
+                instanceUrl,
+                integrationOpt.get().getProjectId());
+        linkProject(configAdmin.getProjectId(), authorization);
+    }
+
+    @Override
+    public void removePreviousGitLabIntegration(Optional<ConfigAdmin> configPrevious, ConfigAdmin configAdmin) {
+        Optional<GitLab> integrationPreviousOpt = configPrevious.flatMap(c -> Optional.ofNullable(c.getGitlab()));
+        if (!config.enabled()
+                || integrationPreviousOpt.isEmpty()
+                || isSameProject(Optional.ofNullable(configAdmin.getGitlab()), integrationPreviousOpt)) {
+            return;
+        }
+        try {
             removeIntegrationWebhook(
                     configAdmin.getProjectId(),
-                    instanceUrl,
+                    resolveInstanceUrl(integrationPreviousOpt.get().getGitlabInstanceUrl()),
                     integrationPreviousOpt.get().getProjectId());
+        } catch (Exception ex) {
+            log.warn("Failed to remove webhook of previously linked GitLab project, it is removed with its next event. projectId {} gitlabProjectId {}",
+                    configAdmin.getProjectId(), integrationPreviousOpt.get().getProjectId(), ex);
         }
+    }
 
-        // Install new
-        if (authorizationOpt.isPresent()) {
-            String instanceUrl = resolveInstanceUrl(integrationOpt.get().getGitlabInstanceUrl());
-            // Remove first in case it was created previously
-            removeIntegrationWebhook(
-                    configAdmin.getProjectId(),
-                    instanceUrl,
-                    integrationOpt.get().getProjectId());
-            linkProject(configAdmin.getProjectId(), authorizationOpt.get());
+    private boolean isSameProject(Optional<GitLab> leftOpt, Optional<GitLab> rightOpt) {
+        if (leftOpt.isEmpty() || rightOpt.isEmpty()
+                || !leftOpt.get().getProjectId().equals(rightOpt.get().getProjectId())) {
+            return false;
         }
+        String leftUrl = resolveInstanceUrl(leftOpt.get().getGitlabInstanceUrl());
+        String rightUrl = resolveInstanceUrl(rightOpt.get().getGitlabInstanceUrl());
+        return leftUrl.equals(rightUrl) || isSameInstance(leftUrl, rightUrl);
     }
 
     @Override
@@ -541,7 +563,7 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                 }
             }
         } catch (GitLabApiException ex) {
-            if (ex.getHttpStatus() == 403) {
+            if (ex.getHttpStatus() == 401 || ex.getHttpStatus() == 403 || ex.getHttpStatus() == 404) {
                 log.info("Failed to remove GitLab webhook, no permission for project {} gitlabProjectId {}",
                         projectId, gitlabProjectId);
                 return;
@@ -594,7 +616,9 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
         } catch (GitLabApiException ex) {
             log.warn("Linking GitLab project failed, could not create webhook. projectId {}, authorization {}",
                     projectId, authorization, ex);
-            throw new ApiException(Response.Status.BAD_REQUEST, "Could not create GitLab project webhook", ex);
+            throw new ApiException(Response.Status.BAD_REQUEST, ex.getHttpStatus() == 401 || ex.getHttpStatus() == 403 || ex.getHttpStatus() == 404
+                    ? "Could not create GitLab project webhook, you need at least the Maintainer role in the GitLab project"
+                    : "Could not create GitLab project webhook", ex);
         } catch (MalformedURLException ex) {
             throw new ApiException(Response.Status.INTERNAL_SERVER_ERROR, "Failed to construct webhook URL", ex);
         }
@@ -730,9 +754,13 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                     Optional<IdeaModel> ideaOpt = ideaStore.getIdea(project.getProjectId(), ideaId);
                     if (ideaOpt.isPresent()
                             && !switchToStatusOpt.get().equals(ideaOpt.get().getStatusId())
-                            && !isIssueStateOfStatus(integration.getStatusSync(), "close".equals(action), ideaOpt.get().getStatusId())
-                            // Post may be in another category than the one configured now
-                            && project.getStatus(ideaOpt.get().getCategoryId(), switchToStatusOpt.get()).isPresent()) {
+                            && !isIssueStateOfStatus(integration.getStatusSync(), "close".equals(action), ideaOpt.get().getStatusId())) {
+                        // Post may be from before issues were created in another category
+                        if (project.getStatus(ideaOpt.get().getCategoryId(), switchToStatusOpt.get()).isEmpty()) {
+                            log.info("Not syncing status of GitLab issue, category of the post doesn't have it. projectId {} ideaId {} statusId {}",
+                                    project.getProjectId(), ideaId, switchToStatusOpt.get());
+                            break;
+                        }
                         return Optional.of(ideaStore.updateIdea(project.getProjectId(), ideaId, IdeaUpdateAdmin.builder()
                                 .statusId(switchToStatusOpt.get())
                                 .build(), Optional.empty()));
@@ -858,7 +886,8 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                         user.getPic(),
                         user.getPicUrl(),
                         Instant.now(),
-                        releaseEvent.getName(),
+                        // Name is optional, in which case GitLab shows the tag
+                        StringUtils.defaultIfBlank(releaseEvent.getName(), releaseEvent.getTag()),
                         markdownAndQuillUtil.markdownToQuill(project.getProjectId(), "gl-new-release", ideaId, releaseEvent.getDescription(), MarkdownAndQuillUtil.RELEASE_MAX_LENGTH),
                         null,
                         null,
@@ -952,16 +981,17 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                 return Optional.empty();
             }
 
+            String postUrl = getPostUrl(project, idea);
             String noteContent = "";
             if (parentCommentOpt.isPresent()) {
                 noteContent += markdownAndQuillUtil.markdownQuote(
-                        markdownAndQuillUtil.quillToMarkdown(
-                                parentCommentOpt.get().getContentSanitized(sanitizer)));
+                        markdownAndQuillUtil.quillToIssueMarkdown(
+                                parentCommentOpt.get().getContentSanitized(sanitizer), postUrl));
             }
             noteContent += markdownAndQuillUtil.markdownSign(
                     comment.getAuthorName(),
                     "wrote",
-                    markdownAndQuillUtil.quillToMarkdown(comment.getContentSanitized(sanitizer)));
+                    markdownAndQuillUtil.quillToIssueMarkdown(comment.getContentSanitized(sanitizer), postUrl));
 
             try {
                 Note note = client.getApi().getNotesApi().createIssueNote(
@@ -1044,7 +1074,7 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                             toNoteText(markdownAndQuillUtil.markdownSign(
                                     idea.getResponseAuthorName(),
                                     "wrote",
-                                    markdownAndQuillUtil.quillToMarkdown(idea.getResponseSanitized(sanitizer)))));
+                                    markdownAndQuillUtil.quillToIssueMarkdown(idea.getResponseSanitized(sanitizer), getPostUrl(project, idea)))));
                     responseNoteOpt = Optional.of(note);
                 }
 
@@ -1145,12 +1175,10 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                 : !isClosedStatus && !statusId.equals(statusSync.getClosedStatus());
     }
 
-    /**
-     * A line starting with a slash is a command in GitLab, which would run with permissions of whoever connected GitLab.
-     */
+    /** Marks the note as ours, so that it is not taken as a new comment when GitLab reports it back. */
     @VisibleForTesting
     String toNoteText(String markdown) {
-        return markdown.replaceAll("(?m)^(\\s*)/", "$1\\\\/") + "\n\n" + NOTE_MARKER;
+        return markdown + "\n\n" + NOTE_MARKER;
     }
 
     private Optional<IdeaStore.GitLabIssueMetadata> getMetadataFromLinkedIdea(Project project, IdeaModel idea) {
@@ -1256,6 +1284,10 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
 
     private int getEffectivePort(URI uri) {
         return uri.getPort() != -1 ? uri.getPort() : ("https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80);
+    }
+
+    private String getPostUrl(Project project, IdeaModel idea) {
+        return "https://" + project.getHostname() + "/post/" + idea.getIdeaId();
     }
 
     private <T> ListenableFuture<T> submit(Callable<T> task) {

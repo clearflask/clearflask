@@ -12,6 +12,10 @@ import com.google.inject.multibindings.Multibinder;
 import com.google.inject.name.Names;
 import com.kik.config.ice.ConfigSystem;
 import com.kik.config.ice.annotations.DefaultValue;
+import com.smotana.clearflask.core.push.LinkedToolNotifier;
+import com.smotana.clearflask.store.IdeaStore;
+import com.smotana.clearflask.store.IdeaStore.IdeaAndIndexingFuture;
+import com.smotana.clearflask.store.IdeaStore.IdeaModel;
 import com.smotana.clearflask.store.JiraStore;
 import com.smotana.clearflask.store.JiraStore.JiraCommentEvent;
 import com.smotana.clearflask.store.JiraStore.JiraIssueEvent;
@@ -34,6 +38,7 @@ import javax.ws.rs.*;
 import javax.ws.rs.core.Context;
 import javax.ws.rs.core.MediaType;
 import javax.ws.rs.core.Response;
+import java.util.Objects;
 import java.util.Optional;
 
 @Slf4j
@@ -79,6 +84,10 @@ public class JiraResource {
     private JiraStore jiraStore;
     @Inject
     private ProjectStore projectStore;
+    @Inject
+    private IdeaStore ideaStore;
+    @Inject
+    private LinkedToolNotifier linkedToolNotifier;
     @Inject
     private Gson gson;
 
@@ -226,7 +235,15 @@ public class JiraResource {
         }
 
         try {
-            jiraStore.jiraIssueEvent(project, eventBuilder.build());
+            JiraIssueEvent event = eventBuilder.build();
+            Optional<IdeaModel> ideaPreviousOpt = "jira:issue_updated".equals(webhookEvent) && jiraConfig != null
+                    ? ideaStore.getIdea(project.getProjectId(), jiraStore.genDeterministicIdeaIdForJiraIssue(event.getIssueKey(), jiraConfig.getCloudId()))
+                    : Optional.empty();
+            Optional<IdeaAndIndexingFuture> resultOpt = jiraStore.jiraIssueEvent(project, event);
+            if (ideaPreviousOpt.isPresent()) {
+                linkedToolNotifier.onStatusEvent(project, resultOpt
+                        .filter(result -> !Objects.equals(ideaPreviousOpt.get().getStatusId(), result.getIdea().getStatusId())));
+            }
         } catch (Exception e) {
             log.warn("Failed to handle Jira issue event for project {}", project.getProjectId(), e);
         }
@@ -272,7 +289,7 @@ public class JiraResource {
         }
 
         try {
-            jiraStore.jiraCommentEvent(project, eventBuilder.build());
+            linkedToolNotifier.onCommentEvent(project, jiraStore.jiraCommentEvent(project, eventBuilder.build()), true);
         } catch (Exception e) {
             log.warn("Failed to handle Jira comment event for project {}", project.getProjectId(), e);
         }

@@ -1288,7 +1288,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                 return Optional.empty();
             }
 
-            String message = formatCommentForSlack(comment, author);
+            String message = formatCommentForSlack(project, comment, author);
 
             try {
                 ChatPostMessageResponse response = client.getClient().chatPostMessage(r -> r
@@ -1382,7 +1382,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                 return Optional.empty();
             }
 
-            String message = formatCommentForSlack(comment, author);
+            String message = formatCommentForSlack(project, comment, author);
 
             try {
                 // If we have the comment mapping, update the existing Slack message
@@ -1584,7 +1584,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                 return Optional.empty();
             }
 
-            String responseMessage = formatResponseForSlack(idea);
+            String responseMessage = formatResponseForSlack(project, idea);
 
             try {
                 ChatPostMessageResponse response = client.getClient().chatPostMessage(r -> r
@@ -1814,7 +1814,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
 
         // Description (convert from Quill to text)
         if (!Strings.isNullOrEmpty(idea.getDescriptionAsUnsafeHtml())) {
-            String markdown = markdownAndQuillUtil.quillToMarkdown(idea.getDescriptionSanitized(sanitizer));
+            String markdown = markdownAndQuillUtil.quillToMarkdown(markdownAndQuillUtil.linkImages(idea.getDescriptionSanitized(sanitizer), getPostUrl(project, idea.getIdeaId())));
             sb.append(SlackMrkdwn.fromMarkdown(markdown)).append("\n\n");
         }
 
@@ -1836,26 +1836,30 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         }
 
         // Link to post
-        String postUrl = "https://" + project.getHostname() + "/post/" + idea.getIdeaId();
+        String postUrl = getPostUrl(project, idea.getIdeaId());
         sb.append("\n<").append(postUrl).append("|View in ClearFlask>");
 
         return sb.toString();
     }
 
-    private String formatCommentForSlack(CommentModel comment, UserModel author) {
+    private String getPostUrl(Project project, String postId) {
+        return "https://" + project.getHostname() + "/post/" + postId;
+    }
+
+    private String formatCommentForSlack(Project project, CommentModel comment, UserModel author) {
         StringBuilder sb = new StringBuilder();
 
         if (author != null) {
             sb.append("💬 *").append(SlackMrkdwn.escape(author.getName())).append("* commented:\n");
         }
 
-        String markdown = markdownAndQuillUtil.quillToMarkdown(comment.getContentSanitized(sanitizer));
+        String markdown = markdownAndQuillUtil.quillToMarkdown(markdownAndQuillUtil.linkImages(comment.getContentSanitized(sanitizer), getPostUrl(project, comment.getIdeaId())));
         sb.append(SlackMrkdwn.fromMarkdown(markdown));
 
         return sb.toString();
     }
 
-    private String formatResponseForSlack(IdeaModel idea) {
+    private String formatResponseForSlack(Project project, IdeaModel idea) {
         StringBuilder sb = new StringBuilder();
 
         sb.append("📢 *Official Response");
@@ -1864,7 +1868,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         }
         sb.append("*:\n");
 
-        String markdown = markdownAndQuillUtil.quillToMarkdown(idea.getResponseSanitized(sanitizer));
+        String markdown = markdownAndQuillUtil.quillToMarkdown(markdownAndQuillUtil.linkImages(idea.getResponseSanitized(sanitizer), getPostUrl(project, idea.getIdeaId())));
         sb.append(SlackMrkdwn.fromMarkdown(markdown));
 
         return sb.toString();

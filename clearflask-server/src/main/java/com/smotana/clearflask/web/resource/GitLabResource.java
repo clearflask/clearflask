@@ -4,14 +4,15 @@ package com.smotana.clearflask.web.resource;
 
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
-import com.google.gson.Gson;
 import com.google.inject.AbstractModule;
 import com.google.inject.Module;
 import com.google.inject.multibindings.Multibinder;
 import com.google.inject.name.Names;
 import com.kik.config.ice.ConfigSystem;
 import com.kik.config.ice.annotations.DefaultValue;
+import com.smotana.clearflask.core.push.LinkedToolNotifier;
 import com.smotana.clearflask.store.GitLabStore;
+import com.smotana.clearflask.store.IdeaStore.IdeaAndIndexingFuture;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.gitlab.GitLabClientProvider;
@@ -19,6 +20,7 @@ import com.smotana.clearflask.util.LogUtil;
 import com.smotana.clearflask.util.WebhookTokenUtil;
 import com.smotana.clearflask.web.Application;
 import lombok.extern.slf4j.Slf4j;
+import org.gitlab4j.api.utils.JacksonJson;
 import org.gitlab4j.api.webhook.EventProject;
 import org.gitlab4j.api.webhook.IssueEvent;
 import org.gitlab4j.api.webhook.NoteEvent;
@@ -34,6 +36,7 @@ import javax.ws.rs.*;
 import javax.ws.rs.core.Context;
 import javax.ws.rs.core.MediaType;
 import javax.ws.rs.core.Response;
+import java.io.IOException;
 import java.util.Optional;
 
 @Slf4j
@@ -47,6 +50,8 @@ public class GitLabResource {
     private static final String GITLAB_EVENT_HEADER = "X-Gitlab-Event";
     private static final String GITLAB_TOKEN_HEADER = "X-Gitlab-Token";
     private static final String GITLAB_INSTANCE_HEADER = "X-Gitlab-Instance";
+
+    private static final JacksonJson GITLAB_JSON = new JacksonJson();
 
     public interface Config {
         /**
@@ -83,7 +88,7 @@ public class GitLabResource {
     @Inject
     private GitLabClientProvider gitLabClientProvider;
     @Inject
-    private Gson gson;
+    private LinkedToolNotifier linkedToolNotifier;
 
     @POST
     @Path(WEBHOOK_PATH)
@@ -119,17 +124,25 @@ public class GitLabResource {
 
         switch (eventType) {
             case "Issue Hook":
-                IssueEvent issueEvent = gson.fromJson(payload, IssueEvent.class);
+                if (payload.contains("\"object_kind\":\"work_item\"")) {
+                    // Tasks and the like are sent under the same name but are not issues
+                    break;
+                }
+                IssueEvent issueEvent = parseEvent(IssueEvent.class, payload);
                 checkProject(issueEvent.getProject(), gitlabProjectId);
-                gitLabStore.glIssueEvent(project, issueEvent);
+                Optional<IdeaAndIndexingFuture> issueResultOpt = gitLabStore.glIssueEvent(project, issueEvent);
+                String issueAction = issueEvent.getObjectAttributes() == null ? null : issueEvent.getObjectAttributes().getAction();
+                if ("close".equals(issueAction) || "reopen".equals(issueAction)) {
+                    linkedToolNotifier.onStatusEvent(project, issueResultOpt);
+                }
                 break;
             case "Note Hook":
-                NoteEvent noteEvent = gson.fromJson(payload, NoteEvent.class);
+                NoteEvent noteEvent = parseEvent(NoteEvent.class, payload);
                 checkProject(noteEvent.getProject(), gitlabProjectId);
-                gitLabStore.glNoteEvent(project, noteEvent);
+                linkedToolNotifier.onCommentEvent(project, gitLabStore.glNoteEvent(project, noteEvent), true);
                 break;
             case "Release Hook":
-                ReleaseEvent releaseEvent = gson.fromJson(payload, ReleaseEvent.class);
+                ReleaseEvent releaseEvent = parseEvent(ReleaseEvent.class, payload);
                 checkProject(releaseEvent.getProject(), gitlabProjectId);
                 gitLabStore.glReleaseEvent(project, releaseEvent);
                 break;
@@ -142,6 +155,16 @@ public class GitLabResource {
                     log.warn("Received uninteresting GitLab event {}", eventType);
                 }
                 break;
+        }
+    }
+
+    /** Field names of the event classes are only known to Jackson */
+    private <T> T parseEvent(Class<T> eventClass, String payload) {
+        try {
+            return GITLAB_JSON.unmarshal(eventClass, payload);
+        } catch (IOException ex) {
+            log.info("Cannot parse GitLab {}", eventClass.getSimpleName(), ex);
+            throw new BadRequestException("Cannot parse event");
         }
     }
 

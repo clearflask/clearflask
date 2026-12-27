@@ -28,6 +28,7 @@ import com.smotana.clearflask.web.security.ExtendedSecurityContext.ExtendedPrinc
 import com.smotana.clearflask.web.security.Sanitizer;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.InOrder;
 
 import javax.inject.Inject;
 import javax.ws.rs.ForbiddenException;
@@ -137,6 +138,21 @@ public class LapsedLicenseConfigTest {
         inject("env", Environment.PRODUCTION_SELF_HOST);
         when(owner.getStatus()).thenReturn(SubscriptionStatus.BLOCKED);
         assertEquals("self-host", resource.getOwnerPlan(teammate, project).getBasePlanId());
+    }
+
+    @Test
+    public void previousLinkIsRemovedOnceSaved() throws Exception {
+        inject("env", Environment.PRODUCTION_AWS);
+        when(owner.getStatus()).thenReturn(SubscriptionStatus.ACTIVE);
+        GitHubStore gitHub = mock(GitHubStore.class);
+        GitLabStore gitLab = mock(GitLabStore.class);
+        inject("gitHubStore", gitHub);
+        inject("gitLabStore", gitLab);
+        resource.configSetAdmin(PROJECT_ID, CONFIG, null);
+        InOrder inOrder = inOrder(projects, gitHub, gitLab);
+        inOrder.verify(projects).updateConfig(any(), any(), any(), anyBoolean(), any());
+        inOrder.verify(gitHub).removePreviousGitHubIntegration(Optional.of(CONFIG), CONFIG);
+        inOrder.verify(gitLab).removePreviousGitLabIntegration(Optional.of(CONFIG), CONFIG);
     }
 
     @Test

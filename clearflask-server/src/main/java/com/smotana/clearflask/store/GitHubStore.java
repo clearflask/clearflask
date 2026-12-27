@@ -30,6 +30,9 @@ public interface GitHubStore {
 
     void setupConfigGitHubIntegration(String accountId, Optional<ConfigAdmin> configPrevious, ConfigAdmin configAdmin);
 
+    /** Best effort. Call only after the config is saved, otherwise a failure would leave the repository linked without a webhook. */
+    void removePreviousGitHubIntegration(Optional<ConfigAdmin> configPrevious, ConfigAdmin configAdmin);
+
     void removeIntegrationConfig(String projectId);
 
     void removeIntegrationWebhook(String projectId, long installationId, long repositoryId);

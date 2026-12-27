@@ -6,6 +6,8 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListeningExecutorService;
 import com.google.gson.Gson;
+import com.smotana.clearflask.api.model.ConfigAdmin;
+import com.smotana.clearflask.api.model.GitLab;
 import com.smotana.clearflask.api.model.GitLabStatusSync;
 import com.smotana.clearflask.api.model.IdeaStatus;
 import com.smotana.clearflask.api.model.IdeaUpdateAdmin;
@@ -17,6 +19,7 @@ import com.smotana.clearflask.store.MockModelUtil;
 import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.util.MarkdownAndQuillUtil;
+import com.smotana.clearflask.util.ModelUtil;
 import org.gitlab4j.api.utils.JacksonJson;
 import org.gitlab4j.api.webhook.IssueEvent;
 import org.gitlab4j.api.webhook.NoteEvent;
@@ -29,8 +32,11 @@ import java.lang.reflect.Field;
 import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
@@ -54,6 +60,7 @@ public class GitLabStoreImplTest {
         when(config.enabled()).thenReturn(true);
         MarkdownAndQuillUtil markdown = mock(MarkdownAndQuillUtil.class);
         when(markdown.markdownToQuill(any(), any(), any(), any())).thenReturn("content");
+        when(config.oauthInstanceUrl()).thenReturn("https://gitlab.com");
         inject("config", config);
         inject("ideaStore", ideaStore);
         inject("commentStore", commentStore);
@@ -104,11 +111,11 @@ public class GitLabStoreImplTest {
 
     @Test
     public void sentNoteDoesNotRunCommandsNorComeBack() throws Exception {
-        MarkdownAndQuillUtil markdown = mock(MarkdownAndQuillUtil.class);
-        when(markdown.quillToMarkdown(any())).thenReturn("text\n/close\n  /assign me\nand/or");
-        when(markdown.markdownSign(any(), any(), any())).thenCallRealMethod();
-        String noteText = store.toNoteText(markdown.markdownSign("user", "wrote", markdown.quillToMarkdown("")));
-        assertEquals("**user** wrote:\n\ntext\n\\/close\n  \\/assign me\nand/or\n\n<!-- clearflask -->", noteText);
+        MarkdownAndQuillUtil markdown = new MarkdownAndQuillUtil();
+        String noteText = store.toNoteText(markdown.markdownSign("user", "wrote",
+                markdown.quillToIssueMarkdown("<p>text</p><p>/close</p><p>  /assign me</p><p>and/or</p>", "https://p.example.com/post/a")));
+        assertFalse(noteText, Pattern.compile("(?m)^\\s*/\\w").matcher(noteText).find());
+        assertTrue(noteText, noteText.contains("and/or"));
 
         when(commentStore.getComment("project", POST_ID, COMMENT_ID)).thenReturn(Optional.empty());
         note("", noteText);
@@ -219,6 +226,61 @@ public class GitLabStoreImplTest {
         when(ideaStore.getIdea("project", POST_ID)).thenReturn(Optional.of(MockModelUtil.getRandomIdea().toBuilder().categoryId("current").build()));
         issueEvent("close");
         verify(ideaStore).updateIdea("project", POST_ID, IdeaUpdateAdmin.builder().statusId("closed").build(), Optional.empty());
+    }
+
+    @Test
+    public void statusFollowsIssueUnlessItAlreadyMatches() throws Exception {
+        GitLabStatusSync statusSync = mock(GitLabStatusSync.class);
+        when(statusSync.getClosedStatuses()).thenReturn(ImmutableList.of("done", "rejected"));
+        when(statusSync.getClosedStatus()).thenReturn("done");
+        when(statusSync.getOpenStatus()).thenReturn("open");
+        when(project.getGitLabIntegration().get().getStatusSync()).thenReturn(statusSync);
+        when(project.getStatus(eq("category"), any())).thenReturn(Optional.of(mock(IdeaStatus.class)));
+        when(ideaStore.updateIdea(any(), any(), any(), any())).thenReturn(new IdeaStore.IdeaAndIndexingFuture(MockModelUtil.getRandomIdea(), Futures.immediateFuture(null)));
+
+        changeIssueState("close", "category", "rejected");
+        changeIssueState("reopen", "category", "planned");
+        changeIssueState("close", "other", "planned");
+        verify(ideaStore, never()).updateIdea(any(), any(), any(), any());
+
+        changeIssueState("close", "category", "planned");
+        verify(ideaStore).updateIdea(eq("project"), eq(POST_ID), eq(IdeaUpdateAdmin.builder().statusId("done").build()), any());
+        changeIssueState("reopen", "category", "rejected");
+        verify(ideaStore).updateIdea(eq("project"), eq(POST_ID), eq(IdeaUpdateAdmin.builder().statusId("open").build()), any());
+    }
+
+    private void changeIssueState(String action, String categoryId, String statusId) throws Exception {
+        when(ideaStore.getIdea("project", POST_ID)).thenReturn(Optional.of(MockModelUtil.getRandomIdea().toBuilder().categoryId(categoryId).statusId(statusId).build()));
+        store.glIssueEvent(project, new JacksonJson().unmarshal(IssueEvent.class, "{\"object_kind\":\"issue\",\"project\":{\"id\":1},"
+                + "\"object_attributes\":{\"id\":70,\"iid\":7,\"action\":\"" + action + "\"}}"));
+    }
+
+    @Test
+    public void unnamedReleaseIsNamedByTag() throws Exception {
+        when(ideaStore.genDeterministicIdeaIdForGitlabRelease(anyLong(), anyLong())).thenReturn("gitlab-release-3-1");
+        when(userStore.createOrGet(any(), any(), any(Supplier.class), any(Supplier.class), eq(false))).thenReturn(MockModelUtil.getRandomUser());
+        when(ideaStore.createIdeaAndUpvote(any())).thenReturn(new IdeaStore.IdeaAndIndexingFuture(MockModelUtil.getRandomIdea(), Futures.immediateFuture(null)));
+        store.glReleaseEvent(project, new JacksonJson().unmarshal(ReleaseEvent.class, "{\"object_kind\":\"release\",\"id\":3,\"project\":{\"id\":1},"
+                + "\"tag\":\"tag-1\",\"description\":\"text\",\"action\":\"create\"}"));
+        verify(ideaStore).createIdeaAndUpvote(argThat(idea -> "tag-1".equals(idea.getTitle())));
+    }
+
+    @Test
+    public void onlyChangeOfProjectNeedsGitLab() {
+        GitLab linked = GitLab.builder().projectId(1L).name("p").projectPath("g/p").createWithCategoryId("category").build();
+        ConfigAdmin before = ModelUtil.createEmptyConfig("project").getConfig().toBuilder().gitlab(linked).build();
+        ConfigAdmin after = before.toBuilder().gitlab(linked.toBuilder()
+                .createWithCategoryId("other").gitlabInstanceUrl("https://gitlab.com/").build()).build();
+        GitLabStoreImpl spy = spy(store);
+        spy.setupConfigGitLabIntegration("account", Optional.of(before), after);
+        spy.removePreviousGitLabIntegration(Optional.of(before), after);
+        ConfigAdmin unlinked = before.toBuilder().gitlab(null).build();
+        spy.setupConfigGitLabIntegration("account", Optional.of(before), unlinked);
+        verify(spy, never()).removeIntegrationWebhook(any(), any(), anyLong());
+
+        doThrow(new RuntimeException("unavailable")).when(spy).removeIntegrationWebhook(any(), any(), anyLong());
+        spy.removePreviousGitLabIntegration(Optional.of(before), unlinked);
+        verify(spy).removeIntegrationWebhook("project", "https://gitlab.com", 1L);
     }
 
     private void openIssueAndCreateRelease() throws Exception {

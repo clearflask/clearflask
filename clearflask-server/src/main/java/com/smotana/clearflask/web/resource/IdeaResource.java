@@ -680,7 +680,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     @Override
     public Idea ideaUpdateAdmin(String projectId, String ideaId, IdeaUpdateAdmin ideaUpdateAdminRaw) {
         IdeaUpdateAdmin ideaUpdateAdmin = ideaUpdateAdminRaw.toBuilder()
-                .description(sanitizer.content(ideaUpdateAdminRaw.getDescription()))
+                .description(sanitizer.content(ideaUpdateAdminRaw.getDescription(), Sanitizer.CONTENT_ADMIN_EDIT_MAX_LENGTH))
                 .response(sanitizer.content(ideaUpdateAdminRaw.getResponse()))
                 .adminNotes(sanitizer.content(ideaUpdateAdminRaw.getAdminNotes()))
                 .build();

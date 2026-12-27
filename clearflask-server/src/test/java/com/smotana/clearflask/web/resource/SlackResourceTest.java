@@ -3,7 +3,11 @@
 package com.smotana.clearflask.web.resource;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.util.concurrent.Futures;
 import com.google.gson.Gson;
+import com.smotana.clearflask.core.push.LinkedToolNotifier;
+import com.smotana.clearflask.store.CommentStore.CommentAndIndexingFuture;
+import com.smotana.clearflask.store.MockModelUtil;
 import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.SlackStore;
 import com.smotana.clearflask.store.SlackStore.SlackMessageEvent;
@@ -17,6 +21,7 @@ import javax.servlet.http.HttpServletRequest;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.Optional;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
@@ -32,6 +37,7 @@ public class SlackResourceTest {
     private static final String MESSAGE = "{\"type\":\"message\",\"channel\":\"C1\",\"user\":\"U1\",\"ts\":\"1.1\",\"text\":\"hi\"}";
 
     private final SlackStore slackStore = mock(SlackStore.class);
+    private final LinkedToolNotifier notifier = mock(LinkedToolNotifier.class);
     private final HttpServletRequest request = mock(HttpServletRequest.class);
     private final SlackResource resource = new SlackResource();
 
@@ -43,6 +49,7 @@ public class SlackResourceTest {
         set("slackStore", slackStore);
         set("request", request);
         set("gson", new Gson());
+        set("linkedToolNotifier", notifier);
     }
 
     @Test
@@ -81,6 +88,19 @@ public class SlackResourceTest {
         assertEquals("U1", event.getValue().getUserId());
         assertEquals("1.2", event.getValue().getMessageTs());
         assertEquals("1.1", event.getValue().getThreadTs());
+    }
+
+    @Test
+    public void replyNotifiesOfPostWrittenElsewhere() throws Exception {
+        Project project = project("p");
+        when(slackStore.getAuthorizedProjects(TEAM)).thenReturn(ImmutableList.of(project));
+        for (String postId : new String[]{"slack-how-to-abc", "slack-C1-1-1"}) {
+            Optional<CommentAndIndexingFuture<?>> reply = Optional.of(new CommentAndIndexingFuture<>(
+                    MockModelUtil.getRandomComment().toBuilder().ideaId(postId).build(), Futures.immediateFuture(null)));
+            when(slackStore.slackReplyCreated(eq(project), any())).thenReturn(reply);
+            send("{\"type\":\"message\",\"channel\":\"C1\",\"user\":\"U1\",\"ts\":\"1.2\",\"thread_ts\":\"1.1\",\"text\":\"hi\"}");
+            verify(notifier).onCommentEvent(project, reply, postId.equals("slack-C1-1-1"));
+        }
     }
 
     private Project project(String projectId) {

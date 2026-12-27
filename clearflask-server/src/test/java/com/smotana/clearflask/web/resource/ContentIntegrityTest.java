@@ -326,6 +326,7 @@ public class ContentIntegrityTest {
         }
         for (IdeaUpdateAdmin update : ImmutableList.of(
                 IdeaUpdateAdmin.builder().response("'".repeat(10_001)).build(),
+                IdeaUpdateAdmin.builder().description("'".repeat(60_001)).build(),
                 IdeaUpdateAdmin.builder().coverImg("c".repeat(4_097)).build(),
                 IdeaUpdateAdmin.builder().statusId("s".repeat(256)).build(),
                 IdeaUpdateAdmin.builder().tagIds(ids(201)).build())) {
@@ -340,6 +341,7 @@ public class ContentIntegrityTest {
     public void contentIsStoredAsReturnedBySanitizer() throws Exception {
         Sanitizer sanitizer = mockFor(Sanitizer.class);
         when(sanitizer.content(any())).thenAnswer(i -> i.getArgument(0) == null ? null : i.getArgument(0) + "-stored");
+        when(sanitizer.content(any(), anyLong())).thenAnswer(i -> i.getArgument(0) == null ? null : i.getArgument(0) + "-stored");
         when(sanitizer.signCoverImg(any(), any())).thenReturn(Optional.empty());
         DraftStore draftStore = mockFor(DraftStore.class);
         IdeaResource ideaResource = init(new IdeaResource());

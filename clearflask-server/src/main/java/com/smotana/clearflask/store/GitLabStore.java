@@ -45,6 +45,12 @@ public interface GitLabStore {
     void setupConfigGitLabIntegration(String accountId, Optional<ConfigAdmin> configPrevious, ConfigAdmin configAdmin);
 
     /**
+     * Remove webhook of a project that is no longer linked. Best effort. Call only after the config is saved, otherwise a
+     * failure would leave the project linked without a webhook.
+     */
+    void removePreviousGitLabIntegration(Optional<ConfigAdmin> configPrevious, ConfigAdmin configAdmin);
+
+    /**
      * Remove GitLab integration configuration from a project.
      */
     void removeIntegrationConfig(String projectId);

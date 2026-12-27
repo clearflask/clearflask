@@ -13,11 +13,17 @@ on:
         description: 'Version to release'
         required: true
         type: string
+  # Charts of a draft cannot be downloaded, so they are listed once it is published
+  release:
+    types: [published]
 
 permissions:
   contents: write
   pages: write
   id-token: write
+
+env:
+  VERSION: ${{ inputs.version || github.event.release.tag_name }}
 
 jobs:
   release:
@@ -43,32 +49,51 @@ jobs:
         with:
           version: v3.13.0
 
+      # Once published, index the very charts that are attached to the release
+      - name: Download charts from GitHub release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p .cr-release-packages
+          gh release download "$VERSION" --pattern '*.tgz' --dir .cr-release-packages
+
       - name: Package Helm charts
+        if: github.event_name != 'release'
         run: |
           mkdir -p .cr-release-packages
           helm package clearflask-helm/charts/clearflask -d .cr-release-packages
           helm package clearflask-helm/charts/clearflask-dependencies -d .cr-release-packages
 
       - name: Upload charts to GitHub release
+        if: github.event_name != 'release'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          VERSION="${{ inputs.version }}"
           for chart in .cr-release-packages/*.tgz; do
             echo "Uploading $chart to release $VERSION"
             gh release upload "$VERSION" "$chart" --clobber
           done
 
+      - name: Check whether release is published
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          IS_DRAFT=$(gh release view "$VERSION" --json isDraft --jq .isDraft)
+          echo "Release $VERSION is a draft: $IS_DRAFT"
+          echo "isDraft=$IS_DRAFT" >> "$GITHUB_OUTPUT"
+
       - name: Checkout gh-pages
+        if: steps.release.outputs.isDraft == 'false'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: gh-pages
           path: gh-pages
 
       - name: Update Helm repository index
+        if: steps.release.outputs.isDraft == 'false'
         run: |
-          VERSION="${{ inputs.version }}"
-
           # Create index directory if it doesn't exist
           mkdir -p gh-pages
 
@@ -88,6 +113,7 @@ jobs:
           mv .cr-release-packages/index.yaml gh-pages/index.yaml
 
       - name: Publish gh-pages
+        if: steps.release.outputs.isDraft == 'false'
         working-directory: gh-pages
         run: |
           git config user.name "$GITHUB_ACTOR"
@@ -96,6 +122,6 @@ jobs:
           if git diff --staged --quiet; then
             echo "No changes to index.yaml"
           else
-            git commit -m "Update Helm repository index for version ${{ inputs.version }}"
+            git commit -m "Update Helm repository index for version $VERSION"
             git push origin gh-pages
           fi

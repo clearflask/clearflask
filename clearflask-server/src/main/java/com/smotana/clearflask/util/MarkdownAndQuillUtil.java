@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.util;
 
+import com.google.common.base.CharMatcher;
 import com.google.common.base.Strings;
 import com.google.common.html.HtmlEscapers;
 import com.google.inject.AbstractModule;
@@ -17,6 +18,10 @@ import com.vladsch.flexmark.parser.Parser;
 import com.vladsch.flexmark.util.ast.Document;
 import com.vladsch.flexmark.util.ast.Node;
 import lombok.extern.slf4j.Slf4j;
+import org.jsoup.Jsoup;
+import org.jsoup.nodes.Element;
+import org.jsoup.nodes.TextNode;
+import org.jsoup.select.NodeTraversor;
 
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -43,6 +48,27 @@ public class MarkdownAndQuillUtil {
     /** Every use of a link reference repeats the whole definition in the output */
     private static final int MAX_REFERENCED_LENGTH = 100_000;
     private static final int LINK_ATTRIBUTES_LENGTH = 70;
+
+    /** GitHub shows these as text, see its tag filter. Unless closed, they would hide everything that follows. */
+    private static final Pattern RAW_TEXT_TAG = Pattern.compile(
+            "<(?=/?(?:title|textarea|style|xmp|iframe|noembed|noframes|script|plaintext|noscript|listing)\\b)",
+            Pattern.CASE_INSENSITIVE);
+    /** Invisible and keeps an issue tracker from finding a mention or a reference */
+    private static final char WORD_JOINER = '\u2060';
+    /** Only addresses that are certain to be turned into a link, where mentions and references have no effect */
+    private static final Pattern URL_OR_REFERENCE = Pattern.compile(
+            "(?<![^\\s(*_~])(?<url>(?:https?://|www\\.)[a-z0-9-]{1,63}(?:\\.[a-z0-9-]{1,63}){1,10}(?::\\d{1,5})?(?=[/?#\\s]|\\z)[^\\s<>]*+)"
+                    + "|(?<scheme>https?://|(?<![a-z0-9./-])(?=www\\.))(?:www\\.)?github\\.com(?=/[^/\\s]+/[^/\\s]+/(?:issues|pull|discussions|commit)/)"
+                    // Underscore in front may turn into emphasis
+                    + "|(?<![a-z0-9])@(?=\\w|\\z)|@(?=[0-9a-f]{7,40}\\b)|[#!&](?=\\d|\\z)|(?<![a-z0-9])GH-(?=\\d|\\z)"
+                    // Command in GitLab, which would run with permissions of whoever connected GitLab
+                    + "|(?:\\A|(?<=\\n))[\\s\\u00a0&&[^\\n]]*+/(?=[a-z]|\\z)",
+            Pattern.CASE_INSENSITIVE);
+    /** Issues mentioned by address are notified too, except for this address meant for tools */
+    private static final Pattern GITHUB_ADDRESS = Pattern.compile(
+            "^(https?://)?(?:www\\.)?github\\.com(?=/[^/]+/[^/]+/(?:issues|pull|discussions|commit)/)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern BLANK = Pattern.compile("[\\s\\u00a0]*+");
+    private static final CharMatcher MARKDOWN_SPECIAL = CharMatcher.anyOf("\\`*_{}[]<>()#+.!|~&:");
 
     @Inject
     private Sanitizer sanitizer;
@@ -78,7 +104,7 @@ public class MarkdownAndQuillUtil {
             try {
                 Document document = parser.parse(markdown);
                 if (getReferencedLength(document) <= MAX_REFERENCED_LENGTH) {
-                    return renderer.render(document);
+                    return RAW_TEXT_TAG.matcher(renderer.render(document)).replaceAll("&lt;");
                 }
                 log.info("Markdown repeats link references too many times, falling back to plain text");
             } catch (RuntimeException | StackOverflowError ex) {
@@ -105,8 +131,96 @@ public class MarkdownAndQuillUtil {
         return converter.convert(html);
     }
 
+    /**
+     * For content that stays elsewhere for good, where links to our images would expire.
+     *
+     * @param url Where the images can be seen
+     */
+    public String linkImages(String html, String url) {
+        if (Strings.isNullOrEmpty(html) || !html.contains("<img")) {
+            return html;
+        }
+        org.jsoup.nodes.Document document = parseHtml(html);
+        linkImages(document, url);
+        return document.body().html();
+    }
+
+    private void linkImages(org.jsoup.nodes.Document document, String url) {
+        for (Element image : document.select("img")) {
+            Element replacement = image.closest("a") == null
+                    ? new Element("a").attr("href", url)
+                    : new Element("span");
+            image.replaceWith(replacement.text("image"));
+        }
+    }
+
+    /**
+     * For issue trackers, where user content is posted under our name. Other than {@link #quillToMarkdown} it does not
+     * mention users or refer to other issues.
+     *
+     * @param url Where the original can be seen
+     */
+    public String quillToIssueMarkdown(String html, String url) {
+        if (Strings.isNullOrEmpty(html)) {
+            return "";
+        }
+        org.jsoup.nodes.Document document = parseHtml(html);
+        linkImages(document, url);
+        // Leaves no trace in Markdown but would split a mention or an address into parts that are not recognized
+        for (Element element : document.select("a, strong, b, em, i, u, ins, s, span")) {
+            if (element.is("s, span") || (BLANK.matcher(element.wholeText()).matches() && element.select("br").isEmpty())) {
+                element.unwrap();
+            }
+        }
+        document = parseHtml(document.body().html());
+        for (Element link : document.select("a[href]")) {
+            String href = link.attr("href")
+                    // Must not end the link early
+                    .replace("(", "%28").replace(")", "%29")
+                    // Would be unescaped in Markdown
+                    .replace("\\", "%5C").replaceAll("&(?=#?\\w+;)", "&amp;");
+            link.attr("href", GITHUB_ADDRESS.matcher(href).replaceFirst("$1redirect.github.com"));
+        }
+        NodeTraversor.traverse((node, depth) -> {
+            if (!(node instanceof TextNode)) {
+                return;
+            }
+            Element code = ((Element) node.parent()).closest("pre, code");
+            // A backtick within may end the code early and code block needs to start on its own line
+            if (code == null || code.wholeText().contains("`") || (code.is("pre") && code.closest("a, strong, b, em, i, u, ins") != null)) {
+                ((TextNode) node).text(withoutReferences(((TextNode) node).getWholeText()));
+            }
+        }, document.body());
+        return converter.convert(document.body().html());
+    }
+
+    private org.jsoup.nodes.Document parseHtml(String html) {
+        org.jsoup.nodes.Document document = Jsoup.parseBodyFragment(html);
+        document.outputSettings().prettyPrint(false);
+        return document;
+    }
+
+    private String withoutReferences(String text) {
+        return URL_OR_REFERENCE.matcher(text).replaceAll(match -> {
+            String url = match.group(1);
+            if (url != null) {
+                return Matcher.quoteReplacement(GITHUB_ADDRESS.matcher(url.replace("@", "%40")).replaceFirst("$1redirect.github.com"));
+            }
+            return Matcher.quoteReplacement(match.group(2) != null
+                    ? match.group(2) + "redirect.github.com"
+                    : match.group() + WORD_JOINER);
+        });
+    }
+
     public String markdownSign(String name, String action, String markdown) {
-        return "**" + name + "** " + action + ":\n\n" + markdown;
+        StringBuilder nameEscaped = new StringBuilder();
+        for (char c : withoutReferences(Strings.nullToEmpty(name)).toCharArray()) {
+            if (MARKDOWN_SPECIAL.matches(c)) {
+                nameEscaped.append('\\');
+            }
+            nameEscaped.append(c);
+        }
+        return "**" + nameEscaped + "** " + action + ":\n\n" + markdown;
     }
 
     public String markdownQuote(String markdown) {

@@ -10,7 +10,9 @@ import com.google.inject.multibindings.Multibinder;
 import com.google.inject.name.Names;
 import com.kik.config.ice.ConfigSystem;
 import com.kik.config.ice.annotations.DefaultValue;
+import com.smotana.clearflask.core.push.LinkedToolNotifier;
 import com.smotana.clearflask.store.GitHubStore;
+import com.smotana.clearflask.store.IdeaStore.IdeaAndIndexingFuture;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.github.GitHubClientProvider;
@@ -77,6 +79,8 @@ public class GitHubResource {
     private ProjectStore projectStore;
     @Inject
     private GitHubClientProvider gitHubClientProvider;
+    @Inject
+    private LinkedToolNotifier linkedToolNotifier;
 
     @POST
     @Path(WEBHOOK_PATH)
@@ -140,10 +144,14 @@ public class GitHubResource {
         checkUserAgent(eventGuid);
         checkSignature(payload, eventGuid);
         String eventType = getEventType(eventGuid);
+        if ("ping".equals(eventType)) {
+            // Sent as soon as the webhook is created, which is before the integration is saved
+            return;
+        }
 
         Optional<Project> projectOpt = Optional.empty();
         for (boolean useCache : ImmutableList.of(Boolean.TRUE, Boolean.FALSE)) {
-            projectOpt = projectStore.getProject(projectId, true);
+            projectOpt = projectStore.getProject(projectId, useCache);
             if (projectOpt.isEmpty()) {
                 break; // Project doesn't exist
             }
@@ -177,19 +185,20 @@ public class GitHubResource {
             case "issues":
                 GHEventPayload.Issue issue = parseEventPayload(installation.getClient(), payload, GHEventPayload.Issue.class);
                 checkRepository(issue, repositoryId, eventGuid);
-                gitHubStore.ghIssueEvent(project, issue);
+                Optional<IdeaAndIndexingFuture> issueResultOpt = gitHubStore.ghIssueEvent(project, issue);
+                if ("closed".equals(issue.getAction()) || "reopened".equals(issue.getAction())) {
+                    linkedToolNotifier.onStatusEvent(project, issueResultOpt);
+                }
                 break;
             case "issue_comment":
                 GHEventPayload.IssueComment issueComment = parseEventPayload(installation.getClient(), payload, GHEventPayload.IssueComment.class);
                 checkRepository(issueComment, repositoryId, eventGuid);
-                gitHubStore.ghIssueCommentEvent(project, issueComment, payload);
+                linkedToolNotifier.onCommentEvent(project, gitHubStore.ghIssueCommentEvent(project, issueComment, payload), true);
                 break;
             case "release":
                 GHEventPayload.Release release = parseEventPayload(installation.getClient(), payload, GHEventPayload.Release.class);
                 checkRepository(release, repositoryId, eventGuid);
                 gitHubStore.ghReleaseEvent(project, release, payload);
-                break;
-            case "ping":
                 break;
             default:
                 if (LogUtil.rateLimitAllowLog("github-resource-uninteresting-event")) {

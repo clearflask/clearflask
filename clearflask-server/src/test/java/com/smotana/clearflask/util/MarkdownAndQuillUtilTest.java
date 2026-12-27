@@ -15,6 +15,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.junit.Test;
 
 import java.net.URL;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -1028,6 +1029,121 @@ public class MarkdownAndQuillUtilTest extends AbstractTest {
             }
         }
         assertTrue(markdownAndQuillUtil.markdownToQuill("project-1", "test", "test", "- a\n  - b\n    - c\n").contains("<li>"));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testUnclosedRawTextTagDoesNotHideTheRest() throws Exception {
+        for (String tag : new String[]{"title", "textarea", "style", "xmp", "iframe", "noembed", "noframes", "script", "plaintext", "NoScript"}) {
+            for (String markdown : new String[]{"see <" + tag + "> here\n\nlast", "<" + tag + ">\n\nlast"}) {
+                String html = markdownAndQuillUtil.markdownToQuill("project-1", "test", "test", markdown);
+                assertTrue(html, html.contains("&lt;" + tag));
+                assertTrue(html, html.contains("last"));
+            }
+        }
+        assertFalse(markdownAndQuillUtil.markdownToQuill("project-1", "test", "test", "<b>a</b>").contains("&lt;"));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testLinkImages() throws Exception {
+        String signed = "https://bucket.s3.amazonaws.com/a.png?X-Amz-Expires=600&X-Amz-Signature=a";
+        String html = "<p>a</p><p><img src=\"" + signed + "\"></p><p><a href=\"https://example.com/\"><img src=\"" + signed + "\"></a></p>";
+        for (String markdown : new String[]{
+                markdownAndQuillUtil.quillToMarkdown(markdownAndQuillUtil.linkImages(html, "https://p.example.com/post/a")),
+                markdownAndQuillUtil.quillToIssueMarkdown(html, "https://p.example.com/post/a")}) {
+            assertFalse(markdown, markdown.contains("amazonaws"));
+            assertTrue(markdown, markdown.contains("[image](https://p.example.com/post/a)"));
+            assertTrue(markdown, markdown.contains("[image](https://example.com/)"));
+        }
+        assertEquals("<p>a<br>b</p>", markdownAndQuillUtil.linkImages("<p>a<br>b</p>", "https://p.example.com/post/a"));
+        assertEquals(null, markdownAndQuillUtil.linkImages(null, "https://p.example.com/post/a"));
+        assertEquals("", markdownAndQuillUtil.quillToIssueMarkdown(null, "https://p.example.com/post/a"));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testIssueMarkdownRefersToNobody() throws Exception {
+        String url = "https://p.example.com/post/a";
+        String markdown = markdownAndQuillUtil.quillToIssueMarkdown("<p>@user and @acme/security see owner/repo#1, #2, !3, GH-4</p>"
+                + "<p><strong>@</strong>split owner/repo<em>#</em>5</p>"
+                + "<p>https://github.com/o/r/issues/6 <a href=\"https://github.com/o/r/pull/7\">link</a></p>", url);
+        for (String reference : new String[]{"@user", "@acme", "@**split", "#1", "#2", "!3", "GH-4", "#*5", "#_5", "/github.com"}) {
+            assertFalse(markdown, markdown.contains(reference));
+        }
+        assertTrue(markdown, markdown.contains("https://redirect.github.com/o/r/issues/6"));
+        assertTrue(markdown, markdown.contains("(https://redirect.github.com/o/r/pull/7)"));
+
+        // Otherwise text is kept
+        assertEquals("mail me@example.com about #topic at https://example.com/a#1 !",
+                markdownAndQuillUtil.quillToIssueMarkdown("<p>mail me@example.com about #topic at https://example.com/a#1 !</p>", url)
+                        .replace("\\", "").replace("\u2060", "").trim());
+        String code = markdownAndQuillUtil.quillToIssueMarkdown("<p>see <code>@Inject</code></p><pre>@Test #1</pre>", url);
+        assertTrue(code, code.contains("`@Inject`"));
+        assertTrue(code, code.contains("@Test #1"));
+        String brokenCode = markdownAndQuillUtil.quillToIssueMarkdown("<pre>```\n@user</pre>", url);
+        assertFalse(brokenCode, brokenCode.contains("@user"));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testIssueMarkdownRecognizesDisguisedReferences() throws Exception {
+        String url = "https://p.example.com/post/a";
+        for (String mention : new String[]{"_@user_", "__@user__", "a_@user", "\"@user", "@<strong></strong>user", "<strong> </strong>@user", "a<em>_</em>@user",
+                "<strong><pre>@user</pre></strong>"}) {
+            String markdown = markdownAndQuillUtil.quillToIssueMarkdown("<div>" + mention + "</div>", url);
+            assertFalse(markdown, markdown.contains("@user"));
+            assertTrue(markdown, markdown.contains("@\u2060user"));
+        }
+        for (String reference : new String[]{"_GH-4_", "G<s>H</s>-4", "o/r<u></u>#4"}) {
+            String markdown = markdownAndQuillUtil.quillToIssueMarkdown("<p>" + reference + "</p>", url);
+            assertTrue(markdown, markdown.contains("\u20604"));
+        }
+        for (String address : new String[]{
+                "\"https://github.com/o/r/issues/1\"",
+                "see:https://github.com/o/r/issues/1",
+                "[https://github.com/o/r/issues/1",
+                "&lt;https://github.com/o/r/issues/1&gt;",
+                "_www.github.com/o/r/issues/1",
+                "\"HTTP://www.GitHub.com/o/r/issues/1",
+                "https://github.com/o/r/<strong></strong>issues/1",
+                "https://git<s>hub</s>.com/o/r/issues/1",
+                "<a href=\"https://github.com/o/r/issues/1\">https://github.com/o/r/issues/1</a>"}) {
+            String markdown = markdownAndQuillUtil.quillToIssueMarkdown("<p>" + address + "</p>", url);
+            assertTrue(markdown, markdown.contains("redirect.github.com/o/r/issues/1"));
+            assertFalse(markdown, Pattern.compile("(?<!redirect\\.)github\\.com/o/r/issues", Pattern.CASE_INSENSITIVE).matcher(markdown).find());
+        }
+        String blank = markdownAndQuillUtil.quillToIssueMarkdown("<p>https://github.com/o/r/<em> </em>issues/1</p>", url);
+        assertFalse(blank, blank.contains("github.com/o/r/issues"));
+        // Address is unescaped by Markdown
+        assertEquals("[a](https://github.com/o/r/issues&amp;#47;1)",
+                markdownAndQuillUtil.quillToIssueMarkdown("<a href=\"https://github.com/o/r/issues&amp;#47;1\">a</a>", url).trim());
+        assertEquals("[a](https://github.com/o/r/issues%5C/1)",
+                markdownAndQuillUtil.quillToIssueMarkdown("<a href=\"https://github.com/o/r/issues\\/1\">a</a>", url).trim());
+
+        // Otherwise text is kept
+        for (String text : new String[]{"\"https://github.com/o/r\"", "\"https://notgithub.com/o/r/issues/1\"", "a **b** c", "me@example.com"}) {
+            assertEquals(text, markdownAndQuillUtil.quillToIssueMarkdown("<p>" + text.replace("**b**", "<strong>b</strong>") + "</p>", url).trim());
+        }
+        String code = markdownAndQuillUtil.quillToIssueMarkdown("<pre>curl https://github.com/o/r/issues/1</pre>", url);
+        assertTrue(code, code.contains("curl https://github.com/o/r/issues/1"));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testIssueMarkdownHasNoCommands() throws Exception {
+        String url = "https://p.example.com/post/a";
+        for (String html : new String[]{"<p>/close</p><p>/add_email a@example.com</p>", "<p>a<br>/close</p>", "<p>a\n/close</p>", "<p>\u00a0 /close</p>",
+                "<p><strong></strong>/close</p>", "<p><s>/</s>close</p>", "<p><s>/close</s></p>", "<strong><pre>a\n/close</pre></strong>"}) {
+            String markdown = markdownAndQuillUtil.quillToIssueMarkdown(html, url);
+            assertFalse(markdown, Pattern.compile("^\\s*/[a-z]", Pattern.MULTILINE).matcher(markdown).find());
+            assertTrue(markdown, markdown.contains("/\u2060close"));
+        }
+        assertEquals("see /etc/hosts and/or a/b", markdownAndQuillUtil.quillToIssueMarkdown("<p>see /etc/hosts and/or a/b</p>", url).trim());
+        String code = markdownAndQuillUtil.quillToIssueMarkdown("<pre>a\n/usr/bin/env</pre>", url);
+        assertTrue(code, code.contains("\n/usr/bin/env"));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testMarkdownSignEscapesName() throws Exception {
+        assertEquals("**Jane Doe** wrote:\n\ntext", markdownAndQuillUtil.markdownSign("Jane Doe", "wrote", "text"));
+        assertEquals("**@\u2060user \\[a\\]\\(http\\://b\\.c\\)\\*\\*** wrote:\n\ntext",
+                markdownAndQuillUtil.markdownSign("@user [a](http://b.c)**", "wrote", "text"));
     }
 
     @Test(timeout = 10_000L)

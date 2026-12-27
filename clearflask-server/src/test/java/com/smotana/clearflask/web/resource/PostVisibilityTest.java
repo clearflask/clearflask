@@ -54,6 +54,7 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -677,6 +678,7 @@ public class PostVisibilityTest {
         when(resource.sanitizer.signCoverImg(any(), any())).thenReturn(Optional.empty());
         when(resource.sanitizer.forList()).thenReturn(resource.sanitizer);
         when(resource.sanitizer.content(any())).thenAnswer(i -> i.getArgument(0));
+        when(resource.sanitizer.content(any(), anyLong())).thenAnswer(i -> i.getArgument(0));
         DynamoElasticCommentStore.Config configCommentStore = mock(DynamoElasticCommentStore.Config.class);
         when(configCommentStore.searchInitialFetchMax()).thenReturn(20);
         when(configCommentStore.searchSubsequentFetchMax()).thenReturn(50);
