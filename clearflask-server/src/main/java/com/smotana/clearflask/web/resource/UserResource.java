@@ -230,10 +230,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             Optional<UserModel> existingUserOpt = userStore.getUserByIdentifier(projectId, UserStore.IdentifierType.EMAIL, userCreate.getEmail());
             // Otherwise respond below as if the email was unknown
             if (existingUserOpt.isPresent() && isEmailLoginAllowed(project, existingUserOpt.get())) {
-                if (!existingUserOpt.get().hasProvenEmail()) {
-                    // Made up addresses can also belong to existing users if signing up does not need a code
-                    signupEmailChallenge.require(request, projectId);
-                }
+                signupEmailChallenge.requireForLogin(request, projectId);
                 // Otherwise the email sent moments ago is still valid
                 if (tokenVerifyStore.tryAcquireVerificationEmail("loginViaEmail", projectId, userCreate.getEmail())) {
                     TokenVerifyStore.Token token = tokenVerifyStore.createToken("loginViaEmail", projectId, emailTokenTarget);

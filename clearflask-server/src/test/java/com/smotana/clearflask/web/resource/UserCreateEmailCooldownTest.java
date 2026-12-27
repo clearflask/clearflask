@@ -32,6 +32,7 @@ import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -145,7 +146,7 @@ public class UserCreateEmailCooldownTest {
     }
 
     @Test
-    public void knownUsersNeedNoChallengeForTheProjectsSignups() {
+    public void loginsAndSignupsAreChallengedSeparately() {
         when(tokenVerifyStore.tryAcquireVerificationEmail(any(), any(), any())).thenReturn(true);
         doThrow(new ApiException(Response.Status.TOO_MANY_REQUESTS)).when(signupEmailChallenge).require(any(), eq("project"));
         UserCreate request = UserCreate.builder().email(EMAIL).build();
@@ -153,10 +154,12 @@ public class UserCreateEmailCooldownTest {
 
         UserStore.UserModel user = mock(UserStore.UserModel.class);
         when(userStore.getUserByIdentifier(any(), any(), any())).thenReturn(Optional.of(user));
+        when(user.hasProvenEmail()).thenReturn(true);
+        doThrow(new ApiException(Response.Status.TOO_MANY_REQUESTS)).when(signupEmailChallenge).requireForLogin(any(), eq("project"));
         assertThrows(ApiException.class, () -> resource.userCreate("project", request));
         verify(tokenVerifyStore, never()).tryAcquireVerificationEmail(any(), any(), any());
 
-        when(user.hasProvenEmail()).thenReturn(true);
+        doNothing().when(signupEmailChallenge).requireForLogin(any(), any());
         assertEquals(true, resource.userCreate("project", request).getRequiresEmailLogin());
         verify(notificationService).onEmailLogin(any(), eq(user), any());
     }

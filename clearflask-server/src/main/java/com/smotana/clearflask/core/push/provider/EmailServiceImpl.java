@@ -72,8 +72,8 @@ import java.util.concurrent.TimeUnit;
 public class EmailServiceImpl extends ManagedService implements EmailService {
 
     private static final Duration STARTUP_PRECHARGE = Duration.ofMinutes(10);
-    /** Part of a project's portal signup emails that can be requested without solving a challenge */
-    private static final double UNCHALLENGED_SIGNUP_SHARE = 0.5;
+    /** Part of the portal signup and login emails, of a project and of all together, available without solving a challenge */
+    private static final double UNCHALLENGED_SHARE = 0.5;
     /** Emails with free text written by the project's admins */
     private static final Set<String> PROJECT_AUTHORED_TYPES = ImmutableSet.of("POST_CREATED", "CREDIT_CHANGE");
 
@@ -88,6 +88,8 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
         /** Only sent to existing users */
         PORTAL_LOGIN("EMAIL_LOGIN"),
         PORTAL_RECOVERY("FORGOT_PASSWORD"),
+        /** Often the only sign of a hijacked user, so nothing that can be requested for its address may hold these back */
+        PORTAL_EMAIL_CHANGED("EMAIL_CHANGED"),
         OTHER;
 
         private final ImmutableSet<String> typeTags;
@@ -122,7 +124,8 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
 
         /**
          * Applies separately to admin verification emails, admin password resets, portal signup emails, portal login
-         * emails, portal password resets and all other emails, so that none of them can use up the allowance of another.
+         * emails, portal password resets, portal email change notices and all other emails, so that none of them can use
+         * up the allowance of another.
          */
         @DefaultValue("0.1")
         double rateLimitPerSecond();
@@ -223,7 +226,7 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
     private volatile ImmutableMap<Allowance, RateLimiter> rateLimiters;
     private final Cache<String, RateLimiter> projectRateLimiters = createRateLimiterCache();
     private final Cache<String, RateLimiter> keyedRateLimiters = createRateLimiterCache();
-    private final Cache<String, RateLimiter> unchallengedSignupRateLimiters = createRateLimiterCache();
+    private final Cache<String, RateLimiter> unchallengedRateLimiters = createRateLimiterCache();
     private volatile Duration projectPrecharge;
     private volatile Stopwatch sinceProjectPrecharge;
     private final ThreadPoolExecutor smtpExecutor = createSmtpExecutor();
@@ -257,11 +260,11 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
         projectPrecharge = precharged;
         sinceProjectPrecharge = Stopwatch.createStarted();
         projectRateLimiters.invalidateAll();
-        unchallengedSignupRateLimiters.invalidateAll();
+        unchallengedRateLimiters.invalidateAll();
     }
 
     private void setProjectRate(double permitsPerSecond) {
-        unchallengedSignupRateLimiters.invalidateAll();
+        unchallengedRateLimiters.invalidateAll();
         // Scales what each project has left, starting over would give a project more than the whole allowance has left
         if (permitsPerSecond > 0) {
             projectRateLimiters.asMap().values().forEach(rateLimiter -> rateLimiter.setRate(permitsPerSecond));
@@ -363,11 +366,24 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
 
     @Override
     public boolean tryAcquireUnchallengedSignup(String projectId) {
+        return tryAcquireUnchallenged(Allowance.PORTAL_SIGNUP, projectId);
+    }
+
+    @Override
+    public boolean tryAcquireUnchallengedLogin(String projectId) {
+        return tryAcquireUnchallenged(Allowance.PORTAL_LOGIN, projectId);
+    }
+
+    private boolean tryAcquireUnchallenged(Allowance allowance, String projectId) {
         if (!config.enabled()) {
             return true;
         }
+        double unchallengedRate = config.rateLimitPerSecond() * UNCHALLENGED_SHARE;
         double projectShare = env.isSelfHostLike() || config.projectRateLimitShare() <= 0 ? 1 : config.projectRateLimitShare();
-        return tryAcquire(unchallengedSignupRateLimiters, projectId, config.rateLimitPerSecond() * projectShare * UNCHALLENGED_SIGNUP_SHARE,
+        return tryAcquire(unchallengedRateLimiters, allowance + "-" + projectId, unchallengedRate * projectShare,
+                config.rateLimitCapacity(), availableProjectPrecharge())
+                // Requests spread over several projects use up the allowance they share
+                && tryAcquire(unchallengedRateLimiters, allowance.name(), unchallengedRate,
                 config.rateLimitCapacity(), availableProjectPrecharge());
     }
 

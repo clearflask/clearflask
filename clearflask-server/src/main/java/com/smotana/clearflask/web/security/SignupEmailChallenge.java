@@ -12,8 +12,9 @@ import com.smotana.clearflask.util.IpUtil;
 import javax.servlet.http.HttpServletRequest;
 
 /**
- * Anyone can have codes sent to addresses they made up, from as many IPs as they can get. Once a project had too many of
- * those, a CAPTCHA is needed for each so that the rest of the project's allowance is left for people.
+ * Anyone can have codes sent to addresses they made up or know of, from as many IPs as they can get. Once a project, or
+ * all projects together, had too many of those, a CAPTCHA is needed for each so that the rest of the allowance is left
+ * for people.
  */
 @Singleton
 public class SignupEmailChallenge {
@@ -27,6 +28,12 @@ public class SignupEmailChallenge {
     public void require(HttpServletRequest request, String projectId) {
         if (!emailService.tryAcquireUnchallengedSignup(projectId)) {
             limiter.requireSolution(request, IpUtil.getRemoteIp(request, env), projectId + "-signup-email");
+        }
+    }
+
+    public void requireForLogin(HttpServletRequest request, String projectId) {
+        if (!emailService.tryAcquireUnchallengedLogin(projectId)) {
+            limiter.requireSolution(request, IpUtil.getRemoteIp(request, env), projectId + "-login-email");
         }
     }
 }
