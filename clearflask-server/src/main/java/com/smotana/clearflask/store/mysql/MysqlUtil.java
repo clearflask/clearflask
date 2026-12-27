@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.store.mysql;
 
+import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
 import com.google.common.primitives.Ints;
 import com.google.inject.Module;
@@ -85,6 +86,15 @@ public class MysqlUtil {
             completionStage = completionStage.thenComposeAsync(count -> nextQuery.executeAsync());
         }
         return completionStage;
+    }
+
+    /**
+     * Transaction was rolled back because of another one and may be tried again.
+     */
+    public boolean isDeadlock(Throwable th) {
+        return Throwables.getCausalChain(th).stream()
+                .anyMatch(cause -> cause instanceof DataAccessException
+                        && SQLStateClass.C40_TRANSACTION_ROLLBACK.equals(((DataAccessException) cause).sqlStateClass()));
     }
 
     public void createIndexIfNotExists(CreateIndexIncludeStep query) {

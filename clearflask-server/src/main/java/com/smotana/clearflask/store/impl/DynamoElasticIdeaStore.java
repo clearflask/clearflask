@@ -97,6 +97,7 @@ import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
@@ -151,6 +152,8 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
     public static final String IDEA_TAGS_INDEX = "idea_tags";
     public static final String IDEA_FUNDERS_INDEX = "idea_funders";
     private static final int REFUND_ATTEMPTS_MAX = 3;
+    private static final int INDEX_TAGS_ATTEMPTS_MAX = 5;
+    private static final int INDEX_CONFLICT_RETRIES = 5;
     private static final Pattern RANDOM_CURSOR_PATTERN = Pattern.compile("([a-zA-Z0-9-]{1,64})\\.(.+)");
     private static final long EXP_DECAY_PERIOD_MILLIS = Duration.ofDays(7).toMillis();
     private static final Pattern EXTRACT_GITHUB_ISSUE_FROM_IDEA_ID_MATCHER = Pattern.compile("github-(?<issueNumber>[0-9]+)-(?<issueId>[0-9]+)-(?<repositoryId>[0-9]+)");
@@ -439,7 +442,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                     ImmutableSet<String> funderUserIds = getFunderUserIds(idea, ImmutableSet.of());
                     if (repopulateElasticSearch) {
                         try {
-                            elastic.get().index(ideaToEsIndexRequest(idea, funderUserIds), RequestOptions.DEFAULT);
+                            elastic.get().update(ideaToEsUpdateRequest(idea, funderUserIds), RequestOptions.DEFAULT);
                         } catch (IOException ex) {
                             if (LogUtil.rateLimitAllowLog("dynamoelsaticideastore-reindex-failure")) {
                                 log.warn("Failed to re-index idea {}", idea.getIdeaId(), ex);
@@ -560,10 +563,14 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                         .and(JooqIdeaTags.IDEA_TAGS.TAGID.notIn(tagIds)));
     }
 
+    private CompletionStage<Void> indexTagsMysql(String projectId, String ideaId) {
+        return indexTagsMysql(projectId, ideaId, INDEX_TAGS_ATTEMPTS_MAX);
+    }
+
     /**
      * Edits of the same post are indexed one after another, each with the latest tags.
      */
-    private CompletionStage<Void> indexTagsMysql(String projectId, String ideaId) {
+    private CompletionStage<Void> indexTagsMysql(String projectId, String ideaId, int attemptsLeft) {
         return mysql.get().transactionAsync(configuration -> {
             DSLContext transaction = DSL.using(configuration);
             transaction.select(JooqIdea.IDEA.POSTID)
@@ -575,11 +582,33 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
             ImmutableSet<String> tagIds = findIdeaConsistent(projectId, ideaId)
                     .map(IdeaModel::getTagIds)
                     .orElse(ImmutableSet.of());
-            transaction.execute(staleTagsToMysqlDelete(projectId, ideaId, tagIds));
+            // Deleting a range would also lock the gap around it and block tags of other posts
+            Set<String> staleTagIds = Sets.difference(
+                    transaction.select(JooqIdeaTags.IDEA_TAGS.TAGID)
+                            .from(JooqIdeaTags.IDEA_TAGS)
+                            .where(JooqIdeaTags.IDEA_TAGS.PROJECTID.eq(projectId)
+                                    .and(JooqIdeaTags.IDEA_TAGS.POSTID.eq(ideaId)))
+                            .fetchSet(JooqIdeaTags.IDEA_TAGS.TAGID),
+                    tagIds);
+            if (!staleTagIds.isEmpty()) {
+                transaction.deleteFrom(JooqIdeaTags.IDEA_TAGS)
+                        .where(JooqIdeaTags.IDEA_TAGS.PROJECTID.eq(projectId)
+                                .and(JooqIdeaTags.IDEA_TAGS.POSTID.eq(ideaId))
+                                .and(JooqIdeaTags.IDEA_TAGS.TAGID.in(staleTagIds)))
+                        .execute();
+            }
             if (!tagIds.isEmpty()) {
                 transaction.execute(tagsToMysqlInsert(projectId, ideaId, tagIds));
             }
-        });
+        }).handle((result, ex) -> {
+            if (ex == null) {
+                return CompletableFuture.<Void>completedFuture(null);
+            }
+            if (attemptsLeft > 1 && mysqlUtil.isDeadlock(ex)) {
+                return indexTagsMysql(projectId, ideaId, attemptsLeft - 1);
+            }
+            return CompletableFuture.<Void>failedFuture(ex);
+        }).thenCompose(Function.identity());
     }
 
     private Query tagsToMysqlInsert(String projectId, String ideaId, ImmutableSet<String> tagIds) {
@@ -643,6 +672,19 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                         .put("visibility", orNull(idea.getVisibility() == null ? null : idea.getVisibility().name()))
                         .build()), XContentType.JSON);
         return req;
+    }
+
+    /**
+     * The post only holds the initial trend score, the current one is maintained in the index and is left alone.
+     */
+    private UpdateRequest ideaToEsUpdateRequest(IdeaModel idea, ImmutableSet<String> funderUserIds) {
+        IndexRequest indexRequest = ideaToEsIndexRequest(idea, funderUserIds);
+        Map<String, Object> indexUpdates = indexRequest.sourceAsMap();
+        indexUpdates.remove("trendScore");
+        return new UpdateRequest(indexRequest.index(), indexRequest.id())
+                .doc(indexUpdates)
+                .upsert(indexRequest)
+                .retryOnConflict(INDEX_CONFLICT_RETRIES);
     }
 
     @Override
@@ -1172,11 +1214,16 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
     }
 
     /**
-     * Without this, credits would end up on a post where the funder can neither see nor withdraw them.
+     * Without this, credits would end up on a post where the funder can neither see nor withdraw them. Credits already
+     * locked by the status of the merged post stay locked if only the status of the parent locks them too.
      */
     private boolean isRefundedOnMerge(String projectId, IdeaModel idea, IdeaModel parentIdea) {
         return projectStore.getProject(projectId, true)
-                .filter(project -> isFundingAllowed(project, idea) && !isFundingAllowed(project, parentIdea))
+                .filter(project -> !isFundingAllowed(project, parentIdea))
+                .filter(project -> isFundingAllowed(project, idea)
+                        || !project.getCategory(parentIdea.getCategoryId())
+                        .filter(category -> category.getSupport().getFund())
+                        .isPresent())
                 .isPresent();
     }
 
@@ -1881,6 +1928,29 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                 Optional.empty());
     }
 
+    /**
+     * The author is shown for the response, or for the status if there is no response.
+     */
+    private boolean isResponseAuthorChanged(String projectId, String ideaId, IdeaUpdateAdmin ideaUpdateAdmin, Optional<UserModel> responseAuthor) {
+        String response = ideaUpdateAdmin.getResponse();
+        String statusId = ideaUpdateAdmin.getStatusId();
+        if (response == null && statusId == null) {
+            return false;
+        }
+        if (response != null && responseAuthor.isPresent()) {
+            return true;
+        }
+        Optional<IdeaModel> ideaPreviousOpt = findIdeaConsistent(projectId, ideaId);
+        String responsePrevious = ideaPreviousOpt.map(IdeaModel::getResponseAsUnsafeHtml).orElse("");
+        if (response != null && !response.equals(responsePrevious)) {
+            return true;
+        }
+        // Changing only the status must not take over the response of someone else
+        return statusId != null
+                && responsePrevious.isEmpty()
+                && (responseAuthor.isPresent() || !ideaPreviousOpt.map(IdeaModel::getStatusId).equals(Optional.of(statusId)));
+    }
+
     @Override
     public IdeaAndIndexingFuture updateIdea(String projectId, String ideaId, IdeaUpdateAdmin ideaUpdateAdmin, Optional<UserModel> responseAuthor) {
         UpdateItemSpec updateItemSpec = new UpdateItemSpec()
@@ -1923,49 +1993,25 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                 indexUpdatesMysql.setDescription(descriptionAsPlainText);
             }
         }
-        // Changing only the status must not take over the response of someone else
-        if (ideaUpdateAdmin.getResponse() != null
-                || (ideaUpdateAdmin.getStatusId() != null
-                && findIdeaConsistent(projectId, ideaId)
-                .filter(ideaPrevious -> !Strings.isNullOrEmpty(ideaPrevious.getResponseAsUnsafeHtml()))
-                .isEmpty())) {
+        if (isResponseAuthorChanged(projectId, ideaId, ideaUpdateAdmin, responseAuthor)) {
             updateItemSpec.addAttributeUpdate(new AttributeUpdate("responseEdited")
                     .put(ideaSchema.toDynamoValue("responseEdited", Instant.now())));
-            if (responseAuthor.isPresent()) {
-                updateItemSpec.addAttributeUpdate(new AttributeUpdate("responseAuthorUserId")
-                        .put(ideaSchema.toDynamoValue("responseAuthorUserId", responseAuthor.get().getUserId())));
-                if (searchEngine.isWriteElastic()) {
-                    indexUpdatesElastic.put("responseAuthorUserId", responseAuthor.get().getUserId());
-                }
-                if (searchEngine.isWriteMysql()) {
-                    indexUpdatesMysql.setResponseauthoruserid(responseAuthor.get().getUserId());
-                }
-                updateItemSpec.addAttributeUpdate(responseAuthor.get().getPic() == null
-                        ? new AttributeUpdate("responseAuthorPic").delete()
-                        : new AttributeUpdate("responseAuthorPic")
-                        .put(ideaSchema.toDynamoValue("responseAuthorPic", responseAuthor.get().getPic())));
-                updateItemSpec.addAttributeUpdate(responseAuthor.get().getPicUrl() == null
-                        ? new AttributeUpdate("responseAuthorPicUrl").delete()
-                        : new AttributeUpdate("responseAuthorPicUrl")
-                        .put(ideaSchema.toDynamoValue("responseAuthorPicUrl", responseAuthor.get().getPicUrl())));
-                if (responseAuthor.get().getName() != null) {
-                    updateItemSpec.addAttributeUpdate(new AttributeUpdate("responseAuthorName")
-                            .put(ideaSchema.toDynamoValue("responseAuthorName", responseAuthor.get().getName())));
-                    if (searchEngine.isWriteElastic()) {
-                        indexUpdatesElastic.put("responseAuthorName", responseAuthor.get().getName());
-                    }
-                    if (searchEngine.isWriteMysql()) {
-                        indexUpdatesMysql.setResponseauthorname(responseAuthor.get().getName());
-                    }
-                } else {
-                    updateItemSpec.addAttributeUpdate(new AttributeUpdate("responseAuthorName").delete());
-                    if (searchEngine.isWriteElastic()) {
-                        indexUpdatesElastic.put("responseAuthorName", "");
-                    }
-                    if (searchEngine.isWriteMysql()) {
-                        indexUpdatesMysql.setResponseauthorname(null);
-                    }
-                }
+            // Without a known author, the previous one must not be left on text they did not write
+            Map<String, String> authorUpdates = Maps.newHashMap();
+            authorUpdates.put("responseAuthorUserId", responseAuthor.map(UserModel::getUserId).orElse(null));
+            authorUpdates.put("responseAuthorName", responseAuthor.map(UserModel::getName).orElse(null));
+            authorUpdates.put("responseAuthorPic", responseAuthor.map(UserModel::getPic).orElse(null));
+            authorUpdates.put("responseAuthorPicUrl", responseAuthor.map(UserModel::getPicUrl).orElse(null));
+            authorUpdates.forEach((attribute, value) -> updateItemSpec.addAttributeUpdate(value == null
+                    ? new AttributeUpdate(attribute).delete()
+                    : new AttributeUpdate(attribute).put(ideaSchema.toDynamoValue(attribute, value))));
+            if (searchEngine.isWriteElastic()) {
+                indexUpdatesElastic.put("responseAuthorUserId", Strings.nullToEmpty(authorUpdates.get("responseAuthorUserId")));
+                indexUpdatesElastic.put("responseAuthorName", Strings.nullToEmpty(authorUpdates.get("responseAuthorName")));
+            }
+            if (searchEngine.isWriteMysql()) {
+                indexUpdatesMysql.setResponseauthoruserid(authorUpdates.get("responseAuthorUserId"));
+                indexUpdatesMysql.setResponseauthorname(authorUpdates.get("responseAuthorName"));
             }
         }
         if (ideaUpdateAdmin.getResponse() != null) {
@@ -2916,13 +2962,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         SearchEngine searchEngine = projectStore.getSearchEngineForProject(idea.getProjectId());
         ImmutableSet<String> funderUserIds = getFunderUserIds(idea, fundersMoved);
         if (searchEngine.isWriteElastic()) {
-            // The post only holds the initial trend score, the current one is maintained in the index
-            IndexRequest indexRequest = ideaToEsIndexRequest(idea, funderUserIds);
-            Map<String, Object> indexUpdates = indexRequest.sourceAsMap();
-            indexUpdates.remove("trendScore");
-            elastic.get().updateAsync(new UpdateRequest(indexRequest.index(), indexRequest.id())
-                            .doc(indexUpdates)
-                            .upsert(indexRequest)
+            elastic.get().updateAsync(ideaToEsUpdateRequest(idea, funderUserIds)
                             .setRefreshPolicy(config.elasticForceRefresh() ? WriteRequest.RefreshPolicy.IMMEDIATE : WriteRequest.RefreshPolicy.WAIT_UNTIL),
                     RequestOptions.DEFAULT,
                     searchEngine.isReadElastic()

@@ -352,6 +352,8 @@ public class SanitizerTest extends AbstractTest {
         sanitizer.searchTextForDelete("");
         sanitizer.searchTextForDelete("a");
         assertThrows(ApiException.class, () -> sanitizer.searchTextForDelete("  "));
+        assertThrows(ApiException.class, () -> sanitizer.searchTextForDelete("\u2003"));
+        assertThrows(ApiException.class, () -> sanitizer.searchTextForDelete("\u0001"));
     }
 
     @Test(timeout = 10_000L)

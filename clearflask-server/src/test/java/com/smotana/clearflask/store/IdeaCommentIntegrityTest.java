@@ -7,11 +7,13 @@ import com.amazonaws.services.dynamodbv2.document.spec.UpdateItemSpec;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Lists;
 import com.google.inject.Inject;
 import com.google.inject.name.Names;
 import com.google.inject.util.Modules;
 import com.google.inject.AbstractModule;
 import com.kik.config.ice.ConfigSystem;
+import com.smotana.clearflask.api.model.Category;
 import com.smotana.clearflask.api.model.CommentUpdate;
 import com.smotana.clearflask.api.model.IdeaSearchAdmin;
 import com.smotana.clearflask.api.model.IdeaUpdate;
@@ -28,6 +30,7 @@ import com.smotana.clearflask.store.impl.DynamoElasticCommentStore;
 import com.smotana.clearflask.store.impl.DynamoElasticIdeaStore;
 import com.smotana.clearflask.store.impl.DynamoVoteStore;
 import com.smotana.clearflask.store.mysql.MysqlUtil;
+import com.smotana.clearflask.store.mysql.model.tables.JooqIdeaTags;
 import com.smotana.clearflask.testutil.AbstractTest;
 import com.smotana.clearflask.util.DefaultServerSecret;
 import com.smotana.clearflask.util.IdUtil;
@@ -37,11 +40,16 @@ import com.smotana.clearflask.web.security.Sanitizer;
 import io.dataspray.singletable.SingleTable;
 import io.dataspray.singletable.TableSchema;
 import org.elasticsearch.action.search.SearchRequest;
+import org.elasticsearch.action.update.UpdateRequest;
+import org.elasticsearch.client.IndicesClient;
 import org.elasticsearch.client.RestHighLevelClient;
+import org.elasticsearch.client.indices.GetIndexRequest;
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.MultiMatchQueryBuilder;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
+import org.jooq.Record1;
+import org.jooq.Result;
 import org.jooq.conf.Settings;
 import org.jooq.conf.StatementType;
 import org.jooq.impl.DSL;
@@ -52,14 +60,17 @@ import org.junit.Test;
 import org.mockito.ArgumentCaptor;
 
 import javax.ws.rs.core.Response;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -73,6 +84,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -100,9 +112,13 @@ public class IdeaCommentIntegrityTest extends AbstractTest {
     private UserStore userStore;
     @Inject
     private SingleTable singleTable;
+    @Inject
+    private RestHighLevelClient elastic;
 
     private final String projectId = IdUtil.randomId();
     private final List<String> sqlStatements = new CopyOnWriteArrayList<>();
+    private final AtomicInteger deadlocksLeft = new AtomicInteger();
+    private volatile ImmutableList<String> storedTagIds = ImmutableList.of();
 
     @Override
     protected void configure() {
@@ -114,6 +130,15 @@ public class IdeaCommentIntegrityTest extends AbstractTest {
         bind(RestHighLevelClient.class).toInstance(mock(RestHighLevelClient.class));
         bind(DSLContext.class).toInstance(DSL.using(new MockConnection(ctx -> {
             sqlStatements.add(ctx.sql());
+            if (ctx.sql().startsWith("insert into `idea_tags`") && deadlocksLeft.getAndUpdate(left -> Math.max(0, left - 1)) > 0) {
+                throw new SQLException("Deadlock found when trying to get lock", "40001", 1213);
+            }
+            if (ctx.sql().startsWith("select `idea_tags`")) {
+                DSLContext create = DSL.using(SQLDialect.MYSQL);
+                Result<Record1<String>> result = create.newResult(JooqIdeaTags.IDEA_TAGS.TAGID);
+                storedTagIds.forEach(tagId -> result.add(create.newRecord(JooqIdeaTags.IDEA_TAGS.TAGID).values(tagId)));
+                return new MockResult[]{new MockResult(result.size(), result)};
+            }
             return new MockResult[]{new MockResult(1)};
         }), SQLDialect.MYSQL, new Settings().withStatementType(StatementType.STATIC_STATEMENT)));
         install(Modules.override(
@@ -734,6 +759,133 @@ public class IdeaCommentIntegrityTest extends AbstractTest {
         assertEquals("Bob", responded.getResponseAuthorName());
         assertEquals(null, responded.getResponseAuthorPic());
         assertEquals(null, responded.getResponseAuthorPicUrl());
+    }
+
+    @Test(timeout = 30_000L)
+    public void unknownResponseAuthorReplacesPrevious() throws Exception {
+        UserStore.UserModel alice = MockModelUtil.getRandomUser().toBuilder().name("Alice").pic("a").picUrl("alice.png").build();
+        IdeaModel idea = MockModelUtil.getRandomIdea().toBuilder().projectId(projectId).response(null).statusId(null).build();
+        ideaStore.createIdea(idea);
+        IdeaUpdateAdmin text = IdeaUpdateAdmin.builder().response("text").build();
+        IdeaModel responded = ideaStore.updateIdea(projectId, idea.getIdeaId(), text, Optional.of(alice)).getIdea();
+        // Nothing has changed
+        assertEquals(responded, ideaStore.updateIdea(projectId, idea.getIdeaId(), text, Optional.empty()).getIdea());
+
+        sqlStatements.clear();
+        IdeaStore.IdeaAndIndexingFuture updated = ideaStore.updateIdea(projectId, idea.getIdeaId(), IdeaUpdateAdmin.builder().response("other").build(), Optional.empty());
+        updated.getIndexingFuture().get();
+        assertNoResponseAuthor(updated.getIdea());
+        assertTrue(sqlStatements.toString(), sqlStatements.stream().anyMatch(sql -> sql.startsWith("update")
+                && sql.contains("`responseAuthorUserId` = null") && sql.contains("`responseAuthorName` = null")));
+
+        // Same for the status if there is no response
+        ideaStore.updateIdea(projectId, idea.getIdeaId(), IdeaUpdateAdmin.builder().response("").statusId("status1").build(), Optional.of(alice));
+        assertEquals("Alice", ideaStore.updateIdea(projectId, idea.getIdeaId(), IdeaUpdateAdmin.builder().statusId("status1").build(), Optional.empty())
+                .getIdea().getResponseAuthorName());
+        assertNoResponseAuthor(ideaStore.updateIdea(projectId, idea.getIdeaId(), IdeaUpdateAdmin.builder().statusId("status2").build(), Optional.empty()).getIdea());
+    }
+
+    private void assertNoResponseAuthor(IdeaModel idea) {
+        assertEquals(null, idea.getResponseAuthorUserId());
+        assertEquals(null, idea.getResponseAuthorName());
+        assertEquals(null, idea.getResponseAuthorPic());
+        assertEquals(null, idea.getResponseAuthorPicUrl());
+    }
+
+    @Test(timeout = 30_000L)
+    public void mergeRefundsLockedCreditsIfParentCategoryCannotBeFunded() {
+        createUser("user1");
+        ProjectStore.Project project = mock(ProjectStore.Project.class);
+        Category fundableCategory = mock(Category.class, RETURNS_DEEP_STUBS);
+        when(fundableCategory.getSupport().getFund()).thenReturn(true);
+        Category otherCategory = mock(Category.class, RETURNS_DEEP_STUBS);
+        when(otherCategory.getSupport().getFund()).thenReturn(false);
+        when(project.getCategory("fundable")).thenReturn(Optional.of(fundableCategory));
+        when(project.getCategory("other")).thenReturn(Optional.of(otherCategory));
+        // Status of both posts does not allow funding
+        when(project.isFundingAllowed(anyString(), any())).thenReturn(false);
+        when(projectStore.getProject(projectId, true)).thenReturn(Optional.of(project));
+        for (String parentCategoryId : ImmutableList.of("fundable", "other")) {
+            IdeaModel idea = MockModelUtil.getRandomIdea().toBuilder().projectId(projectId).categoryId("fundable").build();
+            IdeaModel parent = MockModelUtil.getRandomIdea().toBuilder().projectId(projectId).categoryId(parentCategoryId).build();
+            ideaStore.createIdea(idea);
+            ideaStore.createIdea(parent);
+            ideaStore.fundIdea(projectId, idea.getIdeaId(), "user1", 10L, "vote", "summary");
+            merge(idea, parent, false);
+            boolean isRefunded = "other".equals(parentCategoryId);
+            assertEquals(isRefunded ? 10L : 0L, balance("user1"));
+            assertEquals(isRefunded ? 0L : 10L, fundAmount("user1", parent));
+        }
+    }
+
+    @Test(timeout = 60_000L)
+    public void concurrentUndoOfMerges() throws Exception {
+        for (int i = 0; i < 100; i++) {
+            String target = "target" + i;
+            for (String from : ImmutableList.of("a", "b")) {
+                voteStore.voteMerge(projectId, "user1", from, target, VoteValue.Upvote);
+                voteStore.expressMerge(projectId, "user1", from, target, ImmutableSet.of("x", "y"), 20);
+            }
+            CompletableFuture<Integer> votesRemoved = CompletableFuture.supplyAsync(() -> voteStore.voteUnmerge(projectId, "user1", "a", target).getValue());
+            CompletableFuture<ImmutableSet<String>> expressionsRemoved = CompletableFuture.supplyAsync(() -> voteStore.expressUnmerge(projectId, "user1", "a", target));
+            CompletableFuture<ImmutableSet<String>> confirmed = CompletableFuture.supplyAsync(() -> voteStore.expressMultiAdd(projectId, "user1", target, ImmutableSet.of("x")));
+            assertEquals(1, voteStore.voteUnmerge(projectId, "user1", "b", target).getValue() + votesRemoved.get());
+            assertTrue(voteStore.voteSearch(projectId, "user1", ImmutableSet.of(target)).isEmpty());
+
+            List<String> removed = Lists.newArrayList(voteStore.expressUnmerge(projectId, "user1", "b", target));
+            removed.addAll(expressionsRemoved.get());
+            boolean isAddedAgain = !confirmed.get().contains("x");
+            assertEquals(removed.toString(), 1, removed.stream().filter("y"::equals).count());
+            assertEquals(removed.toString(), isAddedAgain ? 1 : 0, removed.stream().filter("x"::equals).count());
+            VoteStore.ExpressModel express = voteStore.expressSearch(projectId, "user1", ImmutableSet.of(target)).get(target);
+            assertEquals(ImmutableSet.of("x"), express.getExpressions());
+            assertEquals(ImmutableSet.of(), express.getMergedExpressions());
+        }
+    }
+
+    @Test(timeout = 30_000L)
+    public void tagsAreIndexedWithoutBlockingOtherPosts() throws Exception {
+        IdeaModel idea = MockModelUtil.getRandomIdea().toBuilder().projectId(projectId).build();
+        ideaStore.createIdea(idea).get();
+        sqlStatements.clear();
+        storedTagIds = ImmutableList.of("stale", "kept");
+        deadlocksLeft.set(2);
+        IdeaUpdateAdmin update = IdeaUpdateAdmin.builder().tagIds(ImmutableList.of("kept", "new")).build();
+        ideaStore.updateIdea(projectId, idea.getIdeaId(), update, Optional.empty()).getIndexingFuture().get();
+        assertEquals(sqlStatements.toString(), 3, sqlStatements.stream().filter(sql -> sql.startsWith("insert into `idea_tags`")).count());
+        List<String> deletes = sqlStatements.stream().filter(sql -> sql.startsWith("delete")).collect(Collectors.toList());
+        assertEquals(deletes.toString(), 3, deletes.size());
+        deletes.forEach(sql -> assertTrue(sql, sql.contains("'stale'") && !sql.contains("'kept'") && !sql.contains("not in")));
+
+        // Range of a post without tags must not be locked by a delete
+        storedTagIds = ImmutableList.of();
+        sqlStatements.clear();
+        ideaStore.updateIdea(projectId, idea.getIdeaId(), update, Optional.empty()).getIndexingFuture().get();
+        assertTrue(sqlStatements.toString(), sqlStatements.stream().noneMatch(sql -> sql.startsWith("delete")));
+
+        deadlocksLeft.set(100);
+        assertThrows(ExecutionException.class, () -> ideaStore.updateIdea(projectId, idea.getIdeaId(), update, Optional.empty()).getIndexingFuture().get());
+    }
+
+    @Test(timeout = 30_000L)
+    public void elasticReindexKeepsTrendScore() throws Exception {
+        IdeaModel idea = MockModelUtil.getRandomIdea().toBuilder().projectId(projectId).trendScore(1d).build();
+        ideaStore.createIdea(idea);
+        when(elasticUtil.getIndexName(anyString(), anyString())).thenReturn("index");
+        IndicesClient indices = mock(IndicesClient.class);
+        when(indices.exists(any(GetIndexRequest.class), any())).thenReturn(true);
+        when(elastic.indices()).thenReturn(indices);
+
+        ideaStore.repopulateIndex(projectId, false, true, false);
+
+        ArgumentCaptor<UpdateRequest> request = ArgumentCaptor.forClass(UpdateRequest.class);
+        verify(elastic).update(request.capture(), any());
+        verify(elastic, never()).index(any(), any());
+        assertEquals(null, request.getValue().validate());
+        assertTrue(request.getValue().retryOnConflict() > 0);
+        assertEquals(idea.getTitle(), request.getValue().doc().sourceAsMap().get("title"));
+        assertFalse(request.getValue().doc().sourceAsMap().containsKey("trendScore"));
+        assertEquals(1d, request.getValue().upsertRequest().sourceAsMap().get("trendScore"));
     }
 
     @Test(timeout = 30_000L)

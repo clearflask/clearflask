@@ -369,7 +369,7 @@ public class Sanitizer {
 
     /** Text without anything to search for must not end up deleting everything. */
     public void searchTextForDelete(String searchText) {
-        if (!Strings.isNullOrEmpty(searchText) && searchText.isBlank()) {
+        if (!Strings.isNullOrEmpty(searchText) && (searchText.isBlank() || searchText.trim().isEmpty())) {
             throw new ApiException(BAD_REQUEST, "Search text is blank");
         }
     }
