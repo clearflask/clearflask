@@ -9,8 +9,6 @@ import com.smotana.clearflask.util.EmailUtil;
 import com.smotana.clearflask.web.ApiException;
 import lombok.extern.slf4j.Slf4j;
 
-import javax.mail.internet.AddressException;
-import javax.mail.internet.InternetAddress;
 import javax.ws.rs.core.Response;
 
 @Slf4j
@@ -32,17 +30,11 @@ public class SimpleEmailValidator implements EmailValidator {
     }
 
     public boolean checkValidInternal(String email) {
-        if (email == null || EmailUtil.hasWhitespaceOrControl(email)) {
+        if (!EmailUtil.isPlainAddress(email)) {
+            log.info("Denying email as invalid {}", email);
             return false;
         }
-        try {
-            new InternetAddress(email).validate();
-            return true;
-        } catch (AddressException ex) {
-            log.info("Denying email as invalid at position {} given email {}",
-                    ex.getPos(), email);
-            return false;
-        }
+        return true;
     }
 
     public static Module module() {

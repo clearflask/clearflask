@@ -10,6 +10,7 @@ import com.smotana.clearflask.api.model.Onboarding;
 import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.store.UserStore.UserModel;
+import com.smotana.clearflask.util.EmailUtil;
 
 import java.time.Instant;
 import java.util.List;
@@ -97,6 +98,9 @@ public class ProjectAccess {
     public static boolean isDomainAllowed(EmailSignup emailSignup, String email) {
         if (emailSignup.getAllowedDomains() == null) {
             return true;
+        }
+        if (!EmailUtil.isPlainAddress(email)) {
+            return false;
         }
         String domain = email.substring(email.lastIndexOf('@') + 1);
         return emailSignup.getAllowedDomains().stream().anyMatch(domain::equalsIgnoreCase);

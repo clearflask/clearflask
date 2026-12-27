@@ -78,7 +78,7 @@ public class CheckMailOrgEmailValidator extends ManagedService implements EmailV
     @Extern
     @Override
     public void assertValid(String email) throws ApiException {
-        if (email == null || EmailUtil.hasWhitespaceOrControl(email)) {
+        if (!EmailUtil.isPlainAddress(email)) {
             throw new ApiException(Response.Status.BAD_REQUEST, "Email is invalid! Please contact support if this is a mistake");
         }
         if (!config.enabled()) {
@@ -111,7 +111,7 @@ public class CheckMailOrgEmailValidator extends ManagedService implements EmailV
     @Extern
     @Override
     public EmailValidResult checkValid(String email) {
-        if (email == null || EmailUtil.hasWhitespaceOrControl(email)) {
+        if (!EmailUtil.isPlainAddress(email)) {
             return EmailValidResult.INVALID;
         }
         if (!config.enabled()) {

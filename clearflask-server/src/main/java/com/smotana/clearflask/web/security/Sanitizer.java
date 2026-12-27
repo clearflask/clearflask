@@ -27,8 +27,6 @@ import lombok.extern.slf4j.Slf4j;
 import org.owasp.html.*;
 import org.xbill.DNS.*;
 
-import javax.mail.internet.AddressException;
-import javax.mail.internet.InternetAddress;
 import javax.ws.rs.core.Response;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -145,12 +143,7 @@ public class Sanitizer {
         if (email == null) {
             return;
         }
-        try {
-            new InternetAddress(email).validate();
-        } catch (AddressException ex) {
-            throw new ApiException(BAD_REQUEST, "Invalid email format", ex);
-        }
-        if (EmailUtil.hasWhitespaceOrControl(email)) {
+        if (!EmailUtil.isPlainAddress(email)) {
             throw new ApiException(BAD_REQUEST, "Invalid email format");
         }
     }
