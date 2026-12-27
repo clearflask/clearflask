@@ -358,6 +358,14 @@ public interface IdeaStore {
          */
         String adminNotes;
 
+        public String getAuthorName() {
+            return Sanitizer.limitStoredName(authorName);
+        }
+
+        public String getResponseAuthorName() {
+            return Sanitizer.limitStoredName(responseAuthorName);
+        }
+
         public String getDescriptionSanitized(Sanitizer sanitizer) {
             return sanitizer.richHtml(getDescription(), "idea", getIdeaId(), getProjectId(), false);
         }
@@ -371,11 +379,11 @@ public interface IdeaStore {
         }
 
         public String getResponseSanitized(Sanitizer sanitizer) {
-            return sanitizer.richHtml(getResponse(), "idea", getIdeaId(), getProjectId(), false);
+            return sanitizer.richHtml(Sanitizer.limitStoredResponse(getResponse()), "idea", getIdeaId(), getProjectId(), false);
         }
 
         public String getResponseAsText(Sanitizer sanitizer) {
-            return sanitizer.richHtmlToPlaintext(getResponse());
+            return sanitizer.richHtmlToPlaintext(Sanitizer.limitStoredResponse(getResponse()));
         }
 
         public boolean hasResponse() {
@@ -404,7 +412,7 @@ public interface IdeaStore {
                     sanitizer.signPicUrl(getProjectId(), getResponseAuthorPicUrl()),
                     getResponseEdited(),
                     getCategoryId(),
-                    getStatusId(),
+                    Sanitizer.isIdValid(getStatusId()) ? getStatusId() : null,
                     getTagIds().asList(),
                     getCommentCount(),
                     getChildCommentCount(),
@@ -447,7 +455,7 @@ public interface IdeaStore {
                     sanitizer.signPicUrl(getProjectId(), getResponseAuthorPicUrl()),
                     getResponseEdited(),
                     getCategoryId(),
-                    getStatusId(),
+                    Sanitizer.isIdValid(getStatusId()) ? getStatusId() : null,
                     getTagIds().asList(),
                     getCommentCount(),
                     getChildCommentCount(),
@@ -490,7 +498,7 @@ public interface IdeaStore {
                     sanitizer.signPicUrl(getProjectId(), getResponseAuthorPicUrl()),
                     getResponseEdited(),
                     getCategoryId(),
-                    getStatusId(),
+                    Sanitizer.isIdValid(getStatusId()) ? getStatusId() : null,
                     getTagIds().asList(),
                     getCommentCount(),
                     getChildCommentCount(),

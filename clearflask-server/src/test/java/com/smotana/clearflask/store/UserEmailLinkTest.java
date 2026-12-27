@@ -835,6 +835,13 @@ public class UserEmailLinkTest extends AbstractTest {
         return createUser(isMod, null, null, null);
     }
 
+    @Test(timeout = 20_000L)
+    public void overlongNameIsCut() {
+        String userId = store.createOrGet(projectId, "guid", Optional.empty(), Optional.of("n".repeat(100_000)), false).getUserId();
+        TableSchema<UserModel> schema = singleTable.parseTableSchema(UserModel.class);
+        assertEquals(100, schema.table().getItem(schema.primaryKey(Map.of("projectId", projectId, "userId", userId))).getString("name").length());
+    }
+
     private UserModel createUserWithPassword(Boolean emailVerified) {
         return createUser(false, emailVerified, "hash", "push");
     }

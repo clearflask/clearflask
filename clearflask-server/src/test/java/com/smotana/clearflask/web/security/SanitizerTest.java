@@ -8,7 +8,11 @@ import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.util.Modules;
 import com.kik.config.ice.ConfigSystem;
+import com.smotana.clearflask.api.model.IdeaVote;
+import com.smotana.clearflask.api.model.IdeaWithVote;
 import com.smotana.clearflask.store.ContentStore;
+import com.smotana.clearflask.store.IdeaStore;
+import com.smotana.clearflask.store.MockModelUtil;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.testutil.AbstractTest;
 import com.smotana.clearflask.web.ApiException;
@@ -21,8 +25,10 @@ import java.time.Instant;
 import java.util.Optional;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 
 @Slf4j
 public class SanitizerTest extends AbstractTest {
@@ -215,6 +221,56 @@ public class SanitizerTest extends AbstractTest {
         assertSanitize("Should be unsigned, data url not allowed",
                 "o",
                 "o<img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z/C/HgAGgwJ/lK3Q6wAAAABJRU5ErkJggg==\" />");
+    }
+
+    @Test(timeout = 10_000L)
+    public void testImgSignedLengthIsLimited() throws Exception {
+        String signature = "?" + "s".repeat(2500);
+        Mockito.when(contentStoreMock.signUrl(Mockito.anyString(), Mockito.anyString()))
+                .thenAnswer(i -> Optional.of(i.<String>getArgument(1) + signature));
+        Mockito.when(contentStoreMock.parseContentUrl(Mockito.anyString())).thenAnswer(i -> {
+            String url = i.getArgument(0);
+            return Optional.of(new ContentStore.ContentUrl(url, "key", "a.jpeg", null,
+                    url.contains("/other/") ? "other" : PROJECT_ID, "user", ContentStore.ContentType.JPEG));
+        });
+
+        StringBuilder html = new StringBuilder();
+        for (int i = 0; i < 100; i++) {
+            html.append("<img src=\"https://upload/").append(i).append(".jpeg\" />");
+        }
+        html.append("<img src=\"https://upload/other/a.jpeg\" />");
+        String sanitized = sanitizer.richHtml(html.toString(), "msg", "id", PROJECT_ID, false);
+        assertTrue("Length " + sanitized.length(), sanitized.length() < 60_000);
+        assertTrue(sanitized.contains("https://upload/0.jpeg?s"));
+        // Kept so that an edit does not lose it
+        assertTrue(sanitized.contains("\"https://upload/99.jpeg\""));
+        assertFalse(sanitized.contains("/other/"));
+
+        // The same link is signed once
+        Mockito.clearInvocations(contentStoreMock);
+        sanitizer.richHtml("<img src=\"https://upload/a.jpeg\" />".repeat(5), "msg", "id", PROJECT_ID, false);
+        Mockito.verify(contentStoreMock, Mockito.times(1)).signUrl(PROJECT_ID, "https://upload/a.jpeg");
+    }
+
+    @Test(timeout = 10_000L)
+    public void testOversizedStoredValuesAreCut() throws Exception {
+        Mockito.when(contentStoreMock.signUrl(Mockito.anyString(), Mockito.anyString())).thenReturn(Optional.empty());
+        IdeaStore.IdeaModel idea = MockModelUtil.getRandomIdea().toBuilder()
+                .authorName("n".repeat(380_000))
+                .responseAuthorName("n".repeat(380_000))
+                .statusId("s".repeat(380_000))
+                .response("r".repeat(380_000))
+                .build();
+        IdeaWithVote result = idea.toIdeaWithVote(IdeaVote.builder().build(), sanitizer);
+        assertEquals("n".repeat(100), result.getAuthorName());
+        assertEquals("n".repeat(100), result.getResponseAuthorName());
+        assertNull(result.getStatusId());
+        assertEquals("r".repeat(50_000), result.getResponse());
+
+        String longName = "Maria Fernanda González de la Cruz Hernández";
+        assertEquals(longName, idea.toBuilder().authorName(longName).build().getAuthorName());
+        assertEquals("n".repeat(99), Sanitizer.limitStoredName("n".repeat(99) + "\uD83D\uDC40"));
+        assertNull(Sanitizer.limitStoredName(null));
     }
 
     @Test(timeout = 10_000L)

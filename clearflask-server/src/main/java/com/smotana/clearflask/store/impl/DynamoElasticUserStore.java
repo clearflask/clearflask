@@ -55,6 +55,7 @@ import com.smotana.clearflask.util.OAuthUtil.OAuthResult;
 import com.smotana.clearflask.util.OutboundUrlGuard;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
+import com.smotana.clearflask.web.security.Sanitizer;
 import com.smotana.clearflask.web.util.WebhookService;
 import io.dataspray.singletable.IndexSchema;
 import io.dataspray.singletable.SingleTable;
@@ -381,7 +382,10 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
     }
 
     @Override
-    public UserAndIndexingFuture createUser(UserModel user) {
+    public UserAndIndexingFuture createUser(UserModel userToCreate) {
+        UserModel user = userToCreate.toBuilder()
+                .name(Sanitizer.limitStoredName(userToCreate.getName()))
+                .build();
         try {
             dynamo.transactWriteItems(new TransactWriteItemsRequest().withTransactItems(ImmutableList.<TransactWriteItem>builder()
                     .add(new TransactWriteItem().withPut(new Put()

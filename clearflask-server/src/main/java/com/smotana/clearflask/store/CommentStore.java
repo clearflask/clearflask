@@ -167,6 +167,10 @@ public interface CommentStore {
             return getContent() == null;
         }
 
+        public String getAuthorName() {
+            return Sanitizer.limitStoredName(authorName);
+        }
+
         public String getContentSanitized(Sanitizer sanitizer) {
             return sanitizer.richHtml(getContent(), "comment", getCommentId(), getProjectId(), false);
         }
