@@ -24,6 +24,7 @@ import com.smotana.clearflask.util.LogUtil;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.http.HttpEntity;
+import org.apache.http.client.config.RequestConfig;
 import org.apache.http.client.entity.UrlEncodedFormEntity;
 import org.apache.http.client.methods.CloseableHttpResponse;
 import org.apache.http.client.methods.HttpDelete;
@@ -96,6 +97,11 @@ public class JiraClientProviderImpl implements JiraClientProvider {
         sharedHttpClient = HttpClientBuilder.create()
                 .setMaxConnTotal(100)
                 .setMaxConnPerRoute(20)
+                .setDefaultRequestConfig(RequestConfig.custom()
+                        .setConnectTimeout((int) Duration.ofSeconds(10L).toMillis())
+                        .setConnectionRequestTimeout((int) Duration.ofSeconds(10L).toMillis())
+                        .setSocketTimeout((int) Duration.ofSeconds(30L).toMillis())
+                        .build())
                 .build();
 
         clientCache = CacheBuilder.newBuilder()

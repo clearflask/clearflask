@@ -21,6 +21,9 @@ import java.util.stream.Stream;
 @Singleton
 public class GitLabClientProviderImpl implements GitLabClientProvider {
 
+    private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(10L);
+    private static final Duration READ_TIMEOUT = Duration.ofSeconds(30L);
+
     public interface Config {
         @DefaultValue("true")
         boolean perInstanceRateLimiterEnabled();
@@ -57,10 +60,15 @@ public class GitLabClientProviderImpl implements GitLabClientProvider {
 
     @Override
     public GitLabClient getClient(String gitlabInstanceUrl, String accessToken) {
-        GitLabApi api = new GitLabApi(gitlabInstanceUrl, accessToken);
+        GitLabApi api = withTimeouts(new GitLabApi(gitlabInstanceUrl, accessToken));
         return new GitLabClient(
                 api,
                 () -> actionTryAcquire(gitlabInstanceUrl));
+    }
+
+    /** There are none by default. */
+    static GitLabApi withTimeouts(GitLabApi api) {
+        return api.withRequestTimeout((int) CONNECT_TIMEOUT.toMillis(), (int) READ_TIMEOUT.toMillis());
     }
 
     private boolean actionTryAcquire(String gitlabInstanceUrl) {

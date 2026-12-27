@@ -236,7 +236,7 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
 
             // Create GitLabApi instance using OAuth2 token
             // IMPORTANT: Must specify TokenType.OAUTH2_ACCESS for OAuth tokens, not PRIVATE (PAT)
-            GitLabApi gitLabApi = new GitLabApi(instanceUrl, org.gitlab4j.api.Constants.TokenType.OAUTH2_ACCESS, oAuthResponse.getAccessToken());
+            GitLabApi gitLabApi = GitLabClientProviderImpl.withTimeouts(new GitLabApi(instanceUrl, org.gitlab4j.api.Constants.TokenType.OAUTH2_ACCESS, oAuthResponse.getAccessToken()));
             log.info("GitLab API client created successfully for account {}", accountId);
 
             // Test the token validity first with a simple API call
@@ -530,7 +530,7 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                 }
             }
 
-            GitLabApi api = new GitLabApi(gitlabInstanceUrl, org.gitlab4j.api.Constants.TokenType.OAUTH2_ACCESS, auth.getAccessToken());
+            GitLabApi api = GitLabClientProviderImpl.withTimeouts(new GitLabApi(gitlabInstanceUrl, org.gitlab4j.api.Constants.TokenType.OAUTH2_ACCESS, auth.getAccessToken()));
             URL webhookUrl = getWebhookUrl(projectId, gitlabProjectId);
 
             for (org.gitlab4j.api.models.ProjectHook hook : api.getProjectApi().getHooks(gitlabProjectId)) {
@@ -565,7 +565,7 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
             }
         }
 
-        GitLabApi api = new GitLabApi(authorization.getGitlabInstanceUrl(), org.gitlab4j.api.Constants.TokenType.OAUTH2_ACCESS, authorization.getAccessToken());
+        GitLabApi api = GitLabClientProviderImpl.withTimeouts(new GitLabApi(authorization.getGitlabInstanceUrl(), org.gitlab4j.api.Constants.TokenType.OAUTH2_ACCESS, authorization.getAccessToken()));
         try {
             URL webhookUrl = getWebhookUrl(projectId, authorization.getProjectId());
 
