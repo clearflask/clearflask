@@ -567,6 +567,12 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
                         </FormHelperText>
                       )}
                     />
+                    {isAdminLoggedIn && !user.isMod && !!user.email && (this.state.userAdmin?.isExternal
+                      ? this.state.userAdmin.emailVerified === false : !this.state.userAdmin?.emailVerified) && (
+                      <FormHelperText>
+                        Email is not verified. Making this user a moderator signs them out, removes their password and emails them an invitation.
+                      </FormHelperText>
+                    )}
                   </Grid>
                 </Grid>
                 <Grid container alignItems='center' className={this.props.classes.item}>
@@ -608,7 +614,7 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
                 </Grid>
               </Grid>
             )}
-            <Grid container alignItems='center' className={this.props.classes.item}>
+            {(isMe || isAdminLoggedIn || !user.isMod) && (<Grid container alignItems='center' className={this.props.classes.item}>
               <Grid item xs={12} sm={6}><Typography>{this.props.t('delete-account')}</Typography></Grid>
               <Grid item xs={12} sm={6} className={this.props.classes.itemControls}>
                 <Button
@@ -644,7 +650,7 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
                   </DialogActions>
                 </Dialog>
               </Grid>
-            </Grid>
+            </Grid>)}
           </div>
           <div className={this.props.classes.section}>
             <PanelTitle text={this.props.t('notifications')} />

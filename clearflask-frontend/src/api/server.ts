@@ -2203,12 +2203,15 @@ const stateTeammatesDefault = {};
 function reducerTeammates(state: StateTeammates = stateTeammatesDefault, action: AllActions): StateTeammates {
   switch (action.type) {
     case Admin.projectAdminsRemoveAdminActionStatus.Fulfilled:
+      const removedEmail = state.teammates?.teammates?.find(account => account.accountId === action.meta.request.accountId)?.email.toLowerCase();
       return {
         ...state,
         teammates: {
           ...state.teammates,
           teammates: state.teammates?.teammates?.filter(account => account.accountId !== action.meta.request.accountId),
-          invitations: state.teammates?.invitations?.filter(invitation => invitation.invitationId !== action.meta.request.invitationId),
+          invitations: state.teammates?.invitations?.filter(invitation => invitation.invitationId !== action.meta.request.invitationId
+            // Removing a teammate also revokes invitations sent to them
+            && invitation.email.toLowerCase() !== removedEmail),
         },
       };
     case Admin.projectAdminsInviteAdminActionStatus.Fulfilled:
@@ -2216,7 +2219,12 @@ function reducerTeammates(state: StateTeammates = stateTeammatesDefault, action:
         ...state,
         teammates: {
           ...state.teammates,
-          invitations: [...(state.teammates?.invitations || []), action.payload.invitation],
+          invitations: [
+            // Inviting again renews the pending invitation
+            ...(state.teammates?.invitations || []).filter(invitation => !invitation.invitationId
+              || invitation.invitationId !== action.payload.invitation.invitationId),
+            action.payload.invitation,
+          ],
         },
       };
     case Admin.projectAdminsListAdminActionStatus.Pending:
