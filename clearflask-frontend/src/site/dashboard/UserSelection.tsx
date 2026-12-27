@@ -6,10 +6,10 @@ import { connect } from 'react-redux';
 import * as Admin from '../../api/admin';
 import * as Client from '../../api/admin';
 import { ReduxState, Server, Status } from '../../api/server';
-import ServerAdmin from '../../api/serverAdmin';
 import SelectionPicker, { Label } from '../../app/comps/SelectionPicker';
 import UserWithAvatarDisplay from '../../common/UserWithAvatarDisplay';
 import debounce, { SearchTypeDebounceTime } from '../../common/util/debounce';
+import { isUserCreateAllowed } from '../../common/util/userCreateUtil';
 
 const styles = (theme: Theme) => createStyles({
   createFormField: {
@@ -108,7 +108,7 @@ class UserSelection extends Component<Props & ConnectProps & WithStyles<typeof s
       options.push(this.props.loggedInUserLabel);
     }
 
-    const allowCreate = this.props.allowCreate && ServerAdmin.get().isAdminLoggedIn();
+    const allowCreate = this.props.allowCreate && isUserCreateAllowed(this.props.server);
     const isSearching = this.state.searching !== undefined;
     !isSearching && this.state.options?.forEach(option => {
       if (!seenUserIds.has(option.value)) {

@@ -25,6 +25,7 @@ import { saltHashPassword } from '../../common/util/auth';
 import { WithMediaQuery, withMediaQuery } from '../../common/util/MediaQuery';
 import { safeLinkUrl } from '../../common/util/safeUrl';
 import { truncateWithElipsis } from '../../common/util/stringUtil';
+import { isUserCreateAllowed } from '../../common/util/userCreateUtil';
 import LoadingPage from '../LoadingPage';
 import TimeAgoI18n from '../utils/TimeAgoI18n';
 import { PanelTitle } from './Panel';
@@ -176,8 +177,8 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
 
     var content;
     if (!userId) {
-      // Create form, moderators are not allowed to create users
-      if (!isAdminLoggedIn) return null;
+      const canCreateUsers = isUserCreateAllowed(this.props.server);
+      if (!canCreateUsers) return null;
       content = (
         <div key='create-form' className={this.props.classes.section}>
           <PanelTitle text={this.props.t('create-user')} />
@@ -200,7 +201,7 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
                 visibility:
                   !this.state.displayName ? 'hidden' : undefined
               }} onClick={async () => {
-                if (!this.state.displayName || !isAdminLoggedIn) {
+                if (!this.state.displayName || !canCreateUsers) {
                   return;
                 }
                 const newUserAdmin = await (await this.props.server.dispatchAdmin()).userCreateAdmin({
