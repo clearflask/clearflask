@@ -968,6 +968,7 @@ class AccountEnterPage extends Component<Props & WithTranslation<'site'> & Route
                             }}
                             margin='normal'
                             disabled={this.state.isSubmitting}
+                            helperText={this.props.t('password-reset-keeps-api-token')}
                         />
                         {submitButton}
                     </>
