@@ -52,6 +52,7 @@ import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.security.AuthCookie;
 import com.smotana.clearflask.web.security.AuthenticationFilter;
+import com.smotana.clearflask.web.security.ProjectAccess;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext.ExtendedPrincipal;
 import com.smotana.clearflask.web.security.Role;
 import com.smotana.clearflask.web.security.UserBindUtil;
@@ -285,10 +286,10 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                 Project::getProjectId,
                 project -> new ConfigAndBindAllResultByProjectId(
                         project.getVersionedConfigAdmin(),
-                        Optional.ofNullable(headers.getCookies().get(USER_AUTH_COOKIE_NAME_PREFIX + project.getProjectId()))
-                                .flatMap(cookie -> AuthenticationFilter.authenticateUserCookie(userStore, cookie))
+                        AuthenticationFilter.authenticateUserCookie(userStore, authCookie, headers.getCookies(), project.getProjectId())
                                 .map(UserStore.UserSession::getUserId)
                                 .flatMap(userId -> userStore.getUser(project.getProjectId(), userId))
+                                .filter(user -> ProjectAccess.isAdmitted(project, user))
                                 .orElseGet(() -> {
                                     UserModel user = userStore.accountCreateOrGet(project.getProjectId(), account);
                                     UserStore.UserSession session = userStore.createSession(user,

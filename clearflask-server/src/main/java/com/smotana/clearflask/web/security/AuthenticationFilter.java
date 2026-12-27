@@ -36,6 +36,7 @@ import java.io.IOException;
 import java.net.MalformedURLException;
 import java.net.URL;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -49,6 +50,7 @@ public class AuthenticationFilter implements ContainerRequestFilter {
 
     /** Session IDs are 32-character hex strings (UUID without dashes) */
     private static final Pattern SESSION_ID_PATTERN = Pattern.compile("^[a-f0-9]{32}$");
+    private static final Pattern USER_SESSION_ID_PATTERN = Pattern.compile("^" + UserStore.HOST_COOKIE_SESSION_ID_PREFIX + "?[a-f0-9]{32}$");
     private static final ImmutableSet<String> SAFE_METHODS = ImmutableSet.of("GET", "HEAD", "OPTIONS");
 
     public interface Config {
@@ -203,7 +205,8 @@ public class AuthenticationFilter implements ContainerRequestFilter {
                 .or(() -> getPathParameter(requestContext, "slug")
                         .flatMap(slug -> projectStore.getProjectBySlug(slug, true)
                                 .map(Project::getProjectId)))
-                .flatMap(projectId -> authenticateUser(projectId, requestContext));
+                .flatMap(projectId -> authenticateUserCookie(userStore, authCookie, requestContext.getCookies(), projectId))
+                .filter(this::isAdmitted);
 
         return ExtendedSecurityContext.create(
                 IpUtil.getRemoteIp(request, env),
@@ -241,28 +244,45 @@ public class AuthenticationFilter implements ContainerRequestFilter {
                 .flatMap(accountStore::getAccountByApiKey);
     }
 
-    private Optional<UserSession> authenticateUser(String projectId, ContainerRequestContext requestContext) {
-        return authenticateUserCookie(
-                userStore,
-                requestContext.getCookies().get(UserResource.USER_AUTH_COOKIE_NAME_PREFIX + projectId));
+    private boolean isAdmitted(UserSession userSession) {
+        Optional<Project> projectOpt = projectStore.getProject(userSession.getProjectId(), true);
+        return !projectOpt.isPresent()
+                || !ProjectAccess.isPrivate(projectOpt.get())
+                || userStore.getUser(userSession.getProjectId(), userSession.getUserId())
+                .filter(user -> ProjectAccess.isAdmitted(projectOpt.get(), user))
+                .isPresent();
     }
 
     /**
      * TODO Kind of a hack, authenticate* methods should be refactored out to a separate singleton class
      */
-    public static Optional<UserSession> authenticateUserCookie(UserStore userStore, Cookie cookie) {
+    public static Optional<UserSession> authenticateUserCookie(UserStore userStore, AuthCookie authCookie, Map<String, Cookie> cookies, String projectId) {
+        String cookieName = UserResource.USER_AUTH_COOKIE_NAME_PREFIX + projectId;
+        String wireName = authCookie.wireName(cookieName);
+        Cookie cookie = cookies.get(wireName);
+        if (cookie == null && !cookieName.equals(wireName)) {
+            // Keeps users signed in that hold a cookie from before the __Host- prefix, UserBindUtil moves them over.
+            // Sessions issued since then are refused here as the plain name can be planted by a sibling subdomain.
+            // TODO Remove once sessions from before have all expired, UserResource.Config.sessionExpiry after release
+            cookie = cookies.get(cookieName);
+            if (cookie != null && Strings.nullToEmpty(cookie.getValue()).startsWith(UserStore.HOST_COOKIE_SESSION_ID_PREFIX)) {
+                return Optional.empty();
+            }
+        }
         if (cookie == null) {
             return Optional.empty();
         }
 
         String sessionId = cookie.getValue();
-        if (sessionId == null || !SESSION_ID_PATTERN.matcher(sessionId).matches()) {
+        if (sessionId == null || !USER_SESSION_ID_PATTERN.matcher(sessionId).matches()) {
             log.warn("Invalid user session ID format received: {}",
                     sessionId == null ? "null" : sessionId.substring(0, Math.min(10, sessionId.length())) + "...");
             return Optional.empty();
         }
 
-        return userStore.getSession(sessionId);
+        return userStore.getSession(sessionId)
+                // The cookie is client-supplied, its name says nothing about the project the session was issued for
+                .filter(session -> projectId.equals(session.getProjectId()));
     }
 
     private boolean hasRole(String role, Optional<String> authenticatedAccountIdOpt, Optional<String> authenticatedSuperAccountIdOpt, Optional<UserSession> authenticatedUserSessionOpt, ContainerRequestContext requestContext) {

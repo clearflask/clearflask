@@ -24,6 +24,7 @@ import javax.servlet.http.HttpServletResponse;
 import javax.ws.rs.core.Response;
 import java.net.MalformedURLException;
 import java.net.URL;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
 
@@ -32,6 +33,8 @@ import static com.smotana.clearflask.web.resource.UserResource.USER_AUTH_COOKIE_
 @Slf4j
 @Singleton
 public class UserBindUtil {
+
+    private static final Duration SESSION_MIGRATION_GRACE = Duration.ofMinutes(5);
 
     @Inject
     private UserResource.Config configUserResource;
@@ -54,7 +57,8 @@ public class UserBindUtil {
             Optional<UserBindOauthToken> oauthTokenOpt,
             Optional<String> browserPushTokenOpt) {
 
-        Optional<UserSession> userSessionOpt = extendedPrincipalOpt.flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedUserSessionOpt);
+        Optional<UserSession> userSessionOpt = extendedPrincipalOpt.flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedUserSessionOpt)
+                .filter(userSession -> projectId.equals(userSession.getProjectId()));
         Optional<UserModel> userOpt = userSessionOpt
                 .flatMap(userSession -> userStore.getUser(userSession.getProjectId(), userSession.getUserId()));
         boolean createSession = false;
@@ -65,6 +69,22 @@ public class UserBindUtil {
             userStore.revokeSessions(projectId, userSessionOpt.get().getUserId(), Optional.empty());
             authCookie.unsetAuthCookie(request, response, USER_AUTH_COOKIE_NAME_PREFIX + projectId);
             userSessionOpt = Optional.empty();
+        }
+
+        String cookieName = USER_AUTH_COOKIE_NAME_PREFIX + projectId;
+        if (userOpt.isPresent()
+                && !userSessionOpt.get().getSessionId().startsWith(UserStore.HOST_COOKIE_SESSION_ID_PREFIX)
+                && !cookieName.equals(authCookie.wireName(cookieName))) {
+            // Session predates the __Host- user cookies, move the user over to one that is only accepted from such cookie.
+            // Leave the old session for a moment, other tabs may be binding with it right now.
+            UserSession sessionOld = userSessionOpt.get();
+            userSessionOpt = Optional.of(userStore.createSession(
+                    userOpt.get(),
+                    Instant.now().plus(configUserResource.sessionExpiry()).getEpochSecond()));
+            authCookie.setAuthCookie(request, response, cookieName, userSessionOpt.get().getSessionId(), userSessionOpt.get().getTtlInEpochSec());
+            userStore.refreshSession(sessionOld, Math.min(
+                    sessionOld.getTtlInEpochSec(),
+                    Instant.now().plus(SESSION_MIGRATION_GRACE).getEpochSecond()));
         }
 
         // Token refresh
@@ -81,7 +101,8 @@ public class UserBindUtil {
         if (authTokenOpt.isPresent()) {
             Optional<UserModel> tokenUserOpt = userStore.verifyToken(authTokenOpt.get())
                     // All projects share the signing key, a token is only good for the project it was issued for
-                    .filter(tokenUser -> projectId.equals(tokenUser.getProjectId()));
+                    .filter(tokenUser -> projectId.equals(tokenUser.getProjectId()))
+                    .filter(tokenUser -> isAdmitted(projectId, tokenUser));
             if (tokenUserOpt.isPresent()
                     && (!userOpt.isPresent() || !userOpt.get().getUserId().equals(tokenUserOpt.get().getUserId()))) {
                 userOpt = tokenUserOpt;
@@ -150,7 +171,9 @@ public class UserBindUtil {
                     UserStore.IdentifierType.BROWSER_PUSH,
                     browserPushTokenOpt.get());
             if (userOpt.isPresent()) {
-                if (!Strings.isNullOrEmpty(userOpt.get().getPassword()) || !Strings.isNullOrEmpty(userOpt.get().getEmail())) {
+                if (!Strings.isNullOrEmpty(userOpt.get().getPassword())
+                        || !Strings.isNullOrEmpty(userOpt.get().getEmail())
+                        || !isAdmitted(projectId, userOpt.get())) {
                     userOpt = Optional.empty();
                 } else {
                     createSession = true;
@@ -182,6 +205,12 @@ public class UserBindUtil {
         }
 
         return userOpt;
+    }
+
+    private boolean isAdmitted(String projectId, UserModel user) {
+        return projectStore.getProject(projectId, true)
+                .map(project -> ProjectAccess.isAdmitted(project, user))
+                .orElse(true);
     }
 
     public static Module module() {

@@ -8,6 +8,7 @@ import com.google.inject.Inject;
 import com.google.inject.name.Names;
 import com.google.inject.util.Modules;
 import com.kik.config.ice.ConfigSystem;
+import com.smotana.clearflask.api.model.UserUpdate;
 import com.smotana.clearflask.store.ProjectStore.SearchEngine;
 import com.smotana.clearflask.store.UserStore.UserModel;
 import com.smotana.clearflask.store.dynamo.InMemoryDynamoDbProvider;
@@ -35,8 +36,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.*;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.*;
 
@@ -104,6 +104,25 @@ public class UserEmailLinkTest extends AbstractTest {
     public void ssoStillCreatesNewUsers() {
         UserModel existing = createUser(true);
         assertNotEquals(existing.getUserId(), sso("guid", "new@example.com", null).get().getUserId());
+    }
+
+    @Test(timeout = 20_000L)
+    public void claimingEmailEvictsWhoeverUsedTheAccountBefore() {
+        UserModel existing = createUser(false);
+        store.updateUser(projectId, existing.getUserId(), UserUpdate.builder().password("attacker").email("renamed@example.com").build());
+        store.updateUser(projectId, existing.getUserId(), UserUpdate.builder().email(EMAIL).build());
+        String sessionId = store.createSession(existing, Instant.now().plusSeconds(3600).getEpochSecond()).getSessionId();
+
+        UserModel claimed = store.claimVerifiedEmail(projectId, existing.getUserId(), EMAIL);
+
+        assertEquals(Boolean.TRUE, claimed.getEmailVerified());
+        assertNull(claimed.getPassword());
+        assertNull(claimed.getEmailLastUpdated());
+        assertNotNull(claimed.getAuthTokenValidityStart());
+        assertEquals(EMAIL, claimed.getEmail());
+        assertEquals(claimed, store.getUser(projectId, existing.getUserId()).get());
+        assertEquals(Optional.empty(), store.getSession(sessionId));
+        assertThrows(RuntimeException.class, () -> store.claimVerifiedEmail(projectId, existing.getUserId(), "other@example.com"));
     }
 
     private UserModel createUser(boolean isMod) {

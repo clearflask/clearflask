@@ -539,12 +539,15 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         log.debug("Logout session for account {} superAdminAccount {}",
                 accountSessionIdOpt, superAdminSessionIdOpt);
 
-        Arrays.stream(request.getCookies())
-                .filter(c -> c.getName().startsWith(UserResource.USER_AUTH_COOKIE_NAME_PREFIX)
+        String userCookieWirePrefix = authCookie.wireName(UserResource.USER_AUTH_COOKIE_NAME_PREFIX);
+        Optional.ofNullable(request.getCookies()).stream().flatMap(Arrays::stream)
+                .filter(c -> (c.getName().startsWith(userCookieWirePrefix)
+                        || c.getName().startsWith(UserResource.USER_AUTH_COOKIE_NAME_PREFIX))
                         && !Strings.isNullOrEmpty(c.getValue()))
                 .forEach(c -> {
                     userStore.revokeSession(c.getValue());
-                    authCookie.unsetAuthCookie(request, response, c.getName());
+                    authCookie.unsetAuthCookie(request, response,
+                            c.getName().substring(c.getName().indexOf(UserResource.USER_AUTH_COOKIE_NAME_PREFIX)));
                 });
 
         accountSessionIdOpt.ifPresent(accountStore::revokeSession);

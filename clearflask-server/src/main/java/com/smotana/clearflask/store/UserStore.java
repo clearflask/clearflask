@@ -63,6 +63,12 @@ public interface UserStore {
     /** Replaces the stored password hash without any other side effect; for upgrading the hash scheme after a successful login. */
     UserModel rehashPassword(String projectId, String userId, String passwordHash);
 
+    /**
+     * Records that the user proved ownership of their email. Whoever used the account before that did not, so their
+     * sessions, emailed links and password stop working.
+     */
+    UserModel claimVerifiedEmail(String projectId, String userId, String email);
+
     UserModel userCommentVoteUpdateBloom(String projectId, String userId, String commentId);
 
     UserModel userExpressUpdateBloom(String projectId, String userId, String ideaId);
@@ -101,9 +107,15 @@ public interface UserStore {
 
     UserModel createOrGet(String projectId, String guid, Supplier<Optional<String>> emailOptSupplier, Supplier<Optional<String>> nameOptSupplier, boolean isMod);
 
+    /**
+     * Marks sessions issued since user cookies carry the {@code __Host-} prefix. A marked session is refused when it
+     * arrives in a cookie without that prefix, which a sibling subdomain could have planted.
+     */
+    String HOST_COOKIE_SESSION_ID_PREFIX = "h";
+
     /** Session ids are bearer secrets: they must be unpredictable, never time-ordered like the other ids. */
     default String genUserSessionId() {
-        return IdUtil.randomId();
+        return HOST_COOKIE_SESSION_ID_PREFIX + IdUtil.randomId();
     }
 
     UserSession createSession(UserModel user, long ttlInEpochSec);

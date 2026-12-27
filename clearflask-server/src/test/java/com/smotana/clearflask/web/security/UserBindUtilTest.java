@@ -2,26 +2,33 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.web.security;
 
+import com.google.common.collect.ImmutableSet;
+import com.smotana.clearflask.api.model.Onboarding;
+import com.smotana.clearflask.store.ProjectStore;
+import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.store.UserStore.UserModel;
 import com.smotana.clearflask.store.UserStore.UserSession;
 import com.smotana.clearflask.web.resource.UserResource;
+import com.smotana.clearflask.web.security.ExtendedSecurityContext.ExtendedPrincipal;
 import org.junit.Test;
 
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 import java.lang.reflect.Field;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Optional;
 
 import static org.junit.Assert.assertEquals;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 public class UserBindUtilTest {
 
     private final UserStore userStore = mock(UserStore.class);
+    private final ProjectStore projectStore = mock(ProjectStore.class);
+    private final AuthCookie authCookie = mock(AuthCookie.class);
 
     @Test
     public void authTokenOnlySignsInToItsOwnProject() throws Exception {
@@ -38,15 +45,66 @@ public class UserBindUtilTest {
         verify(userStore).createSession(any(), anyLong());
     }
 
+    @Test
+    public void sessionOfAnotherProjectIsIgnored() throws Exception {
+        UserSession session = session("hsession", "mine");
+        UserModel user = mock(UserModel.class);
+        when(userStore.getUser("mine", "user")).thenReturn(Optional.of(user));
+
+        assertEquals(Optional.empty(), bind("other", Optional.of(session), Optional.empty()));
+        verify(userStore, never()).revokeSessions(any(), any(), any());
+
+        assertEquals(Optional.of(user), bind("mine", Optional.of(session), Optional.empty()));
+        verify(userStore, never()).createSession(any(), anyLong());
+    }
+
+    @Test
+    public void sessionFromBeforeHostCookiesIsReplaced() throws Exception {
+        UserSession session = session("session", "mine");
+        UserModel user = mock(UserModel.class);
+        when(userStore.getUser("mine", "user")).thenReturn(Optional.of(user));
+        when(userStore.createSession(eq(user), anyLong())).thenReturn(session("hsession", "mine"));
+
+        assertEquals(Optional.of(user), bind("mine", Optional.of(session), Optional.empty()));
+
+        verify(authCookie).setAuthCookie(any(), any(), eq("cf_usr_auth_mine"), eq("hsession"), anyLong());
+        verify(userStore).refreshSession(eq(session), longThat(ttl -> ttl <= Instant.now().plusSeconds(300).getEpochSecond()));
+    }
+
+    @Test
+    public void refusedUserCannotSignInWithTokenToPrivateProject() throws Exception {
+        UserModel user = UserModel.builder().projectId("mine").userId("user").created(Instant.now())
+                .subscribedCategoryIds(ImmutableSet.of()).build();
+        when(userStore.verifyToken("token")).thenReturn(Optional.of(user));
+        Project project = ProjectAccessTest.project(Onboarding.VisibilityEnum.PRIVATE, ProjectAccessTest.methods(null, false, null), null);
+        when(projectStore.getProject("mine", true)).thenReturn(Optional.of(project));
+
+        assertEquals(Optional.empty(), bind("mine"));
+        verify(userStore, never()).createSession(any(), anyLong());
+    }
+
+    private static UserSession session(String sessionId, String projectId) {
+        return new UserSession(sessionId, projectId, "user", Instant.now().plus(Duration.ofDays(1)).getEpochSecond(), null);
+    }
+
     private Optional<UserModel> bind(String projectId) throws Exception {
+        return bind(projectId, Optional.empty(), Optional.of("token"));
+    }
+
+    private Optional<UserModel> bind(String projectId, Optional<UserSession> sessionOpt, Optional<String> authTokenOpt) throws Exception {
+        when(authCookie.wireName(any())).thenAnswer(call -> "__Host-" + call.getArgument(0));
         UserBindUtil bind = new UserBindUtil();
         UserResource.Config config = mock(UserResource.Config.class);
         when(config.sessionExpiry()).thenReturn(Duration.ofDays(1));
+        when(config.sessionRenewIfExpiringIn()).thenReturn(Duration.ofHours(1));
         inject(bind, "configUserResource", config);
         inject(bind, "userStore", userStore);
-        inject(bind, "authCookie", mock(AuthCookie.class));
+        inject(bind, "projectStore", projectStore);
+        inject(bind, "authCookie", authCookie);
         return bind.userBind(mock(HttpServletRequest.class), mock(HttpServletResponse.class), projectId,
-                Optional.empty(), Optional.empty(), Optional.of("token"), Optional.empty(), Optional.empty());
+                sessionOpt.map(session -> new ExtendedPrincipal("user", "127.0.0.1", Optional.empty(), Optional.empty(),
+                        Optional.of(session), Optional.empty(), Optional.empty())),
+                Optional.empty(), authTokenOpt, Optional.empty(), Optional.empty());
     }
 
     private static void inject(Object target, String name, Object value) throws Exception {

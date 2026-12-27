@@ -86,8 +86,7 @@ public class AuthCookieImplTest {
         create(true).setAuthCookie(request(), response, cookieName, "sess789", 4102444800L);
 
         String cookie = liveCookie(setCookieHeaders(response), "sess789");
-        // User cookie names are stable: renaming them would log out anonymous users for good
-        assertTrue(cookie, cookie.startsWith(cookieName + "=sess789;"));
+        assertTrue(cookie, cookie.startsWith("__Host-" + cookieName + "=sess789;"));
         assertFalse("User cookie must not be domain-wide: " + cookie, cookie.contains("Domain="));
         assertTrue(cookie, cookie.contains("; Secure"));
         assertTrue(cookie, cookie.contains("; HttpOnly"));
@@ -120,10 +119,16 @@ public class AuthCookieImplTest {
             create(secure).setAuthCookie(request(), response, "cf_usr_auth_proj", "sessord", 4102444800L);
 
             List<String> headers = setCookieHeaders(response);
-            assertEquals(headers.toString(), 2, headers.size());
+            assertEquals(headers.toString(), secure ? 3 : 2, headers.size());
             assertTrue(headers.get(0), headers.get(0).startsWith("cf_usr_auth_proj=;"));
             assertTrue(headers.get(0), headers.get(0).contains("; Domain=" + SERVER_NAME));
-            assertTrue(headers.get(1), headers.get(1).startsWith("cf_usr_auth_proj=sessord;"));
+            if (secure) {
+                assertTrue(headers.get(1), headers.get(1).startsWith("cf_usr_auth_proj=;"));
+                assertFalse(headers.get(1), headers.get(1).contains("Domain="));
+                assertTrue(headers.get(2), headers.get(2).startsWith("__Host-cf_usr_auth_proj=sessord;"));
+            } else {
+                assertTrue(headers.get(1), headers.get(1).startsWith("cf_usr_auth_proj=sessord;"));
+            }
         }
     }
 
@@ -155,14 +160,16 @@ public class AuthCookieImplTest {
     }
 
     @Test
-    public void wireNameOnlyPrefixesAccountLevelCookiesWhenSecure() {
+    public void wireNamePrefixesAuthCookiesWhenSecure() {
         AuthCookieImpl secure = create(true);
         assertEquals("__Host-" + ACCOUNT_AUTH_COOKIE_NAME, secure.wireName(ACCOUNT_AUTH_COOKIE_NAME));
         assertEquals("__Host-" + SUPER_ADMIN_AUTH_COOKIE_NAME, secure.wireName(SUPER_ADMIN_AUTH_COOKIE_NAME));
-        assertEquals(USER_AUTH_COOKIE_NAME_PREFIX + "p", secure.wireName(USER_AUTH_COOKIE_NAME_PREFIX + "p"));
+        assertEquals("__Host-" + USER_AUTH_COOKIE_NAME_PREFIX + "p", secure.wireName(USER_AUTH_COOKIE_NAME_PREFIX + "p"));
+        assertEquals("other", secure.wireName("other"));
 
         AuthCookieImpl insecure = create(false);
         assertEquals(ACCOUNT_AUTH_COOKIE_NAME, insecure.wireName(ACCOUNT_AUTH_COOKIE_NAME));
         assertEquals(SUPER_ADMIN_AUTH_COOKIE_NAME, insecure.wireName(SUPER_ADMIN_AUTH_COOKIE_NAME));
+        assertEquals(USER_AUTH_COOKIE_NAME_PREFIX + "p", insecure.wireName(USER_AUTH_COOKIE_NAME_PREFIX + "p"));
     }
 }

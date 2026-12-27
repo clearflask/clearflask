@@ -978,6 +978,31 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
     }
 
     @Override
+    public UserModel claimVerifiedEmail(String projectId, String userId, String email) {
+        UserModel user = userSchema.fromItem(userSchema.table().updateItem(new UpdateItemSpec()
+                        .withPrimaryKey(userSchema.primaryKey(Map.of(
+                                "projectId", projectId,
+                                "userId", userId)))
+                        .withConditionExpression("attribute_exists(#partitionKey) AND #email = :email")
+                        .withUpdateExpression("SET #emailVerified = :emailVerified, #authTokenValidityStart = :authTokenValidityStart REMOVE #password, #emailLastUpdated")
+                        .withNameMap(new NameMap()
+                                .with("#partitionKey", userSchema.partitionKeyName())
+                                .with("#email", "email")
+                                .with("#emailVerified", "emailVerified")
+                                .with("#authTokenValidityStart", "authTokenValidityStart")
+                                .with("#emailLastUpdated", "emailLastUpdated")
+                                .with("#password", "password"))
+                        .withValueMap(new ValueMap()
+                                .with(":email", userSchema.toDynamoValue("email", email))
+                                .with(":emailVerified", userSchema.toDynamoValue("emailVerified", true))
+                                .with(":authTokenValidityStart", userSchema.toDynamoValue("authTokenValidityStart", Instant.now())))
+                        .withReturnValues(ReturnValue.ALL_NEW))
+                .getItem());
+        revokeSessions(projectId, userId, Optional.empty());
+        return user;
+    }
+
+    @Override
     public UserModel userVoteUpdateBloom(String projectId, String userId, String ideaId) {
         UserModel user = getUser(projectId, userId).orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "User not found"));
         BloomFilter<CharSequence> bloomFilter = Optional.ofNullable(user.getVoteBloom())
