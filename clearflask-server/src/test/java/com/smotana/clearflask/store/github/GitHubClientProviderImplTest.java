@@ -2,13 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.store.github;
 
+import com.google.common.cache.CacheBuilder;
+import com.google.common.cache.CacheLoader;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.kohsuke.github.GHException;
+import org.kohsuke.github.GHUserInstallationRepositories;
 import org.kohsuke.github.GitHub;
 import org.kohsuke.github.HttpException;
 
+import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.time.Instant;
@@ -61,6 +66,36 @@ public class GitHubClientProviderImplTest {
         HttpException ex = request(403, Map.of());
         assertEquals(403, ex.getResponseCode());
         assertFalse(GitHubClientProviderImpl.isRateLimited(ex));
+    }
+
+    @Test(timeout = 10_000L)
+    public void rateLimitIsNotMistakenForInvalidCredentials() throws Exception {
+        AtomicInteger loads = new AtomicInteger();
+        GitHubClientProviderImpl provider = new GitHubClientProviderImpl();
+        provider.installationCache = CacheBuilder.newBuilder().build(CacheLoader.from(installationId -> {
+            loads.incrementAndGet();
+            return new GitHubClientProvider.GitHubInstallation(client, () -> true);
+        }));
+
+        status = 403;
+        headers = Map.of("Retry-After", "60");
+        IOException ex = assertThrows(IOException.class, () -> provider.getInstallationClient(1L));
+        assertTrue(GitHubClientProviderImpl.isRateLimited(ex));
+        assertEquals(1, loads.get());
+
+        status = 401;
+        headers = Map.of();
+        ex = assertThrows(IOException.class, () -> provider.getInstallationClient(1L));
+        assertFalse(GitHubClientProviderImpl.isRateLimited(ex));
+        assertEquals(2, loads.get());
+    }
+
+    @Test(timeout = 10_000L)
+    public void rateLimitIsRecognizedInPagedListing() {
+        status = 403;
+        headers = Map.of("Retry-After", "60");
+        GHException ex = assertThrows(GHException.class, () -> GHUserInstallationRepositories.list(client, 1L).iterator().hasNext());
+        assertTrue(GitHubClientProviderImpl.isRateLimited(ex));
     }
 
     private void assertRateLimited(int status, Map<String, String> headers) {

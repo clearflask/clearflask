@@ -4,6 +4,7 @@ package com.smotana.clearflask.store.github;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
+import com.google.common.base.Throwables;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
 import com.google.common.cache.LoadingCache;
@@ -91,7 +92,8 @@ public class GitHubClientProviderImpl implements GitHubClientProvider {
 
     private Optional<JWTTokenProvider> jwtTokenProviderOpt = Optional.empty();
     private Optional<GitHub> clientOpt = Optional.empty();
-    private LoadingCache<Long, GitHubInstallation> installationCache;
+    @VisibleForTesting
+    LoadingCache<Long, GitHubInstallation> installationCache;
 
     @Inject
     private void setup() {
@@ -166,7 +168,23 @@ public class GitHubClientProviderImpl implements GitHubClientProvider {
     }
 
     static boolean isRateLimited(Throwable th) {
-        return th instanceof HttpException && ((HttpException) th).getResponseCode() == TOO_MANY_REQUESTS;
+        // Paged listings wrap it in an unchecked exception
+        return Throwables.getCausalChain(th).stream()
+                .anyMatch(cause -> cause instanceof HttpException && ((HttpException) cause).getResponseCode() == TOO_MANY_REQUESTS);
+    }
+
+    /** Same as {@link GitHub#isCredentialValid}, except that a rate limit is not mistaken for invalid credentials. */
+    private static boolean isCredentialValid(GitHub client) throws IOException {
+        try {
+            client.getRateLimit();
+            return true;
+        } catch (IOException ex) {
+            if (isRateLimited(ex)) {
+                throw ex;
+            }
+            log.debug("GitHub client credentials are not valid", ex);
+            return false;
+        }
     }
 
     @Override
@@ -197,14 +215,13 @@ public class GitHubClientProviderImpl implements GitHubClientProvider {
     public GitHubInstallation getInstallationClient(long installationId) throws IOException {
         GitHubInstallation installationClient = CacheUtil.guavaCacheUnwrapException(() ->
                 installationCache.getUnchecked(installationId));
-        if (!installationClient.getClient().isCredentialValid()) {
+        if (!isCredentialValid(installationClient.getClient())) {
             installationCache.invalidate(installationId);
             installationClient = CacheUtil.guavaCacheUnwrapException(() ->
                     installationCache.getUnchecked(installationId));
-            if (!installationClient.getClient().isCredentialValid()) {
-                if (!installationClient.getClient().isCredentialValid()) {
-                    throw new IOException("Client credentials are invalid for installationId " + installationId);
-                }
+            if (!isCredentialValid(installationClient.getClient())
+                    && !isCredentialValid(installationClient.getClient())) {
+                throw new IOException("Client credentials are invalid for installationId " + installationId);
             }
         }
         return installationClient;

@@ -235,6 +235,10 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
             throw new ApiException(Response.Status.BAD_GATEWAY,
                     "Could not reach GitHub, please try again", ex);
         } catch (Exception ex) {
+            if (GitHubClientProviderImpl.isRateLimited(ex)) {
+                log.warn("GitHub repo listing hit a rate limit for accountId {}", accountId, ex);
+                throw rateLimitedApiException(ex);
+            }
             // This endpoint is admin-only, so the detail is safe to show and saves a support round-trip
             log.error("GitHub repo listing failed unexpectedly for accountId {}", accountId, ex);
             throw new ApiException(Response.Status.INTERNAL_SERVER_ERROR,
@@ -413,8 +417,12 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
 
     private ApiException toApiException(Response.Status status, String userFacingMessage, IOException ex) {
         return GitHubClientProviderImpl.isRateLimited(ex)
-                ? new ApiException(Response.Status.SERVICE_UNAVAILABLE, "GitHub is limiting requests to your repository, please try again later", ex)
+                ? rateLimitedApiException(ex)
                 : new ApiException(status, userFacingMessage, ex);
+    }
+
+    private ApiException rateLimitedApiException(Exception ex) {
+        return new ApiException(Response.Status.SERVICE_UNAVAILABLE, "GitHub is limiting requests to your repository, please try again later", ex);
     }
 
     private URL getWebhookUrl(String projectId, long installationId, long repositoryId) throws MalformedURLException {
