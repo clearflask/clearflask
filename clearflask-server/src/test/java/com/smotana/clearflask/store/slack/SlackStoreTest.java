@@ -9,11 +9,13 @@ import com.slack.api.RequestConfigurator;
 import com.slack.api.methods.MethodsClient;
 import com.slack.api.methods.request.auth.AuthTestRequest;
 import com.slack.api.methods.request.chat.ChatPostMessageRequest;
+import com.slack.api.methods.request.chat.ChatUpdateRequest;
 import com.slack.api.methods.request.conversations.ConversationsInfoRequest;
 import com.slack.api.methods.request.conversations.ConversationsListRequest;
 import com.slack.api.methods.request.users.UsersConversationsRequest;
 import com.slack.api.methods.response.auth.AuthTestResponse;
 import com.slack.api.methods.response.chat.ChatPostMessageResponse;
+import com.slack.api.methods.response.chat.ChatUpdateResponse;
 import com.slack.api.methods.response.conversations.ConversationsInfoResponse;
 import com.slack.api.methods.response.conversations.ConversationsListResponse;
 import com.slack.api.methods.response.oauth.OAuthV2AccessResponse;
@@ -439,6 +441,25 @@ public class SlackStoreTest extends AbstractTest {
                 .channelLinks(ImmutableList.of(off.toBuilder().channelId("COTHER").build(), link())).build()));
         assertEquals(CHANNEL, store.cfCommentCreatedAsync(project, idea, comment, user()).get(5, TimeUnit.SECONDS).get().getChannelId());
         assertEquals(CHANNEL, store.cfResponseChangedAsync(project, idea).get(5, TimeUnit.SECONDS).get().getChannelId());
+    }
+
+    @Test(timeout = 20_000L)
+    public void updatedCommentIsPostedOnce() throws Exception {
+        Project project = project(config("p", slack(TEAM)));
+        IdeaModel idea = idea("post", null);
+        CommentStore.CommentModel comment = MockModelUtil.getRandomComment().toBuilder().projectId("p").ideaId("post").build();
+        mockPostMessage("100.1");
+        assertTrue(store.cfPostCreatedAsync(project, idea, user()).get(5, TimeUnit.SECONDS).isPresent());
+
+        mockPostMessage("100.2");
+        assertEquals("100.2", store.cfCommentUpdatedAsync(project, idea, comment, user()).get(5, TimeUnit.SECONDS).get().getMessageTs());
+        clearInvocations(client);
+
+        ChatUpdateResponse updateResponse = new ChatUpdateResponse();
+        updateResponse.setOk(true);
+        when(client.chatUpdate(anyConfigurator(ChatUpdateRequest.ChatUpdateRequestBuilder.class))).thenReturn(updateResponse);
+        assertEquals("100.2", store.cfCommentUpdatedAsync(project, idea, comment, user()).get(5, TimeUnit.SECONDS).get().getMessageTs());
+        verify(client, never()).chatPostMessage(anyConfigurator(ChatPostMessageRequest.ChatPostMessageRequestBuilder.class));
     }
 
     @Test(timeout = 20_000L)
