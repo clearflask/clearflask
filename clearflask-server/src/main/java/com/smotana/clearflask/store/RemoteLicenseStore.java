@@ -9,6 +9,7 @@ import lombok.Builder;
 import lombok.NonNull;
 import lombok.Value;
 
+import java.time.Instant;
 import java.util.Optional;
 
 import static io.dataspray.singletable.TableType.Primary;
@@ -35,6 +36,12 @@ public interface RemoteLicenseStore {
 
         @NonNull
         String license;
+
+        /**
+         * When this license was last confirmed valid. Null if never, or not since upgrading from a version
+         * that didn't record it.
+         */
+        Instant lastValidatedAt;
     }
 
     enum Type {
