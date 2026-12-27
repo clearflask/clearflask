@@ -336,8 +336,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
             // Remove teamId -> projectId mapping
             String previousTeamId = configPrevious.get().getSlack().getTeamId();
             if (previousTeamId != null) {
-                teamMappingSchema.table().deleteItem(teamMappingSchema.primaryKey(Map.of("teamId", previousTeamId)));
-                log.info("Removed Slack team mapping for teamId {} projectId {}", previousTeamId, configAdmin.getProjectId());
+                removeTeamMapping(previousTeamId, configAdmin.getProjectId());
             }
         }
 
@@ -475,12 +474,20 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         projectStore.getProject(projectId, false).ifPresent(project -> {
             com.smotana.clearflask.api.model.Slack slackConfig = project.getVersionedConfigAdmin().getConfig().getSlack();
             if (slackConfig != null && slackConfig.getTeamId() != null) {
-                teamMappingSchema.table().deleteItem(teamMappingSchema.primaryKey(Map.of("teamId", slackConfig.getTeamId())));
-                log.info("Removed Slack team mapping for teamId {} projectId {}", slackConfig.getTeamId(), projectId);
+                removeTeamMapping(slackConfig.getTeamId(), projectId);
             }
         });
 
         // TODO: Clean up message mappings for this project
+    }
+
+    private void removeTeamMapping(String teamId, String projectId) {
+        // Another project may have connected the same team since
+        if (!getProjectIdByTeamId(teamId).filter(projectId::equals).isPresent()) {
+            return;
+        }
+        teamMappingSchema.table().deleteItem(teamMappingSchema.primaryKey(Map.of("teamId", teamId)));
+        log.info("Removed Slack team mapping for teamId {} projectId {}", teamId, projectId);
     }
 
     // ===== Inbound: Slack → ClearFlask =====

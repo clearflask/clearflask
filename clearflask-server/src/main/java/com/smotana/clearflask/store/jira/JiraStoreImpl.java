@@ -352,11 +352,11 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
             return;
         }
 
-        // Remove previous webhook if configuration changed
+        // Remove previous webhook if configuration changed or was removed
         if (configPrevious.isPresent()
                 && configPrevious.get().getJira() != null
-                && configAdmin.getJira() != null
-                && (!configPrevious.get().getJira().getCloudId().equals(configAdmin.getJira().getCloudId())
+                && (configAdmin.getJira() == null
+                    || !configPrevious.get().getJira().getCloudId().equals(configAdmin.getJira().getCloudId())
                     || !configPrevious.get().getJira().getProjectKey().equals(configAdmin.getJira().getProjectKey()))) {
             try {
                 removeIntegrationWebhook(
@@ -489,7 +489,7 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
             // Get project to find account for authorization
             Optional<Project> projectOpt = projectStore.getProject(projectId, false);
             if (projectOpt.isPresent()) {
-                Optional<JiraAuthorization> authOpt = getAuthorization(
+                Optional<JiraAuthorization> authOpt = getAuthorizationWithRefresh(
                         projectOpt.get().getAccountId(), cloudId);
                 if (authOpt.isPresent()) {
                     try {
