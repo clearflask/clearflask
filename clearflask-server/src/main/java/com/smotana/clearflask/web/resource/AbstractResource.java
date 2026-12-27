@@ -13,6 +13,7 @@ import com.smotana.clearflask.api.model.IdeaVisibility;
 import com.smotana.clearflask.store.IdeaStore;
 import com.smotana.clearflask.store.IdeaStore.IdeaModel;
 import com.smotana.clearflask.store.ProjectStore.Project;
+import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.store.UserStore.UserSession;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
@@ -29,6 +30,7 @@ import javax.ws.rs.Path;
 import javax.ws.rs.core.Context;
 import javax.ws.rs.core.Response;
 import javax.ws.rs.core.SecurityContext;
+import java.time.Instant;
 import java.util.Optional;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -208,6 +210,29 @@ public abstract class AbstractResource {
     protected boolean isMergedToUnreadable(Project project, IdeaStore ideaStore, IdeaModel idea) {
         return !Strings.isNullOrEmpty(idea.getMergedToPostId())
                 && filterReadableIdeaIds(project, ideaStore, ImmutableSet.of(idea.getMergedToPostId())).isEmpty();
+    }
+
+    /**
+     * Whoever is making the request may have been a moderator in the past, but not anymore.
+     */
+    protected boolean isCurrentUserMod(UserStore userStore, String projectId) {
+        return getExtendedPrincipal()
+                .flatMap(ExtendedPrincipal::getAuthenticatedUserSessionOpt)
+                .flatMap(session -> userStore.getUser(projectId, session.getUserId()))
+                .map(UserStore.UserModel::getIsMod)
+                .orElse(false) == Boolean.TRUE;
+    }
+
+    /**
+     * Comments of a merged post are written inside the post it was merged into, so they are only readable by those who
+     * can read that post. Comments from before the merge stay readable.
+     *
+     * @return Until when comments of the post are readable by the caller, empty if there is no limit
+     */
+    protected Optional<Instant> getCommentsReadableUntil(Project project, IdeaStore ideaStore, IdeaModel idea) {
+        return Optional.of(idea)
+                .filter(ideaModel -> isMergedToUnreadable(project, ideaStore, ideaModel))
+                .map(IdeaModel::getMergedToPostTime);
     }
 
     private static ImmutableSet<String> retain(ImmutableSet<String> ids, ImmutableSet<String> retainIds) {

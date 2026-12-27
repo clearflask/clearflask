@@ -102,6 +102,8 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     private JiraStore jiraStore;
     @Inject
     private SlackStore slackStore;
+    @Inject
+    private GitLabStore gitLabStore;
 
     @RolesAllowed({Role.PROJECT_USER})
     @Limit(requiredPermits = 30, challengeAfter = 20)
@@ -356,6 +358,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         webhookService.eventPostNew(ideaModel, author);
         slackStore.cfPostCreatedAsync(project, ideaModel, author);
         billing.recordUsage(UsageType.POST, project.getAccountId(), projectId, author);
+        jiraStore.cfPostCreatedAsync(project, ideaModel, author);
         return ideaModel.toIdeaWithVote(
                 IdeaVote.builder().vote(votingAllowed ? VoteOption.UPVOTE : null).build(),
                 sanitizer);
@@ -371,13 +374,19 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                 .flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedUserSessionOpt)
                 .map(UserSession::getUserId)
                 .flatMap(userId -> userStore.getUser(projectId, userId));
-        return ideaStore.getIdea(projectId, ideaId)
+        Optional<IdeaModel> ideaOpt = ideaStore.getIdea(projectId, ideaId);
+        // The portal has no other way to load the notes of a post that was opened directly
+        Optional<String> adminNotesOpt = ideaOpt
+                .map(IdeaModel::getAdminNotes)
+                .filter(adminNotes -> isProjectModOrAdmin());
+        return ideaOpt
                 .filter(ideaModel -> isIdeaReadable(project, ideaModel))
                 .map(ideaModel -> withReadableReferences(project, ideaStore, ideaModel))
                 .map(ideaModel -> userOpt.map(user -> toIdeaWithVote(user, ideaModel))
                         .orElseGet(() -> ideaModel.toIdeaWithVote(
                                 IdeaVote.builder().build(),
                                 sanitizer)))
+                .map(idea -> adminNotesOpt.isEmpty() ? idea : idea.toBuilder().adminNotes(adminNotesOpt.get()).build())
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Idea not found"));
     }
 
@@ -651,7 +660,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
             throw new ApiException(Response.Status.FORBIDDEN, "Editing is not allowed");
         }
 
-        return withReadableReferences(project, ideaStore, ideaStore.updateIdea(projectId, ideaId, ideaUpdate).getIdea())
+        return withReadableReferences(project, ideaStore, ideaStore.updateIdeaByAuthor(projectId, ideaId, ideaUpdate, Optional.of(isCurrentUserMod(userStore, projectId))).getIdea())
                 .toIdea(sanitizer);
     }
 
@@ -727,6 +736,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         if (statusChanged || responseChanged) {
             gitHubStore.cfStatusAndOrResponseChangedAsync(project, idea, statusChanged, responseChanged);
             jiraStore.cfStatusAndOrResponseChangedAsync(project, idea, statusChanged, responseChanged);
+            gitLabStore.cfStatusAndOrResponseChangedAsync(project, idea, statusChanged, responseChanged);
         }
         if (statusChanged) {
             slackStore.cfPostStatusChangedAsync(project, idea);

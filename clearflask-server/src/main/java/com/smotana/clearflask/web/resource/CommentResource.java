@@ -48,6 +48,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 @Slf4j
@@ -84,6 +85,8 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
     private JiraStore jiraStore;
     @Inject
     private SlackStore slackStore;
+    @Inject
+    private GitLabStore gitLabStore;
 
     @RolesAllowed({Role.PROJECT_USER})
     @Limit(requiredPermits = 10, challengeAfter = 50)
@@ -142,6 +145,7 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
         gitHubStore.cfCommentCreatedAsync(project, idea, commentModel, user);
         jiraStore.cfCommentCreatedAsync(project, idea, commentModel, user);
         slackStore.cfCommentCreatedAsync(project, idea, commentModel, user);
+        gitLabStore.cfCommentCreatedAsync(project, idea, commentModel, user);
         webhookService.eventCommentNew(idea, commentModel, user);
         return commentModel.toCommentWithVote(VoteOption.UPVOTE, sanitizer);
     }
@@ -224,6 +228,8 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
         billing.recordUsage(Billing.UsageType.COMMENT, project.getAccountId(), projectId, user);
         gitHubStore.cfCommentCreatedAsync(project, idea, commentModel, user);
         jiraStore.cfCommentCreatedAsync(project, idea, commentModel, user);
+        slackStore.cfCommentCreatedAsync(project, idea, commentModel, user);
+        gitLabStore.cfCommentCreatedAsync(project, idea, commentModel, user);
         webhookService.eventCommentNew(idea, commentModel, user);
         return commentModel.toCommentWithVote(VoteOption.UPVOTE, sanitizer);
     }
@@ -234,8 +240,7 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
     public IdeaCommentSearchResponse ideaCommentSearch(String projectId, String ideaId, IdeaCommentSearch ideaCommentSearch) {
         sanitizer.id(ideaCommentSearch.getParentCommentId());
         sanitizer.searchExcludeIds(ideaCommentSearch.getExcludeChildrenCommentIds());
-        boolean isParent = ideaCommentSearch.getParentCommentId() != null;
-        boolean isInitial = isParent && (ideaCommentSearch.getExcludeChildrenCommentIds() == null || ideaCommentSearch.getExcludeChildrenCommentIds().isEmpty());
+        Optional<String> parentCommentIdOpt = Optional.ofNullable(Strings.emptyToNull(ideaCommentSearch.getParentCommentId()));
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         IdeaStore.IdeaModel idea = ideaStore.getIdea(projectId, ideaId)
@@ -246,14 +251,16 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
                 projectId,
                 ideaId,
                 mergedPostIds,
-                Optional.ofNullable(Strings.emptyToNull(ideaCommentSearch.getParentCommentId())),
-                ideaCommentSearch.getExcludeChildrenCommentIds() == null ? ImmutableSet.of() : ImmutableSet.copyOf(ideaCommentSearch.getExcludeChildrenCommentIds()));
+                parentCommentIdOpt,
+                ideaCommentSearch.getExcludeChildrenCommentIds() == null ? ImmutableSet.of() : ImmutableSet.copyOf(ideaCommentSearch.getExcludeChildrenCommentIds()),
+                getCommentsReadableUntil(project, ideaStore, idea));
         return new IdeaCommentSearchResponse(toCommentWithVotesAndAddMergedPostsAsComments(
                 projectId,
                 comments,
                 Optional.of(ideaId),
-                mergedPostIds,
-                isInitial ? configCommentStore.searchInitialFetchMax() : configCommentStore.searchSubsequentFetchMax(),
+                // Merged posts are shown at the top level, not among the replies to a comment
+                parentCommentIdOpt.isPresent() ? ImmutableSet.of() : mergedPostIds,
+                configCommentStore.searchSubsequentFetchMax(),
                 ideaCommentSearch.getExcludeChildrenCommentIds() == null ? ImmutableList.of() : ideaCommentSearch.getExcludeChildrenCommentIds()));
     }
 
@@ -269,7 +276,7 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
         IdeaStore.IdeaModel idea = assertIdeaVisible(project, ideaStore.getIdea(projectId, ideaId)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Post not found")));
 
-        CommentStore.CommentAndIndexingFuture<?> commentAndFuture = commentStore.updateComment(projectId, ideaId, commentId, Instant.now(), update);
+        CommentStore.CommentAndIndexingFuture<?> commentAndFuture = commentStore.updateComment(projectId, ideaId, commentId, Instant.now(), update, Optional.of(isCurrentUserMod(userStore, projectId)));
         CommentModel commentModel = commentAndFuture.getCommentModel();
 
         // Propagate comment update to Slack
@@ -373,11 +380,15 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
                 .map(CommentModel::getIdeaId)
                 .collect(ImmutableSet.toImmutableSet()));
         Predicate<IdeaStore.IdeaModel> isReadable = ideaReadableFilter(project);
+        Map<String, Optional<Instant>> readableUntilByIdeaId = ideas.values().stream()
+                .filter(isReadable)
+                .collect(Collectors.toMap(IdeaStore.IdeaModel::getIdeaId, idea -> getCommentsReadableUntil(project, ideaStore, idea)));
         return comments.stream()
                 // A post that cannot be fetched is also filtered out, fail closed
-                .filter(comment -> Optional.ofNullable(ideas.get(comment.getIdeaId()))
-                        .filter(isReadable)
-                        .isPresent())
+                .filter(comment -> readableUntilByIdeaId.containsKey(comment.getIdeaId()))
+                .filter(comment -> readableUntilByIdeaId.get(comment.getIdeaId())
+                        .filter(comment.getCreated()::isAfter)
+                        .isEmpty())
                 .collect(ImmutableList.toImmutableList());
     }
 

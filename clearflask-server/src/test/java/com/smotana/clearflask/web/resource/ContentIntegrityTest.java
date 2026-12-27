@@ -14,10 +14,13 @@ import com.smotana.clearflask.core.push.NotificationService;
 import com.smotana.clearflask.store.CommentStore;
 import com.smotana.clearflask.store.CommentStore.CommentModel;
 import com.smotana.clearflask.store.DraftStore;
+import com.smotana.clearflask.store.GitLabStore;
 import com.smotana.clearflask.store.IdeaStore;
 import com.smotana.clearflask.store.IdeaStore.IdeaModel;
 import com.smotana.clearflask.store.MockModelUtil;
+import com.smotana.clearflask.store.JiraStore;
 import com.smotana.clearflask.store.ProjectStore;
+import com.smotana.clearflask.store.SlackStore;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.store.VoteStore;
 import com.smotana.clearflask.web.ApiException;
@@ -28,10 +31,13 @@ import org.junit.Before;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
 
+import javax.annotation.security.RolesAllowed;
 import javax.ws.rs.core.Response;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -40,8 +46,10 @@ import java.util.Optional;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -96,7 +104,7 @@ public class ContentIntegrityTest {
         when(userStore.getUser(anyString(), anyString())).thenReturn(Optional.of(user));
         when(ideaStore.genIdeaId(anyString())).thenReturn("new-idea");
         when(ideaStore.createIdea(any())).thenReturn(Futures.immediateFuture(null));
-        when(ideaStore.updateIdea(anyString(), anyString(), any(IdeaUpdate.class))).thenReturn(new IdeaStore.IdeaAndIndexingFuture(idea("open", null), null));
+        when(ideaStore.updateIdeaByAuthor(anyString(), anyString(), any(IdeaUpdate.class), any())).thenReturn(new IdeaStore.IdeaAndIndexingFuture(idea("open", null), null));
         when(ideaStore.updateIdea(anyString(), anyString(), any(), any())).thenReturn(new IdeaStore.IdeaAndIndexingFuture(idea("open", null), null));
         when(commentStore.genCommentId(any())).thenReturn("new-comment");
         when(commentStore.createCommentAndUpvote(any())).thenAnswer(i -> new CommentStore.CommentAndIndexingFuture<>(i.getArgument(0), null));
@@ -345,7 +353,7 @@ public class ContentIntegrityTest {
         ideaResource.ideaUpdateAdmin(PROJECT_ID, IDEA_ID, IdeaUpdateAdmin.builder().suppressNotifications(true).response("r").build());
         verify(ideaStore).updateIdea(eq(PROJECT_ID), eq(IDEA_ID), eq(IdeaUpdateAdmin.builder().suppressNotifications(true).response("r-stored").build()), any());
         ideaResource.ideaUpdate(PROJECT_ID, IDEA_ID, IdeaUpdate.builder().description("d").build());
-        verify(ideaStore).updateIdea(PROJECT_ID, IDEA_ID, IdeaUpdate.builder().description("d-stored").build());
+        verify(ideaStore).updateIdeaByAuthor(eq(PROJECT_ID), eq(IDEA_ID), eq(IdeaUpdate.builder().description("d-stored").build()), any());
 
         assertAllowed(() -> ideaResource.ideaDraftCreateAdmin(PROJECT_ID, create));
         verify(draftStore).setDraft(PROJECT_ID, USER_ID, Optional.empty(), stored);
@@ -353,9 +361,76 @@ public class ContentIntegrityTest {
         verify(draftStore).setDraft(PROJECT_ID, USER_ID, Optional.of("draft"), stored);
 
         assertAllowed(() -> commentResource.commentUpdate(PROJECT_ID, IDEA_ID, "comment", new CommentUpdate("c")));
-        verify(commentStore).updateComment(eq(PROJECT_ID), eq(IDEA_ID), eq("comment"), any(), eq(new CommentUpdate("c-stored")));
+        verify(commentStore).updateComment(eq(PROJECT_ID), eq(IDEA_ID), eq("comment"), any(), eq(new CommentUpdate("c-stored")), any());
         assertAllowed(() -> commentResource.commentCreateAdmin(PROJECT_ID, IDEA_ID, CommentCreateAdmin.builder().authorUserId(USER_ID).content("c").build()));
         verify(commentStore).createCommentAndUpvote(argThat(comment -> "c-stored".equals(comment.getContentAsUnsafeHtml())));
+    }
+
+    @Test
+    public void editedContentFollowsWhetherAuthorIsStillModerator() throws Exception {
+        IdeaResource ideaResource = init(new IdeaResource());
+        CommentResource commentResource = init(new CommentResource());
+        for (Boolean isMod : new Boolean[]{true, false, null}) {
+            clearInvocations(ideaStore, commentStore);
+            UserStore.UserModel user = MockModelUtil.getRandomUser().toBuilder().projectId(PROJECT_ID).userId(USER_ID).isMod(isMod).build();
+            when(userStore.getUser(anyString(), anyString())).thenReturn(Optional.of(user));
+            ideaResource.ideaUpdate(PROJECT_ID, IDEA_ID, IdeaUpdate.builder().description("d").build());
+            verify(ideaStore).updateIdeaByAuthor(any(), any(), any(), eq(Optional.of(isMod == Boolean.TRUE)));
+            assertAllowed(() -> commentResource.commentUpdate(PROJECT_ID, IDEA_ID, "comment", new CommentUpdate("c")));
+            verify(commentStore).updateComment(any(), any(), any(), any(), any(), eq(Optional.of(isMod == Boolean.TRUE)));
+        }
+    }
+
+    @Test
+    public void adminCreatedContentIsSentToIntegrations() throws Exception {
+        JiraStore jiraStore = mockFor(JiraStore.class);
+        SlackStore slackStore = mockFor(SlackStore.class);
+        GitLabStore gitLabStore = mockFor(GitLabStore.class);
+        when(mockFor(Sanitizer.class).content(any())).thenAnswer(i -> i.getArgument(0));
+        init(new IdeaResource()).ideaCreateAdmin(PROJECT_ID, IdeaCreateAdmin.builder()
+                .authorUserId(USER_ID).title("title").categoryId("open").tagIds(ImmutableList.of()).build(), null);
+        verify(jiraStore).cfPostCreatedAsync(any(), any(), any());
+        verify(slackStore).cfPostCreatedAsync(any(), any(), any());
+
+        assertAllowed(() -> init(new CommentResource()).commentCreateAdmin(PROJECT_ID, IDEA_ID, CommentCreateAdmin.builder().authorUserId(USER_ID).content("c").build()));
+        verify(jiraStore).cfCommentCreatedAsync(any(), any(), any(), any());
+        verify(slackStore).cfCommentCreatedAsync(any(), any(), any(), any());
+        verify(gitLabStore).cfCommentCreatedAsync(any(), any(), any(), any());
+        comment(null);
+        verify(gitLabStore, times(2)).cfCommentCreatedAsync(any(), any(), any(), any());
+
+        init(new IdeaResource()).ideaUpdateAdmin(PROJECT_ID, IDEA_ID, IdeaUpdateAdmin.builder().suppressNotifications(true).response("r").build());
+        verify(gitLabStore).cfStatusAndOrResponseChangedAsync(any(), any(), eq(false), eq(true));
+    }
+
+    @Test
+    public void documentedEndpointsAreAllowedWithApiKey() {
+        // API key has the role of an admin, but not the one of a project owner
+        for (Method method : Stream.of(IdeaResource.class, VoteResource.class).flatMap(c -> Arrays.stream(c.getDeclaredMethods())).collect(Collectors.toList())) {
+            if (ImmutableSet.of("ideaLinkAdmin", "ideaUnLinkAdmin", "ideaMergeAdmin", "ideaUnMergeAdmin", "ideaVotersGetAdmin", "ideaVoteUpdateAdmin").contains(method.getName())) {
+                RolesAllowed roles = method.getAnnotation(RolesAllowed.class);
+                assertTrue(method.getName(), Arrays.stream(roles.value()).anyMatch(role -> role.equals(Role.PROJECT_ADMIN) || role.equals(Role.PROJECT_ADMIN_ACTIVE)));
+            }
+        }
+    }
+
+    @Test
+    public void refundIsAllowedUnlessStatusKeepsFunds() throws Exception {
+        when(project.isFundingAllowed(anyString(), any())).thenReturn(false);
+        when(userStore.updateUserBalance(any(), any(), anyLong(), any())).thenReturn(new UserStore.UserAndIndexingFuture(MockModelUtil.getRandomUser(), null));
+        when(ideaStore.fundIdea(any(), any(), any(), anyLong(), any(), any())).thenReturn(new IdeaStore.IdeaTransactionAndIndexingFuture(
+                0L, idea("open", null), MockModelUtil.getRandomTransaction(), null));
+        VoteResource resource = init(new VoteResource());
+        givenIdea("missing", "missing");
+        assertStatus(Response.Status.BAD_REQUEST, () -> resource.ideaVoteUpdate(PROJECT_ID, IDEA_ID, IdeaVoteUpdate.builder().fundDiff(5L).build()));
+        assertAllowed(() -> resource.ideaVoteUpdate(PROJECT_ID, IDEA_ID, IdeaVoteUpdate.builder().fundDiff(-5L).build()));
+
+        IdeaStatus status = mock(IdeaStatus.class);
+        when(status.getDisableFunding()).thenReturn(true);
+        when(project.getStatus("open", "completed")).thenReturn(Optional.of(status));
+        givenIdea("open", "completed");
+        assertStatus(Response.Status.BAD_REQUEST, () -> resource.ideaVoteUpdate(PROJECT_ID, IDEA_ID, IdeaVoteUpdate.builder().fundDiff(-5L).build()));
+        verify(ideaStore, times(1)).fundIdea(any(), any(), any(), anyLong(), any(), any());
     }
 
     @Test
@@ -441,7 +516,7 @@ public class ContentIntegrityTest {
         IdeaResource resource = init(new IdeaResource());
         givenIdea("open", "frozen");
         assertStatus(Response.Status.FORBIDDEN, () -> resource.ideaUpdate(PROJECT_ID, IDEA_ID, IdeaUpdate.builder().title("title").build()));
-        verify(ideaStore, never()).updateIdea(anyString(), anyString(), any(IdeaUpdate.class));
+        verify(ideaStore, never()).updateIdeaByAuthor(anyString(), anyString(), any(IdeaUpdate.class), any());
         givenIdea("open", "active");
         resource.ideaUpdate(PROJECT_ID, IDEA_ID, IdeaUpdate.builder().title("title").build());
         givenIdea("missing", "missing");
@@ -449,7 +524,7 @@ public class ContentIntegrityTest {
         givenIdea("open", "frozen");
         givenModerator();
         resource.ideaUpdate(PROJECT_ID, IDEA_ID, IdeaUpdate.builder().title("title").build());
-        verify(ideaStore, times(3)).updateIdea(anyString(), anyString(), any(IdeaUpdate.class));
+        verify(ideaStore, times(3)).updateIdeaByAuthor(anyString(), anyString(), any(IdeaUpdate.class), any());
     }
 
     @Test

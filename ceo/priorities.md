@@ -54,7 +54,8 @@ GitHub are all built and have production credentials configured.
 - [ ] Merge + deploy the Slack/Jira fixes (P0).
 - [ ] Jira: refresh webhooks before their 30-day expiry (missing today; links go
       quiet after a month).
-- [ ] GitLab: outbound sync (ClearFlask → GitLab) is not wired; inbound works.
+- [ ] GitLab: outbound sync (ClearFlask → GitLab) of comments, statuses and
+      responses is wired, but not yet tried against a live GitLab project.
       October minutes recorded GitLab disabled pending credential maintenance, but
       production config now has it enabled. BOARD: confirm the maintenance was
       completed. Not listed as an integration until both are settled.
