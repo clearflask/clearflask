@@ -300,33 +300,26 @@ class PostEdit extends Component<Props & WithMediaQuery & WithTranslation<'app'>
             >Delete</SubmitButton>
             <SubmitButton color='primary' isSubmitting={this.state.isSubmitting} disabled={!canSubmit} onClick={() => {
               this.setState({ isSubmitting: true });
-              (isModOrAdminLoggedIn
-                ? this.props.server.dispatchAdmin().then(d => d.ideaUpdateAdmin({
-                  projectId: this.props.server.getProjectId(),
-                  ideaId: this.props.idea.ideaId,
-                  ideaUpdateAdmin: {
-                    title: this.state.title,
-                    description: this.state.description,
-                    response: this.state.response,
-                    statusId: this.state.statusId,
-                    tagIds: this.state.tagIds,
-                    fundGoal: !this.state.fundGoal ? undefined : +this.state.fundGoal,
-                    suppressNotifications: this.state.suppressNotifications,
-                    visibility: this.state.visibility,
-                    adminNotes: this.state.adminNotes,
-                    externalUrl: this.state.externalUrl,
-                  },
-                }))
-                : this.props.server.dispatch().then(d => d.ideaUpdate({
-                  projectId: this.props.server.getProjectId(),
-                  ideaId: this.props.idea.ideaId,
-                  ideaUpdate: {
-                    title: this.state.title,
-                    description: this.state.description,
-                    externalUrl: this.state.externalUrl,
-                  },
-                })))
-                .then(idea => {
+              postSave(
+                this.props.server,
+                this.props.idea.ideaId,
+                isModOrAdminLoggedIn ? {
+                  title: this.state.title,
+                  description: this.state.description,
+                  response: this.state.response,
+                  statusId: this.state.statusId,
+                  tagIds: this.state.tagIds,
+                  fundGoal: !this.state.fundGoal ? undefined : +this.state.fundGoal,
+                  suppressNotifications: this.state.suppressNotifications,
+                  visibility: this.state.visibility,
+                  adminNotes: this.state.adminNotes,
+                  externalUrl: this.state.externalUrl,
+                } : {
+                  title: this.state.title,
+                  description: this.state.description,
+                  externalUrl: this.state.externalUrl,
+                },
+                () => {
                   this.setState({
                     isSubmitting: false,
                     title: undefined,
@@ -341,8 +334,8 @@ class PostEdit extends Component<Props & WithMediaQuery & WithTranslation<'app'>
                     externalUrl: undefined,
                   });
                   this.props.onClose();
-                })
-                .catch(e => this.setState({ isSubmitting: false }))
+                },
+                () => this.setState({ isSubmitting: false }));
             }}>Save</SubmitButton>
           </DialogActions>
         </Dialog>
