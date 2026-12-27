@@ -53,6 +53,8 @@ public class FakeStripe implements AutoCloseable {
     /** Error returned for {@link #failOn} instead of a server error */
     public volatile String failWith = null;
     public volatile int failStatus = 404;
+    /** Products and prices are listed one per page, and any page after the first fails */
+    public volatile boolean failNextPages = false;
     /** Resuming leaves the subscription paused with an open invoice of this id */
     public volatile String unpaidInvoiceOnResume = null;
     public final Map<String, List<String>> attachedPaymentMethods = new ConcurrentHashMap<>();
@@ -167,6 +169,10 @@ public class FakeStripe implements AutoCloseable {
         String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
         Map<String, String> params = parse("GET".equals(method) ? exchange.getRequestURI().getRawQuery() : body);
         String key = exchange.getRequestHeaders().getFirst("Idempotency-Key");
+        if (params.containsKey("starting_after")) {
+            respond(exchange, 500, "{\"error\":{\"type\":\"api_error\",\"message\":\"failed by test\"}}");
+            return;
+        }
         if (failOn != null && (method + " " + path).startsWith(failOn) || key != null && failedKeys.contains(key)) {
             if (failWith != null) {
                 respond(exchange, failStatus, failWith);
@@ -181,7 +187,14 @@ public class FakeStripe implements AutoCloseable {
         String response = key == null ? null : replays.get(key);
         if (response == null) {
             requests.add(new Request(method, path, params));
-            response = process(method, path, params).toString();
+            JsonObject result = process(method, path, params);
+            if (failNextPages && "GET".equals(method) && (path.equals("/v1/products") || path.equals("/v1/prices"))) {
+                JsonObject firstPage = list(List.of(result.getAsJsonArray("data").get(0).getAsJsonObject()));
+                firstPage.addProperty("has_more", true);
+                firstPage.addProperty("url", path);
+                result = firstPage;
+            }
+            response = result.toString();
             if (key != null) {
                 replays.put(key, response);
             }

@@ -102,6 +102,34 @@ public class StripePriceTest {
         }
     }
 
+    @Test(timeout = 30_000L)
+    public void newerPriceThatCannotBeArchivedIsNotCharged() throws Exception {
+        JsonObject stuck = stripe.addPrice("price_stuck", "cloud-monthly2", 3900, 4);
+        stripe.failOn = "POST /v1/prices/price_stuck";
+        provision();
+        assertTrue(stuck.get("active").getAsBoolean());
+        assertFalse(stripe.prices.get("price_cloud-monthly2").get("active").getAsBoolean());
+        String charged = stripeBilling.resolvePriceId("cloud-monthly2").orElseThrow();
+        assertEquals(2900, stripe.prices.get(charged).get("unit_amount").getAsLong());
+        assertEquals(29L, shownPrice());
+
+        int count = stripe.prices.size();
+        provision();
+        assertEquals(count, stripe.prices.size());
+        assertEquals(Optional.of(charged), stripeBilling.resolvePriceId("cloud-monthly2"));
+    }
+
+    @Test(timeout = 30_000L)
+    public void failureOfLaterPageIsHandledLikeOfFirst() {
+        assertEquals(1, planStore.getAccountChangePlanOptions("acct").size());
+        stripe.addPrice("price_first", "cloud-yearly", 100, 5);
+        stripe.failNextPages = true;
+        assertEquals(1, planStore.getAccountChangePlanOptions("acct").size());
+        // Found on the first page
+        assertEquals(Optional.of("price_first"), stripeBilling.resolvePriceId("cloud-yearly"));
+        assertEquals(Optional.empty(), stripeBilling.resolvePriceId("cloud-monthly2"));
+    }
+
     private void provision() throws Exception {
         provisioner.upsertPrices(StripeProvisioner.PLAN_SPECS.stream()
                 .collect(Collectors.toMap(StripeProvisioner.PlanSpec::getPlanId, spec -> "prod_" + spec.getPlanId())), new StringBuilder());

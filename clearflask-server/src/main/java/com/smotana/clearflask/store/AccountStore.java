@@ -22,6 +22,7 @@ import io.dataspray.singletable.DynamoTable;
 import lombok.*;
 
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.Collection;
 import java.util.Map;
 import java.util.Optional;
@@ -89,6 +90,9 @@ public interface AccountStore {
 
     Account setStripeCustomerId(String accountId, Optional<String> stripeCustomerIdOpt);
 
+    /** Empty, and nothing changed, if the account is already linked to a customer. */
+    Optional<Account> linkStripeCustomer(String accountId, String stripeCustomerId);
+
     AccountAndIndexingFuture updateName(String accountId, String name);
 
     Account updatePassword(String accountId, String password, Optional<String> sessionToLeaveOpt);
@@ -127,7 +131,7 @@ public interface AccountStore {
 
     Account setWeeklyDigestOptOut(String accountId, ImmutableSet<String> digestOptOutForProjectIds);
 
-    Account setTrialReminderSent(String accountId);
+    Account setTrialReminderSent(String accountId, Instant trialEnd);
 
     Account setProjectDeletionReminderSent(String accountId);
 
@@ -291,6 +295,12 @@ public interface AccountStore {
         Long emailVerificationResendAfter;
         Instant emailVerificationSentAt;
 
+        /**
+         * End of the trial that {@link #trialEndingReminderSent} is about, an account can have another trial later.
+         * Null if the reminder was sent before this was stored.
+         */
+        Instant trialEndingReminderSentFor;
+
         public Account(String accountId, String email, SubscriptionStatus status, String apiKey,
                 String planid, Instant created, String name, String password,
                 ImmutableSet<String> projectIds, ImmutableSet<String> externalProjectIds,
@@ -301,7 +311,7 @@ public interface AccountStore {
             this(accountId, email, status, apiKey, planid, created, name, password, projectIds,
                     externalProjectIds, oauthGuid, attrs, addons, requestedRecurringPrice,
                     digestOptOutForProjectIds, trialEndingReminderSent, projectDeletionReminderSent,
-                    stripeCustomerId, statusChangedAt, passwordResetGeneration, null, null, null, null, null);
+                    stripeCustomerId, statusChangedAt, passwordResetGeneration, null, null, null, null, null, null);
         }
 
         /**
@@ -317,6 +327,17 @@ public interface AccountStore {
                         .getSelfhostEntitlementStatus(planid);
             }
             return status;
+        }
+
+        /** Whether the reminder was sent for the trial with this end. */
+        public boolean isRemindedOfTrialEnd(Instant trialEnd) {
+            if (!Boolean.TRUE.equals(trialEndingReminderSent)) {
+                return false;
+            }
+            return trialEndingReminderSentFor != null
+                    ? !trialEnd.isAfter(trialEndingReminderSentFor.plus(1, ChronoUnit.DAYS))
+                    // Trials take 14 days, only the first one ends this soon after the signup
+                    : trialEnd.isBefore(created.plus(21, ChronoUnit.DAYS));
         }
 
         /**

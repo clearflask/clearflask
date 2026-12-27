@@ -81,8 +81,11 @@ public class StripeBillingFlowTest {
                 .thenAnswer(i -> update(i.getArgument(0), a -> a.toBuilder().status(i.getArgument(1)).build()));
         when(accountStore.setStripeCustomerId(anyString(), any())).thenAnswer(i -> update(i.getArgument(0), a -> a.toBuilder()
                 .stripeCustomerId(i.<Optional<String>>getArgument(1).orElse(null)).build()).getAccount());
-        when(accountStore.setTrialReminderSent(anyString()))
-                .thenAnswer(i -> update(i.getArgument(0), a -> a.toBuilder().trialEndingReminderSent(true).build()).getAccount());
+        when(accountStore.linkStripeCustomer(anyString(), anyString())).thenAnswer(i -> accounts.get(i.<String>getArgument(0)).getStripeCustomerId() == null
+                ? Optional.of(update(i.getArgument(0), a -> a.toBuilder().stripeCustomerId(i.getArgument(1)).build()).getAccount())
+                : Optional.empty());
+        when(accountStore.setTrialReminderSent(anyString(), any())).thenAnswer(i -> update(i.getArgument(0), a -> a.toBuilder()
+                .trialEndingReminderSent(true).trialEndingReminderSentFor(i.getArgument(1)).build()).getAccount());
 
         StripeBilling.Config stripeConfig = mock(StripeBilling.Config.class);
         when(stripeConfig.defaultTrialDays()).thenReturn(14L);
@@ -213,6 +216,8 @@ public class StripeBillingFlowTest {
     @Test(timeout = 30_000L)
     public void endedSubscriptionStatusDependsOnHowItEnded() throws Exception {
         addAccount("cloud-monthly2", ACTIVENORENEWAL, "cus_1");
+        assertEquals(NOPAYMENTMETHOD, currentStatus());
+        addAccount("cloud-monthly2", BLOCKED, "cus_1");
         assertEquals(BLOCKED, currentStatus());
 
         JsonObject sub = stripe.addSubscription("sub_1", "cus_1", "acct", "cloud-monthly2", "canceled", 1);
@@ -591,6 +596,86 @@ public class StripeBillingFlowTest {
         assertEquals(200, deliver("customer.subscription.trial_will_end", sub));
         assertEquals(200, deliver("customer.subscription.trial_will_end", sub));
         verify(notifications).onTrialEnding(any(), eq(Instant.ofEpochSecond(1893456000L)));
+    }
+
+    @Test(timeout = 30_000L)
+    public void anotherTrialIsRemindedOf() throws Exception {
+        addAccount("cloud-monthly2", ACTIVETRIAL, "cus_1");
+        Instant end = Instant.now().plus(Duration.ofDays(3)).truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        JsonObject sub = stripe.addSubscription("sub_1", "cus_1", "acct", "cloud-monthly2", "trialing", 1);
+        sub.addProperty("trial_end", end.getEpochSecond());
+        assertEquals(Optional.of(end), router.getTrialEnd("acct"));
+
+        // Sent before the end of the trial was stored with it
+        accounts.computeIfPresent("acct", (id, a) -> a.toBuilder().trialEndingReminderSent(true)
+                .created(end.minus(Duration.ofDays(14))).build());
+        assertEquals(200, deliver("customer.subscription.trial_will_end", sub));
+        verify(notifications, never()).onTrialEnding(any(), any());
+        accounts.computeIfPresent("acct", (id, a) -> a.toBuilder().created(end.minus(Duration.ofDays(28))).build());
+        assertEquals(200, deliver("customer.subscription.trial_will_end", sub));
+        assertEquals(200, deliver("customer.subscription.trial_will_end", sub));
+        verify(notifications).onTrialEnding(any(), eq(end));
+
+        Instant nextEnd = end.plus(Duration.ofDays(14));
+        sub.addProperty("trial_end", nextEnd.getEpochSecond());
+        assertEquals(200, deliver("customer.subscription.trial_will_end", sub));
+        verify(notifications).onTrialEnding(any(), eq(nextEnd));
+    }
+
+    @Test(timeout = 30_000L)
+    public void checkoutReplacesTrialCreatedWhileItWasOpen() throws Exception {
+        checkoutAfterRetriedSignup(false);
+    }
+
+    @Test(timeout = 30_000L)
+    public void checkoutDoesNotReplaceTrialWithPaymentMethod() throws Exception {
+        checkoutAfterRetriedSignup(true);
+    }
+
+    private void checkoutAfterRetriedSignup(boolean hasPaymentMethod) throws Exception {
+        signedUp(Duration.ofDays(1));
+        assertTrue(stripeBilling.retrySignup(accounts.get("acct")));
+        String retriedCustomer = accounts.get("acct").getStripeCustomerId();
+        JsonObject retried = stripe.subscriptions.values().iterator().next();
+        if (hasPaymentMethod) {
+            stripe.attachedPaymentMethods.put(retriedCustomer, List.of("pm_1"));
+        }
+        JsonObject bought = stripe.addSubscription("sub_bought", "cus_bought", "acct", "cloud-yearly", "trialing", 9);
+        bought.addProperty("default_payment_method", "pm_bought");
+        stripe.addCompletedSession("cs_done", "cus_bought", "sub_bought", "acct");
+
+        assertEquals(200, deliver("customer.subscription.created", bought));
+        assertEquals(200, deliver("checkout.session.completed", stripe.sessions.get("cs_done")));
+        assertEquals(200, deliver("customer.subscription.deleted", hasPaymentMethod ? bought : retried));
+        stripeBilling.finalizeCheckoutSession("cs_done");
+        assertEquals(hasPaymentMethod ? retriedCustomer : "cus_bought", accounts.get("acct").getStripeCustomerId());
+        assertEquals(hasPaymentMethod ? "trialing" : "canceled", retried.get("status").getAsString());
+        assertEquals(hasPaymentMethod ? "canceled" : "trialing", bought.get("status").getAsString());
+        assertEquals(hasPaymentMethod ? 0 : 1, stripe.requests("POST", "/v1/customers/cus_bought").size());
+        assertAccount(hasPaymentMethod ? "cloud-monthly2" : "cloud-yearly", ACTIVETRIAL);
+    }
+
+    @Test(timeout = 30_000L)
+    public void retriedSignupKeepsCustomerLinkedMeanwhile() throws Exception {
+        signedUp(Duration.ofDays(1));
+        doAnswer(i -> {
+            accounts.computeIfPresent("acct", (id, a) -> a.toBuilder().stripeCustomerId("cus_bought").build());
+            return Optional.empty();
+        }).when(accountStore).linkStripeCustomer(anyString(), anyString());
+        assertStatus(Response.Status.CONFLICT, () -> stripeBilling.retrySignup(accounts.get("acct")));
+        assertEquals("cus_bought", accounts.get("acct").getStripeCustomerId());
+        assertTrue(stripe.subscriptions.isEmpty());
+    }
+
+    @Test(timeout = 30_000L)
+    public void signupWithoutSubscriptionLacksPaymentMethodAfterTrial() throws Exception {
+        signedUp(Duration.ofDays(1));
+        stripe.prices.clear();
+        assertFalse(stripeBilling.retrySignup(accounts.get("acct")));
+        assertNotNull(accounts.get("acct").getStripeCustomerId());
+        accounts.computeIfPresent("acct", (id, a) -> a.toBuilder().created(Instant.now().minus(Duration.ofDays(15))).build());
+        openBillingPage();
+        assertAccount("cloud-monthly2", NOPAYMENTMETHOD);
     }
 
     @Test(timeout = 30_000L)

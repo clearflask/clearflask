@@ -22,6 +22,7 @@ import org.killbill.billing.client.model.gen.PaymentMethod;
 import org.killbill.billing.client.model.gen.PlanDetail;
 import org.killbill.billing.client.model.gen.Subscription;
 
+import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -180,6 +181,11 @@ public class BillingRouter implements Billing {
     @Override
     public Subscription getSubscription(String accountId) {
         return pick(accountId).getSubscription(accountId);
+    }
+
+    @Override
+    public Optional<Instant> getTrialEnd(String accountId) {
+        return pick(accountId).getTrialEnd(accountId);
     }
 
     @Override

@@ -52,8 +52,8 @@ import static com.smotana.clearflask.api.model.SubscriptionStatus.NOPAYMENTMETHO
  *       status doesn't suddenly lock paying customers out. Mirrors KillBill's safe-fallback
  *       choice (see {@code KillBilling.getEntitlementStatus} default branch).
  *   <li>{@code null} subscription (no sub object at all) &mdash; {@link SubscriptionStatus#BLOCKED}.
- *       Distinct from the unknown-status case: no sub means no billing relationship and the
- *       caller is responsible for surfacing this.
+ *       Distinct from the unknown-status case: no sub means no billing relationship.
+ *       {@link StripeBilling#getEntitlementStatus} handles this case itself.
  * </ul>
  *
  * <p>{@link SubscriptionStatus#LIMITED} overlay: when {@code isLimited} returns true for an

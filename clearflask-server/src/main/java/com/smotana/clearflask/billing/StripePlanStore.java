@@ -141,7 +141,7 @@ public class StripePlanStore extends ManagedService implements PlanStore {
             lastLoadedPlans = result;
             plansCache.put("ALL", result);
             return result;
-        } catch (StripeException ex) {
+        } catch (StripeException | RuntimeException ex) { // Paging wraps the exception
             log.warn("Stripe: failed to load plan list, using the previous one", ex);
             ImmutableList<Plan> result = lastLoadedPlans;
             failureCache.put("ALL", result);

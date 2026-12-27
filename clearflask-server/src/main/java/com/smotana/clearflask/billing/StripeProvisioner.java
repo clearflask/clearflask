@@ -261,8 +261,13 @@ public class StripeProvisioner {
             if (matchOpt.isPresent()) {
                 report.append("  Price ").append(spec.getPlanId()).append(" OK id=")
                         .append(matchOpt.get().getId()).append("\n");
-                archivePrices(spec, existing, matchOpt.get(), report);
-                continue;
+                boolean isCharged = archivePrices(spec, existing, matchOpt.get(), report).stream()
+                        .noneMatch(price -> StripeBilling.createdAt(price) >= StripeBilling.createdAt(matchOpt.get()));
+                if (isCharged) {
+                    continue;
+                }
+                // A newer price that stays active would be charged, replace the matching one by an even newer one
+                existing = List.of(matchOpt.get());
             }
             String productId = planIdToProductId.get(spec.getPlanId());
             PriceCreateParams params = PriceCreateParams.builder()
@@ -283,8 +288,13 @@ public class StripeProvisioner {
         stripeBilling.invalidatePrices();
     }
 
-    /** New subscriptions use the newest active price. Subscriptions on an archived price keep it. */
-    private void archivePrices(PlanSpec spec, List<Price> prices, Price keep, StringBuilder report) {
+    /**
+     * New subscriptions use the newest active price. Subscriptions on an archived price keep it.
+     *
+     * @return prices that could not be archived, e.g. because they are the default price of the product
+     */
+    private List<Price> archivePrices(PlanSpec spec, List<Price> prices, Price keep, StringBuilder report) {
+        List<Price> failed = new ArrayList<>();
         for (Price price : prices) {
             if (price.getId().equals(keep.getId())) continue;
             try {
@@ -292,11 +302,13 @@ public class StripeProvisioner {
                 report.append("  Price ").append(spec.getPlanId()).append(" ARCHIVED id=")
                         .append(price.getId()).append("\n");
             } catch (StripeException ex) {
+                failed.add(price);
                 log.warn("Failed to archive price {} of plan {}", price.getId(), spec.getPlanId(), ex);
                 report.append("  WARNING: Price ").append(spec.getPlanId()).append(" id=").append(price.getId())
                         .append(" could not be archived, please archive it in Stripe: ").append(ex.getMessage()).append("\n");
             }
         }
+        return failed;
     }
 
     private void attachFeaturesToProducts(Map<String, String> planIdToProductId,

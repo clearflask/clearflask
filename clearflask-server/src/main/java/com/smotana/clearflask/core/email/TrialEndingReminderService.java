@@ -136,13 +136,12 @@ public class TrialEndingReminderService extends ManagedService {
         if (!SubscriptionStatus.ACTIVETRIAL.equals(account.getStatus())) {
             return;
         }
-        if (Boolean.TRUE.equals(account.getTrialEndingReminderSent())) {
-            return;
-        }
-
         // Sanity check, some old accounts have subscription already blocked but account status is not updated
         Subscription subscription = billing.getSubscription(account.getAccountId());
         if (subscription.getPhaseType() != PhaseType.TRIAL) {
+            if (Boolean.TRUE.equals(account.getTrialEndingReminderSent())) {
+                return;
+            }
             SubscriptionStatus newStatus = billing.updateAndGetEntitlementStatus(
                     account.getStatus(),
                     billing.getAccount(account.getAccountId()),
@@ -157,6 +156,22 @@ public class TrialEndingReminderService extends ManagedService {
             return;
         }
 
+        Instant trialEnd = billing.getTrialEnd(account.getAccountId())
+                .orElseGet(() -> getTrialEndFromEvents(subscription));
+        if (account.isRemindedOfTrialEnd(trialEnd)) {
+            return;
+        }
+
+        int sendDaysBeforeEnd = config.sendDaysBeforeEnd();
+        if (Instant.now().plus(sendDaysBeforeEnd, ChronoUnit.DAYS).isBefore(trialEnd)) {
+            return;
+        }
+
+        account = accountStore.setTrialReminderSent(account.getAccountId(), trialEnd);
+        notificationService.onTrialEnding(account, trialEnd);
+    }
+
+    private Instant getTrialEndFromEvents(Subscription subscription) {
         org.joda.time.LocalDate trialEndLocalDate = subscription.getEvents()
                 .stream()
                 .filter(e -> e.getPhase() != null && e.getPhase().contains("evergreen")
@@ -168,17 +183,9 @@ public class TrialEndingReminderService extends ManagedService {
                         .orElseGet(subscription::getStartDate)
                         .plusDays(14));
         // Same zone as the email uses to print the date
-        Instant trialEnd = LocalDate.of(trialEndLocalDate.getYear(), trialEndLocalDate.getMonthOfYear(), trialEndLocalDate.getDayOfMonth())
+        return LocalDate.of(trialEndLocalDate.getYear(), trialEndLocalDate.getMonthOfYear(), trialEndLocalDate.getDayOfMonth())
                 .atStartOfDay(ZoneId.of(configApp.zoneId()))
                 .toInstant();
-
-        int sendDaysBeforeEnd = config.sendDaysBeforeEnd();
-        if (Instant.now().plus(sendDaysBeforeEnd, ChronoUnit.DAYS).isBefore(trialEnd)) {
-            return;
-        }
-
-        account = accountStore.setTrialReminderSent(account.getAccountId());
-        notificationService.onTrialEnding(account, trialEnd);
     }
 
     private ZonedDateTime now() {

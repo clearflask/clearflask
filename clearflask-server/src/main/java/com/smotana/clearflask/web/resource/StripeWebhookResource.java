@@ -46,6 +46,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.Map;
 import java.util.Optional;
 
@@ -271,18 +272,19 @@ public class StripeWebhookResource {
         AccountStore.Account account = stripeBilling.findOrLinkAccount(
                 sub.getCustomer(), sub.getMetadata(), !StripeBilling.isEnded(sub)).orElse(null);
         if (account == null) return;
+        Instant trialEnd = Instant.ofEpochSecond(sub.getTrialEnd());
         account = accountStore.getAccount(account.getAccountId(), false).orElse(null);
         // Subscriptions migrated from KillBill are paid for until the end of what Stripe considers a trial, so
         // their account is not in a trial. TrialEndingReminderService sends the same reminder.
         if (account == null
                 || !SubscriptionStatus.ACTIVETRIAL.equals(account.getStatus())
                 || Boolean.TRUE.equals(sub.getCancelAtPeriodEnd())
-                || Boolean.TRUE.equals(account.getTrialEndingReminderSent())
+                || account.isRemindedOfTrialEnd(trialEnd)
                 || StripeBilling.isMigratedFromKillBill(sub)) {
             return;
         }
-        account = accountStore.setTrialReminderSent(account.getAccountId());
-        notificationService.onTrialEnding(account, java.time.Instant.ofEpochSecond(sub.getTrialEnd()));
+        account = accountStore.setTrialReminderSent(account.getAccountId(), trialEnd);
+        notificationService.onTrialEnding(account, trialEnd);
     }
 
     private void onInvoicePaymentSucceeded(Event event) {

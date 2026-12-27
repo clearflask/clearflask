@@ -16,6 +16,7 @@ import org.killbill.billing.client.model.gen.PaymentMethod;
 import org.killbill.billing.client.model.gen.PlanDetail;
 import org.killbill.billing.client.model.gen.Subscription;
 
+import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -36,6 +37,11 @@ public interface Billing {
     Subscription getSubscription(String accountId);
 
     Optional<String> getEndOfTermChangeToPlanId(Subscription subscription);
+
+    /** Exact end of a running trial. Dates of the subscription have no time zone. */
+    default Optional<Instant> getTrialEnd(String accountId) {
+        return Optional.empty();
+    }
 
     SubscriptionStatus getEntitlementStatus(Account account, Subscription subscription);
 
