@@ -75,7 +75,7 @@ import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
-import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
@@ -151,9 +151,12 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
         jiraAuthorizationSchema = singleTable.parseTableSchema(JiraAuthorization.class);
         jiraWebhookSchema = singleTable.parseTableSchema(JiraWebhook.class);
 
-        executor = MoreExecutors.listeningDecorator(new ThreadPoolExecutor(
-                2, Integer.MAX_VALUE, 60L, TimeUnit.SECONDS, new SynchronousQueue<>(),
-                new ThreadFactoryBuilder().setNameFormat("JiraStoreImpl-worker-%d").build()));
+        // Pool only grows past its core size once the queue is full, so the core size is the limit
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                20, 20, 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(),
+                new ThreadFactoryBuilder().setNameFormat("JiraStoreImpl-worker-%d").build());
+        pool.allowCoreThreadTimeOut(true);
+        executor = MoreExecutors.listeningDecorator(pool);
     }
 
     @Override
@@ -790,7 +793,9 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
                     mappedCfStatusId = jiraConfig.getStatusSync().getDefaultCfStatusId();
                 }
 
-                if (mappedCfStatusId != null && !mappedCfStatusId.equals(idea.getStatusId())) {
+                if (mappedCfStatusId != null
+                        && !mappedCfStatusId.equals(idea.getStatusId())
+                        && project.getStatus(idea.getCategoryId(), mappedCfStatusId).isPresent()) {
                     builder.statusId(mappedCfStatusId);
                     changed = true;
                     log.info("Synced Jira status '{}' to ClearFlask status '{}' for idea {}",
