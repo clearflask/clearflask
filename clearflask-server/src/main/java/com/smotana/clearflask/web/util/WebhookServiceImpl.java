@@ -3,6 +3,7 @@
 package com.smotana.clearflask.web.util;
 
 import com.google.common.base.Charsets;
+import com.google.common.collect.ConcurrentHashMultiset;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Maps;
 import com.google.common.util.concurrent.*;
@@ -36,7 +37,8 @@ import org.apache.http.entity.StringEntity;
 import org.apache.http.impl.client.CloseableHttpClient;
 
 import java.util.Map;
-import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
@@ -48,6 +50,17 @@ public class WebhookServiceImpl extends ManagedService implements WebhookService
     public interface Config {
         @DefaultValue("false")
         boolean enabled();
+
+        @DefaultValue("20")
+        int maxThreads();
+
+        /** Events waiting for a free thread, further events are dropped. */
+        @DefaultValue("5000")
+        int queueSize();
+
+        /** Keeps a single project from occupying the entire queue. */
+        @DefaultValue("1000")
+        int maxPendingEventsPerProject();
     }
 
     @Inject
@@ -63,12 +76,16 @@ public class WebhookServiceImpl extends ManagedService implements WebhookService
 
     private ListeningExecutorService executor;
     private CloseableHttpClient client;
+    private final ConcurrentHashMultiset<String> pendingEventsByProject = ConcurrentHashMultiset.create();
 
     @Override
     protected void serviceStart() throws Exception {
-        executor = MoreExecutors.listeningDecorator(new ThreadPoolExecutor(
-                2, Integer.MAX_VALUE, 60L, TimeUnit.SECONDS, new SynchronousQueue<>(),
-                new ThreadFactoryBuilder().setNameFormat("WebhookServiceImpl-worker-%d").build()));
+        // Pool only grows past its core size once the queue is full, so the core size is the limit
+        ThreadPoolExecutor threadPoolExecutor = new ThreadPoolExecutor(
+                config.maxThreads(), config.maxThreads(), 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(config.queueSize()),
+                new ThreadFactoryBuilder().setNameFormat("WebhookServiceImpl-worker-%d").build());
+        threadPoolExecutor.allowCoreThreadTimeOut(true);
+        executor = MoreExecutors.listeningDecorator(threadPoolExecutor);
         client = outboundUrlGuard.newClientBuilder().build();
     }
 
@@ -256,7 +273,7 @@ public class WebhookServiceImpl extends ManagedService implements WebhookService
         if (listeners.isEmpty()) {
             return Futures.immediateFuture(null);
         } else {
-            return submit(() -> {
+            return submit(projectId, () -> {
                 String payload = gson.toJson(payloadSupplier.get());
                 for (WebhookListener listener : listeners) {
                     try {
@@ -291,17 +308,38 @@ public class WebhookServiceImpl extends ManagedService implements WebhookService
         }
     }
 
-    private ListenableFuture<Void> submit(Runnable task) {
-        return executor.submit(() -> {
-            try {
-                task.run();
-            } catch (Throwable th) {
-                if (LogUtil.rateLimitAllowLog("webhookService-submit-failed")) {
-                    log.warn("Failed to complete task", th);
+    /**
+     * Must not throw, a dropped event should not fail the user's request that caused it.
+     */
+    private ListenableFuture<Void> submit(String projectId, Runnable task) {
+        if (pendingEventsByProject.add(projectId, 1) >= config.maxPendingEventsPerProject()) {
+            pendingEventsByProject.remove(projectId);
+            return dropped(projectId);
+        }
+        try {
+            return executor.submit(() -> {
+                try {
+                    task.run();
+                } catch (Throwable th) {
+                    if (LogUtil.rateLimitAllowLog("webhookService-submit-failed")) {
+                        log.warn("Failed to complete task", th);
+                    }
+                } finally {
+                    pendingEventsByProject.remove(projectId);
                 }
-            }
-            return null;
-        });
+                return null;
+            });
+        } catch (RejectedExecutionException ex) {
+            pendingEventsByProject.remove(projectId);
+            return dropped(projectId);
+        }
+    }
+
+    private ListenableFuture<Void> dropped(String projectId) {
+        if (LogUtil.rateLimitAllowLog("webhookService-event-dropped")) {
+            log.warn("Too many pending webhook events, dropping event for projectId {}", projectId);
+        }
+        return Futures.immediateFuture(null);
     }
 
     public static Module module() {

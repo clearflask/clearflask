@@ -82,6 +82,13 @@ public class DynamoProjectStore implements ProjectStore {
 
         @DefaultValue("P1D")
         Duration invitationExpireAfterAccepted();
+
+        /**
+         * Maximum number of webhook listeners per project across all event types. Projects already above it keep
+         * their listeners but cannot add more.
+         */
+        @DefaultValue("100")
+        int webhookListenersMax();
     }
 
     @Inject
@@ -425,7 +432,14 @@ public class DynamoProjectStore implements ProjectStore {
 
     @Override
     public void addWebhookListener(String projectId, WebhookListener listener) {
-        updateWebhookListener(projectId, listener, true);
+        try {
+            updateWebhookListener(projectId, listener, true);
+        } catch (ConditionalCheckFailedException ex) {
+            if (!getProject(projectId, false).isPresent()) {
+                throw new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner", ex);
+            }
+            throw new ApiException(Response.Status.BAD_REQUEST, "Maximum number of webhook listeners reached, please remove unused ones", ex);
+        }
     }
 
     @Override
@@ -438,10 +452,21 @@ public class DynamoProjectStore implements ProjectStore {
                 .withPrimaryKey(projectSchema.primaryKey(Map.of("projectId", projectId)))
                 .withConditionExpression("attribute_exists(#partitionKey)")
                 .withUpdateExpression((set ? "ADD" : "DELETE") + " #webhookListeners :webhookListener")
+        String packedListener = packWebhookListener(listener);
+        ValueMap valueMap = new ValueMap().withStringSet(":webhookListener", packedListener);
+        String conditionExpression = "attribute_exists(#partitionKey)";
+        if (set) {
+            // Subscribing an existing listener again must keep succeeding even when at the limit
+            conditionExpression += " AND (attribute_not_exists(#webhookListeners)"
+                    + " OR size(#webhookListeners) < :listenersMax"
+                    + " OR contains(#webhookListeners, :listener))";
+            valueMap.withInt(":listenersMax", config.webhookListenersMax())
+                    .withString(":listener", packedListener);
+        }
                 .withNameMap(new NameMap()
                         .with("#webhookListeners", "webhookListeners")
                         .with("#partitionKey", projectSchema.partitionKeyName()))
-                .withValueMap(new ValueMap().withStringSet(":webhookListener", packWebhookListener(listener)))
+                .withValueMap(valueMap)
                 .withReturnValues(ReturnValue.ALL_NEW));
         projectCache.invalidate(projectId);
     }
