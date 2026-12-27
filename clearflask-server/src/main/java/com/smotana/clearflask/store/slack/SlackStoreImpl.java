@@ -1521,7 +1521,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
     }
 
     @Override
-    public ListenableFuture<Optional<SlackMessageResult>> cfPostStatusChangedAsync(Project project, IdeaModel idea) {
+    public ListenableFuture<Optional<SlackMessageResult>> cfPostStatusChangedAsync(Project project, IdeaModel idea, boolean suppressNotifications) {
         if (!config.enabled()) {
             return Futures.immediateFuture(Optional.empty());
         }
@@ -1556,6 +1556,9 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         }
 
         SlackMessageMapping mapping = mappingOpt.get();
+        if (suppressNotifications && isPostOfSlackMessage(mapping)) {
+            return Futures.immediateFuture(Optional.empty());
+        }
 
         return submit(() -> {
             Optional<SlackClientProvider.SlackClientWithRateLimiter> clientOpt = slackClientProvider.getClient(project.getProjectId());
@@ -1586,7 +1589,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                 if (!response.isOk()) {
                     if ("cant_update_message".equals(response.getError())) {
                         // Sent by a bot connected earlier
-                        return postStatusReply(project, idea, mapping, client);
+                        return suppressNotifications ? Optional.empty() : postStatusReply(project, idea, mapping, client);
                     }
                     log.warn("Failed to update Slack message for project {} post {}: {}",
                             project.getProjectId(), idea.getIdeaId(), response.getError());

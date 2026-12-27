@@ -147,8 +147,10 @@ public interface SlackStore {
     /**
      * Post status changed → update Slack message, or reply to it if it was written by someone else.
      * Only updates if syncStatusUpdates is enabled for the category's channel link.
+     *
+     * @param suppressNotifications Do not reply, since Slack notifies everyone in the thread
      */
-    ListenableFuture<Optional<SlackMessageResult>> cfPostStatusChangedAsync(Project project, IdeaModel idea);
+    ListenableFuture<Optional<SlackMessageResult>> cfPostStatusChangedAsync(Project project, IdeaModel idea, boolean suppressNotifications);
 
     /**
      * Admin response added → post as thread reply in Slack.

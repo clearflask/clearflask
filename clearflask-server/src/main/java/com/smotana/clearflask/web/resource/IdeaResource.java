@@ -729,7 +729,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
             jiraStore.cfStatusAndOrResponseChangedAsync(project, idea, statusChanged, responseChanged);
         }
         if (isStatusDifferent) {
-            slackStore.cfPostStatusChangedAsync(project, idea);
+            slackStore.cfPostStatusChangedAsync(project, idea, !notifyStatusChanged);
         }
         if (responseChanged) {
             slackStore.cfResponseChangedAsync(project, idea);

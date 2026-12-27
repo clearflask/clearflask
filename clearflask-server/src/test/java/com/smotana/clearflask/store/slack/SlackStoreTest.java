@@ -387,7 +387,9 @@ public class SlackStoreTest extends AbstractTest {
         mockPostMessage("100.2");
 
         IdeaModel idea = idea(postId, null).toBuilder().statusId("done").build();
-        assertEquals("100.1", store.cfPostStatusChangedAsync(project, idea).get(5, TimeUnit.SECONDS).get().getThreadTs());
+        assertFalse(store.cfPostStatusChangedAsync(project, idea, true).get(5, TimeUnit.SECONDS).isPresent());
+        verify(client, never()).chatPostMessage(anyConfigurator(ChatPostMessageRequest.ChatPostMessageRequestBuilder.class));
+        assertEquals("100.1", store.cfPostStatusChangedAsync(project, idea, false).get(5, TimeUnit.SECONDS).get().getThreadTs());
         verify(client, never()).chatUpdate(anyConfigurator(ChatUpdateRequest.ChatUpdateRequestBuilder.class));
         ArgumentCaptor<RequestConfigurator<ChatPostMessageRequest.ChatPostMessageRequestBuilder>> request = ArgumentCaptor.forClass(RequestConfigurator.class);
         verify(client).chatPostMessage(request.capture());
@@ -399,10 +401,12 @@ public class SlackStoreTest extends AbstractTest {
         ChatUpdateResponse update = new ChatUpdateResponse();
         update.setOk(true);
         when(client.chatUpdate(anyConfigurator(ChatUpdateRequest.ChatUpdateRequestBuilder.class))).thenReturn(update);
-        assertNull(store.cfPostStatusChangedAsync(project, portalIdea).get(5, TimeUnit.SECONDS).get().getThreadTs());
+        assertNull(store.cfPostStatusChangedAsync(project, portalIdea, false).get(5, TimeUnit.SECONDS).get().getThreadTs());
+        assertNull(store.cfPostStatusChangedAsync(project, portalIdea, true).get(5, TimeUnit.SECONDS).get().getThreadTs());
         update.setOk(false);
         update.setError("cant_update_message");
-        assertEquals("100.2", store.cfPostStatusChangedAsync(project, portalIdea).get(5, TimeUnit.SECONDS).get().getThreadTs());
+        assertFalse(store.cfPostStatusChangedAsync(project, portalIdea, true).get(5, TimeUnit.SECONDS).isPresent());
+        assertEquals("100.2", store.cfPostStatusChangedAsync(project, portalIdea, false).get(5, TimeUnit.SECONDS).get().getThreadTs());
     }
 
     @Test(timeout = 20_000L)
@@ -537,7 +541,7 @@ public class SlackStoreTest extends AbstractTest {
             Project project = project(config("p", slack(TEAM).toBuilder().channelLinks(links).build()));
             assertFalse(store.cfCommentCreatedAsync(project, idea, comment, user()).get().isPresent());
             assertFalse(store.cfCommentUpdatedAsync(project, idea, comment, user()).get().isPresent());
-            assertFalse(store.cfPostStatusChangedAsync(project, idea).get().isPresent());
+            assertFalse(store.cfPostStatusChangedAsync(project, idea, false).get().isPresent());
             assertFalse(store.cfResponseChangedAsync(project, idea).get().isPresent());
         }
         verifyNoInteractions(client);
@@ -644,7 +648,7 @@ public class SlackStoreTest extends AbstractTest {
         assertFalse(store.cfPostCreatedAsync(project, hidden.toBuilder().ideaId("post2").build(), user()).get().isPresent());
         assertFalse(store.cfCommentCreatedAsync(project, hidden, comment, user()).get().isPresent());
         assertFalse(store.cfCommentUpdatedAsync(project, hidden, comment, user()).get().isPresent());
-        assertFalse(store.cfPostStatusChangedAsync(project, hidden).get().isPresent());
+        assertFalse(store.cfPostStatusChangedAsync(project, hidden, false).get().isPresent());
         assertFalse(store.cfResponseChangedAsync(project, hidden).get().isPresent());
         verifyNoInteractions(client);
     }
@@ -663,7 +667,7 @@ public class SlackStoreTest extends AbstractTest {
         assertFalse(store.cfPostCreatedAsync(project, hidden.toBuilder().ideaId("post2").build(), user()).get().isPresent());
         assertFalse(store.cfCommentCreatedAsync(project, hidden, comment, user()).get().isPresent());
         assertFalse(store.cfCommentUpdatedAsync(project, hidden, comment, user()).get().isPresent());
-        assertFalse(store.cfPostStatusChangedAsync(project, hidden).get().isPresent());
+        assertFalse(store.cfPostStatusChangedAsync(project, hidden, false).get().isPresent());
         assertFalse(store.cfResponseChangedAsync(project, hidden).get().isPresent());
         verifyNoInteractions(client);
 
