@@ -41,7 +41,7 @@ import java.util.regex.Pattern;
  * file so platforms that configure via environment (Railway, PikaPods, Elestio, plain docker)
  * work without hand-editing Java properties files. Environment always wins over the file.
  *
- * 3. On every boot, copies settings filled in under a wrong name that the template used to document.
+ * 3. On every boot, renames settings filled in under a wrong name that the template used to document.
  *
  * The connect token is only overridden via {@code CLEARFLASK_CONNECT_TOKEN} since Connect must be
  * given the same value; generating one unilaterally would break Connect-Server communication.
@@ -149,7 +149,7 @@ public class SelfHostConfigBootstrap {
                 warnIfTemplateSecretsPresent(lines);
             }
 
-            changed |= copyMisnamedProperties(lines);
+            changed |= renameMisnamedProperties(lines);
             changed |= applyEnvOverrides(lines, getenv);
 
             if (changed) {
@@ -235,17 +235,40 @@ public class SelfHostConfigBootstrap {
         }
     }
 
-    /** A setting already present under its correct name is left alone. Returns whether lines changed. */
-    private static boolean copyMisnamedProperties(List<String> lines) {
+    /**
+     * Renames in place, so that a single line remains to be edited later. A setting already present under its correct
+     * name wins. Returns whether lines changed.
+     */
+    private static boolean renameMisnamedProperties(List<String> lines) {
         boolean changed = false;
         for (Map.Entry<String, String> entry : MISNAMED_KEYS.entrySet()) {
             Optional<String> valueOpt = getProperty(lines, entry.getKey());
-            if (valueOpt.isPresent() && getProperty(lines, entry.getValue()).isEmpty()) {
-                changed |= setProperty(lines, entry.getValue(), valueOpt.get());
-                log.warn("Config setting {} has no effect, copied it to {}", entry.getKey(), entry.getValue());
+            if (!valueOpt.isPresent()) {
+                continue;
+            }
+            Optional<String> correctValueOpt = getProperty(lines, entry.getValue());
+            if (!correctValueOpt.isPresent()) {
+                lines.replaceAll(line -> line.startsWith(entry.getKey() + "=")
+                        ? entry.getValue() + line.substring(entry.getKey().length())
+                        : line);
+                changed = true;
+                log.warn("Config setting {} has no effect, renamed it to {}", entry.getKey(), entry.getValue());
+            } else if (!correctValueOpt.equals(valueOpt)) {
+                log.warn("Config setting {} is ignored, {} is used instead", entry.getKey(), entry.getValue());
             }
         }
         return changed;
+    }
+
+    /** The correct name wins if both are given. */
+    private static void renameMisnamedOverrides(Map<String, String> overrides) {
+        MISNAMED_KEYS.forEach((misnamed, correct) -> {
+            String value = overrides.remove(misnamed);
+            if (value != null) {
+                overrides.putIfAbsent(correct, value);
+                log.warn("Setting {} in {} should be named {}", misnamed, ENV_EXTRA_PROPS, correct);
+            }
+        });
     }
 
     /** Applies CLEARFLASK_* environment variables onto config lines. Returns whether lines changed. */
@@ -283,6 +306,8 @@ public class SelfHostConfigBootstrap {
                 overrides.put(extraLine.substring(0, separatorIndex), extraLine.substring(separatorIndex + 1));
             }
         }
+
+        renameMisnamedOverrides(overrides);
 
         if (overrides.isEmpty()) {
             return false;

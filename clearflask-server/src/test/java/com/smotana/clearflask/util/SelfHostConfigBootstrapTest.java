@@ -89,7 +89,7 @@ public class SelfHostConfigBootstrapTest {
     }
 
     @Test(timeout = 30_000L)
-    public void testCopiesMisnamedSettings() throws Exception {
+    public void testRenamesMisnamedSettings() throws Exception {
         Files.write(configFile.toPath(), ImmutableList.of(
                 "com.smotana.clearflask.store.jira.JiraStoreImpl$Config.clientId=jira-id",
                 "com.smotana.clearflask.store.slack.SlackStoreImpl$Config.clientId=wrong",
@@ -101,9 +101,26 @@ public class SelfHostConfigBootstrapTest {
         assertEquals("jira-id", getProperty(content, "com.smotana.clearflask.store.jira.JiraClientProviderImpl$Config.clientId"));
         assertEquals("slack-id", getProperty(content, "com.smotana.clearflask.store.slack.SlackClientProviderImpl$Config.clientId"));
         assertFalse(content.contains("\ncom.smotana.clearflask.store.github.GitHubClientProviderImpl$Config.appId="));
+        // Only one line is left to edit
+        assertFalse(content.contains("JiraStoreImpl$Config.clientId="));
 
         run(false, ImmutableMap.of());
         assertEquals(content, read());
+    }
+
+    @Test(timeout = 30_000L)
+    public void testMisnamedEnvSettingsFollowLaterChanges() throws Exception {
+        String misnamed = "com.smotana.clearflask.store.jira.JiraStoreImpl$Config.clientSecret";
+        String correct = "com.smotana.clearflask.store.jira.JiraClientProviderImpl$Config.clientSecret";
+        // As left behind by earlier versions
+        Files.write(configFile.toPath(), ImmutableList.of(misnamed + "=first"), java.nio.file.StandardOpenOption.APPEND);
+        for (String value : ImmutableList.of("first", "second")) {
+            run(false, ImmutableMap.of("CLEARFLASK_EXTRA_PROPS", misnamed + "=" + value));
+            assertEquals(value, getProperty(read(), correct));
+            assertFalse(read().contains(misnamed));
+        }
+        run(false, ImmutableMap.of("CLEARFLASK_EXTRA_PROPS", correct + "=third\n" + misnamed + "=other"));
+        assertEquals("third", getProperty(read(), correct));
     }
 
     @Test(timeout = 30_000L)
