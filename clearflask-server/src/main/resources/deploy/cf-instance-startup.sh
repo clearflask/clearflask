@@ -1,5 +1,6 @@
 #!/bin/bash
 set -ex
+umask 077
 
 aws s3 cp s3://clearflask-secret/clearflask-server-0.1.war /var/lib/tomcat/webapps/ROOT.war &
 aws s3 cp s3://clearflask-secret/config-prod.cfg /opt/clearflask/config-prod.cfg &
