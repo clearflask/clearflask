@@ -165,6 +165,23 @@ public class UserUpdateTest {
     }
 
     @Test
+    public void undoingARecentEmailChangeGivesTheReplacedAddressNoWayBack() {
+        emailSignup(EmailSignup.VerificationEnum.REQUIRED, null);
+        UserModel hijacked = userStore.getUser(PROJECT_ID, "me").get().toBuilder()
+                .email("hijacker@example.com").emailVerified(true).emailChangedAt(Instant.now().minus(Duration.ofDays(1))).build();
+        when(userStore.getUser(PROJECT_ID, "me")).thenReturn(Optional.of(hijacked));
+        when(tokenVerifyStore.useToken("code", "userUpdateEmailVerify/" + PROJECT_ID + "/me/" + OWN_EMAIL)).thenReturn(true);
+        UserUpdate undo = UserUpdate.builder().email(OWN_EMAIL).emailVerification("code").build();
+        resource.userUpdate(PROJECT_ID, "me", undo);
+        verify(notificationService).onEmailChanged(any(), any(), eq("hijacker@example.com"), eq(false), eq(true));
+
+        when(userStore.getUser(PROJECT_ID, "me")).thenReturn(Optional.of(hijacked.toBuilder()
+                .emailChangedAt(Instant.now().minus(Duration.ofDays(8))).build()));
+        resource.userUpdate(PROJECT_ID, "me", undo);
+        verify(notificationService).onEmailChanged(any(), any(), eq("hijacker@example.com"), eq(true), eq(true));
+    }
+
+    @Test
     public void codeIsNotSentAgainWithinCooldown() {
         emailSignup(EmailSignup.VerificationEnum.REQUIRED, null);
         when(tokenVerifyStore.tryAcquireVerificationEmail("userUpdateEmailVerify", PROJECT_ID, "new@example.com")).thenReturn(false);

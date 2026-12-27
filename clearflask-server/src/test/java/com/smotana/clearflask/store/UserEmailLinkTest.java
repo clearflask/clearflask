@@ -386,6 +386,17 @@ public class UserEmailLinkTest extends AbstractTest {
     }
 
     @Test(timeout = 20_000L)
+    public void emailChangeIsRememberedWhetherOrNotProven() {
+        UserModel user = createUserWithPassword(null);
+        assertNull(user.getEmailChangedAt());
+        for (boolean verified : new boolean[]{true, false}) {
+            Instant before = Instant.now().minusSeconds(1);
+            store.updateUser(projectId, user.getUserId(), UserUpdate.builder().email(verified + "@example.com").build(), verified);
+            assertTrue(store.getUser(projectId, user.getUserId()).get().getEmailChangedAt().isAfter(before));
+        }
+    }
+
+    @Test(timeout = 20_000L)
     public void sameIdFromDifferentSourcesIsDifferentUser() {
         UserModel ssoUser = sso("123", "sso@example.com", null).get();
         mockSources(true, 2);

@@ -824,11 +824,19 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         }
         if (emailChanged
                 && !Strings.isNullOrEmpty(user.getEmail())
-                && (user.getEmailLastUpdated() == null || user.getEmailLastUpdated().plus(config.sendOnEmailChangedEmailIfLastChangeGreaterThan()).isBefore(Instant.now()))) {
+                && !isWithinEmailChangeCooldown(user.getEmailLastUpdated())) {
             // An admin may be moving the user off a mailbox that is no longer theirs, don't let it back in
-            boolean canRecover = ownSessionOpt.isPresent() && Strings.isNullOrEmpty(user.getSsoGuid());
+            boolean canRecover = ownSessionOpt.isPresent()
+                    && Strings.isNullOrEmpty(user.getSsoGuid())
+                    // The owner may be undoing someone else's change, don't let that person back in
+                    && !isWithinEmailChangeCooldown(user.getEmailChangedAt());
             notificationService.onEmailChanged(project.getVersionedConfigAdmin().getConfig(), user, user.getEmail(), canRecover, newEmailVerified);
         }
+    }
+
+    private boolean isWithinEmailChangeCooldown(Instant lastChange) {
+        return lastChange != null
+                && !lastChange.plus(config.sendOnEmailChangedEmailIfLastChangeGreaterThan()).isBefore(Instant.now());
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE, Role.PROJECT_MODERATOR_ACTIVE})
