@@ -8,6 +8,7 @@ import com.google.inject.Module;
 import com.kik.config.ice.ConfigSystem;
 import com.kik.config.ice.annotations.DefaultValue;
 import com.smotana.clearflask.store.ContentStore.ContentType;
+import com.smotana.clearflask.util.KeyedConcurrencyLimiter;
 import com.smotana.clearflask.web.ApiException;
 import lombok.extern.slf4j.Slf4j;
 
@@ -43,6 +44,10 @@ public class ImageNormalizationImpl implements ImageNormalization {
         @DefaultValue("true")
         boolean keepGifsAsIs();
 
+        /** Animated GIFs are stored and served without being compressed. Matches the largest image of the editor. */
+        @DefaultValue("10485760")
+        long maxAnimatedGifBytes();
+
         /**
          * Decoding allocates width x height x 4 bytes regardless of the compressed size; a tiny PNG declaring
          * 30k x 30k pixels would need 3.6GB. Checked against the header before decoding. 25M pixels (5000 x 5000,
@@ -59,9 +64,24 @@ public class ImageNormalizationImpl implements ImageNormalization {
         @DefaultValue("50")
         int maxJpegScans();
 
+        /**
+         * Limits the decoding time, which grows with pixels times scans. Allows for a 15 megapixel photo with 10 scans;
+         * photos straight from a camera have a single one.
+         */
+        @DefaultValue("150000000")
+        long maxJpegScannedPixels();
+
         /** Bounds the memory and CPU taken by decoding, across all uploads. */
         @DefaultValue("2")
         int maxConcurrentDecodes();
+
+        /** Uploads being decoded or waiting for it, further ones are refused. Each one occupies a request thread. */
+        @DefaultValue("8")
+        int maxPendingDecodes();
+
+        /** Same for each project, which also only gets to decode one image at a time. */
+        @DefaultValue("4")
+        int maxPendingDecodesPerProject();
 
         /** How long an upload waits for its turn to be decoded before it is refused. */
         @DefaultValue("PT10S")
@@ -75,41 +95,71 @@ public class ImageNormalizationImpl implements ImageNormalization {
     private Config config;
 
     private Semaphore decodeSemaphore;
+    private Semaphore pendingSemaphore;
+    private KeyedConcurrencyLimiter projectDecodeLimiter;
+    private KeyedConcurrencyLimiter projectPendingLimiter;
 
     @Inject
     private void setup() {
         decodeSemaphore = new Semaphore(config.maxConcurrentDecodes(), true);
+        pendingSemaphore = new Semaphore(config.maxPendingDecodes());
+        projectDecodeLimiter = new KeyedConcurrencyLimiter(1, config.decodeWaitTimeout());
+        projectPendingLimiter = new KeyedConcurrencyLimiter(config.maxPendingDecodesPerProject(), Duration.ZERO);
     }
 
     @Override
-    public Image normalize(byte[] imgBytes) throws ApiException {
-        return normalize(imgBytes, config.maxWidth(), config.maxHeight());
+    public Image normalize(String projectId, byte[] imgBytes) throws ApiException {
+        return normalize(projectId, imgBytes, config.maxWidth(), config.maxHeight(), false);
     }
 
     @Override
-    public Image normalize(byte[] imgBytes, double maxWidth, double maxHeight) throws ApiException {
+    public Image normalize(String projectId, byte[] imgBytes, double maxWidth, double maxHeight) throws ApiException {
+        return normalize(projectId, imgBytes, maxWidth, maxHeight, true);
+    }
+
+    private Image normalize(String projectId, byte[] imgBytes, double maxWidth, double maxHeight, boolean gifMustFit) throws ApiException {
         String format = detectFormat(imgBytes)
                 .orElseThrow(() -> new ApiException(Response.Status.UNSUPPORTED_MEDIA_TYPE, "Unsupported format, must be PNG, JPEG or GIF"));
-        if ("jpeg".equals(format) && countJpegScans(imgBytes) > config.maxJpegScans()) {
+        int scans = "jpeg".equals(format) ? countJpegScans(imgBytes) : 1;
+        if (scans > config.maxJpegScans()) {
             throw new ApiException(Response.Status.UNSUPPORTED_MEDIA_TYPE, "Image is too complex");
         }
 
+        try (KeyedConcurrencyLimiter.Permit projectPendingPermit = projectPendingLimiter.acquire(projectId)
+                .orElseThrow(ImageNormalizationImpl::tooManyImages)) {
+            if (!pendingSemaphore.tryAcquire()) {
+                throw tooManyImages();
+            }
+            try (KeyedConcurrencyLimiter.Permit projectDecodePermit = projectDecodeLimiter.acquire(projectId)
+                    .orElseThrow(ImageNormalizationImpl::tooManyImages)) {
+                return decodeInTurn(imgBytes, format, scans, maxWidth, maxHeight, gifMustFit);
+            } finally {
+                pendingSemaphore.release();
+            }
+        }
+    }
+
+    private static ApiException tooManyImages() {
+        return new ApiException(Response.Status.SERVICE_UNAVAILABLE, "Too many images are being processed, please try again");
+    }
+
+    private Image decodeInTurn(byte[] imgBytes, String format, int scans, double maxWidth, double maxHeight, boolean gifMustFit) {
         try {
             if (!decodeSemaphore.tryAcquire(config.decodeWaitTimeout().toMillis(), TimeUnit.MILLISECONDS)) {
-                throw new ApiException(Response.Status.SERVICE_UNAVAILABLE, "Too many images are being processed, please try again");
+                throw tooManyImages();
             }
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             throw new ApiException(Response.Status.SERVICE_UNAVAILABLE, "Interrupted while processing image", ex);
         }
         try {
-            return decode(imgBytes, format, maxWidth, maxHeight);
+            return decode(imgBytes, format, scans, maxWidth, maxHeight, gifMustFit);
         } finally {
             decodeSemaphore.release();
         }
     }
 
-    private Image decode(byte[] imgBytes, String format, double maxWidth, double maxHeight) {
+    private Image decode(byte[] imgBytes, String format, int scans, double maxWidth, double maxHeight, boolean gifMustFit) {
         ImageReader imageReader = ImageIO.getImageReadersByFormatName(format).next();
         try (ByteArrayInputStream bais = new ByteArrayInputStream(imgBytes);
              ImageInputStream iis = ImageIO.createImageInputStream(bais)) {
@@ -131,16 +181,31 @@ public class ImageNormalizationImpl implements ImageNormalization {
             if (pixels > maxPixels * BITS_PER_PIXEL_BASELINE / bitsPerPixel) {
                 throw new ApiException(Response.Status.UNSUPPORTED_MEDIA_TYPE, "Image dimensions are too large");
             }
-            if ("gif".equals(format) && numImages > 1 && config.keepGifsAsIs()) {
-                return new Image(ContentType.GIF.getMediaType(), imgBytes);
-            } else {
-                return writeJpeg(imageReader.read(0), maxWidth, maxHeight);
+            if (scans > 1 && pixels * scans > config.maxJpegScannedPixels()) {
+                throw new ApiException(Response.Status.UNSUPPORTED_MEDIA_TYPE, "Image is too complex, please reduce its size or save it as non-progressive");
             }
+            if ("gif".equals(format) && numImages > 1 && config.keepGifsAsIs()) {
+                boolean isTooLarge = imgBytes.length > config.maxAnimatedGifBytes();
+                if (!isTooLarge && (!gifMustFit || gifFits(imgBytes, maxWidth, maxHeight))) {
+                    return new Image(ContentType.GIF.getMediaType(), imgBytes);
+                } else if (!gifMustFit) {
+                    throw new ApiException(Response.Status.REQUEST_ENTITY_TOO_LARGE, "Animated image is too large, must be at most "
+                            + (config.maxAnimatedGifBytes() / 1024 / 1024) + "MB");
+                }
+            }
+            return writeJpeg(imageReader.read(0), maxWidth, maxHeight);
         } catch (IOException ex) {
             throw new ApiException(Response.Status.UNSUPPORTED_MEDIA_TYPE, "Corrupted image", ex);
         } finally {
             imageReader.dispose();
         }
+    }
+
+    /** Checks the size of the canvas from the header, individual frames may be smaller. */
+    private static boolean gifFits(byte[] imgBytes, double maxWidth, double maxHeight) {
+        int width = (imgBytes[6] & 0xFF) | (imgBytes[7] & 0xFF) << 8;
+        int height = (imgBytes[8] & 0xFF) | (imgBytes[9] & 0xFF) << 8;
+        return width <= maxWidth && height <= maxHeight;
     }
 
     /**

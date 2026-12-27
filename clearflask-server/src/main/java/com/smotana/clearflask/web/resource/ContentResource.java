@@ -59,6 +59,7 @@ public class ContentResource extends AbstractResource implements ContentApi, Con
     @Inject
     private UserStore userStore;
 
+    @Limit(requiredPermits = 1)
     @Override
     public void contentProxy(
             String projectId,
@@ -115,7 +116,7 @@ public class ContentResource extends AbstractResource implements ContentApi, Con
 
     private String uploadProfilePic(String projectId, String userId, InputStream body) {
         // Normalize with smaller dimensions for profile pictures (250x250)
-        Image imageNormalized = normalizeImageWithSize(body, 250.0, 250.0);
+        Image imageNormalized = normalizeImageWithSize(projectId, body, 250.0, 250.0);
         ContentStore.ContentType contentType = checkNotNull(
                 ContentStore.ContentType.MEDIA_TYPE_TO_CONTENT_TYPE.get(imageNormalized.getMediaType()));
 
@@ -139,7 +140,7 @@ public class ContentResource extends AbstractResource implements ContentApi, Con
     }
 
     private String doUpload(String projectId, String authorId, InputStream body) {
-        Image imageNormalized = normalizeImage(body);
+        Image imageNormalized = normalizeImage(projectId, body);
         String signedUrl = contentStore.uploadAndSign(
                 projectId,
                 authorId,
@@ -149,12 +150,12 @@ public class ContentResource extends AbstractResource implements ContentApi, Con
         return signedUrl;
     }
 
-    private Image normalizeImage(InputStream body) {
-        return imageNormalization.normalize(readBounded(body));
+    private Image normalizeImage(String projectId, InputStream body) {
+        return imageNormalization.normalize(projectId, readBounded(body));
     }
 
-    private Image normalizeImageWithSize(InputStream body, double maxWidth, double maxHeight) {
-        return imageNormalization.normalize(readBounded(body), maxWidth, maxHeight);
+    private Image normalizeImageWithSize(String projectId, InputStream body, double maxWidth, double maxHeight) {
+        return imageNormalization.normalize(projectId, readBounded(body), maxWidth, maxHeight);
     }
 
     private byte[] readBounded(InputStream body) {

@@ -17,6 +17,8 @@ import org.junit.After;
 import org.junit.Test;
 
 import javax.ws.rs.WebApplicationException;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.util.List;
@@ -92,6 +94,16 @@ public class S3ContentStoreTest extends AbstractTest {
             store.proxy(projectId, userId, object, null, "AWS4-HMAC-SHA256", "20260101T000000Z", "host", "60", "cred", "sig");
             throw new AssertionError("Expected a response to be thrown");
         } catch (WebApplicationException ex) {
+            if (ex.getResponse().getStatus() == 200) {
+                // Not held in memory as clients may be slow to read it
+                assertTrue(ex.getResponse().getEntity() instanceof InputStream);
+                try (InputStream content = (InputStream) ex.getResponse().getEntity()) {
+                    assertArrayEquals(new byte[]{1, 2, 3}, content.readAllBytes());
+                } catch (IOException ioException) {
+                    throw new AssertionError(ioException);
+                }
+                assertEquals("3", ex.getResponse().getHeaderString("Content-Length"));
+            }
             return ex.getResponse().getStatus();
         }
     }

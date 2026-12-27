@@ -27,6 +27,7 @@ import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.http.client.methods.CloseableHttpResponse;
 import org.apache.http.client.methods.HttpGet;
+import org.apache.http.client.utils.HttpClientUtils;
 import org.apache.http.client.utils.URIBuilder;
 import org.apache.http.config.RegistryBuilder;
 import org.apache.http.conn.socket.ConnectionSocketFactory;
@@ -41,6 +42,7 @@ import org.elasticsearch.common.Strings;
 import javax.ws.rs.NotFoundException;
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.core.Response;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetAddress;
@@ -171,7 +173,10 @@ public class S3ContentStore extends ManagedService implements ContentStore {
             }
             ));
         }
-        try (CloseableHttpClient client = clientBuilder.build()) {
+        CloseableHttpClient client = clientBuilder.build();
+        CloseableHttpResponse response = null;
+        boolean isStreaming = false;
+        try {
             String url = getContentUrl(getContentKey(projectId, userId, object));
             URIBuilder uriBuilder = new URIBuilder(url)
                     .setParameter(SignerConstants.X_AMZ_SECURITY_TOKEN, xAmzSecurityToken)
@@ -183,24 +188,55 @@ public class S3ContentStore extends ManagedService implements ContentStore {
                     .setParameter(SignerConstants.X_AMZ_SIGNATURE, xAmzSignature);
             HttpGet request = new HttpGet(uriBuilder.build());
             log.trace("Proxying to url {}", request.getURI());
-            try (CloseableHttpResponse response = client.execute(request)) {
-                if (response.getStatusLine().getStatusCode() < 200
-                        || response.getStatusLine().getStatusCode() > 299) {
-                    log.info("Failed to proxy content with {} projectId {} userId {} object {}",
-                            response.getStatusLine().getStatusCode(), projectId, userId, object);
-                    throw new WebApplicationException(Response.Status.NOT_FOUND);
-                }
-                byte[] responseBytes = response.getEntity().getContent().readAllBytes();
-                throw new WebApplicationException(Response
-                        .status(response.getStatusLine().getStatusCode())
-                        .entity(responseBytes)
-                        .header(Headers.CONTENT_TYPE, response.getEntity().getContentType().getValue())
-                        .header(Headers.CONTENT_LENGTH, response.getEntity().getContentLength())
-                        .header(Headers.CONTENT_ENCODING, response.getEntity().getContentEncoding())
-                        .build());
+            response = client.execute(request);
+            if (response.getStatusLine().getStatusCode() < 200
+                    || response.getStatusLine().getStatusCode() > 299) {
+                log.info("Failed to proxy content with {} projectId {} userId {} object {}",
+                        response.getStatusLine().getStatusCode(), projectId, userId, object);
+                throw new WebApplicationException(Response.Status.NOT_FOUND);
             }
+            // Closed by whoever writes the response
+            InputStream content = new ProxiedInputStream(response.getEntity().getContent(), response, client);
+            Response.ResponseBuilder responseBuilder = Response
+                    .status(response.getStatusLine().getStatusCode())
+                    .entity(content)
+                    .header(Headers.CONTENT_TYPE, response.getEntity().getContentType().getValue())
+                    .header(Headers.CONTENT_ENCODING, response.getEntity().getContentEncoding());
+            if (response.getEntity().getContentLength() >= 0) {
+                responseBuilder.header(Headers.CONTENT_LENGTH, response.getEntity().getContentLength());
+            }
+            Response proxiedResponse = responseBuilder.build();
+            isStreaming = true;
+            throw new WebApplicationException(proxiedResponse);
         } catch (IOException | URISyntaxException ex) {
             throw new ApiException(Response.Status.NOT_FOUND, ex);
+        } finally {
+            if (!isStreaming) {
+                HttpClientUtils.closeQuietly(response);
+                HttpClientUtils.closeQuietly(client);
+            }
+        }
+    }
+
+    /** Closes the connection along with the stream */
+    private static class ProxiedInputStream extends FilterInputStream {
+        private final CloseableHttpResponse response;
+        private final CloseableHttpClient client;
+
+        private ProxiedInputStream(InputStream content, CloseableHttpResponse response, CloseableHttpClient client) {
+            super(content);
+            this.response = response;
+            this.client = client;
+        }
+
+        @Override
+        public void close() throws IOException {
+            // Not closing the content itself, which would first read what is left of it
+            try {
+                response.close();
+            } finally {
+                client.close();
+            }
         }
     }
 

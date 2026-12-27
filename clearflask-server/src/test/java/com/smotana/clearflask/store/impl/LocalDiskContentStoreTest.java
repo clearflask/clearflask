@@ -20,6 +20,8 @@ import org.junit.rules.TemporaryFolder;
 
 import javax.ws.rs.WebApplicationException;
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -127,6 +129,16 @@ public class LocalDiskContentStoreTest extends AbstractTest {
                     params.get(SignerConstants.X_AMZ_SIGNATURE));
             throw new AssertionError("Expected a response to be thrown");
         } catch (WebApplicationException ex) {
+            if (ex.getResponse().getStatus() == 200) {
+                // Not held in memory as clients may be slow to read it
+                assertTrue(ex.getResponse().getEntity() instanceof InputStream);
+                try (InputStream content = (InputStream) ex.getResponse().getEntity()) {
+                    assertArrayEquals(new byte[]{1, 2, 3}, content.readAllBytes());
+                } catch (IOException ioException) {
+                    throw new AssertionError(ioException);
+                }
+                assertEquals("3", ex.getResponse().getHeaderString("Content-Length"));
+            }
             return ex.getResponse().getStatus();
         }
     }

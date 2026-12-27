@@ -15,16 +15,23 @@ import javax.imageio.ImageWriter;
 import javax.imageio.stream.ImageOutputStream;
 import javax.ws.rs.core.Response;
 import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import java.util.zip.CRC32;
 import java.util.zip.DeflaterOutputStream;
 
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.fail;
+import static org.junit.Assert.*;
 
 public class ImageNormalizationLimitsTest extends AbstractTest {
 
@@ -80,7 +87,7 @@ public class ImageNormalizationLimitsTest extends AbstractTest {
     @Test(timeout = 10_000L)
     public void rejectsJpegWithRepeatedScans() throws Exception {
         byte[] jpeg = progressiveJpeg(64, 64);
-        assertEquals("image/jpeg", normalization.normalize(jpeg).getMediaType());
+        assertEquals("image/jpeg", normalization.normalize("project", jpeg).getMediaType());
 
         int lastScan = Bytes.lastIndexOf(jpeg, (byte) 0xDA) - 1;
         byte[] scan = Arrays.copyOfRange(jpeg, lastScan, jpeg.length - 2);
@@ -97,16 +104,118 @@ public class ImageNormalizationLimitsTest extends AbstractTest {
     public void countsBytesPerPixel() throws Exception {
         // The test JVM heap may be large, so rely on the configured limit
         configSet(ImageNormalizationImpl.Config.class, "maxPixels", "10000");
-        assertEquals("image/jpeg", normalization.normalize(png(100, 100)).getMediaType());
+        assertEquals("image/jpeg", normalization.normalize("project", png(100, 100)).getMediaType());
         assertUnsupported(png(101, 100));
         assertUnsupported(pngHeader(100, 100, 16, 6));
     }
 
-    private void assertUnsupported(byte[] imgBytes) {
+    @Test(timeout = 10_000L)
+    public void limitsPixelsTimesScans() throws Exception {
+        byte[] jpeg = progressiveJpeg(100, 100);
+        int scans = countScans(jpeg);
+        assertTrue(scans > 1);
+        configSet(ImageNormalizationImpl.Config.class, "maxJpegScannedPixels", String.valueOf(100 * 100 * scans));
+        assertEquals("image/jpeg", normalization.normalize("project", jpeg).getMediaType());
+        configSet(ImageNormalizationImpl.Config.class, "maxJpegScannedPixels", String.valueOf(100 * 100 * scans - 1));
+        assertUnsupported(jpeg);
+        // A single scan is limited by its pixels only
+        configSet(ImageNormalizationImpl.Config.class, "maxJpegScannedPixels", "1");
+        assertUnsupported(jpeg);
+        assertEquals("image/jpeg", normalization.normalize("project", png(100, 100)).getMediaType());
+    }
+
+    @Test(timeout = 60_000L)
+    public void largeProgressivePhotoIsAccepted() throws Exception {
+        assertEquals("image/jpeg", normalization.normalize("project", progressiveJpeg(4032, 3024)).getMediaType());
+    }
+
+    @Test(timeout = 30_000L)
+    public void pendingUploadsAreLimitedPerProject() throws Exception {
+        byte[] png = png(100, 100);
+        Field field = ImageNormalizationImpl.class.getDeclaredField("decodeSemaphore");
+        field.setAccessible(true);
+        Semaphore decodeSemaphore = (Semaphore) field.get(normalization);
+        decodeSemaphore.acquire(2);
+        ExecutorService executor = Executors.newCachedThreadPool();
         try {
-            normalization.normalize(imgBytes);
+            List<Future<ImageNormalization.Image>> busy = new ArrayList<>();
+            for (int i = 0; i < 4; i++) {
+                busy.add(executor.submit(() -> normalization.normalize("busy", png)));
+            }
+            assertBusyEventually("busy", png);
+            Future<ImageNormalization.Image> other = executor.submit(() -> normalization.normalize("other", png));
+            Thread.sleep(200);
+            assertFalse(other.isDone());
+
+            // Only one of the waiting images from the busy project may take a turn
+            decodeSemaphore.release(2);
+            assertEquals("image/jpeg", other.get().getMediaType());
+            for (Future<ImageNormalization.Image> future : busy) {
+                assertEquals("image/jpeg", future.get().getMediaType());
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+        assertEquals("image/jpeg", normalization.normalize("busy", png).getMediaType());
+    }
+
+    @Test(timeout = 10_000L)
+    public void animatedGifIsLimited() throws Exception {
+        byte[] gif = animatedGif(300, 200);
+        assertEquals("image/gif", normalization.normalize("project", gif).getMediaType());
+        assertEquals("image/gif", normalization.normalize("project", gif, 300, 200).getMediaType());
+
+        ImageNormalization.Image still = normalization.normalize("project", gif, 250, 250);
+        assertEquals("image/jpeg", still.getMediaType());
+        assertEquals(250, ImageIO.read(new ByteArrayInputStream(still.getData())).getWidth());
+
+        byte[] padded = Arrays.copyOf(animatedGif(4, 4), 10 * 1024 * 1024 + 1);
+        assertEquals("image/jpeg", normalization.normalize("project", padded, 250, 250).getMediaType());
+        assertRejected(Response.Status.REQUEST_ENTITY_TOO_LARGE, "project", padded);
+    }
+
+    private void assertBusyEventually(String projectId, byte[] imgBytes) throws Exception {
+        Field field = ImageNormalizationImpl.class.getDeclaredField("pendingSemaphore");
+        field.setAccessible(true);
+        while (((Semaphore) field.get(normalization)).availablePermits() > 4) {
+            Thread.sleep(10);
+        }
+        assertRejected(Response.Status.SERVICE_UNAVAILABLE, projectId, imgBytes);
+    }
+
+    private static int countScans(byte[] jpeg) {
+        int scans = 0;
+        for (int i = 0; i < jpeg.length - 1; i++) {
+            if ((jpeg[i] & 0xFF) == 0xFF && (jpeg[i + 1] & 0xFF) == 0xDA) {
+                scans++;
+            }
+        }
+        return scans;
+    }
+
+    private static byte[] animatedGif(int width, int height) throws Exception {
+        ImageWriter writer = ImageIO.getImageWritersByFormatName("gif").next();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (ImageOutputStream ios = ImageIO.createImageOutputStream(out)) {
+            writer.setOutput(ios);
+            writer.prepareWriteSequence(null);
+            for (int i = 0; i < 2; i++) {
+                writer.writeToSequence(new IIOImage(new BufferedImage(width, height, BufferedImage.TYPE_BYTE_INDEXED), null, null), null);
+            }
+            writer.endWriteSequence();
+        }
+        return out.toByteArray();
+    }
+
+    private void assertUnsupported(byte[] imgBytes) {
+        assertRejected(Response.Status.UNSUPPORTED_MEDIA_TYPE, "project", imgBytes);
+    }
+
+    private void assertRejected(Response.Status status, String projectId, byte[] imgBytes) {
+        try {
+            normalization.normalize(projectId, imgBytes);
         } catch (ApiException ex) {
-            assertEquals(Response.Status.UNSUPPORTED_MEDIA_TYPE, ex.getStatus());
+            assertEquals(status, ex.getStatus());
             return;
         }
         fail("Expected image to be rejected");

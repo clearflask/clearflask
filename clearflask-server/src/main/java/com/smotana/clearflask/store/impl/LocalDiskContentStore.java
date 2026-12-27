@@ -23,6 +23,7 @@ import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.core.Response;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
@@ -173,18 +174,21 @@ public class LocalDiskContentStore extends ManagedService implements ContentStor
         if (!Files.isRegularFile(filePath)) {
             throw new WebApplicationException(Response.Status.NOT_FOUND);
         }
-        byte[] bytes;
+        // Closed by whoever writes the response
+        FileInputStream content;
+        long length;
         try {
-            bytes = Files.readAllBytes(filePath);
+            content = new FileInputStream(filePath.toFile());
+            length = content.getChannel().size();
         } catch (IOException ex) {
             log.info("Failed to read local content projectId {} userId {} object {}", projectId, userId, object, ex);
             throw new WebApplicationException(Response.Status.NOT_FOUND);
         }
         throw new WebApplicationException(Response
                 .status(Response.Status.OK)
-                .entity(bytes)
+                .entity(content)
                 .header(Headers.CONTENT_TYPE, contentTypeForFileName(object).getMediaType())
-                .header(Headers.CONTENT_LENGTH, bytes.length)
+                .header(Headers.CONTENT_LENGTH, length)
                 .build());
     }
 
