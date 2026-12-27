@@ -237,5 +237,5 @@
   "reset-your-password": "Reset your password",
   "new-password": "New password",
   "reset-password": "Reset password",
-  "password-reset-keeps-api-token": "This signs you out everywhere else, but your API token keeps working. If someone else may have had access, also reset the token under Settings > API."
+  "password-reset-api-token-notice": "This signs you out everywhere else. Your API token keeps working if your email address is verified; otherwise it may be removed. You can reset it or create a new one on the API page."
 }

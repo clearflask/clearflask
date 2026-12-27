@@ -12,6 +12,7 @@ import com.smotana.clearflask.billing.Billing;
 import com.smotana.clearflask.store.AccountStore;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.UserStore;
+import com.smotana.clearflask.web.security.ExtendedSecurityContext.ExtendedPrincipal;
 import org.junit.Test;
 import org.mockito.InOrder;
 
@@ -19,6 +20,7 @@ import java.lang.reflect.Field;
 import java.util.List;
 import java.util.Optional;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.Mockito.*;
 
@@ -138,12 +140,42 @@ public class AccountDeletionTest {
         resource.projectOwnerSwapSuperAdmin(ProjectOwnerSwapSuperAdmin.builder()
                 .projectId("project").newOwnerAccountId("next").build());
 
-        verify(projects).removePortalModerator("project", "previous");
+        InOrder order = inOrder(projects);
+        order.verify(projects).removePortalModerator("project", "previous");
+        order.verify(projects).restorePortalModerator("project", next);
         verifyNoMoreInteractions(projects);
     }
 
+    @Test
+    public void acceptingInvitationRestoresPortalModerator() throws Exception {
+        AccountStore accounts = mock(AccountStore.class);
+        ProjectStore projectStore = mock(ProjectStore.class);
+        ProjectResource projects = mock(ProjectResource.class);
+        AccountStore.Account account = mock(AccountStore.Account.class);
+        ExtendedPrincipal principal = mock(ExtendedPrincipal.class);
+        when(principal.getAuthenticatedAccountIdOpt()).thenReturn(Optional.of("target"));
+        AccountResource resource = new AccountResource() {
+            @Override
+            protected Optional<ExtendedPrincipal> getExtendedPrincipal() {
+                return Optional.of(principal);
+            }
+        };
+        when(accounts.getAccount("target", false)).thenReturn(Optional.of(account));
+        when(projectStore.acceptInvitation("invitation", "target")).thenReturn("shared");
+        inject(resource, "accountStore", accounts);
+        inject(resource, "projectStore", projectStore);
+        inject(resource, "projectResource", projects);
+
+        assertEquals("shared", resource.accountAcceptInvitationAdmin("invitation").getProjectId());
+
+        InOrder order = inOrder(accounts, projects);
+        order.verify(accounts).addExternalProject("target", "shared");
+        order.verify(projects).restorePortalModerator("shared", account);
+    }
+
     private static void inject(Object resource, String name, Object value) throws Exception {
-        Field field = resource.getClass().getDeclaredField(name);
+        Class<?> clazz = resource.getClass().isAnonymousClass() ? resource.getClass().getSuperclass() : resource.getClass();
+        Field field = clazz.getDeclaredField(name);
         field.setAccessible(true);
         field.set(resource, value);
     }

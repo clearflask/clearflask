@@ -962,6 +962,22 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
     }
 
     @Override
+    public UserModel setFormerModGuid(String projectId, String userId, String guid) {
+        return userSchema.fromItem(userSchema.table().updateItem(new UpdateItemSpec()
+                        .withPrimaryKey(userSchema.primaryKey(Map.of(
+                                "projectId", projectId,
+                                "userId", userId)))
+                        .withConditionExpression("attribute_exists(#partitionKey)")
+                        .withUpdateExpression("SET #formerModGuid = :formerModGuid")
+                        .withNameMap(new NameMap()
+                                .with("#partitionKey", userSchema.partitionKeyName())
+                                .with("#formerModGuid", "formerModGuid"))
+                        .withValueMap(new ValueMap().withString(":formerModGuid", guid))
+                        .withReturnValues(ReturnValue.ALL_NEW))
+                .getItem());
+    }
+
+    @Override
     public UserModel rehashPassword(String projectId, String userId, String passwordHash) {
         return userSchema.fromItem(userSchema.table().updateItem(new UpdateItemSpec()
                         .withPrimaryKey(userSchema.primaryKey(Map.of(

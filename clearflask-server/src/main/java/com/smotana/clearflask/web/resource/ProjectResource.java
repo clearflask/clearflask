@@ -492,8 +492,34 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         }
         userOpt.filter(user -> user.getIsMod() == Boolean.TRUE)
                 .ifPresent(user -> {
+                    if (!Strings.isNullOrEmpty(user.getSsoGuid())) {
+                        userStore.setFormerModGuid(projectId, user.getUserId(), user.getSsoGuid());
+                    }
                     userStore.updateUser(projectId, user.getUserId(), UserUpdateAdmin.builder().isMod(false).build());
                     userStore.revokeSessions(projectId, user.getUserId(), Optional.empty());
+                });
+    }
+
+    /**
+     * Undoes {@link #removePortalModerator} for an account that was given access to the project again, possibly after
+     * signing up anew with the same email. Any other existing user is left as is: someone else may have created it
+     * with an email they do not own and still be able to sign in to it.
+     */
+    public void restorePortalModerator(String projectId, Account account) {
+        Optional<UserModel> userOpt;
+        try {
+            userOpt = userStore.getUserByIdentifier(projectId, UserStore.IdentifierType.GUID, account.getAccountId())
+                    .or(() -> userStore.getUserByIdentifier(projectId, UserStore.IdentifierType.EMAIL, account.getEmail()));
+        } catch (IllegalStateException ex) {
+            log.warn("No portal user behind identifier of account {} in project {}", account.getAccountId(), projectId, ex);
+            return;
+        }
+        userOpt.filter(user -> user.getIsMod() != Boolean.TRUE)
+                .filter(user -> user.getFormerModGuid() != null && user.getFormerModGuid().equals(user.getSsoGuid()))
+                .ifPresent(user -> {
+                    // Links the user if it was found by email
+                    userStore.accountCreateOrGet(projectId, account);
+                    userStore.updateUser(projectId, user.getUserId(), UserUpdateAdmin.builder().isMod(true).build());
                 });
     }
 

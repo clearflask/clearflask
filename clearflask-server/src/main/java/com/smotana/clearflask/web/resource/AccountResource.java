@@ -1105,6 +1105,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         if (!project.getModel().getAdminsAccountIds().contains(ownerOld.getAccountId())) {
             projectResource.removePortalModerator(project.getProjectId(), ownerOld.getAccountId());
         }
+        projectResource.restorePortalModerator(project.getProjectId(), ownerNew);
     }
 
     @RolesAllowed({Role.ADMINISTRATOR})
@@ -1265,6 +1266,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         // This is a critical time, if something happens here, admin may be partially added
         accountStore.addExternalProject(accountId, projectId);
         accountStore.clearPendingInvitation(accountId);
+        projectResource.restorePortalModerator(projectId, account);
 
         return new AccountAcceptInvitationResponse(projectId);
     }
