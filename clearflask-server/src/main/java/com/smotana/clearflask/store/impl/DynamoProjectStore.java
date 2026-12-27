@@ -1008,6 +1008,11 @@ public class DynamoProjectStore implements ProjectStore {
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Invitation expired"));
         com.smotana.clearflask.store.AccountStore.Account acceptingAccount = accountStore.getAccount(accepteeAccountId, false)
                 .orElseThrow(() -> new ApiException(Response.Status.UNAUTHORIZED));
+        // Read the proven identity from storage; never trust a caller-supplied email claim.
+        if (!AdminEmailIdentity.canonical(invitation.getInvitedEmail())
+                .equals(AdminEmailIdentity.canonical(acceptingAccount.getEmail()))) {
+            throw new ApiException(Response.Status.FORBIDDEN, "Sign in with the invited email address");
+        }
         if (!Boolean.TRUE.equals(acceptingAccount.getEmailVerified())) {
             throw new ApiException(Response.Status.FORBIDDEN, "Verify your email address before accepting a project invitation.");
         }
@@ -1016,11 +1021,6 @@ public class DynamoProjectStore implements ProjectStore {
                 .filter(project -> project.isAdmin(invitation.getInviterAccountId()))
                 .isPresent()) {
             throw new ApiException(Response.Status.NOT_FOUND, "Invitation expired");
-        }
-        // Read the proven identity from storage; never trust a caller-supplied email claim.
-        if (!AdminEmailIdentity.canonical(invitation.getInvitedEmail())
-                .equals(AdminEmailIdentity.canonical(acceptingAccount.getEmail()))) {
-            throw new ApiException(Response.Status.FORBIDDEN, "Sign in with the invited email address");
         }
         dynamo.transactWriteItems(new TransactWriteItemsRequest().withTransactItems(ImmutableList.<TransactWriteItem>builder()
                 .add(new TransactWriteItem().withUpdate(new Update()

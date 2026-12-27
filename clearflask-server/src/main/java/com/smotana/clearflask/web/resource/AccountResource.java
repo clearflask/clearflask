@@ -100,6 +100,7 @@ import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.RemoteLicenseStore;
 import com.smotana.clearflask.store.TokenVerifyStore;
 import com.smotana.clearflask.store.UserStore;
+import com.smotana.clearflask.util.AdminEmailIdentity;
 import com.smotana.clearflask.util.ChatwootUtil;
 import com.smotana.clearflask.util.Extern;
 import com.smotana.clearflask.util.IntercomUtil;
@@ -937,20 +938,30 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
     @Override
     public InvitationResult accountViewInvitationAdmin(String invitationId) {
         Optional<String> accountIdOpt = getExtendedPrincipal().flatMap(ExtendedPrincipal::getAuthenticatedAccountIdOpt);
-        InvitationModel invitation = projectStore.getInvitation(invitationId)
-                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Invitation expired"));
-
-        // If accepted by someone else, pretend it's expired
-        if (!Strings.isNullOrEmpty(invitation.getIsAcceptedByAccountId())
-                && (accountIdOpt.isEmpty() || !invitation.getIsAcceptedByAccountId().equals(accountIdOpt.get()))) {
+        Optional<Account> accountOpt = accountIdOpt.flatMap(accountId -> accountStore.getAccount(accountId, true));
+        Optional<InvitationModel> invitationOpt = projectStore.getInvitation(invitationId)
+                // If accepted by someone else, pretend it's expired
+                .filter(invitation -> Strings.isNullOrEmpty(invitation.getIsAcceptedByAccountId())
+                        || (accountIdOpt.isPresent() && invitation.getIsAcceptedByAccountId().equals(accountIdOpt.get())));
+        if (invitationOpt.isEmpty()) {
+            // Otherwise signing in keeps leading back to this invitation
+            accountOpt.filter(account -> invitationId.equals(account.getPendingInvitationId()))
+                    .ifPresent(account -> accountStore.clearPendingInvitation(account.getAccountId()));
             throw new ApiException(Response.Status.NOT_FOUND, "Invitation expired");
         }
+        InvitationModel invitation = invitationOpt.get();
+        boolean isAcceptedByYou = invitation.getIsAcceptedByAccountId() != null;
+        boolean isForOtherAccount = !isAcceptedByYou && accountOpt
+                .filter(account -> !AdminEmailIdentity.canonical(invitation.getInvitedEmail())
+                        .equals(AdminEmailIdentity.canonical(account.getEmail())))
+                .isPresent();
 
         return new InvitationResult(
                 invitation.getInviteeName(),
                 invitation.getProjectNameNonNull(),
                 InvitationResult.RoleEnum.ADMIN,
-                invitation.getIsAcceptedByAccountId() != null);
+                isAcceptedByYou,
+                isForOtherAccount ? true : null);
     }
 
     @RolesAllowed({Role.ADMINISTRATOR_ACTIVE})

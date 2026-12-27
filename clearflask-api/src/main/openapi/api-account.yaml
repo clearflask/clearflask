@@ -844,6 +844,9 @@ components:
                     - Admin
                 isAcceptedByYou:
                   type: boolean
+                isForOtherAccount:
+                  type: boolean
+                  description: You are signed in with a different email than the one invited
       '404':
         $ref: 'api-client.yaml#/components/responses/NotFound'
   post:
