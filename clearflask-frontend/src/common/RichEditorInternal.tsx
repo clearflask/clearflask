@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2019-2022 Matus Faro <matus@smotana.com>
 // SPDX-License-Identifier: Apache-2.0
-import { Button, Collapse, Fade, InputProps, TextField } from '@material-ui/core';
+import { Button, Collapse, Fade, InputProps, LinearProgress, TextField } from '@material-ui/core';
 import { Theme, WithStyles, createStyles, withStyles } from '@material-ui/core/styles';
 import ListCheckIcon from "@material-ui/icons/CheckBox";
 import CodeIcon from "@material-ui/icons/Code";
@@ -28,14 +28,16 @@ import { QuillViewStyle } from './RichViewer';
 import Heading2Icon from './icon/Heading2Icon';
 import Heading3Icon from './icon/Heading3Icon';
 import Heading4Icon from './icon/Heading4Icon';
+import QuillClipboardExtended from './quill-clipboard';
 import QuillBlockExtended from './quill-format-block';
 import QuillFormatLinkExtended, { sanitize } from './quill-format-link';
 import ToolbarExtended from './quill-image-resize-toolbar';
 import debounce from './util/debounce';
-import { dataImageToBlob } from './util/imageUtil';
+import { dataImageToBlob, isUploadedImageUrl } from './util/imageUtil';
 import { sanitizeRichHtmlPreserveFormatting } from './util/sanitizeRichHtml';
 
 Quill.register('modules/imageResize', ImageResize, true);
+Quill.register('modules/clipboard', QuillClipboardExtended, true);
 Quill.register('formats/link', QuillFormatLinkExtended, true);
 Quill.register('blots/block', QuillBlockExtended, true);
 
@@ -166,6 +168,10 @@ const styles = (theme: Theme) => createStyles({
 interface PropsRichEditor {
   variant: 'standard' | 'outlined' | 'filled';
   uploadImage: (file: Blob) => Promise<string>,
+  /** The value lacks the images that are still being uploaded, it should not be submitted until they are done */
+  onUploadingChange?: (isUploading: boolean) => void;
+  /** Used to recognize images that are already uploaded */
+  projectId?: string;
   onChange?(event: { target: { value: string } }, delta: DeltaStatic, source: Sources, editor: UnprivilegedEditor): void;
   iAgreeInputIsSanitized: true;
   inputRef?: React.Ref<ReactQuill>;
@@ -189,7 +195,7 @@ class RichEditorInternal extends React.Component<PropsRichEditor & Omit<React.Co
   }
 
   render() {
-    const { onChange, theme, enqueueSnackbar, closeSnackbar, classes, iAgreeInputIsSanitized, component, ...TextFieldProps } = this.props;
+    const { onChange, theme, enqueueSnackbar, closeSnackbar, classes, iAgreeInputIsSanitized, component, uploadImage, onUploadingChange, projectId, ...TextFieldProps } = this.props;
 
     /**
      * To add single-line support visit https://github.com/quilljs/quill/issues/1432
@@ -212,7 +218,9 @@ class RichEditorInternal extends React.Component<PropsRichEditor & Omit<React.Co
             // Anything here will be passed along to RichEditorQuill below
             ...this.props.InputProps?.inputProps || {},
             autoFocusAndSelect: this.props.autoFocusAndSelect,
-            uploadImage: this.props.uploadImage,
+            uploadImage,
+            onUploadingChange,
+            projectId,
             classes: this.props.classes,
             theme: theme,
             hidePlaceholder: !shrink && !!this.props.label,
@@ -272,6 +280,8 @@ class RichEditorInputRefWrap extends React.Component<PropsRichEditorInputRefWrap
 
 interface PropsQuill {
   uploadImage: (file: Blob) => Promise<string>,
+  onUploadingChange?: (isUploading: boolean) => void;
+  projectId?: string;
   onChange?: (event: {
     target: {
       value: string;
@@ -302,6 +312,7 @@ interface StateQuill {
   editLinkValue?: string;
   showFormats: boolean;
   showFormatsExtended: boolean;
+  isUploading?: boolean;
 }
 class RichEditorQuill extends React.Component<PropsQuill & Omit<InputProps, 'onChange'> & WithStyles<typeof styles, true> & WithSnackbarProps, StateQuill> implements PropsInputRef {
   readonly editorContainerRef: React.RefObject<HTMLDivElement> = React.createRef();
@@ -312,6 +323,8 @@ class RichEditorQuill extends React.Component<PropsQuill & Omit<InputProps, 'onC
   emittedValue?: string;
   sanitizedValue?: { input: string, output: string };
   handleFocusBlurDebounced: () => void;
+  uploadCount: number = 0;
+  isUnmounted: boolean = false;
 
   constructor(props) {
     super(props);
@@ -380,7 +393,40 @@ class RichEditorQuill extends React.Component<PropsQuill & Omit<InputProps, 'onC
     }
   }
 
+  componentWillUnmount() {
+    document.removeEventListener('mousedown', this.hideImageResizeWhenOutside, true);
+    document.removeEventListener('focusin', this.hideImageResizeWhenOutside, true);
+    this.isUnmounted = true;
+    if (this.uploadCount > 0) this.props.onUploadingChange?.(false);
+  }
+
+  /** While an image is selected, the resize module deletes it on backspace pressed anywhere on the page */
+  hideImageResizeWhenOutside = (e: Event) => {
+    if (this.editorContainerRef.current?.contains(e.target as Node)) return;
+    this.editorRef.current?.getEditor().getModule('imageResize')?.hide();
+  }
+
+  async trackUpload<T>(upload: () => Promise<T>): Promise<T> {
+    this.uploadCount++;
+    if (this.uploadCount === 1) this.onUploadingChanged(true);
+    try {
+      return await upload();
+    } finally {
+      this.uploadCount--;
+      if (this.uploadCount === 0) this.onUploadingChanged(false);
+    }
+  }
+
+  onUploadingChanged(isUploading: boolean) {
+    if (this.isUnmounted) return;
+    this.setState({ isUploading });
+    this.props.onUploadingChange?.(isUploading);
+  }
+
   componentDidMount() {
+    document.addEventListener('mousedown', this.hideImageResizeWhenOutside, true);
+    document.addEventListener('focusin', this.hideImageResizeWhenOutside, true);
+
     const editor = this.editorRef.current!.getEditor();
 
     editor.root.addEventListener('focus', e => {
@@ -488,22 +534,26 @@ class RichEditorQuill extends React.Component<PropsQuill & Omit<InputProps, 'onC
                   }
                 });
                 if (delta.ops && source === 'user') {
+                  const isUndoOrRedo = !!this.editorRef.current?.getEditor().getModule('history')?.ignoreChange;
                   var retainCount = 0;
                   for (const op of delta.ops) {
+                    const index = retainCount;
                     if (op.insert
                       && typeof op.insert === 'object'
                       && op.insert.image
                       && typeof op.insert.image === 'string') {
                       // Handle data URLs (base64 images)
                       if (op.insert.image.startsWith('data:')) {
-                        this.onDataImageFound(op.insert.image, retainCount - 1);
+                        this.trackUpload(() => this.onDataImageFound(op.insert.image, index));
                       }
                       // Handle external image URLs (http/https)
-                      else if (op.insert.image.startsWith('http://') || op.insert.image.startsWith('https://')) {
-                        this.onExternalImageFound(op.insert.image, retainCount - 1, op.attributes);
+                      else if ((op.insert.image.startsWith('http://') || op.insert.image.startsWith('https://'))
+                        && !isUploadedImageUrl(op.insert.image, this.props.projectId)) {
+                        this.trackUpload(() => this.onExternalImageFound(op.insert.image, index, isUndoOrRedo));
                       }
                     }
-                    retainCount += (op.insert ? 1 : 0) + (op.retain || 0) - (op.delete || 0);
+                    // Deleted content does not take up space in the new document
+                    retainCount += (typeof op.insert === 'string' ? op.insert.length : (op.insert ? 1 : 0)) + (op.retain || 0);
                   }
                 }
               }}
@@ -546,6 +596,7 @@ class RichEditorQuill extends React.Component<PropsQuill & Omit<InputProps, 'onC
                 </div>
               </Collapse>
             </Collapse>
+            {!!this.state.isUploading && (<LinearProgress />)}
             {this.renderEditLinkPopper()}
           </div>
         )}
@@ -743,7 +794,12 @@ class RichEditorQuill extends React.Component<PropsQuill & Omit<InputProps, 'onC
    * This catches any images drag-n-drop dropzone or uploaded using
    * the image upload button.
    */
-  async onDropFiles(files: File[]) {
+  onDropFiles(files: File[]) {
+    if (!files.length) return;
+    return this.trackUpload(() => this.uploadDroppedFiles(files));
+  }
+
+  async uploadDroppedFiles(files: File[]) {
     const editor = this.editorRef.current?.getEditor();
     if (!editor) return;
     var index = editor.getSelection(true).index;
@@ -790,8 +846,8 @@ class RichEditorQuill extends React.Component<PropsQuill & Omit<InputProps, 'onC
     // or find where it was moved to and adjust retainCount
     const isOpOurImage = o => (typeof o?.insert === 'object'
       && typeof o.insert.image === 'string'
-      && o.insert.image.startsWith(imageDataUrl.slice(0, Math.min(50, imageDataUrl.length))));
-    var op = editor.getContents(retainCount).ops?.[0];
+      && o.insert.image === imageDataUrl);
+    var op = editor.getContents(retainCount, 1).ops?.[0];
     if (!op || !isOpOurImage(op)) {
       retainCount = -1;
       do {
@@ -828,7 +884,7 @@ class RichEditorQuill extends React.Component<PropsQuill & Omit<InputProps, 'onC
    * This catches external image URLs pasted into the editor.
    * Without this, external URLs would be sanitized away by the backend.
    */
-  async onExternalImageFound(imageUrl: string, retainCount: number, attributes?: any) {
+  async onExternalImageFound(imageUrl: string, retainCount: number, keepOnFailure?: boolean) {
     const editor = this.editorRef.current?.getEditor();
     if (!editor) return;
 
@@ -848,6 +904,7 @@ class RichEditorQuill extends React.Component<PropsQuill & Omit<InputProps, 'onC
       this.props.enqueueSnackbar(
         `Failed to download and upload external image: ${e}`,
         { variant: 'error' });
+      if (keepOnFailure) return;
     }
 
     // Ensure the image is still in the same spot
@@ -855,7 +912,7 @@ class RichEditorQuill extends React.Component<PropsQuill & Omit<InputProps, 'onC
     const isOpOurImage = o => (typeof o?.insert === 'object'
       && typeof o.insert.image === 'string'
       && o.insert.image === imageUrl);
-    var op = editor.getContents(retainCount).ops?.[0];
+    var op = editor.getContents(retainCount, 1).ops?.[0];
     if (!op || !isOpOurImage(op)) {
       retainCount = -1;
       do {

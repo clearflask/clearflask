@@ -21,7 +21,7 @@ interface State {
 }
 export default class RichEditorImageUpload extends Component<Props, State> {
   state: State = {};
-  onLoggedIn?: () => void;
+  readonly waitingForLogIn: Array<{ resolve: () => void, reject: (reason: any) => void }> = [];
   previousUpload: Promise<unknown> = Promise.resolve();
   render() {
     return (
@@ -30,15 +30,25 @@ export default class RichEditorImageUpload extends Component<Props, State> {
           actionTitle={this.props.actionTitle || 'Upload'}
           server={this.props.server}
           open={this.state.logInOpen}
-          onClose={() => this.setState({ logInOpen: false })}
+          onClose={() => {
+            this.setState({ logInOpen: false });
+            this.rejectWaitingForLogIn();
+          }}
           onLoggedInAndClose={async () => {
             this.setState({ logInOpen: false });
-            this.onLoggedIn && this.onLoggedIn();
-            this.onLoggedIn = undefined;
+            this.waitingForLogIn.splice(0).forEach(({ resolve }) => resolve());
           }}
         />
       </Provider>
     );
+  }
+
+  componentWillUnmount() {
+    this.rejectWaitingForLogIn();
+  }
+
+  rejectWaitingForLogIn() {
+    this.waitingForLogIn.splice(0).forEach(({ reject }) => reject('Sign in to upload images'));
   }
 
   async uploadImage(file: Blob): Promise<string> {
@@ -52,7 +62,7 @@ export default class RichEditorImageUpload extends Component<Props, State> {
       return contentUploadAsAdminResponse.url;
     } else {
       if (!this.props.server.getStore().getState().users.loggedIn.user) {
-        const logInPromise = new Promise<void>((resolve) => this.onLoggedIn = resolve);
+        const logInPromise = new Promise<void>((resolve, reject) => this.waitingForLogIn.push({ resolve, reject }));
         this.setState({ logInOpen: true });
         await logInPromise;
       }

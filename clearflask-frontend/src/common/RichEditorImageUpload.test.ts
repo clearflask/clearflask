@@ -5,11 +5,11 @@ jest.mock('../app/comps/LogIn', () => () => null);
 
 const blob = (name: string) => name as any as Blob;
 const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
-const setup = (props = {}) => {
+const setup = (props = {}, user: any = {}) => {
   const upload = jest.fn();
   const server = {
     getProjectId: () => 'project',
-    getStore: () => ({ getState: () => ({ users: { loggedIn: { user: {} } } }) }),
+    getStore: () => ({ getState: () => ({ users: { loggedIn: { user } } }) }),
     dispatch: async () => ({ contentUpload: upload }),
     dispatchAdmin: async () => ({ contentUploadAsAdmin: upload }),
   };
@@ -69,4 +69,22 @@ test('an upload that never finishes does not block the next one', async () => {
   expect(upload).toHaveBeenCalledTimes(1);
   jest.advanceTimersByTime(30000);
   await expect(next).resolves.toBe('url');
+});
+
+test('every image waits for the sign in and fails when it is dismissed', async () => {
+  const { upload, component } = setup({}, null);
+  component.setState = jest.fn();
+  upload.mockResolvedValue({ url: 'url' });
+  const logIn = () => (component.render() as any).props.children.props;
+
+  const uploaded = [component.uploadImage(blob('a')), component.uploadImage(blob('b'))];
+  await flush();
+  expect(upload).not.toHaveBeenCalled();
+  logIn().onLoggedInAndClose();
+  await expect(Promise.all(uploaded)).resolves.toEqual(['url', 'url']);
+
+  const dismissed = [component.uploadImage(blob('c')), component.uploadImage(blob('d'))];
+  logIn().onClose();
+  for (const result of dismissed) await expect(result).rejects.toContain('Sign in');
+  expect(upload).toHaveBeenCalledTimes(2);
 });

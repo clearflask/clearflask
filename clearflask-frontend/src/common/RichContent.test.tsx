@@ -43,6 +43,9 @@ describe('editor', () => {
   const descriptor = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML')!;
   let editor: any;
   let onChange: jest.Mock;
+  const enqueueSnackbar = jest.fn();
+  let uploadImage: jest.Mock;
+  let onUploadingChange: jest.Mock;
   const Harness = (props: { initial: string }) => {
     const [value, setValue] = React.useState(props.initial);
     return (
@@ -50,7 +53,10 @@ describe('editor', () => {
         {...{} as any}
         multiline
         iAgreeInputIsSanitized
-        uploadImage={jest.fn()}
+        uploadImage={uploadImage}
+        onUploadingChange={onUploadingChange}
+        projectId='project'
+        enqueueSnackbar={enqueueSnackbar}
         value={value}
         onChange={(e: any) => { onChange(e.target.value); setValue(e.target.value); }}
         inputRef={(ref: any) => { if (ref) editor = ref.editorRef.current.getEditor(); }}
@@ -60,6 +66,10 @@ describe('editor', () => {
   beforeEach(() => {
     assigned.length = 0;
     onChange = jest.fn();
+    uploadImage = jest.fn();
+    onUploadingChange = jest.fn();
+    enqueueSnackbar.mockClear();
+    (window as any).fetch = jest.fn().mockRejectedValue('blocked');
     document.execCommand = document.execCommand || (() => false); // Missing in jsdom
     Object.defineProperty(Element.prototype, 'innerHTML', {
       ...descriptor,
@@ -97,5 +107,108 @@ describe('editor', () => {
     expect(onChange.mock.calls.length).toBe(2);
     expect(onChange.mock.calls[1][0]).toContain('xyTitle');
     expect(assigned.filter(html => html.includes('Title'))).toEqual([]);
+  });
+
+  const flush = () => act(async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); });
+  const deferUploads = () => {
+    const uploads: Array<{ resolve: (url: string) => void, reject: (error: any) => void }> = [];
+    uploadImage.mockImplementation(() => new Promise((resolve, reject) => uploads.push({ resolve, reject })));
+    return uploads;
+  };
+  const images = () => editor.getContents().ops.map((op: any) => op.insert.image).filter((image: any) => !!image);
+  const insert = (index: number, ...contents: any[]) => act(() => {
+    editor.updateContents({ ops: [...(index ? [{ retain: index }] : []), ...contents.map(content => ({ insert: content }))] }, 'user');
+  });
+  const OWN_IMAGE = 'https://clearflask-upload.s3.amazonaws.com/img/ugc/project/user/file.png?X-Amz-Signature=a';
+  const PNG_PREFIX = 'data:image/png;base64,' + 'A'.repeat(60);
+
+  test('reports uploads in progress', async () => {
+    const uploads = deferUploads();
+    render('<div>text</div>');
+    insert(0, { image: PNG_PREFIX + 'AAAA' });
+    insert(3, { image: PNG_PREFIX + 'BBBB' });
+    expect(onUploadingChange.mock.calls).toEqual([[true]]);
+    uploads[0].resolve('https://example.com/a.png');
+    await flush();
+    expect(onUploadingChange.mock.calls).toEqual([[true]]);
+    uploads[1].reject('failed');
+    await flush();
+    expect(onUploadingChange.mock.calls).toEqual([[true], [false]]);
+    expect(images()).toEqual(['https://example.com/a.png']);
+  });
+  test('an editor closed while uploading does not hold up its form', () => {
+    deferUploads();
+    render('<div>text</div>');
+    insert(0, { image: PNG_PREFIX + 'AAAA' });
+    act(() => { ReactDOM.unmountComponentAtNode(container); });
+    expect(onUploadingChange.mock.calls).toEqual([[true], [false]]);
+  });
+  test('images pasted together keep their order', async () => {
+    const uploads = deferUploads();
+    render('<div>text</div>');
+    insert(2, 'pasted', { image: PNG_PREFIX + 'AAAA' }, ' and ', { image: PNG_PREFIX + 'BBBB' });
+    uploads[1].resolve('https://example.com/b.png');
+    await flush();
+    uploads[0].resolve('https://example.com/a.png');
+    await flush();
+    expect(images()).toEqual(['https://example.com/a.png', 'https://example.com/b.png']);
+  });
+  test('an uploaded image is kept when it is inserted again', async () => {
+    render(`<div>before</div><div><img src="${OWN_IMAGE}"></div>`);
+    act(() => { editor.history.cutoff(); editor.deleteText(7, 1, 'user'); });
+    expect(images()).toEqual([]);
+    act(() => { editor.history.undo(); });
+    await flush();
+    expect(window.fetch).not.toHaveBeenCalled();
+    expect(images()).toEqual([OWN_IMAGE]);
+  });
+  test('an external image that cannot be fetched is removed, unless it was restored by undo', async () => {
+    render('<div>before</div><div><img src="https://example.com/a.png"></div>');
+    act(() => { editor.history.cutoff(); editor.deleteText(7, 1, 'user'); });
+    act(() => { editor.history.undo(); });
+    await flush();
+    expect(images()).toEqual(['https://example.com/a.png']);
+    insert(0, { image: 'https://example.com/b.png' });
+    await flush();
+    expect(images()).toEqual(['https://example.com/a.png']);
+    expect(enqueueSnackbar).toHaveBeenCalled();
+  });
+  test('backspace in another field does not delete the selected image', async () => {
+    render(`<div>before</div><div><img src="${OWN_IMAGE}"></div>`);
+    const other = document.createElement('input');
+    document.body.appendChild(other);
+    const selectImage = () => editor.getModule('imageResize').show(container.querySelector('.ql-editor img'));
+    const backspace = (target: Element) => act(() => {
+      target.dispatchEvent(Object.assign(new Event('keyup', { bubbles: true }), { keyCode: 8 }));
+    });
+    selectImage();
+    act(() => { other.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); });
+    backspace(other);
+    await flush();
+    expect(images()).toEqual([OWN_IMAGE]);
+
+    selectImage();
+    backspace(document.body);
+    await flush();
+    expect(images()).toEqual([]);
+    other.remove();
+  });
+  test('opening saved content keeps tabs and repeated spaces', () => {
+    // Missing in jsdom
+    const getComputedStyle = window.getComputedStyle;
+    const spy = jest.spyOn(window, 'getComputedStyle').mockImplementation((element: Element) => {
+      const style = getComputedStyle(element);
+      let ancestor: Element | null = element;
+      while (ancestor && !(ancestor as HTMLElement).style.whiteSpace) ancestor = ancestor.parentElement;
+      return new Proxy(style, { get: (target, name) => name === 'whiteSpace' ? (ancestor as HTMLElement | null)?.style.whiteSpace || 'normal' : target[name] });
+    });
+    try {
+      render('<div>a\t\tb   c</div>');
+      expect(editor.getText()).toBe('a\t\tb   c\n');
+      render('<div>a\n  b</div>');
+      expect(editor.getText()).toBe('a b\n');
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
