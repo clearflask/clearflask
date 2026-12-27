@@ -174,7 +174,17 @@ public class AuthenticationFilter implements ContainerRequestFilter {
     private Optional<UserSession> authenticateUser(String projectId, ContainerRequestContext requestContext) {
         return authenticateUserCookie(
                 userStore,
-                requestContext.getCookies().get(UserResource.USER_AUTH_COOKIE_NAME_PREFIX + projectId));
+                requestContext.getCookies().get(UserResource.USER_AUTH_COOKIE_NAME_PREFIX + projectId))
+                // Sessions outlive their project
+                .filter(session -> isProjectAvailable(session.getProjectId()));
+    }
+
+    private boolean isProjectAvailable(String projectId) {
+        return projectStore.getProject(projectId, true)
+                // The cache also remembers missing projects, this one may have just been created by another server
+                .or(() -> projectStore.getProject(projectId, false))
+                .filter(project -> !project.isDeleting())
+                .isPresent();
     }
 
     /**
@@ -324,7 +334,7 @@ public class AuthenticationFilter implements ContainerRequestFilter {
                     return true;
                 }
                 projectOpt = projectStore.getProject(pathParamProjectIdOpt.get(), true);
-                if (!projectOpt.isPresent()) {
+                if (!projectOpt.isPresent() || projectOpt.get().isDeleting()) {
                     log.trace("Role {} missing project", role);
                     return false;
                 }

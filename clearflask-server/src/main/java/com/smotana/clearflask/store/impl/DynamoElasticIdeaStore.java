@@ -60,6 +60,7 @@ import org.elasticsearch.action.bulk.BulkRequest;
 import org.elasticsearch.action.delete.DeleteRequest;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.search.SearchRequest;
+import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.action.update.UpdateRequest;
 import org.elasticsearch.client.RequestOptions;
@@ -1392,7 +1393,9 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
     public long countIdeas(String projectId) {
         if (projectStore.getSearchEngineForProject(projectId).isReadElastic()) {
             try {
-                return elastic.get().count(new CountRequest(elasticUtil.getIndexName(IDEA_INDEX, projectId)),
+                return elastic.get().count(new CountRequest(elasticUtil.getIndexName(IDEA_INDEX, projectId))
+                                        // Index is missing if project is partially deleted
+                                        .indicesOptions(IndicesOptions.lenientExpandOpen()),
                                 RequestOptions.DEFAULT)
                         .getCount();
             } catch (IOException ex) {

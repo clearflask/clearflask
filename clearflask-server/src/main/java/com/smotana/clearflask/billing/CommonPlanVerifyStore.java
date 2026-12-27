@@ -420,7 +420,8 @@ public class CommonPlanVerifyStore implements PlanVerifyStore {
         // Find all admins on those projects
         Set<String> adminAccountIds = Sets.newHashSet();
         projectIds.stream()
-                .map(projectId -> projectStore.getProject(projectId, true).orElseThrow())
+                .map(projectId -> projectStore.getProject(projectId, true))
+                .flatMap(Optional::stream)
                 .flatMap(project -> project.getModel().getAdminsAccountIds().stream())
                 .forEach(adminAccountIds::add);
         // Include the account itself

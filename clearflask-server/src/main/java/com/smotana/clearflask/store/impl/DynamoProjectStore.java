@@ -150,11 +150,13 @@ public class DynamoProjectStore implements ProjectStore {
         if (slug.endsWith("." + configApp.domain())) {
             Optional<String> projectIdOpt = getProjectIdByExactSlug(slug.substring(0, slug.indexOf('.')), useCache);
             if (projectIdOpt.isPresent()) {
-                return getProject(projectIdOpt.get(), useCache);
+                return getProject(projectIdOpt.get(), useCache)
+                        .filter(Predicate.not(Project::isDeleting));
             }
         }
         return getProjectIdByExactSlug(slug, useCache)
-                .flatMap(projectId -> getProject(projectId, useCache));
+                .flatMap(projectId -> getProject(projectId, useCache))
+                .filter(Predicate.not(Project::isDeleting));
     }
 
     private Optional<String> getProjectIdByExactSlug(String slug, boolean useCache) {
@@ -186,7 +188,8 @@ public class DynamoProjectStore implements ProjectStore {
         Optional<Project> projectOpt = Optional.ofNullable(projectSchema.fromItem(projectSchema.table()
                         .getItem(new GetItemSpec()
                                 .withPrimaryKey(projectSchema
-                                        .primaryKey(Map.of("projectId", projectId))))))
+                                        .primaryKey(Map.of("projectId", projectId)))
+                                .withConsistentRead(!useCache))))
                 .map(this::getProjectWithUpgrade);
         projectCache.put(projectId, projectOpt);
         return projectOpt;
@@ -267,7 +270,8 @@ public class DynamoProjectStore implements ProjectStore {
                 versionedConfigAdmin.getConfig().getSchemaVersion(),
                 ImmutableSet.of(),
                 gson.toJson(versionedConfigAdmin.getConfig()),
-                PROJECT_VERSION_LATEST);
+                PROJECT_VERSION_LATEST,
+                null);
         try {
             ImmutableList.Builder<TransactWriteItem> transactionsBuilder = ImmutableList.<TransactWriteItem>builder()
                     .add(new TransactWriteItem().withPut(new Put()
@@ -448,10 +452,6 @@ public class DynamoProjectStore implements ProjectStore {
     }
 
     private void updateWebhookListener(String projectId, WebhookListener listener, boolean set) {
-        projectSchema.table().updateItem(new UpdateItemSpec()
-                .withPrimaryKey(projectSchema.primaryKey(Map.of("projectId", projectId)))
-                .withConditionExpression("attribute_exists(#partitionKey)")
-                .withUpdateExpression((set ? "ADD" : "DELETE") + " #webhookListeners :webhookListener")
         String packedListener = packWebhookListener(listener);
         ValueMap valueMap = new ValueMap().withStringSet(":webhookListener", packedListener);
         String conditionExpression = "attribute_exists(#partitionKey)";
@@ -463,6 +463,10 @@ public class DynamoProjectStore implements ProjectStore {
             valueMap.withInt(":listenersMax", config.webhookListenersMax())
                     .withString(":listener", packedListener);
         }
+        projectSchema.table().updateItem(new UpdateItemSpec()
+                .withPrimaryKey(projectSchema.primaryKey(Map.of("projectId", projectId)))
+                .withConditionExpression(conditionExpression)
+                .withUpdateExpression((set ? "ADD" : "DELETE") + " #webhookListeners :webhookListener")
                 .withNameMap(new NameMap()
                         .with("#webhookListeners", "webhookListeners")
                         .with("#partitionKey", projectSchema.partitionKeyName()))
@@ -471,16 +475,27 @@ public class DynamoProjectStore implements ProjectStore {
         projectCache.invalidate(projectId);
     }
 
+    @Override
+    public void markProjectDeleting(String projectId) {
+        try {
+            projectSchema.table().updateItem(new UpdateItemSpec()
+                    .withPrimaryKey(projectSchema.primaryKey(Map.of("projectId", projectId)))
+                    .withConditionExpression("attribute_exists(#partitionKey)")
+                    .withUpdateExpression("SET #deleting = :deleting")
+                    .withNameMap(new NameMap()
+                            .with("#deleting", "deleting")
+                            .with("#partitionKey", projectSchema.partitionKeyName()))
+                    .withValueMap(new ValueMap().withBoolean(":deleting", true)));
+        } catch (ConditionalCheckFailedException ex) {
+            log.info("Project {} already deleted", projectId);
+        }
+        projectCache.invalidate(projectId);
+    }
+
     @Extern
     @Override
     public void deleteProject(String projectId) {
-        // Delete project
-        projectSchema.table().deleteItem(new DeleteItemSpec()
-                .withPrimaryKey(projectSchema.primaryKey(ImmutableMap.of(
-                        "projectId", projectId))));
-        projectCache.invalidate(projectId);
-
-        // Delete Slug
+        // Delete slugs first, an interrupted deletion can only be repeated while the project still exists
         Iterables.partition(StreamSupport.stream(slugByProjectSchema.index().query(new QuerySpec()
                                         .withHashKey(slugByProjectSchema.partitionKey(Map.of(
                                                 "projectId", projectId)))
@@ -493,7 +508,7 @@ public class DynamoProjectStore implements ProjectStore {
                         .filter(slug -> projectId.equals(slug.getProjectId()))
                         .collect(ImmutableSet.toImmutableSet()), DYNAMO_WRITE_BATCH_MAX_SIZE)
                 .forEach(slugsBatch -> {
-                    slugCache.invalidateAll(slugsBatch);
+                    slugCache.invalidateAll(Lists.transform(slugsBatch, SlugModel::getSlug));
                     TableWriteItems tableWriteItems = new TableWriteItems(slugSchema.tableName());
                     slugsBatch.stream()
                             .map(slugModel -> slugSchema.primaryKey(Map.of(
@@ -501,6 +516,12 @@ public class DynamoProjectStore implements ProjectStore {
                             .forEach(tableWriteItems::addPrimaryKeyToDelete);
                     singleTable.retryUnprocessed(dynamoDoc.batchWriteItem(tableWriteItems));
                 });
+
+        // Delete project
+        projectSchema.table().deleteItem(new DeleteItemSpec()
+                .withPrimaryKey(projectSchema.primaryKey(ImmutableMap.of(
+                        "projectId", projectId))));
+        projectCache.invalidate(projectId);
     }
 
     @Override
@@ -807,6 +828,11 @@ public class DynamoProjectStore implements ProjectStore {
         public boolean isAdmin(String accountId) {
             return model.getAccountId().equals(accountId)
                     || model.getAdminsAccountIds().contains(accountId);
+        }
+
+        @Override
+        public boolean isDeleting() {
+            return Boolean.TRUE.equals(model.getDeleting());
         }
 
         @Override

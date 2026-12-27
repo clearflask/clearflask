@@ -594,20 +594,25 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
     @Limit(requiredPermits = 10, challengeAfter = 3)
     @Override
     public void projectDeleteAdmin(String projectId) {
-        Account account = getExtendedPrincipal()
-                .flatMap(ExtendedPrincipal::getAuthenticatedAccountIdOpt)
-                .flatMap(accountId -> accountStore.getAccount(accountId, true))
-                .get();
-        projectDeleteAdmin(account, projectId);
+        // Caller may be a teammate, the project needs to be removed from the owner's account
+        projectDeleteAdminExtern(projectId);
     }
 
     @Extern
     private void projectDeleteAdminExtern(String projectId) {
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
-        projectDeleteAdmin(accountStore.getAccount(project.getAccountId(), true).get(), projectId);
+        Account owner = accountStore.getAccount(project.getAccountId(), true)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project owner does not exist, please contact support"));
+        projectDeleteAdmin(owner, projectId);
     }
 
+    /**
+     * Can be repeated if interrupted: the project and the owner's reference to it are what a retry depends on, so they
+     * are removed last.
+     *
+     * @param account Project owner
+     */
     public void projectDeleteAdmin(Account account, String projectId) {
         // Capture the teammate admins before the project is deleted so we can scrub their
         // back-references afterwards (mirror of deleteAccount's admins scrub).
@@ -615,17 +620,23 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                 .map(project -> project.getModel().getAdminsAccountIds())
                 .orElse(ImmutableSet.of());
         try {
-            ListenableFuture<Void> projectFuture = accountStore.removeProject(account.getAccountId(), projectId).getIndexingFuture();
-            projectStore.deleteProject(projectId);
+            projectStore.markProjectDeleting(projectId);
             ListenableFuture<Void> userFuture = userStore.deleteAllForProject(projectId);
             ListenableFuture<Void> ideaFuture = ideaStore.deleteAllForProject(projectId);
-            billing.recordUsage(Billing.UsageType.POST_DELETED, account.getAccountId(), projectId);
             draftStore.deleteAllForProject(projectId);
             ListenableFuture<Void> commentFuture = commentStore.deleteAllForProject(projectId);
             voteStore.deleteAllForProject(projectId);
+            try {
+                contentStore.deleteAllForProject(projectId);
+            } catch (Exception ex) {
+                log.warn("Failed to delete uploaded content of project {}", projectId, ex);
+            }
+            projectStore.deleteProject(projectId);
+            ListenableFuture<Void> projectFuture = accountStore.removeProject(account.getAccountId(), projectId).getIndexingFuture();
+            billing.recordUsage(Billing.UsageType.POST_DELETED, account.getAccountId(), projectId);
         } catch (Throwable th) {
             log.warn("Failed to delete project {}, potentially partially deleted", projectId, th);
-            throw new ApiException(Response.Status.INTERNAL_SERVER_ERROR, "Failed to delete project, please contact support", th);
+            throw new ApiException(Response.Status.INTERNAL_SERVER_ERROR, "Failed to delete project, please try again or contact support", th);
         }
         // Best-effort: remove the now-deleted project from every teammate's external project list
         // so it doesn't leave a dangling externalProjectId. Non-fatal and tolerant of ids whose
@@ -648,17 +659,6 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
             @Nullable Boolean includePosts,
             @Nullable Boolean includeUsers,
             @Nullable Boolean includeComments) {
-        String fileName = getExportFileName(projectId, "data", "zip");
-        response.setHeader("content-disposition", "attachment; filename=" + fileName);
-
-        return (outputStream) -> {
-            RateLimiter limiter = RateLimiter.create(config.exportRateLimitPerSecond());
-            try (ZipOutputStream zos = new ZipOutputStream(outputStream)) {
-                CSVFormat format = CSVFormat.DEFAULT;
-                if (includePosts == Boolean.TRUE) {
-                    zos.putNextEntry(new ZipEntry(getExportFileName(projectId, "posts", "csv")));
-                    CSVPrinter csvPrinter = new CSVPrinter(new OutputStreamWriter(zos), format.withHeader(
-                            "ideaId",
         String ownerAccountId = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"))
                 .getAccountId();
@@ -666,14 +666,25 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
             throw exportBusyException();
         }
 
-                            "authorUserId",
-                            "created",
-                            "title",
-                            "description",
+        String fileName = getExportFileName(projectId, "data", "zip");
+        response.setHeader("content-disposition", "attachment; filename=" + fileName);
+
+        return (outputStream) -> {
             // Acquired only once streaming starts, otherwise it would never be released if the response is not written
             if (!exportLimit.tryAcquire(ownerAccountId, config.exportMaxConcurrent())) {
                 throw exportBusyException();
             }
+            RateLimiter limiter = RateLimiter.create(config.exportRateLimitPerSecond());
+            try (ZipOutputStream zos = new ZipOutputStream(outputStream)) {
+                CSVFormat format = CSVFormat.DEFAULT;
+                if (includePosts == Boolean.TRUE) {
+                    zos.putNextEntry(new ZipEntry(getExportFileName(projectId, "posts", "csv")));
+                    CSVPrinter csvPrinter = new CSVPrinter(new OutputStreamWriter(zos), format.withHeader(
+                            "ideaId",
+                            "authorUserId",
+                            "created",
+                            "title",
+                            "description",
                             "response",
                             "categoryId",
                             "statusId",
@@ -780,6 +791,8 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                     csvPrinter.flush();
                     zos.closeEntry();
                 }
+            } finally {
+                exportLimit.release(ownerAccountId);
             }
         };
     }
@@ -795,8 +808,6 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
             String categoryId,
             String authorUserId,
             Long indexTitle,
-            } finally {
-                exportLimit.release(ownerAccountId);
             InputStream body,
             @Nullable Boolean firstRowIsHeader,
             @Nullable Long indexDescription,
@@ -980,6 +991,8 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         } catch (Exception ex) {
             log.warn("Failed to import CSV", ex);
             return new ImportResponse("Failed to import CSV", true);
+        } finally {
+            importLimit.release(ownerAccountId);
         }
 
         return new ImportResponse("Successfully imported " + counter.get() + " item(s)", null);
@@ -991,8 +1004,6 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
 
     /**
      * One-off method to clean up projects on blocked accounts.
-        } finally {
-            importLimit.release(ownerAccountId);
      */
     @Extern
     private void deleteProjectsForBlockedAccounts(boolean dryRun) {
