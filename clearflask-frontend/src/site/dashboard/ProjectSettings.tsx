@@ -3536,7 +3536,7 @@ export const ProjectSettingsGitHub = (props: {
                     </Collapse>
                   )} />
               ) : (
-                <Message message="No repositories found" severity="warning" />
+                <Message message="No repositories found. Only repositories you are an admin of can be linked." severity="warning" />
               ))}
             </>
           )

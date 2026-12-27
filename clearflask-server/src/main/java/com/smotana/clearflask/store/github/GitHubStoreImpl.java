@@ -7,6 +7,7 @@ import com.amazonaws.services.dynamodbv2.document.DynamoDB;
 import com.amazonaws.services.dynamodbv2.document.TableWriteItems;
 import com.amazonaws.services.dynamodbv2.document.spec.GetItemSpec;
 import com.amazonaws.services.dynamodbv2.model.ConditionalCheckFailedException;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Charsets;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
@@ -69,6 +70,7 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -77,6 +79,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static com.smotana.clearflask.store.dynamo.DefaultDynamoDbProvider.DYNAMO_WRITE_BATCH_MAX_SIZE;
@@ -199,23 +202,11 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                 throw new ApiException(Response.Status.BAD_GATEWAY, "GitHub returned a response we did not understand, please try again", ex);
             }
             GitHub userClient = gitHubClientProvider.getOauthClient(oAuthAuthorizationResponse.getAccessToken());
-            ImmutableMap.Builder<Long, Long> repositoryAndInstallationIdsBuilder = ImmutableMap.builder();
-            ImmutableList.Builder<AvailableRepo> availableReposBuilder = ImmutableList.builder();
-            for (GHAppInstallation installation : userClient.getMyself().getAppInstallations()) {
-                GitHub installationClient = gitHubClientProvider.getInstallationClient(installation.getId()).getClient();
-                installation.setRoot(installationClient);
-                for (GHRepository repository : installation.listRepositories()) {
-                    availableReposBuilder.add(new AvailableRepo(
-                            installation.getId(),
-                            repository.getId(),
-                            repository.getFullName()));
-                    repositoryAndInstallationIdsBuilder.put(
-                            repository.getId(),
-                            installation.getId());
-                }
-            }
-            authorizeAccountForRepos(accountId, repositoryAndInstallationIdsBuilder.build());
-            return new AvailableRepos(availableReposBuilder.build());
+            ImmutableList<AvailableRepo> availableRepos = getAdministeredRepos(userClient);
+            authorizeAccountForRepos(accountId, availableRepos.stream().collect(ImmutableMap.toImmutableMap(
+                    AvailableRepo::getRepositoryId,
+                    AvailableRepo::getInstallationId)));
+            return new AvailableRepos(availableRepos);
         } catch (ApiException ex) {
             throw ex;
         } catch (HttpException ex) {
@@ -236,6 +227,27 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                             + (Strings.isNullOrEmpty(ex.getMessage()) ? "" : ": " + ex.getMessage())
                             + "). Please report this to support.", ex);
         }
+    }
+
+    /**
+     * An installation covers repositories the user may not even see, and linking acts with the app's own access.
+     * Only repositories the user administers qualify, same as what GitHub requires for creating a webhook.
+     */
+    @VisibleForTesting
+    ImmutableList<AvailableRepo> getAdministeredRepos(GitHub userClient) throws IOException {
+        ImmutableList.Builder<AvailableRepo> availableReposBuilder = ImmutableList.builder();
+        for (GHAppInstallation installation : userClient.getMyself().getAppInstallations()) {
+            for (GHRepository repository : GHUserInstallationRepositories.list(userClient, installation.getId())) {
+                if (!repository.hasAdminAccess()) {
+                    continue;
+                }
+                availableReposBuilder.add(new AvailableRepo(
+                        installation.getId(),
+                        repository.getId(),
+                        repository.getFullName()));
+            }
+        }
+        return availableReposBuilder.build();
     }
 
     private void authorizeAccountForRepos(String accountId, ImmutableMap<Long, Long> repositoryAndInstallationIds) {
@@ -489,7 +501,7 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                     updateBuilder.description(markdownAndQuillUtil.markdownToQuill(project.getProjectId(), "gh-post", ideaId, ghIssue.getIssue().getBody()));
                     updated = true;
                 }
-                if (updated) {
+                if (updated && ideaStore.getIdea(project.getProjectId(), ideaId).isPresent()) {
                     return Optional.of(ideaStore.updateIdea(project.getProjectId(), ideaId, updateBuilder.build(), Optional.empty()));
                 }
                 break;
@@ -523,10 +535,12 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
         switch (ghIssueComment.getAction()) {
             case "created":
             case "edited":
-                Optional<IdeaModel> ideaOpt = ideaStore.getIdea(project.getProjectId(), postId);
-                if (ideaOpt.isPresent()) {
+                if (ideaStore.getIdea(project.getProjectId(), postId).isEmpty()) {
+                    break;
+                }
+                if (commentStore.getComment(project.getProjectId(), postId, commentId).isEmpty()) {
                     UserModel user = getCfUserFromGhUser(project.getProjectId(), ghIssueComment.getComment().getUser());
-                    return Optional.of(commentStore.createCommentAndUpvote(new CommentModel(
+                    return commentStore.createCommentAndUpvoteIfNotExists(new CommentModel(
                             project.getProjectId(),
                             postId,
                             commentId,
@@ -542,7 +556,7 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                             null,
                             markdownAndQuillUtil.markdownToQuill(project.getProjectId(), "gh-new-comment", commentId, ghIssueComment.getComment().getBody()),
                             0,
-                            0)));
+                            0)).map(Function.identity());
                 } else if ("edited".equals(ghIssueComment.getAction())) {
                     // GitHub client is missing "changes" parsing so we cannot do:
                     // ghIssueComment.getChanges().getBody()
@@ -550,8 +564,9 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                     // Need to extract it ourselves here
                     boolean bodyChanged = jsonPathExists(changesBodyJsonPath, payload);
                     if (bodyChanged) {
-                        commentStore.updateComment(project.getProjectId(), postId, commentId, ghIssueComment.getComment().getUpdatedAt().toInstant(), CommentUpdate.builder()
-                                .content(markdownAndQuillUtil.markdownToQuill(project.getProjectId(), "gh-comment", commentId, ghIssueComment.getComment().getBody())).build());
+                        return commentStore.updateCommentIfNotDeleted(project.getProjectId(), postId, commentId, ghIssueComment.getComment().getUpdatedAt().toInstant(), CommentUpdate.builder()
+                                .content(markdownAndQuillUtil.markdownToQuill(project.getProjectId(), "gh-comment", commentId, ghIssueComment.getComment().getBody())).build())
+                                .map(Function.identity());
                     }
                 }
                 break;
@@ -579,8 +594,11 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
             case "published":
             case "released":
             case "edited":
-                UserModel user = getCfUserFromGhUser(project.getProjectId(), ghRelease.getSender());
                 Optional<IdeaModel> ideaOpt = ideaStore.getIdea(project.getProjectId(), ideaId);
+                if (ideaOpt.isEmpty() && ideaStore.isImportedIdeaDeleted(project.getProjectId(), ideaId)) {
+                    break;
+                }
+                UserModel user = getCfUserFromGhUser(project.getProjectId(), ghRelease.getSender());
                 if (ideaOpt.isEmpty()) {
                     IdeaAndIndexingFuture ideaAndIndexingFuture = ideaStore.createIdeaAndUpvote(new IdeaModel(
                             project.getProjectId(),
@@ -664,6 +682,9 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
             log.debug("Not enabled, skipping");
             return Futures.immediateFuture(Optional.empty());
         }
+        if (!idea.isSyncedOutward()) {
+            return Futures.immediateFuture(Optional.empty());
+        }
 
         Optional<com.smotana.clearflask.api.model.GitHub> integration = project.getGitHubIntegration();
         if (integration.isEmpty() || integration.get().getCommentSync() != Boolean.TRUE) {
@@ -717,6 +738,9 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
     public ListenableFuture<Optional<StatusAndOrResponse>> cfStatusAndOrResponseChangedAsync(Project project, IdeaModel idea, boolean statusChanged, boolean responseChanged) {
         if (!config.enabled()) {
             log.debug("Not enabled, skipping");
+            return Futures.immediateFuture(Optional.empty());
+        }
+        if (!idea.isSyncedOutward()) {
             return Futures.immediateFuture(Optional.empty());
         }
 
@@ -774,25 +798,29 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                     && syncStatus
                     && !Strings.isNullOrEmpty(idea.getStatusId())) {
                 IdeaStatus statusToSet = project.getStatus(idea.getCategoryId(), idea.getStatusId()).get();
-                Optional<GHLabel> labelOpt = repository.listLabels().toList().stream()
-                        .filter(label -> statusToSet.getName().equals(label.getName()))
-                        .findAny();
-                GHLabel labelToAdd;
-                if (labelOpt.isEmpty()) {
-                    labelToAdd = repository.createLabel(
-                            statusToSet.getName(),
-                            colorUtil.colorToHex(colorUtil.parseColor(statusToSet.getColor())
-                                    .orElse(Color.BLACK)),
-                            "Managed by ClearFlask");
-                } else {
-                    labelToAdd = labelOpt.get();
+                Optional<GHLabel> labelToAddOpt = Optional.empty();
+                // Don't reveal a status hidden from public view, only clear the label of the previous one
+                if (statusToSet.getDisablePublicDisplay() != Boolean.TRUE) {
+                    labelToAddOpt = repository.listLabels().toList().stream()
+                            .filter(label -> statusToSet.getName().equals(label.getName()))
+                            .findAny();
+                    if (labelToAddOpt.isEmpty()) {
+                        labelToAddOpt = Optional.of(repository.createLabel(
+                                statusToSet.getName(),
+                                colorUtil.colorToHex(colorUtil.parseColor(statusToSet.getColor())
+                                        .orElse(Color.BLACK)),
+                                "Managed by ClearFlask"));
+                    }
                 }
-                List<GHLabel> existingLabels = ghIssue.addLabels(labelToAdd);
+                Collection<GHLabel> existingLabels = labelToAddOpt.isPresent()
+                        ? ghIssue.addLabels(labelToAddOpt.get())
+                        : ghIssue.getLabels();
+                Optional<Long> labelToAddIdOpt = labelToAddOpt.map(GHLabel::getId);
                 Set<String> categoryAllStatusNames = project.getCategory(idea.getCategoryId()).get().getWorkflow().getStatuses().stream()
                         .map(IdeaStatus::getName)
                         .collect(Collectors.toSet());
                 Set<GHLabel> labelsToDelete = existingLabels.stream()
-                        .filter(label -> labelToAdd.getId() != label.getId())
+                        .filter(label -> !labelToAddIdOpt.equals(Optional.of(label.getId())))
                         .filter(label -> categoryAllStatusNames.contains(label.getName()))
                         .collect(Collectors.toSet());
                 ghIssue.removeLabels(labelsToDelete);
@@ -828,7 +856,7 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
     }
 
     private UserModel getCfUserFromGhUser(String projectId, GHUser ghUser) {
-        return userStore.createOrGet(
+        return userStore.importCreateOrGet(
                 projectId,
                 USER_GUID_GITHUB_PREFIX + ghUser.getId(),
                 () -> {
@@ -847,7 +875,8 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                         return Optional.empty();
                     }
                 },
-                false);
+                // GitHub only lets users publish an email they verified
+                true);
     }
 
     private <T> ListenableFuture<T> submit(Callable<T> task) {
