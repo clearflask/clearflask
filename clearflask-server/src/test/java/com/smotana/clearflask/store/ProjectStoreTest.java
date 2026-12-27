@@ -204,4 +204,23 @@ public class ProjectStoreTest extends AbstractTest {
         store.createProject(IdUtil.randomId(), projectId, configSlug1);
         store.updateConfig(projectId, Optional.empty(), configSlug2, false);
     }
+
+    @Test(timeout = 10_000L)
+    public void testSubdomainOwnerTakesPrecedenceOverFullHostname() throws Exception {
+        VersionedConfigAdmin attacker = ModelUtil.createEmptyConfig("attacker");
+        attacker = attacker.toBuilder().config(attacker.getConfig().toBuilder()
+                .slug("victim.localhost:8080").build()).build();
+        store.createProject(IdUtil.randomId(), "attacker", attacker);
+        assertEquals(Optional.of("attacker"), store.getProjectBySlug("victim.localhost:8080", true).map(Project::getProjectId));
+
+        VersionedConfigAdmin victim = ModelUtil.createEmptyConfig("victim");
+        victim = victim.toBuilder().config(victim.getConfig().toBuilder().slug("victim").build()).build();
+        store.createProject(IdUtil.randomId(), "victim", victim);
+
+        for (boolean useCache : new boolean[]{false, true, true}) {
+            assertEquals(Optional.of("victim"), store.getProjectBySlug("victim.localhost:8080", useCache).map(Project::getProjectId));
+            assertEquals(Optional.of("victim"), store.getProjectBySlug("victim", useCache).map(Project::getProjectId));
+            assertEquals(Optional.empty(), store.getProjectBySlug("other.localhost:8080", useCache).map(Project::getProjectId));
+        }
+    }
 }

@@ -68,6 +68,12 @@ public abstract class AbstractResource {
         }
     }
 
+    protected boolean isSuperAdmin() {
+        return getExtendedPrincipal()
+                .flatMap(ExtendedPrincipal::getAuthenticatedSuperAccountIdOpt)
+                .isPresent();
+    }
+
     protected boolean isProjectModOrAdmin() {
         return securityContext.isUserInRole(Role.PROJECT_ADMIN)
                 || securityContext.isUserInRole(Role.PROJECT_MODERATOR);

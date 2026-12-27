@@ -13,10 +13,12 @@ import com.google.inject.Module;
 import com.google.inject.Singleton;
 import com.kik.config.ice.ConfigSystem;
 import com.kik.config.ice.annotations.DefaultValue;
+import com.smotana.clearflask.core.ServiceInjector.Environment;
 import com.smotana.clearflask.store.ContentStore;
 import com.smotana.clearflask.util.EmailUtil;
 import com.smotana.clearflask.util.LogUtil;
 import com.smotana.clearflask.web.ApiException;
+import com.smotana.clearflask.web.Application;
 import lombok.extern.slf4j.Slf4j;
 import org.owasp.html.*;
 import org.xbill.DNS.*;
@@ -25,6 +27,7 @@ import javax.mail.internet.AddressException;
 import javax.mail.internet.InternetAddress;
 import javax.ws.rs.core.Response;
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -64,6 +67,10 @@ public class Sanitizer {
 
     @Inject
     private Config config;
+    @Inject
+    private Application.Config configApp;
+    @Inject
+    private Environment env;
     @Inject
     private ContentStore contentStore;
 
@@ -180,9 +187,23 @@ public class Sanitizer {
             throw new ApiException(BAD_REQUEST, "Custom domain is empty");
         }
 
+        // Hostnames are matched exactly as received from browsers: lowercase and without a trailing dot
+        if (!domain.equals(domain.trim().toLowerCase(Locale.ROOT)) || domain.endsWith(".")) {
+            throw new ApiException(BAD_REQUEST, "Custom domain must be lowercase, without spaces or a trailing dot");
+        }
+
         if (isSuperAdmin) {
             log.debug("Skipping custom domain validation for {}, isSuperAdmin", domain);
             return;
+        }
+
+        if (env.isSelfHostLike()) {
+            log.debug("Skipping custom domain validation for {}, self-hosted", domain);
+            return;
+        }
+
+        if (domain.equals(configApp.domain()) || domain.endsWith("." + configApp.domain())) {
+            throw new ApiException(BAD_REQUEST, "'" + domain + "' domain is reserved");
         }
 
         if (config.skipCheckForAllDomains()) {
@@ -195,6 +216,9 @@ public class Sanitizer {
             return;
         }
 
+        if (!InternetDomainName.isValid(domain)) {
+            throw new ApiException(BAD_REQUEST, "Custom domain name appears to be invalid.");
+        }
         if (!InternetDomainName.from(domain).isUnderPublicSuffix()) {
             throw new ApiException(BAD_REQUEST, "Custom domain doesn't appear to have a public suffix. If this is an error, please contact support team.");
         }
@@ -233,15 +257,16 @@ public class Sanitizer {
         if (subdomain.length() < SUBDOMAIN_MIN_LENGTH) {
             throw new ApiException(BAD_REQUEST, "Subdomain is too short, must be at least " + SUBDOMAIN_MIN_LENGTH + " character(s)");
         }
-        if (isSuperAdmin) {
-            log.debug("Skipping subdomain validation for {}, isSuperAdmin", subdomain);
-            return;
-        }
         if (subdomain.length() > SUBDOMAIN_MAX_LENGTH) {
             throw new ApiException(BAD_REQUEST, "Subdomain is too long, must be at most " + SUBDOMAIN_MAX_LENGTH + " characters");
         }
         if (!subdomainPredicate.test(subdomain)) {
             throw new ApiException(BAD_REQUEST, "Subdomain can only contain lowercase letters, numbers and dashes in the middle");
+        }
+
+        if (isSuperAdmin || env.isSelfHostLike()) {
+            log.debug("Skipping reserved subdomain validation for {}", subdomain);
+            return;
         }
 
         if (config.reservedSubdomains().contains(subdomain)) {

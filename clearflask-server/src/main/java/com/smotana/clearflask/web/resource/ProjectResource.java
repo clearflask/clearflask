@@ -332,7 +332,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                 throw ex;
             }
         }
-        boolean isSuperAdmin = getExtendedPrincipal().map(ExtendedPrincipal::getAuthenticatedSuperAccountIdOpt).isPresent();
+        boolean isSuperAdmin = isSuperAdmin();
         planVerifyStore.verifyConfigChangeMeetsRestrictions(isSuperAdmin, Optional.of(project.getVersionedConfigAdmin().getConfig()), configAdmin);
 
         gitHubStore.setupConfigGitHubIntegration(
@@ -497,7 +497,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
     @Limit(requiredPermits = 10, challengeAfter = 3)
     @Override
     public NewProjectResult projectCreateAdmin(ConfigAdmin configAdmin) {
-        boolean isSuperAdmin = getExtendedPrincipal().map(ExtendedPrincipal::getAuthenticatedSuperAccountIdOpt).isPresent();
+        boolean isSuperAdmin = isSuperAdmin();
 
         String projectId = projectStore.genProjectId(configAdmin.getSlug());
         configAdmin = configAdmin.toBuilder().projectId(projectId).build();

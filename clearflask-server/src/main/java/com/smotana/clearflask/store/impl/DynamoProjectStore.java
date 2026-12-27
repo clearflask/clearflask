@@ -138,62 +138,32 @@ public class DynamoProjectStore implements ProjectStore {
     @Extern
     @Override
     public Optional<Project> getProjectBySlug(String slug, boolean useCache) {
-        Optional<String> slugAltOpt = Optional.empty();
+        // A subdomain belongs to the project owning the bare slug. It must take precedence, otherwise
+        // a project with a custom domain set to that hostname would shadow it.
         if (slug.endsWith("." + configApp.domain())) {
-            slugAltOpt = Optional.of(slug.substring(0, slug.indexOf('.')));
+            Optional<String> projectIdOpt = getProjectIdByExactSlug(slug.substring(0, slug.indexOf('.')), useCache);
+            if (projectIdOpt.isPresent()) {
+                return getProject(projectIdOpt.get(), useCache);
+            }
         }
+        return getProjectIdByExactSlug(slug, useCache)
+                .flatMap(projectId -> getProject(projectId, useCache));
+    }
 
-        boolean isCached = false;
-        boolean isAltCached = false;
+    private Optional<String> getProjectIdByExactSlug(String slug, boolean useCache) {
         if (config.enableSlugCacheRead() && useCache) {
-            Optional<String> projectIdOpt = slugCache.getIfPresent(slug);
-            isCached = projectIdOpt != null;
-            if (isCached) {
-                if (projectIdOpt.isPresent()) {
-                    // Main is present, return it
-                    return getProject(projectIdOpt.get(), useCache);
-                } else if (slugAltOpt.isEmpty()) {
-                    // Main is empty and there is no alt so return empty
-                    return Optional.empty();
-                } else {
-                    // Main is empty, but need to first check alt as well
-                }
-            }
-            if (slugAltOpt.isPresent()) {
-                Optional<String> projectIdAltOpt = slugCache.getIfPresent(slugAltOpt.get());
-                isAltCached = projectIdAltOpt != null;
-                if (isAltCached) {
-                    if (projectIdAltOpt.isPresent()) {
-                        // Alt is present, return it
-                        return getProject(projectIdAltOpt.get(), useCache);
-                    } else if (projectIdOpt != null && projectIdOpt.isEmpty()) {
-                        // Only if both are cached and empty, return empty
-                        return Optional.empty();
-                    } else {
-                        // Alt is empty, main one is not cached, continue
-                    }
-                }
+            Optional<String> projectIdCachedOpt = slugCache.getIfPresent(slug);
+            //noinspection OptionalAssignedToNull
+            if (projectIdCachedOpt != null) {
+                return projectIdCachedOpt;
             }
         }
-        if (!isCached) {
-            Optional<SlugModel> slugModelOpt = Optional.ofNullable(slugSchema.fromItem(slugSchema.table()
-                    .getItem(new GetItemSpec().withPrimaryKey(slugSchema
-                            .primaryKey(Map.of("slug", slug))))));
-            slugCache.put(slug, slugModelOpt.map(SlugModel::getProjectId));
-            if (slugModelOpt.isPresent()) {
-                return slugModelOpt.flatMap(slugModel -> getProject(slugModel.getProjectId(), useCache));
-            }
-        }
-        if (!isAltCached && slugAltOpt.isPresent()) {
-            Optional<SlugModel> slugModelOpt = Optional.ofNullable(slugSchema.fromItem(slugSchema.table()
-                    .getItem(new GetItemSpec().withPrimaryKey(slugSchema
-                            .primaryKey(Map.of("slug", slugAltOpt.get()))))));
-            slugCache.put(slugAltOpt.get(), slugModelOpt.map(SlugModel::getProjectId));
-            if (slugModelOpt.isPresent()) {
-                return slugModelOpt.flatMap(slugModel -> getProject(slugModel.getProjectId(), useCache));
-            }
-        }
-        return Optional.empty();
+        Optional<String> projectIdOpt = Optional.ofNullable(slugSchema.fromItem(slugSchema.table()
+                        .getItem(new GetItemSpec().withPrimaryKey(slugSchema
+                                .primaryKey(Map.of("slug", slug))))))
+                .map(SlugModel::getProjectId);
+        slugCache.put(slug, projectIdOpt);
+        return projectIdOpt;
     }
 
     @Extern
