@@ -61,9 +61,8 @@ const Faq: Array<{ heading: string, body: string | React.ReactNode }> = [
     body: (
       <>
         <p>
-          Self-hosting is free and includes all functionality. If you wish to get additional support, you may
-          purchase
-          a license to get additional support.
+          Self-hosting the open-source version is free. A license removes the post limit, adds features such as
+          Single Sign-On, private projects, integrations and API access, and includes priority support.
         </p>
       </>
     ),

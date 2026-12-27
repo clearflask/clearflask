@@ -10,10 +10,26 @@ import org.junit.Test;
 import java.util.Optional;
 
 import static com.smotana.clearflask.testutil.InjectUtil.inject;
+import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 public class TeammateLimitTest {
+
+    @Test
+    public void starterPlanIsLimitedToOwner() throws Exception {
+        AccountStore accountStore = mock(AccountStore.class);
+        PlanStore planStore = mock(PlanStore.class);
+        when(accountStore.getAccount(eq("owner"), anyBoolean())).thenReturn(Optional.of(mock(AccountStore.Account.class)));
+        when(planStore.getBasePlanId(anyString())).thenAnswer(call -> call.getArgument(0));
+        CommonPlanVerifyStore store = new CommonPlanVerifyStore();
+        inject(store, "accountStore", accountStore);
+        inject(store, "planStore", planStore);
+
+        assertThrows(RequiresUpgradeException.class, () ->
+                store.verifyTeammateInviteMeetsPlanRestrictions("cloud-starter-monthly", "owner", true));
+        store.verifyTeammateInviteMeetsPlanRestrictions("cloud-monthly2", "owner", true);
+    }
 
     @Test
     public void toleratesReferenceToDeletedProject() throws Exception {

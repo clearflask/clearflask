@@ -382,7 +382,7 @@ class BillingPage extends Component<Props & ConnectProps & WithStyles<typeof sty
             planDesc = 'You have full access within your free plan. To get more benefits, purchase and provide a license.';
           } else if (this.props.accountBilling?.plan.basePlanId === 'self-host') {
             planTitle = 'Your plan is active';
-            planDesc = 'You have full access within your plan. You have been grandfathered into this plan without a license.';
+            planDesc = 'You are using the free version without a license. Some features, such as Single Sign-On, private projects and integrations, require a license. Those your projects already use keep working.';
           } else {
             planTitle = 'Your licensed plan is active';
             planDesc = 'Your license will be validated periodically.';

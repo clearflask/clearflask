@@ -24,6 +24,9 @@ public interface PlanVerifyStore {
 
     void verifyConfigMeetsPlanRestrictions(String planId, String accountId, ConfigAdmin config) throws ApiException;
 
+    /** Same, but tolerates restricted features that were already in use */
+    void verifyConfigUpdateMeetsPlanRestrictions(String planId, String accountId, ConfigAdmin configPrevious, ConfigAdmin config) throws ApiException;
+
     void verifyConfigChangeMeetsRestrictions(boolean isSuperAdmin, Optional<ConfigAdmin> configAdminPreviousOpt, ConfigAdmin config) throws ApiException;
 
     void verifyTeammateInviteMeetsPlanRestrictions(String planId, String accountId, boolean addOne) throws ApiException;
