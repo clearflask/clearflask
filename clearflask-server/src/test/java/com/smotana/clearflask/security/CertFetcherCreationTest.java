@@ -23,6 +23,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -46,6 +48,7 @@ public class CertFetcherCreationTest {
     private final CertStore certStore = mock(CertStore.class);
     private final Project project = mock(Project.class);
     private final AtomicInteger attempts = new AtomicInteger();
+    private final List<String> created = new CopyOnWriteArrayList<>();
     private final ExecutorService requests = Executors.newCachedThreadPool();
     private volatile CountDownLatch blocked = new CountDownLatch(0);
     private volatile boolean fail = false;
@@ -79,6 +82,7 @@ public class CertFetcherCreationTest {
             @Override
             CertAndKeypair createCert(String domain) throws Exception {
                 attempts.incrementAndGet();
+                created.add(domain);
                 if (!domain.startsWith("*.") && !domain.startsWith("fast")) {
                     blocked.await();
                 }
@@ -151,6 +155,29 @@ public class CertFetcherCreationTest {
         fail = false;
         assertTrue(fetcher.getOrCreateCertAndKeypair("broken.test").isPresent());
         assertEquals(2, attempts.get());
+    }
+
+    @Test(timeout = 20_000L)
+    public void sameHostSharesOneCert() {
+        for (String domain : List.of("broken.test", "broken.test.", "Broken.Test", "broken.test..")) {
+            fail = true;
+            assertFalse(domain, fetcher.getOrCreateCertAndKeypair(domain).isPresent());
+        }
+        assertEquals(List.of("broken.test"), created);
+    }
+
+    @Test(timeout = 20_000L)
+    public void ownDomainOnlyUsesWildcard() {
+        for (String domain : List.of("clearflask.test", "clearflask.test.", "foo.clearflask.test", "foo.clearflask.test.", "Foo.clearflask.test")) {
+            assertTrue(domain, fetcher.getOrCreateCertAndKeypair(domain).isPresent());
+        }
+        assertEquals(Set.of("*.clearflask.test"), Set.copyOf(created));
+
+        created.clear();
+        for (String domain : List.of("foo.x.clearflask.test", "foo.x.clearflask.test.", "foo.x.clearflask.test..", ".foo.clearflask.test", "foo", "foo.", ".", "")) {
+            assertFalse(domain, fetcher.getOrCreateCertAndKeypair(domain).isPresent());
+        }
+        assertEquals(List.of(), created);
     }
 
     @Test(timeout = 20_000L)

@@ -4,6 +4,7 @@ package com.smotana.clearflask.security;
 
 import com.amazonaws.util.StringInputStream;
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.CharMatcher;
 import com.google.common.base.Strings;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
@@ -65,6 +66,7 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutionException;
@@ -194,7 +196,7 @@ public class CertFetcherImpl extends ManagedService implements CertFetcher {
     }
 
     @Override
-    public Optional<CertGetOrCreateResponse> getOrCreateCertAndKeypair(String domain) {
+    public Optional<CertGetOrCreateResponse> getOrCreateCertAndKeypair(String domainRaw) {
         if (!config.enabled()) {
             return Optional.empty();
         }
@@ -209,6 +211,9 @@ public class CertFetcherImpl extends ManagedService implements CertFetcher {
             }
         }
 
+        // A trailing dot and letter case do not make it another host, but would get it a certificate of its own
+        String domain = CharMatcher.is('.').trimTrailingFrom(Strings.nullToEmpty(domainRaw)).toLowerCase(Locale.ROOT);
+
         // Dynamic cert handling
         try {
             String domainToRequest;
@@ -219,8 +224,16 @@ public class CertFetcherImpl extends ManagedService implements CertFetcher {
             String configVersion = "";
             if (configApp.domain().equals(domain)
                     || domain.endsWith("." + configApp.domain())) {
+                String subdomain = domain.substring(0, Math.max(0, domain.length() - configApp.domain().length() - 1));
+                if (subdomain.contains(".")) {
+                    // The wildcard covers a single label only
+                    return Optional.empty();
+                }
                 domainToRequest = "*." + configApp.domain();
                 isCustomDomain = false;
+            } else if (!domain.contains(".")) {
+                // Would find a project by its slug, but it is not a domain anyone can own
+                return Optional.empty();
             } else {
                 Optional<Project> projectOpt = projectStore.getProjectBySlug(domain, true);
                 if (projectOpt.isEmpty()) {
