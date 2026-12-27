@@ -48,6 +48,8 @@ export function createApiProxy(apiBasePath: string, limits?: Partial<RequestBody
   serverHttpp.on('proxyRes', (proxyRes, req, res) => {
     // Already decided by hostname in connect.ts
     if (res.hasHeader('Strict-Transport-Security')) delete proxyRes.headers['strict-transport-security'];
+    // http-proxy leaves the response open, an incomplete download would never end or fail
+    proxyRes.once('aborted', () => res.destroy());
   });
 
   const onError = (err: Error, res: any) => {

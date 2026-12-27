@@ -7,6 +7,11 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.Futures;
 import com.smotana.clearflask.api.model.Category;
+import com.smotana.clearflask.api.model.Workflow;
+import com.smotana.clearflask.api.model.Tagging;
+import com.smotana.clearflask.api.model.Tag;
+import com.smotana.clearflask.api.model.IdeaVisibility;
+import com.smotana.clearflask.api.model.IdeaStatus;
 import com.smotana.clearflask.api.model.ImportResponse;
 import com.smotana.clearflask.store.ContentStore;
 import com.smotana.clearflask.store.IdeaStore;
@@ -14,7 +19,9 @@ import com.smotana.clearflask.store.IdeaStore.IdeaModel;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.util.ModelUtil;
+import com.smotana.clearflask.util.DateUtil;
 import com.smotana.clearflask.web.ApiException;
+import com.smotana.clearflask.web.filter.ApiExceptionMapperFilter;
 import com.smotana.clearflask.web.security.Role;
 import com.smotana.clearflask.web.security.Sanitizer;
 import org.apache.commons.csv.CSVFormat;
@@ -24,6 +31,7 @@ import org.junit.Before;
 import org.junit.Test;
 
 import javax.annotation.security.RolesAllowed;
+import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 import javax.ws.rs.core.Response;
 import javax.ws.rs.core.StreamingOutput;
@@ -58,6 +66,9 @@ public class ProjectImportExportTest {
     private UserStore userStore;
     private ProjectResource.Config config;
     private Category category;
+    private final ProjectStore.Project project = mock(ProjectStore.Project.class);
+    private final HttpServletRequest request = mock(HttpServletRequest.class);
+    private final ContentStore contentStore = mock(ContentStore.class);
 
     @Before
     public void setup() throws Exception {
@@ -78,7 +89,7 @@ public class ProjectImportExportTest {
         category = ModelUtil.createEmptyConfig(PROJECT_ID).getConfig().getContent().getCategories().get(0);
         ProjectStore projectStore = mock(ProjectStore.class);
         for (String projectId : new String[]{PROJECT_ID, OTHER_PROJECT_ID}) {
-            ProjectStore.Project project = mock(ProjectStore.Project.class);
+            ProjectStore.Project project = PROJECT_ID.equals(projectId) ? this.project : mock(ProjectStore.Project.class);
             when(project.getAccountId()).thenReturn("owner");
             when(project.getCategory(category.getCategoryId())).thenReturn(Optional.of(category));
             when(projectStore.getProject(eq(projectId), anyBoolean())).thenReturn(Optional.of(project));
@@ -92,6 +103,10 @@ public class ProjectImportExportTest {
         Sanitizer sanitizer = mock(Sanitizer.class, CALLS_REAL_METHODS);
         doAnswer(call -> call.getArgument(0)).when(sanitizer).richHtml(any(), any(), any(), any(), anyBoolean());
         resource.sanitizer = sanitizer;
+        resource.request = request;
+        inject(resource, "contentStore", contentStore);
+        inject(resource, "dateUtil", new DateUtil() {
+        });
         inject(resource, "response", mock(HttpServletResponse.class));
         inject(resource, "config", config);
         inject(resource, "ideaStore", ideaStore);
@@ -176,7 +191,11 @@ public class ProjectImportExportTest {
 
         when(config.exportMaxClientWait()).thenReturn(Duration.ofNanos(1));
         StreamingOutput slow = resource.projectExportAdmin(PROJECT_ID, true, false, false);
-        assertThrows(IOException.class, () -> slow.write(new ByteArrayOutputStream()));
+        ByteArrayOutputStream incomplete = new ByteArrayOutputStream();
+        assertThrows(IOException.class, () -> slow.write(incomplete));
+        // Must not open as an archive with some of the data missing
+        assertFalse(new String(incomplete.toByteArray(), StandardCharsets.ISO_8859_1).contains("PK\005\006"));
+        verify(request).setAttribute(ApiExceptionMapperFilter.ABORT_RESPONSE_ATTRIBUTE, true);
         when(config.exportMaxClientWait()).thenReturn(Duration.ofMinutes(1));
         write(resource.projectExportAdmin(PROJECT_ID, true, false, false));
     }
@@ -211,6 +230,101 @@ public class ProjectImportExportTest {
         assertEquals("'=HYPERLINK(\"https://example.com\")", record.get("title"));
         assertEquals("-5", record.get("voteValue"));
         assertTrue(record.get("expressions").startsWith("'="));
+    }
+
+    @Test
+    public void exportsImagesAndAllFields() throws Exception {
+        String url = "https://upload/a.jpeg";
+        ContentStore.ContentUrl contentUrl = new ContentStore.ContentUrl(url, "key", "a.jpeg", null, PROJECT_ID, "../user", ContentStore.ContentType.JPEG);
+        when(contentStore.parseContentUrl(any())).thenReturn(Optional.empty());
+        when(contentStore.parseContentUrl(url)).thenReturn(Optional.of(contentUrl));
+        when(contentStore.read(contentUrl)).thenReturn(Optional.of(new ByteArrayInputStream("image".getBytes(StandardCharsets.UTF_8))));
+        Field field = Sanitizer.class.getDeclaredField("contentStore");
+        field.setAccessible(true);
+        field.set(resource.sanitizer, contentStore);
+        doAnswer(call -> {
+            call.<Consumer<IdeaModel>>getArgument(1).accept(IdeaModel.builder()
+                    .projectId(PROJECT_ID)
+                    .ideaId("idea")
+                    .authorUserId("author")
+                    .created(Instant.EPOCH)
+                    .title("P\u0159\u00edli\u0161")
+                    .description("<img src=\"" + url + "?signature\"><img src=\"https://other/b.png\">")
+                    .categoryId("category")
+                    .tagIds(ImmutableSet.of())
+                    .linkedToPostIds(ImmutableSet.of("linked"))
+                    .linkedFromPostIds(ImmutableSet.of())
+                    .mergedPostIds(ImmutableSet.of())
+                    .mergedToPostId("merged")
+                    .adminNotes("notes")
+                    .coverImg(url)
+                    .visibility(IdeaVisibility.PRIVATE)
+                    .build());
+            return null;
+        }).when(ideaStore).exportAllForProject(anyString(), any());
+
+        StreamingOutput output = resource.projectExportAdmin(PROJECT_ID, true, false, false);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        output.write(out);
+        CSVRecord record = export(stream -> stream.write(out.toByteArray()));
+        assertEquals("P\u0159\u00edli\u0161", record.get("title"));
+        assertEquals("<img src=\"images/__user/a.jpeg\"><img src=\"https://other/b.png\">", record.get("description"));
+        assertEquals("merged", record.get("mergedToPostId"));
+        assertEquals("Private", record.get("visibility"));
+        assertEquals("notes", record.get("adminNotes"));
+        assertEquals("linked", record.get("linkedToPostIds"));
+        assertTrue(record.get("coverImg").endsWith("/a.jpeg"));
+
+        ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(out.toByteArray()));
+        zip.getNextEntry();
+        assertEquals(record.get("coverImg"), zip.getNextEntry().getName());
+        assertEquals("image", new String(zip.readAllBytes(), StandardCharsets.UTF_8));
+        assertNull(zip.getNextEntry());
+    }
+
+    @Test
+    public void importResolvesStatusesTagsAndDates() {
+        category = category.toBuilder()
+                .workflow(new Workflow("entry", ImmutableList.of(
+                        status("entry", "New"), status("done", "Done"), status("dup1", "Twice"), status("dup2", "Twice"))))
+                .tagging(new Tagging(ImmutableList.of(tag("bug", "Bug"), tag("idea", "Idea"), tag("t1", "Same"), tag("t2", "Same")), ImmutableList.of()))
+                .build();
+        when(project.getCategory(category.getCategoryId())).thenReturn(Optional.of(category));
+        when(project.getEntryStatusId(category.getCategoryId())).thenReturn(Optional.of("entry"));
+
+        String rows = "\uFEFFFirst,,\"[bug, idea]\",,,2020-01-02T03:04:05Z\n"
+                + "Second,Done,,\"Bug, Idea\",5,\n"
+                + "Third,,[],,,2020-01-02\n";
+        ImportResponse response = importMapped(rows);
+        assertNull(response.getUserFacingMessage(), response.getIsError());
+        List<IdeaModel> ideas = importedIdeas();
+        assertEquals("First", ideas.get(0).getTitle());
+        assertEquals("entry", ideas.get(0).getStatusId());
+        assertEquals(ImmutableSet.of("bug", "idea"), ideas.get(0).getTagIds());
+        assertEquals(Instant.parse("2020-01-02T03:04:05Z"), ideas.get(0).getCreated());
+        assertEquals("done", ideas.get(1).getStatusId());
+        assertEquals(ImmutableSet.of("bug", "idea"), ideas.get(1).getTagIds());
+        assertEquals(ImmutableSet.of(), ideas.get(2).getTagIds());
+
+        for (String ambiguous : new String[]{"Post,Twice,,,,\n", "Post,,,Same,,\n"}) {
+            ApiException ex = assertThrows(ApiException.class, () -> importMapped(ambiguous));
+            assertTrue(ex.getUserFacingMessageOpt().get(), ex.getUserFacingMessageOpt().get().contains("more than once"));
+        }
+        assertThrows(ApiException.class, () -> importMapped("Post,,,,many,\n"));
+    }
+
+    private ImportResponse importMapped(String csv) {
+        return resource.projectImportPostAdmin(PROJECT_ID, category.getCategoryId(), "author", 0L,
+                new ByteArrayInputStream(csv.getBytes(StandardCharsets.UTF_8)),
+                false, null, null, 1L, 2L, 3L, 4L, 5L, 0L);
+    }
+
+    private static IdeaStatus status(String statusId, String name) {
+        return new IdeaStatus(statusId, name, null, "#bbddaa", false, false, false, false, false, false);
+    }
+
+    private static Tag tag(String tagId, String name) {
+        return Tag.builder().tagId(tagId).name(name).build();
     }
 
     @Test
@@ -267,7 +381,9 @@ public class ProjectImportExportTest {
         output.write(out);
         ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(out.toByteArray()));
         zip.getNextEntry();
-        return CSVParser.parse(new String(zip.readAllBytes(), StandardCharsets.UTF_8), CSVFormat.DEFAULT.withFirstRecordAsHeader())
+        String csv = new String(zip.readAllBytes(), StandardCharsets.UTF_8);
+        assertEquals('\uFEFF', csv.charAt(0));
+        return CSVParser.parse(csv.substring(1), CSVFormat.DEFAULT.withFirstRecordAsHeader())
                 .getRecords().get(0);
     }
 

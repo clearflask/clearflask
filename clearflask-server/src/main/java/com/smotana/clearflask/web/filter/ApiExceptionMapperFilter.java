@@ -37,6 +37,11 @@ public class ApiExceptionMapperFilter implements Filter {
         String ignoreMessageRegex();
     }
 
+    /**
+     * Request attribute set if writing the response failed. Jersey only logs a failure once part of the response was sent
+     * and ends it as if it was complete.
+     */
+    public static final String ABORT_RESPONSE_ATTRIBUTE = "com.smotana.clearflask.abortResponse";
     private static final int MESSAGE_MAX_LENGTH = 4000;
 
     @Inject
@@ -82,6 +87,10 @@ public class ApiExceptionMapperFilter implements Filter {
         } catch (RuntimeException ex) {
             logUncaught(ex);
             throw ex;
+        }
+        if (request.getAttribute(ABORT_RESPONSE_ATTRIBUTE) != null && response.isCommitted()) {
+            // Makes the container close the connection without ending the response
+            throw new ServletException("Failed to write the entire response");
         }
     }
 

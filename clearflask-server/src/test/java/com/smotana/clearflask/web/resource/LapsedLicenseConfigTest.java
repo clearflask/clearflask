@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.web.resource;
 
+import com.google.common.collect.ImmutableList;
 import com.smotana.clearflask.api.model.ConfigAdmin;
+import com.smotana.clearflask.api.model.Slack;
 import com.smotana.clearflask.api.model.SubscriptionStatus;
 import com.smotana.clearflask.api.model.VersionedConfigAdmin;
 import com.smotana.clearflask.billing.Billing;
@@ -14,6 +16,7 @@ import com.smotana.clearflask.store.GitHubStore;
 import com.smotana.clearflask.store.GitLabStore;
 import com.smotana.clearflask.store.JiraStore;
 import com.smotana.clearflask.store.ProjectStore;
+import com.smotana.clearflask.store.SlackStore;
 import com.smotana.clearflask.util.ModelUtil;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext;
@@ -29,6 +32,8 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.util.Optional;
 
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -64,6 +69,7 @@ public class LapsedLicenseConfigTest {
         AccountStore accounts = mock(AccountStore.class);
         when(accounts.getAccount(eq("owner"), anyBoolean())).thenReturn(Optional.of(owner));
         when(owner.getPlanid()).thenReturn("selfhost-licensed");
+        when(owner.getAccountId()).thenReturn("owner");
         inject("projectStore", projects);
         inject("accountStore", accounts);
         inject("planVerifyStore", planVerify);
@@ -114,6 +120,47 @@ public class LapsedLicenseConfigTest {
         assertThrows(ApiException.class, () -> resource.configSetAdmin(PROJECT_ID, CONFIG, "last"));
         verifyNoInteractions(gitHub, gitLab, jira, billing);
         verify(projects, never()).updateConfig(any(), any(), any(), anyBoolean(), any());
+    }
+
+    @Test
+    public void limitsOfOwnerApplyWhenTeammateSaves() throws Exception {
+        inject("env", Environment.PRODUCTION_AWS);
+        when(owner.getStatus()).thenReturn(SubscriptionStatus.ACTIVE);
+        when(owner.getAccountId()).thenReturn("owner");
+        ExtendedPrincipal principal = (ExtendedPrincipal) resource.securityContext.getUserPrincipal();
+        when(principal.getAuthenticatedAccountIdOpt()).thenReturn(Optional.of("teammate"));
+        resource.configSetAdmin(PROJECT_ID, CONFIG, null);
+        verify(planVerify).verifyConfigMeetsPlanRestrictions("selfhost-licensed", "owner", CONFIG);
+    }
+
+    @Test
+    public void slackTokenIsKeptButNotShown() throws Exception {
+        inject("env", Environment.PRODUCTION_AWS);
+        when(owner.getStatus()).thenReturn(SubscriptionStatus.ACTIVE);
+        ConfigAdmin stored = CONFIG.toBuilder().slack(Slack.builder()
+                .teamId("team").teamName("Team").accessToken("secret").botUserId("bot").channelLinks(ImmutableList.of()).build()).build();
+        ProjectStore.Project project = projects.getProject(PROJECT_ID, false).get();
+        when(project.getVersionedConfigAdmin()).thenReturn(new VersionedConfigAdmin(stored, "last"));
+
+        ConfigAdmin shown = resource.configGetAdmin(PROJECT_ID).getConfig();
+        assertNull(shown.getSlack().getAccessToken());
+        assertEquals("team", shown.getSlack().getTeamId());
+
+        assertEquals("secret", saved(shown).getSlack().getAccessToken());
+        assertNull(saved(shown.toBuilder().slack(shown.getSlack().toBuilder().teamId("other").accessToken("submitted").build()).build())
+                .getSlack().getAccessToken());
+        SlackStore slackStore = mock(SlackStore.class);
+        when(slackStore.isAuthorizedForTeam(project, "team")).thenReturn(true);
+        inject("slackStore", slackStore);
+        assertNull(saved(shown).getSlack().getAccessToken());
+    }
+
+    private ConfigAdmin saved(ConfigAdmin config) {
+        clearInvocations(projects);
+        assertNull(resource.configSetAdmin(PROJECT_ID, config, null).getConfig().getSlack().getAccessToken());
+        org.mockito.ArgumentCaptor<VersionedConfigAdmin> captor = org.mockito.ArgumentCaptor.forClass(VersionedConfigAdmin.class);
+        verify(projects).updateConfig(any(), any(), captor.capture(), anyBoolean(), any());
+        return captor.getValue().getConfig();
     }
 
     private static void injectMocks(Object target) throws Exception {

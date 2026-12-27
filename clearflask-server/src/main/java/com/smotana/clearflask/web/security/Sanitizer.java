@@ -19,6 +19,7 @@ import com.kik.config.ice.annotations.DefaultValue;
 import com.smotana.clearflask.api.model.NotifySubscribers;
 import com.smotana.clearflask.core.ServiceInjector.Environment;
 import com.smotana.clearflask.store.ContentStore;
+import com.smotana.clearflask.store.ContentStore.ContentUrl;
 import com.smotana.clearflask.util.EmailUtil;
 import com.smotana.clearflask.util.LogUtil;
 import com.smotana.clearflask.web.ApiException;
@@ -27,6 +28,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.owasp.html.*;
 import org.xbill.DNS.*;
 
+import javax.annotation.Nullable;
 import javax.ws.rs.core.Response;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -36,6 +38,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -265,6 +268,20 @@ public class Sanitizer {
             }
             return Matcher.quoteReplacement(match.group(1) + url.substring(0, queryIndex));
         });
+    }
+
+    /**
+     * Replaces links to images uploaded to the project in HTML returned by {@link #richHtml}.
+     */
+    public String replaceImages(String projectId, @Nullable String html, Function<ContentUrl, String> replacement) {
+        if (html == null) {
+            return null;
+        }
+        return IMG_SRC_PATTERN.matcher(html).replaceAll(match -> Matcher.quoteReplacement(contentStore
+                .parseContentUrl(match.group(2).split("\\?", 2)[0])
+                .filter(contentUrl -> projectId.equals(contentUrl.getProjectId()))
+                .map(contentUrl -> match.group(1) + replacement.apply(contentUrl))
+                .orElseGet(match::group)));
     }
 
     public void coverImg(String coverImg) {

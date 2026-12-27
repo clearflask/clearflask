@@ -54,6 +54,11 @@ public class ErrorHandler extends HttpServlet {
         log.trace("Handling error, status {} servletName {} requestUri {} throwable {} apiEx {}",
                 statusCode, servletName, requestUri, throwableOpt, apiExceptionOpt);
 
+        if (response.isCommitted()) {
+            // Too late for an error message, the container closes the connection
+            return;
+        }
+
         if ("api".equals(servletName)) {
             if (requestUri.matches("^/api/?$")) {
                 request.getServletContext()

@@ -39,6 +39,11 @@ public interface ContentStore {
             String xAmzCredential,
             String xAmzSignature) throws WebApplicationException;
 
+    /**
+     * @return Content to be closed by the caller, empty if it no longer exists
+     */
+    Optional<InputStream> read(ContentUrl contentUrl);
+
     void deleteAsUser(String matchProjectId, String matchUserId, String url);
 
     void deleteAsAdmin(String matchProjectId, String url);
