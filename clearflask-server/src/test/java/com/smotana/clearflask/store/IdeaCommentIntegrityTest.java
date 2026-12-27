@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.store;
 
+import com.smotana.clearflask.store.mysql.model.tables.JooqComment;
+import com.smotana.clearflask.store.mysql.model.tables.JooqIdea;
 import com.amazonaws.services.dynamodbv2.document.PrimaryKey;
 import com.amazonaws.services.dynamodbv2.document.spec.UpdateItemSpec;
 import com.google.common.collect.ImmutableList;
@@ -34,6 +36,9 @@ import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.security.Sanitizer;
 import io.dataspray.singletable.SingleTable;
 import io.dataspray.singletable.TableSchema;
+import org.jooq.Result;
+import org.jooq.Record2;
+import org.jooq.Record1;
 import org.elasticsearch.client.RestHighLevelClient;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
@@ -51,6 +56,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -65,6 +71,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -87,6 +94,8 @@ public class IdeaCommentIntegrityTest extends AbstractTest {
 
     private final String projectId = IdUtil.randomId();
     private final List<String> sqlStatements = new CopyOnWriteArrayList<>();
+    private final List<String> writtenPostIds = new CopyOnWriteArrayList<>();
+    private final Map<String, String> writtenCommentIds = new ConcurrentHashMap<>();
 
     @Override
     protected void configure() {
@@ -98,6 +107,17 @@ public class IdeaCommentIntegrityTest extends AbstractTest {
         bind(RestHighLevelClient.class).toInstance(mock(RestHighLevelClient.class));
         bind(DSLContext.class).toInstance(DSL.using(new MockConnection(ctx -> {
             sqlStatements.add(ctx.sql());
+            if (ctx.sql().startsWith("select `idea`.`postId` from") && !writtenPostIds.isEmpty()) {
+                Result<Record1<String>> result = DSL.using(SQLDialect.MYSQL).newResult(JooqIdea.IDEA.POSTID);
+                writtenPostIds.forEach(id -> result.add(DSL.using(SQLDialect.MYSQL).newRecord(JooqIdea.IDEA.POSTID).values(id)));
+                return new MockResult[]{new MockResult(result.size(), result)};
+            }
+            if (ctx.sql().startsWith("select `comment`.`postId`, `comment`.`commentId` from") && !writtenCommentIds.isEmpty()) {
+                Result<Record2<String, String>> result = DSL.using(SQLDialect.MYSQL).newResult(JooqComment.COMMENT.POSTID, JooqComment.COMMENT.COMMENTID);
+                writtenCommentIds.forEach((commentId, ideaId) -> result.add(DSL.using(SQLDialect.MYSQL)
+                        .newRecord(JooqComment.COMMENT.POSTID, JooqComment.COMMENT.COMMENTID).values(ideaId, commentId)));
+                return new MockResult[]{new MockResult(result.size(), result)};
+            }
             return new MockResult[]{new MockResult(1)};
         }), SQLDialect.MYSQL, new Settings().withStatementType(StatementType.STATIC_STATEMENT)));
         install(Modules.override(
@@ -685,5 +705,58 @@ public class IdeaCommentIntegrityTest extends AbstractTest {
             return;
         }
         fail("Expected " + status);
+    }
+
+    @Test(timeout = 30_000L)
+    public void authorIsUpdatedOnlyWhereItIsTheUser() {
+        IdeaModel idea = MockModelUtil.getRandomIdea().toBuilder().projectId(projectId)
+                .authorUserId("user").authorName("before").authorPic("uploaded").authorPicUrl("https://example.com/pic")
+                .responseAuthorUserId("mod").responseAuthorName("moderator").build();
+        ideaStore.createIdea(idea);
+        CommentModel comment = commentStore.createCommentAndUpvote(MockModelUtil.getRandomComment().toBuilder()
+                .projectId(projectId).ideaId(idea.getIdeaId()).authorUserId("user").authorName("before").build()).getCommentModel();
+        CommentModel otherComment = commentStore.createCommentAndUpvote(MockModelUtil.getRandomComment().toBuilder()
+                .projectId(projectId).ideaId(idea.getIdeaId()).authorUserId("other").authorName("other").build()).getCommentModel();
+        writtenPostIds.addAll(ImmutableList.of(idea.getIdeaId(), "deleted"));
+        writtenCommentIds.put(comment.getCommentId(), idea.getIdeaId());
+        writtenCommentIds.put(otherComment.getCommentId(), idea.getIdeaId());
+        IdeaModel ideaStored = ideaStore.getIdea(projectId, idea.getIdeaId()).get();
+
+        ideaStore.updateAuthor(projectId, ImmutableSet.of("user"), "after", null, null);
+        commentStore.updateAuthor(projectId, ImmutableSet.of("user"), "after", null, null);
+        assertEquals(ideaStored.toBuilder().authorName("after").authorPic(null).authorPicUrl(null).build(),
+                ideaStore.getIdea(projectId, idea.getIdeaId()).get());
+        assertEquals("after", commentStore.getComment(projectId, idea.getIdeaId(), comment.getCommentId()).get().getAuthorName());
+
+        ideaStore.updateAuthor(projectId, ImmutableList.of("user", "mod"), null, null, null);
+        commentStore.updateAuthor(projectId, ImmutableList.of("user", "mod"), null, null, null);
+        IdeaModel anonymous = ideaStore.getIdea(projectId, idea.getIdeaId()).get();
+        assertEquals(null, anonymous.getAuthorName());
+        assertEquals("user", anonymous.getAuthorUserId());
+        assertEquals(null, anonymous.getResponseAuthorName());
+        CommentModel anonymousComment = commentStore.getComment(projectId, idea.getIdeaId(), comment.getCommentId()).get();
+        assertEquals(null, anonymousComment.getAuthorName());
+        assertEquals(comment.toBuilder().authorName(null).authorPic(null).authorPicUrl(null).build(), anonymousComment);
+        assertEquals("other", commentStore.getComment(projectId, idea.getIdeaId(), otherComment.getCommentId()).get().getAuthorName());
+        assertTrue(ideaStore.getIdea(projectId, "deleted").isEmpty());
+        assertTrue(sqlStatements.stream().anyMatch(sql -> sql.startsWith("update `idea` set `idea`.`authorName` = null")));
+        assertTrue(sqlStatements.stream().anyMatch(sql -> sql.startsWith("update `comment` set `comment`.`authorName` = null")));
+    }
+
+    @Test(timeout = 30_000L)
+    public void voteFilterIsRepairedByRepeatedVoteButNotNeededToTakeItBack() {
+        String ideaId = createIdea().getIdeaId();
+        when(userStore.userVoteUpdateBloom(any(), any(), any())).thenThrow(new RuntimeException("expected"));
+        try {
+            ideaStore.voteIdea(projectId, ideaId, "voter", VoteValue.Upvote);
+            fail();
+        } catch (RuntimeException ex) {
+            assertEquals("expected", ex.getMessage());
+        }
+        ideaStore.voteIdea(projectId, ideaId, "voter", VoteValue.None);
+        reset(userStore);
+        ideaStore.voteIdea(projectId, ideaId, "voter", VoteValue.Upvote);
+        ideaStore.voteIdea(projectId, ideaId, "voter", VoteValue.Upvote);
+        verify(userStore, times(2)).userVoteUpdateBloom(projectId, "voter", ideaId);
     }
 }

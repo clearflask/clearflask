@@ -38,6 +38,7 @@ import com.smotana.clearflask.billing.Billing;
 import com.smotana.clearflask.billing.CommonPlanVerifyStore;
 import com.smotana.clearflask.billing.DynamoCouponStore;
 import com.smotana.clearflask.billing.StripeClientSetup;
+import com.smotana.clearflask.core.AuthorUpdater;
 import com.smotana.clearflask.core.ClearFlaskCreditSync;
 import com.smotana.clearflask.core.email.AmazonSimpleEmailServiceProvider;
 import com.smotana.clearflask.core.image.ImageNormalizationImpl;
@@ -307,6 +308,7 @@ public abstract class AbstractBlackboxIT extends AbstractIT {
                 ImageNormalizationImpl.module(),
                 MockAuthCookie.module(),
                 UserBindUtil.module(),
+                AuthorUpdater.module(),
                 MysqlUtil.module(),
                 ElasticUtil.module(),
                 Sanitizer.module(),

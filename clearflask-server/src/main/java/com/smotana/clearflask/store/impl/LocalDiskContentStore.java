@@ -229,6 +229,16 @@ public class LocalDiskContentStore extends ManagedService implements ContentStor
     }
 
     @Override
+    @SneakyThrows
+    public void deleteProfilePicsExcept(String projectId, String userId, ContentType contentTypeKept) {
+        for (ContentType contentType : ContentType.values()) {
+            if (contentType != contentTypeKept) {
+                Files.deleteIfExists(resolveKeyToPath(getContentKey(projectId, userId, contentType.getProfilePicFileName())));
+            }
+        }
+    }
+
+    @Override
     public void deleteAllForUser(String projectId, String userId) {
         deleteRecursively(resolveKeyToPath(KEY_PREFIX + safe(projectId) + "/" + safe(userId)));
     }

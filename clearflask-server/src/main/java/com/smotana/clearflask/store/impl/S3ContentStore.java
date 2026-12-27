@@ -276,6 +276,15 @@ public class S3ContentStore extends ManagedService implements ContentStore {
     }
 
     @Override
+    public void deleteProfilePicsExcept(String projectId, String userId, ContentType contentTypeKept) {
+        s3.deleteObjects(new DeleteObjectsRequest(config.bucketName())
+                .withKeys(Arrays.stream(ContentType.values())
+                        .filter(contentType -> contentType != contentTypeKept)
+                        .map(contentType -> getContentKey(projectId, userId, contentType.getProfilePicFileName()))
+                        .toArray(String[]::new)));
+    }
+
+    @Override
     public void deleteAllForUser(String projectId, String userId) {
         deleteAllForPrefix(KEY_PREFIX + projectId + "/" + userId + "/");
     }

@@ -12,6 +12,7 @@ import com.smotana.clearflask.api.model.EmailSignup;
 import com.smotana.clearflask.api.model.UserAdmin;
 import com.smotana.clearflask.api.model.UserCreateAdmin;
 import com.smotana.clearflask.api.model.UserUpdateAdmin;
+import com.smotana.clearflask.core.AuthorUpdater;
 import com.smotana.clearflask.core.push.NotificationService;
 import com.smotana.clearflask.store.ContentStore;
 import com.smotana.clearflask.store.ProjectStore;
@@ -115,6 +116,7 @@ public class ImportedAuthorAdmissionTest extends AbstractTest {
         inject(UserResource.class, resource, "projectStore", projectStore);
         inject(UserResource.class, resource, "passwordUtil", passwordUtil);
         inject(UserResource.class, resource, "notificationService", notificationService);
+        inject(UserResource.class, resource, "authorUpdater", mock(AuthorUpdater.class));
         resource.sanitizer = mock(Sanitizer.class);
     }
 

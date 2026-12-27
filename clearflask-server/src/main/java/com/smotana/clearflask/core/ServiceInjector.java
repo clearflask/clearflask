@@ -344,6 +344,7 @@ public enum ServiceInjector {
                 install(LocalChallengeLimiter.module());
                 install(CaptchaChallenger.module());
                 install(UserBindUtil.module());
+                install(AuthorUpdater.module());
                 install(CertFetcherImpl.module());
                 install(SecretsGuard.module());
                 if (env == Environment.PRODUCTION_AWS) {

@@ -58,6 +58,22 @@ public class ContentStoreDeletionTest {
     }
 
     @Test
+    public void replacedProfilePictureOfOtherTypeIsDeleted() {
+        File post = upload("project", "user", "post.jpeg");
+        File kept = upload("project", "user", "profilepic.jpeg");
+        File replaced = upload("project", "user", "profilepic.gif");
+        local.deleteProfilePicsExcept("project", "user", ContentType.JPEG);
+        assertTrue(post.exists());
+        assertTrue(kept.exists());
+        assertFalse(replaced.exists());
+
+        s3Store.deleteProfilePicsExcept("project", "user", ContentType.JPEG);
+        verify(s3).deleteObjects(argThat((DeleteObjectsRequest request) -> request.getKeys().stream()
+                .noneMatch(key -> kept.getName().equals(key.getKey().substring(key.getKey().lastIndexOf('/') + 1)))
+                && request.getKeys().size() == ContentType.values().length - 1));
+    }
+
+    @Test
     public void localDiskDeletesOnlyMatchingProject() {
         File deleted = upload("project", "user", "post.jpeg");
         File kept = upload("project2", "user", "post.jpeg");

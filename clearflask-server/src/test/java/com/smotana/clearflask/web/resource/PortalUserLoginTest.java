@@ -12,6 +12,7 @@ import com.smotana.clearflask.api.model.NotificationMethods;
 import com.smotana.clearflask.api.model.UserCreate;
 import com.smotana.clearflask.api.model.UserLogin;
 import com.smotana.clearflask.api.model.UserUpdate;
+import com.smotana.clearflask.core.AuthorUpdater;
 import com.smotana.clearflask.core.push.NotificationService;
 import com.smotana.clearflask.store.IdeaStore;
 import com.smotana.clearflask.store.IdeaStore.IdeaModel;
@@ -99,6 +100,7 @@ public class PortalUserLoginTest {
         inject("config", config);
         inject("authCookie", mock(AuthCookie.class));
         inject("antiSpam", mock(AntiSpam.class));
+        inject("authorUpdater", mock(AuthorUpdater.class));
         inject("signupEmailChallenge", mock(SignupEmailChallenge.class));
     }
 
@@ -257,12 +259,16 @@ public class PortalUserLoginTest {
         resource.userDelete(PROJECT_ID, "user");
 
         InOrder order = inOrder(ideaStore, userStore);
+        order.verify(userStore).revokeSessions(PROJECT_ID, "user", Optional.empty());
         order.verify(ideaStore).voteIdea(PROJECT_ID, "idea", "user", VoteValue.None);
         order.verify(ideaStore).expressIdeaSet(eq(PROJECT_ID), eq("idea"), eq("user"), any(), eq(Optional.empty()));
         order.verify(ideaStore).fundIdea(eq(PROJECT_ID), eq("idea"), eq("user"), eq(-5L), any(), any());
         order.verify(userStore).deleteUsers(PROJECT_ID, ImmutableList.of("user"));
-        verify(ideaStore, times(1)).voteIdea(any(), any(), any(), any());
-        verify(ideaStore, times(1)).fundIdea(any(), any(), any(), anyLong(), any(), any());
+        // Again for votes given meanwhile
+        order.verify(ideaStore).voteIdea(PROJECT_ID, "idea", "user", VoteValue.None);
+        order.verify(ideaStore).fundIdea(eq(PROJECT_ID), eq("idea"), eq("user"), eq(-5L), any(), any());
+        verify(ideaStore, times(2)).voteIdea(any(), any(), any(), any());
+        verify(ideaStore, times(2)).fundIdea(any(), any(), any(), anyLong(), any(), any());
     }
 
     private VoteModel vote(String targetId) {

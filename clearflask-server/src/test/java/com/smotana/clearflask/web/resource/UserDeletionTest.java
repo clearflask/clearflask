@@ -3,6 +3,7 @@
 package com.smotana.clearflask.web.resource;
 
 import com.google.common.collect.ImmutableList;
+import com.smotana.clearflask.core.AuthorUpdater;
 import com.smotana.clearflask.store.ContentStore;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.web.security.Role;
@@ -23,6 +24,8 @@ public class UserDeletionTest {
         ContentStore contentStore = mock(ContentStore.class);
         inject(resource, "userStore", userStore);
         inject(resource, "contentStore", contentStore);
+        AuthorUpdater authorUpdater = mock(AuthorUpdater.class);
+        inject(resource, "authorUpdater", authorUpdater);
         resource.securityContext = mock(SecurityContext.class);
         when(resource.securityContext.isUserInRole(Role.PROJECT_ADMIN)).thenReturn(true);
         // Must not fail the deletion
@@ -33,5 +36,6 @@ public class UserDeletionTest {
         verify(userStore).deleteUsers("project", ImmutableList.of("user"));
         verify(contentStore).deleteProfilePics("project", ImmutableList.of("user"));
         verifyNoMoreInteractions(contentStore);
+        verify(authorUpdater).onUsersDeleted("project", ImmutableList.of("user"));
     }
 }

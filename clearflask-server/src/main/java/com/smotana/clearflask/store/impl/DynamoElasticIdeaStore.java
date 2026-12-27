@@ -15,6 +15,7 @@ import com.amazonaws.services.dynamodbv2.model.Update;
 import com.google.common.base.Strings;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
+import com.google.common.collect.ImmutableCollection;
 import com.google.common.collect.*;
 import com.google.common.collect.Sets.SetView;
 import com.google.common.util.concurrent.Futures;
@@ -1974,6 +1975,111 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         }
 
         return new IdeaAndIndexingFuture(idea, indexingFuture);
+    }
+
+    @Override
+    public void updateAuthor(String projectId, ImmutableCollection<String> userIds, @Nullable String name, @Nullable String pic, @Nullable String picUrl) {
+        if (userIds.isEmpty()) {
+            return;
+        }
+        SearchEngine searchEngine = projectStore.getSearchEngineForProject(projectId);
+        getIdeaIdsWrittenBy(projectId, userIds).forEach(ideaId -> {
+            Map<String, Object> indexUpdatesElastic = Maps.newHashMap();
+            getIdea(projectId, ideaId).ifPresent(idea -> {
+                if (userIds.contains(idea.getAuthorUserId())
+                        && updateAuthor(idea, "author", idea.getAuthorUserId(), name, pic, picUrl)) {
+                    indexUpdatesElastic.put("authorName", orNull(name));
+                }
+                if (idea.getResponseAuthorUserId() != null && userIds.contains(idea.getResponseAuthorUserId())
+                        && updateAuthor(idea, "responseAuthor", idea.getResponseAuthorUserId(), name, pic, picUrl)) {
+                    indexUpdatesElastic.put("responseAuthorName", orNull(name));
+                }
+            });
+            if (searchEngine.isWriteElastic() && !indexUpdatesElastic.isEmpty()) {
+                elastic.get().updateAsync(new UpdateRequest(elasticUtil.getIndexName(IDEA_INDEX, projectId), ideaId)
+                                .doc(gson.toJson(indexUpdatesElastic), XContentType.JSON),
+                        RequestOptions.DEFAULT,
+                        ActionListeners.onFailureRetry(() -> indexIdea(projectId, ideaId)));
+            }
+        });
+        if (searchEngine.isWriteMysql()) {
+            mysql.get().update(JooqIdea.IDEA)
+                    .set(JooqIdea.IDEA.AUTHORNAME, name)
+                    .where(JooqIdea.IDEA.PROJECTID.eq(projectId)
+                            .and(JooqIdea.IDEA.AUTHORUSERID.in(userIds)))
+                    .execute();
+            mysql.get().update(JooqIdea.IDEA)
+                    .set(JooqIdea.IDEA.RESPONSEAUTHORNAME, name)
+                    .where(JooqIdea.IDEA.PROJECTID.eq(projectId)
+                            .and(JooqIdea.IDEA.RESPONSEAUTHORUSERID.in(userIds)))
+                    .execute();
+        }
+    }
+
+    private Collection<String> getIdeaIdsWrittenBy(String projectId, ImmutableCollection<String> userIds) {
+        if (!projectStore.getSearchEngineForProject(projectId).isReadElastic()) {
+            return mysql.get().select(JooqIdea.IDEA.POSTID)
+                    .from(JooqIdea.IDEA)
+                    .where(JooqIdea.IDEA.PROJECTID.eq(projectId)
+                            .and(JooqIdea.IDEA.AUTHORUSERID.in(userIds)
+                                    .or(JooqIdea.IDEA.RESPONSEAUTHORUSERID.in(userIds))))
+                    .fetch(JooqIdea.IDEA.POSTID);
+        }
+        Set<String> ideaIds = Sets.newLinkedHashSet();
+        Optional<String> cursorOpt = Optional.empty();
+        boolean hasProgress;
+        do {
+            ElasticUtil.SearchResponseWithCursor response = elasticUtil.searchWithCursor(
+                    new SearchRequest(elasticUtil.getIndexName(IDEA_INDEX, projectId)).source(new SearchSourceBuilder()
+                            .query(QueryBuilders.boolQuery()
+                                    .should(QueryBuilders.termsQuery("authorUserId", userIds))
+                                    .should(QueryBuilders.termsQuery("responseAuthorUserId", userIds))
+                                    .minimumShouldMatch(1))),
+                    cursorOpt, ImmutableList.of(), Optional.empty(), true, Optional.empty(), configSearch, ImmutableSet.of());
+            hasProgress = false;
+            for (SearchHit hit : response.getSearchResponse().getHits().getHits()) {
+                hasProgress |= ideaIds.add(hit.getId());
+            }
+            cursorOpt = response.getCursorOpt();
+        } while (cursorOpt.isPresent() && hasProgress);
+        return ideaIds;
+    }
+
+    /** @return False if it was deleted or written by someone else meanwhile */
+    private boolean updateAuthor(IdeaModel idea, String attributePrefix, String userId, @Nullable String name, @Nullable String pic, @Nullable String picUrl) {
+        List<String> setUpdates = Lists.newArrayList();
+        List<String> removeUpdates = Lists.newArrayList();
+        Map<String, String> nameMap = Maps.newHashMap(Map.of("#userId", attributePrefix + "UserId"));
+        Map<String, Object> valMap = Maps.newHashMap(Map.of(":userId", userId));
+        setOrRemove(attributePrefix + "Name", name, setUpdates, removeUpdates, nameMap, valMap);
+        setOrRemove(attributePrefix + "Pic", pic, setUpdates, removeUpdates, nameMap, valMap);
+        setOrRemove(attributePrefix + "PicUrl", picUrl, setUpdates, removeUpdates, nameMap, valMap);
+        try {
+            ideaSchema.table().updateItem(new UpdateItemSpec()
+                    .withPrimaryKey(ideaSchema.primaryKey(idea))
+                    .withConditionExpression("#userId = :userId")
+                    .withUpdateExpression(toUpdateExpression(setUpdates, removeUpdates))
+                    .withNameMap(nameMap)
+                    .withValueMap(valMap));
+            return true;
+        } catch (ConditionalCheckFailedException ex) {
+            return false;
+        }
+    }
+
+    static void setOrRemove(String attribute, @Nullable String value, List<String> setUpdates, List<String> removeUpdates, Map<String, String> nameMap, Map<String, Object> valMap) {
+        nameMap.put("#" + attribute, attribute);
+        if (Strings.isNullOrEmpty(value)) {
+            removeUpdates.add("#" + attribute);
+        } else {
+            valMap.put(":" + attribute, value);
+            setUpdates.add("#" + attribute + " = :" + attribute);
+        }
+    }
+
+    static String toUpdateExpression(List<String> setUpdates, List<String> removeUpdates) {
+        return (setUpdates.isEmpty() ? "" : "SET " + String.join(", ", setUpdates))
+                + (removeUpdates.isEmpty() ? "" : " REMOVE " + String.join(", ", removeUpdates));
     }
 
     /** Not when a vote is taken back, by then the user may be deleted */

@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.web.resource;
 
+import com.smotana.clearflask.store.ContentStore;
+import com.smotana.clearflask.core.AuthorUpdater;
+import com.smotana.clearflask.api.model.Onboarding;
+import com.smotana.clearflask.api.model.UserCreateAdmin;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -45,6 +49,8 @@ public class UserUpdateTest {
     private static final String OWN_EMAIL = "own@example.com";
 
     private final UserStore userStore = mock(UserStore.class);
+    private final ContentStore contentStore = mock(ContentStore.class);
+    private final AuthorUpdater authorUpdater = mock(AuthorUpdater.class);
     private final ProjectStore projectStore = mock(ProjectStore.class);
     private final VoteStore voteStore = mock(VoteStore.class);
     private final TokenVerifyStore tokenVerifyStore = mock(TokenVerifyStore.class);
@@ -90,6 +96,8 @@ public class UserUpdateTest {
         inject("notificationService", notificationService);
         inject("passwordUtil", passwordUtil);
         inject("signupEmailChallenge", signupEmailChallenge);
+        inject("contentStore", contentStore);
+        inject("authorUpdater", authorUpdater);
     }
 
     @Test
@@ -363,6 +371,65 @@ public class UserUpdateTest {
         verify(userStore).deleteUsers(PROJECT_ID, ImmutableList.of("a", "b", "c"));
     }
 
+    @Test(timeout = 10_000L)
+    public void bulkDeleteOnlyDeletesActualMatches() {
+        when(userStore.searchUsers(any(), any(), anyBoolean(), any(), any()))
+                .thenReturn(new UserStore.SearchUsersResponse(ImmutableList.of("a", "b", "c", "gone"), Optional.empty(), 4L, false));
+        when(userStore.getUsers(eq(PROJECT_ID), any())).thenReturn(ImmutableMap.of(
+                "a", storedUser("a", null, "John@acme.com"),
+                "b", storedUser("b", null, "jane@acme.com"),
+                "c", storedUser("c", null, "other@example.com").toBuilder().isMod(true).build()));
+        resource.userDeleteBulkAdmin(PROJECT_ID, UserSearchAdmin.builder().searchText("john@acme.com").build());
+        verify(userStore).deleteUsers(PROJECT_ID, ImmutableList.of("a"));
+        resource.userDeleteBulkAdmin(PROJECT_ID, UserSearchAdmin.builder().isMod(false).build());
+        verify(userStore).deleteUsers(PROJECT_ID, ImmutableList.of("a", "b"));
+        resource.userDeleteBulkAdmin(PROJECT_ID, UserSearchAdmin.builder().searchText("nobody").build());
+        verify(userStore, times(2)).deleteUsers(any(), any());
+    }
+
+    @Test
+    public void changedSpellingOfEmailIsNoNewEmail() {
+        emailSignup(EmailSignup.VerificationEnum.REQUIRED, null);
+        resource.userUpdate(PROJECT_ID, "me", UserUpdate.builder().email(OWN_EMAIL.toUpperCase()).build());
+        assertEquals(OWN_EMAIL.toUpperCase(), update("me").getEmail());
+        verify(userStore, never()).revokeSessions(any(), any(), any());
+        verifyNoInteractions(notificationService);
+    }
+
+    @Test
+    public void removedPictureIsDeleted() {
+        UserModel before = storedUser("me", null, OWN_EMAIL).toBuilder().pic("uploaded").picUrl("https://example.com/pic").build();
+        UserModel after = before.toBuilder().pic("").picUrl("").build();
+        when(userStore.getUser(PROJECT_ID, "me")).thenReturn(Optional.of(before));
+        resource.userUpdate(PROJECT_ID, "me", UserUpdate.builder().name("me").build());
+        verifyNoInteractions(contentStore);
+        doReturn(new UserStore.UserAndIndexingFuture(after, Futures.immediateFuture(null)))
+                .when(userStore).updateUser(anyString(), anyString(), any(UserUpdate.class), anyBoolean());
+        doThrow(new IllegalStateException("denied")).when(contentStore).deleteProfilePics(any(), any());
+        resource.userUpdate(PROJECT_ID, "me", UserUpdate.builder().pic("").picUrl("").build());
+        verify(contentStore).deleteProfilePics(PROJECT_ID, ImmutableList.of("me"));
+        verify(authorUpdater).onUserUpdated(before, after);
+    }
+
+    @Test
+    public void createdDateIsKept() {
+        loginAs(Role.PROJECT_ADMIN);
+        Instant created = Instant.parse("2021-03-04T00:00:00Z");
+        UserCreateAdmin create = UserCreateAdmin.builder().name("Ann").email("ann@example.com").created(created).build();
+        when(userStore.genUserId(any())).thenReturn("ann");
+        assertEquals(created, resource.userCreateAdmin(PROJECT_ID, create).getCreated());
+        for (Instant invalid : new Instant[]{Instant.now().plus(Duration.ofHours(1)), Instant.EPOCH.minusSeconds(1)}) {
+            assertStatus(Response.Status.BAD_REQUEST, () -> resource.userCreateAdmin(PROJECT_ID, create.toBuilder().created(invalid).build()));
+        }
+
+        // Would be refused as someone from before the rules were narrowed
+        ProjectStore.Project project = projectStore.getProject(PROJECT_ID, true).get();
+        when(project.getVersionedConfigAdmin().getConfig().getUsers().getOnboarding().getVisibility()).thenReturn(Onboarding.VisibilityEnum.PRIVATE);
+        when(project.getModel().getAccessRestrictedAt()).thenReturn(Instant.now().minus(Duration.ofDays(1)));
+        emailSignup(EmailSignup.VerificationEnum.NONE, ImmutableList.of("acme.com"));
+        assertTrue(resource.userCreateAdmin(PROJECT_ID, create).getCreated().isAfter(Instant.now().minusSeconds(60)));
+    }
+
     private void loginAs(String role) {
         when(securityContext.isUserInRole(role)).thenReturn(true);
     }
@@ -376,10 +443,14 @@ public class UserUpdateTest {
     }
 
     private void user(String userId, String ssoGuid, String email) {
-        when(userStore.getUser(PROJECT_ID, userId)).thenReturn(Optional.of(new UserModel(
+        when(userStore.getUser(PROJECT_ID, userId)).thenReturn(Optional.of(storedUser(userId, ssoGuid, email)));
+    }
+
+    private static UserModel storedUser(String userId, String ssoGuid, String email) {
+        return new UserModel(
                 PROJECT_ID, userId, ssoGuid, null, userId, email,
                 null, null, null, null, true, 0, null, null, null, Instant.now(),
-                null, null, null, null, null, null, null, ImmutableSet.of())));
+                null, null, null, null, null, null, null, ImmutableSet.of());
     }
 
     private UserUpdate update(String userId) {
