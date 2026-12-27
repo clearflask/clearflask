@@ -16,6 +16,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
+import com.google.common.collect.Maps;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
@@ -96,6 +97,7 @@ import static com.smotana.clearflask.util.ExplicitNull.orNull;
 public class DynamoElasticAccountStore extends ManagedService implements AccountStore {
 
     private static final String ACCOUNT_INDEX = "account";
+    private static final String SESSION_GENERATION_INITIAL = "initial";
 
     public interface Config {
         /**
@@ -946,39 +948,31 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
         return new AccountAndIndexingFuture(account, indexingFuture);
     }
 
-    @Extern
-    @Override
-    public Account updatePassword(String accountId, String password, Optional<String> sessionToLeaveOpt) {
-        Account account = setPassword(accountId, password, "attribute_exists(#partitionKey)", new NameMap(), new ValueMap());
-        revokeSessions(account.getAccountId(), sessionToLeaveOpt);
-        return account;
-    }
-
     @Override
     public Optional<Account> updatePassword(Account expectedAccount, String password, Optional<String> sessionToLeaveOpt) {
-        NameMap names = new NameMap().with("#generation", "passwordResetGeneration");
-        ValueMap values = new ValueMap();
-        String condition = "attribute_exists(#partitionKey) AND ";
+        String accountId = expectedAccount.getAccountId();
+        Map<String, String> names = Maps.newHashMap(Map.of("#password", "password", "#resetGeneration", "passwordResetGeneration"));
+        Map<String, AttributeValue> values = Maps.newHashMap(Map.of(":password", accountSchema.toAttrValue("password", password)));
+        String condition;
         if (Strings.isNullOrEmpty(expectedAccount.getPassword())) {
-            condition += "attribute_not_exists(#password)";
+            condition = "attribute_not_exists(#password)";
         } else {
-            condition += "#password = :expectedPassword";
-            values.withString(":expectedPassword", expectedAccount.getPassword());
+            condition = "#password = :expectedPassword";
+            values.put(":expectedPassword", accountSchema.toAttrValue("password", expectedAccount.getPassword()));
         }
         if (expectedAccount.getPasswordResetGeneration() == null) {
-            condition += " AND attribute_not_exists(#generation)";
+            condition += " AND attribute_not_exists(#resetGeneration)";
         } else {
-            condition += " AND #generation = :expectedGeneration";
-            values.withString(":expectedGeneration", expectedAccount.getPasswordResetGeneration());
+            condition += " AND #resetGeneration = :expectedResetGeneration";
+            values.put(":expectedResetGeneration", accountSchema.toAttrValue("passwordResetGeneration", expectedAccount.getPasswordResetGeneration()));
         }
-        Account account;
         try {
-            account = setPassword(expectedAccount.getAccountId(), password, condition, names, values);
-        } catch (ConditionalCheckFailedException ex) {
+            updateAndEndSessions(expectedAccount, sessionToLeaveOpt, condition, "#password = :password", names, values);
+        } catch (TransactionCanceledException ex) {
             return Optional.empty();
         }
-        revokeSessions(account.getAccountId(), sessionToLeaveOpt);
-        return Optional.of(account);
+        deleteSessions(accountId, sessionToLeaveOpt);
+        return getAccount(accountId, false);
     }
 
     @Extern
@@ -991,7 +985,8 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
                 .withString(":password", passwordHash)
                 .withString(":expectedPassword", expectedAccount.getPassword())
                 .withString(":expectedEmail", expectedAccount.getEmail())
-                .withString(":generation", generation);
+                .withString(":generation", generation)
+                .withString(":sessionGeneration", UUID.randomUUID().toString());
         String generationCondition = "attribute_not_exists(#generation)";
         if (expectedGeneration != null) {
             values.withString(":expectedGeneration", expectedGeneration);
@@ -999,12 +994,13 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
         }
 
         // Whoever linked a provider while they had access to the mailbox would otherwise keep access to the account
-        String updateExpression = "SET #password = :password, #generation = :generation"
+        String updateExpression = "SET #password = :password, #generation = :generation, #sessionGeneration = :sessionGeneration"
                 + " REMOVE #oauthGuid, #oauthGuidIndexPk, #oauthGuidIndexSk";
         NameMap names = new NameMap()
                 .with("#password", "password")
                 .with("#email", "email")
                 .with("#generation", "passwordResetGeneration")
+                .with("#sessionGeneration", "sessionGeneration")
                 .with("#oauthGuid", "oauthGuid")
                 .with("#oauthGuidIndexPk", accountByOauthGuidSchema.partitionKeyName())
                 .with("#oauthGuidIndexSk", accountByOauthGuidSchema.rangeKeyName());
@@ -1013,6 +1009,9 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
             names.putAll(removeApiKeyNames());
         }
 
+        // Sessions without a generation are only ended by deleting them. One that is still around once the new password
+        // is stored could be used to change it right back.
+        deleteSessions(accountId, Optional.empty());
         Account account;
         try {
             account = accountSchema.fromItem(accountSchema.table().updateItem(new UpdateItemSpec()
@@ -1027,7 +1026,7 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
             return Optional.empty();
         }
         accountCache.put(accountId, Optional.of(account));
-        revokeSessions(accountId, Optional.empty());
+        deleteSessions(accountId, Optional.empty());
         return Optional.of(account);
     }
 
@@ -1095,8 +1094,7 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
         } catch (TransactionCanceledException ex) {
             throw new ApiException(Response.Status.CONFLICT, "Email is already in use or the account changed. Please try again.", ex);
         }
-        revokeSessions(accountId, sessionIdToLeave);
-        Account account = accountOld.toBuilder().email(emailNew).emailVerified(false).pendingInvitationId(null)
+        Account account = revokeSessions(accountId, Optional.of(sessionIdToLeave)).orElse(accountOld).toBuilder().email(emailNew).emailVerified(false).pendingInvitationId(null)
                 .emailVerificationSentAt(null).emailVerificationResendAfter(null).build();
         accountCache.put(accountId, Optional.of(account));
 
@@ -1362,50 +1360,34 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
     }
 
     @Override
-    public Account updateAttrs(String accountId, Map<String, String> attrs, boolean overwriteMap) {
-        if (attrs == null) {
-            attrs = ImmutableMap.of();
+    public Optional<Account> updateAttrs(Account expectedAccount, Map<String, String> attrs) {
+        String accountId = expectedAccount.getAccountId();
+        ValueMap values = new ValueMap().withMap(":attrs", attrs);
+        String condition;
+        if (expectedAccount.getAttrs() == null || expectedAccount.getAttrs().isEmpty()) {
+            condition = "(attribute_not_exists(#attrs) OR attribute_type(#attrs, :nullType) OR #attrs = :empty)";
+            values.withString(":nullType", "NULL").withMap(":empty", ImmutableMap.of());
+        } else {
+            condition = "#attrs = :expectedAttrs";
+            values.withMap(":expectedAttrs", expectedAccount.getAttrs());
         }
-        if (overwriteMap) {
-            Account account = accountSchema.fromItem(accountSchema.table().updateItem(new UpdateItemSpec()
+        Account account;
+        try {
+            account = accountSchema.fromItem(accountSchema.table().updateItem(new UpdateItemSpec()
                             .withPrimaryKey(accountSchema.primaryKey(Map.of("accountId", accountId)))
-                            .withConditionExpression("attribute_exists(#partitionKey)")
+                            .withConditionExpression("attribute_exists(#partitionKey) AND " + condition)
                             .withUpdateExpression("SET #attrs = :attrs")
                             .withNameMap(new NameMap()
                                     .with("#partitionKey", accountSchema.partitionKeyName())
                                     .with("#attrs", "attrs"))
-                            .withValueMap(new ValueMap().with(":attrs", accountSchema.toDynamoValue("attrs", attrs)))
+                            .withValueMap(values)
                             .withReturnValues(ReturnValue.ALL_NEW))
                     .getItem());
-            accountCache.put(accountId, Optional.of(account));
-            return account;
-        } else {
-            if (attrs.isEmpty()) {
-                return getAccount(accountId, true).get();
-            }
-
-            ExpressionBuilder expressionBuilder = accountSchema.expressionBuilder();
-            attrs.forEach((key, val) -> {
-                if (!Strings.isNullOrEmpty(val)) {
-                    expressionBuilder.set(ImmutableList.of("attrs", key), val);
-                } else {
-                    expressionBuilder.remove(ImmutableList.of("attrs", key));
-                }
-            });
-            Expression expression = expressionBuilder.build();
-            log.trace("update account attrs expression {}", expression);
-            Account account = accountSchema.fromItem(accountSchema.table().updateItem(new UpdateItemSpec()
-                            .withPrimaryKey(accountSchema.primaryKey(Map.of("accountId", accountId)))
-                            .withConditionExpression("attribute_exists(#partitionKey)")
-                            .withUpdateExpression(expression.updateExpression().orElse(null))
-                            .withConditionExpression(expression.conditionExpression().orElse(null))
-                            .withNameMap(expression.nameMap().orElse(null))
-                            .withValueMap(expression.valMap().orElse(null))
-                            .withReturnValues(ReturnValue.ALL_NEW))
-                    .getItem());
-            accountCache.put(accountId, Optional.of(account));
-            return account;
+        } catch (ConditionalCheckFailedException ex) {
+            return Optional.empty();
         }
+        accountCache.put(accountId, Optional.of(account));
+        return Optional.of(account);
     }
 
     @Override
@@ -1518,7 +1500,7 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
     @Extern
     @Override
     public AccountSession createSession(Account account, long ttlInEpochSec) {
-        AccountSession accountSession = new AccountSession(genSessionId(), account.getAccountId(), account.getEmail(), ttlInEpochSec);
+        AccountSession accountSession = new AccountSession(genSessionId(), account.getAccountId(), account.getEmail(), ttlInEpochSec, sessionGeneration(account));
         sessionBySessionIdSchema.table().putItem(new PutItemSpec()
                 .withItem(sessionBySessionIdSchema.toItem(accountSession)));
         return accountSession;
@@ -1543,7 +1525,16 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
                         return false;
                     }
                     return true;
-                });
+                })
+                .filter(session -> session.getSessionGeneration() == null
+                        || getAccount(session.getAccountId(), false)
+                        .filter(account -> session.getSessionGeneration().equals(sessionGeneration(account)))
+                        .isPresent());
+    }
+
+    private static String sessionGeneration(Account account) {
+        // Sessions need to tell this apart from not having recorded it
+        return account.getSessionGeneration() == null ? SESSION_GENERATION_INITIAL : account.getSessionGeneration();
     }
 
     @Override
@@ -1579,7 +1570,86 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
         revokeSessions(accountId, Optional.of(sessionToLeave));
     }
 
-    private void revokeSessions(String accountId, Optional<String> sessionToLeaveOpt) {
+    /**
+     * @return Updated account, empty if it no longer exists
+     */
+    private Optional<Account> revokeSessions(String accountId, Optional<String> sessionToLeaveOpt) {
+        Optional<Account> accountOpt = renewSessionGeneration(accountId, sessionToLeaveOpt.filter(Predicate.not(String::isEmpty)));
+        deleteSessions(accountId, sessionToLeaveOpt);
+        return accountOpt;
+    }
+
+    private Optional<Account> renewSessionGeneration(String accountId, Optional<String> sessionToLeaveOpt) {
+        for (int attempt = 0; sessionToLeaveOpt.isPresent() && attempt < 3; attempt++) {
+            Optional<Account> accountOpt = getAccount(accountId, false);
+            if (accountOpt.isEmpty()) {
+                return Optional.empty();
+            }
+            try {
+                updateAndEndSessions(accountOpt.get(), sessionToLeaveOpt, "attribute_exists(#partitionKey)", "",
+                        Map.of("#partitionKey", accountSchema.partitionKeyName()), Map.of());
+                return getAccount(accountId, false);
+            } catch (TransactionCanceledException ex) {
+                log.debug("Could not keep session while revoking others of account {}", accountId, ex);
+            }
+        }
+        // Either there is no session to leave or it is not valid itself
+        try {
+            Account account = accountSchema.fromItem(accountSchema.table().updateItem(new UpdateItemSpec()
+                            .withPrimaryKey(accountSchema.primaryKey(Map.of("accountId", accountId)))
+                            .withConditionExpression("attribute_exists(#partitionKey)")
+                            .withUpdateExpression("SET #sessionGeneration = :sessionGeneration")
+                            .withNameMap(new NameMap()
+                                    .with("#sessionGeneration", "sessionGeneration")
+                                    .with("#partitionKey", accountSchema.partitionKeyName()))
+                            .withValueMap(new ValueMap().withString(":sessionGeneration", UUID.randomUUID().toString()))
+                            .withReturnValues(ReturnValue.ALL_NEW))
+                    .getItem());
+            accountCache.put(accountId, Optional.of(account));
+            return Optional.of(account);
+        } catch (ConditionalCheckFailedException ex) {
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * Updates the account and moves it, along with the session to leave, to a new session generation. Refused if that
+     * session is no longer valid or if sessions were revoked since the account was loaded.
+     */
+    private void updateAndEndSessions(Account expectedAccount, Optional<String> sessionToLeaveOpt,
+            String condition, String setUpdate, Map<String, String> names, Map<String, AttributeValue> values) throws TransactionCanceledException {
+        String generation = UUID.randomUUID().toString();
+        Map<String, String> accountNames = Maps.newHashMap(names);
+        accountNames.put("#sessionGeneration", "sessionGeneration");
+        Map<String, AttributeValue> accountValues = Maps.newHashMap(values);
+        accountValues.put(":sessionGeneration", accountSchema.toAttrValue("sessionGeneration", generation));
+        String generationCondition = "attribute_not_exists(#sessionGeneration)";
+        if (expectedAccount.getSessionGeneration() != null) {
+            accountValues.put(":expectedSessionGeneration", accountSchema.toAttrValue("sessionGeneration", expectedAccount.getSessionGeneration()));
+            generationCondition = "#sessionGeneration = :expectedSessionGeneration";
+        }
+        ImmutableList.Builder<TransactWriteItem> writes = ImmutableList.builder();
+        writes.add(new TransactWriteItem().withUpdate(new Update()
+                .withTableName(accountSchema.tableName())
+                .withKey(ItemUtils.toAttributeValueMap(accountSchema.primaryKey(Map.of("accountId", expectedAccount.getAccountId()))))
+                .withConditionExpression(condition + " AND " + generationCondition)
+                .withUpdateExpression("SET #sessionGeneration = :sessionGeneration" + (setUpdate.isEmpty() ? "" : ", " + setUpdate))
+                .withExpressionAttributeNames(accountNames)
+                .withExpressionAttributeValues(accountValues)));
+        sessionToLeaveOpt.ifPresent(sessionId -> writes.add(new TransactWriteItem().withUpdate(new Update()
+                .withTableName(sessionBySessionIdSchema.tableName())
+                .withKey(ItemUtils.toAttributeValueMap(sessionBySessionIdSchema.primaryKey(Map.of("sessionId", sessionId))))
+                .withConditionExpression("#accountId = :accountId AND (attribute_not_exists(#sessionGeneration) OR #sessionGeneration = :expectedSessionGeneration)")
+                .withUpdateExpression("SET #sessionGeneration = :sessionGeneration")
+                .withExpressionAttributeNames(Map.of("#accountId", "accountId", "#sessionGeneration", "sessionGeneration"))
+                .withExpressionAttributeValues(Map.of(
+                        ":accountId", sessionBySessionIdSchema.toAttrValue("accountId", expectedAccount.getAccountId()),
+                        ":expectedSessionGeneration", sessionBySessionIdSchema.toAttrValue("sessionGeneration", sessionGeneration(expectedAccount)),
+                        ":sessionGeneration", sessionBySessionIdSchema.toAttrValue("sessionGeneration", generation))))));
+        dynamo.transactWriteItems(new TransactWriteItemsRequest().withTransactItems(writes.build()));
+    }
+
+    private void deleteSessions(String accountId, Optional<String> sessionToLeaveOpt) {
         Iterables.partition(StreamSupport.stream(sessionByAccountIdSchema.index().query(new QuerySpec()
                                         .withHashKey(sessionByAccountIdSchema.partitionKey(Map.of(
                                                 "accountId", accountId)))

@@ -921,9 +921,9 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
             @Nullable Boolean includePosts,
             @Nullable Boolean includeUsers,
             @Nullable Boolean includeComments) {
-        String ownerAccountId = projectStore.getProject(projectId, true)
-                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"))
-                .getAccountId();
+        Project project = projectStore.getProject(projectId, true)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
+        String ownerAccountId = project.getAccountId();
         if (!exportLimit.isAvailable(ownerAccountId, config.exportMaxConcurrent())) {
             throw exportBusyException();
         }
@@ -1003,7 +1003,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                         try {
                             csvPrinter.printRecord(
                                     user.getUserId(),
-                                    CsvUtil.escapeFormula(user.getSsoGuid()),
+                                    isAccountGuid(project, user) ? null : CsvUtil.escapeFormula(user.getSsoGuid()),
                                     user.getIsMod(),
                                     CsvUtil.escapeFormula(user.getName()),
                                     CsvUtil.escapeFormula(user.getEmail()),
@@ -1057,6 +1057,19 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                 exportLimit.release(ownerAccountId);
             }
         };
+    }
+
+    /** Portal users of current and former teammates are identified by their account id, see {@link #getProjectAdminId}. */
+    private boolean isAccountGuid(Project project, UserModel user) {
+        String ssoGuid = user.getSsoGuid();
+        if (Strings.isNullOrEmpty(ssoGuid)) {
+            return false;
+        }
+        return project.isAdmin(ssoGuid)
+                || ssoGuid.equals(user.getFormerAccountId())
+                // Lost access before the account was recorded, the guid may also come from the project's own SSO
+                || ((user.getIsMod() == Boolean.TRUE || ssoGuid.equals(user.getFormerModGuid()))
+                && accountStore.getAccount(ssoGuid, true).isPresent());
     }
 
     private static ApiException exportBusyException() {

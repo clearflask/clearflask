@@ -12,6 +12,7 @@ import com.smotana.clearflask.store.ContentStore;
 import com.smotana.clearflask.store.IdeaStore;
 import com.smotana.clearflask.store.IdeaStore.IdeaModel;
 import com.smotana.clearflask.store.ProjectStore;
+import com.smotana.clearflask.store.AccountStore;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.util.ModelUtil;
 import com.smotana.clearflask.web.ApiException;
@@ -80,6 +81,8 @@ public class ProjectImportExportTest {
         for (String projectId : new String[]{PROJECT_ID, OTHER_PROJECT_ID}) {
             ProjectStore.Project project = mock(ProjectStore.Project.class);
             when(project.getAccountId()).thenReturn("owner");
+            when(project.isAdmin("owner")).thenReturn(true);
+            when(project.isAdmin("teammate")).thenReturn(true);
             when(project.getCategory(category.getCategoryId())).thenReturn(Optional.of(category));
             when(projectStore.getProject(eq(projectId), anyBoolean())).thenReturn(Optional.of(project));
         }
@@ -224,6 +227,37 @@ public class ProjectImportExportTest {
     }
 
     @Test
+    public void exportOmitsAccountIds() throws Exception {
+        AccountStore accountStore = mock(AccountStore.class);
+        inject(resource, "accountStore", accountStore);
+        when(accountStore.getAccount("untracked", true)).thenReturn(Optional.of(mock(AccountStore.Account.class)));
+        UserStore.UserModel removed = user("removed", false);
+        when(removed.getFormerAccountId()).thenReturn("removed");
+        UserStore.UserModel untracked = user("untracked", false);
+        when(untracked.getFormerModGuid()).thenReturn("untracked");
+        UserStore.UserModel ssoMod = user("sso-mod", true);
+        when(ssoMod.getFormerModGuid()).thenReturn("sso-mod");
+        List<UserStore.UserModel> users = List.of(user("owner", true), user("teammate", true), removed, untracked,
+                ssoMod, user("sso", false), user(null, false));
+        doAnswer(call -> {
+            users.forEach(call.<Consumer<UserStore.UserModel>>getArgument(1));
+            return null;
+        }).when(userStore).exportAllForProject(anyString(), any());
+
+        assertEquals(List.of("", "", "", "", "sso-mod", "sso", ""), exportAll(resource.projectExportAdmin(PROJECT_ID, false, true, false)).stream()
+                .map(record -> record.get("ssoGuid"))
+                .collect(java.util.stream.Collectors.toList()));
+        verify(accountStore, never()).getAccount(eq("sso"), anyBoolean());
+    }
+
+    private UserStore.UserModel user(String ssoGuid, boolean isMod) {
+        UserStore.UserModel user = mock(UserStore.UserModel.class);
+        when(user.getSsoGuid()).thenReturn(ssoGuid);
+        when(user.getIsMod()).thenReturn(isMod);
+        return user;
+    }
+
+    @Test
     public void allowsOneExportAtATimePerAccount() throws Exception {
         AtomicInteger rejected = new AtomicInteger();
         StreamingOutput prepared = resource.projectExportAdmin(OTHER_PROJECT_ID, true, false, false);
@@ -254,12 +288,16 @@ public class ProjectImportExportTest {
     }
 
     private CSVRecord export(StreamingOutput output) throws Exception {
+        return exportAll(output).get(0);
+    }
+
+    private List<CSVRecord> exportAll(StreamingOutput output) throws Exception {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         output.write(out);
         ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(out.toByteArray()));
         zip.getNextEntry();
         return CSVParser.parse(new String(zip.readAllBytes(), StandardCharsets.UTF_8), CSVFormat.DEFAULT.withFirstRecordAsHeader())
-                .getRecords().get(0);
+                .getRecords();
     }
 
     private String[] rolesOf(String methodName) {

@@ -192,6 +192,39 @@ public class AccountOauthLinkTest {
     }
 
     @Test
+    public void passwordChangeIsBoundToSessionOfThatAccount() {
+        Account account = account("hash", null, null);
+        when(accounts.updatePassword(any(), any(), any())).thenReturn(Optional.of(account));
+        AccountUpdateAdmin update = AccountUpdateAdmin.builder().password("mine").build();
+
+        login(account);
+        resource.accountUpdateAdmin(update);
+        verify(accounts).updatePassword(eq(account), any(), eq(Optional.of("current")));
+
+        // Only signed in as super admin
+        when(principal.getAccountSessionOpt()).thenReturn(Optional.empty());
+        when(principal.getSuperAccountSessionOpt()).thenReturn(Optional.of(new AccountStore.AccountSession("super", "owner", EMAIL, Long.MAX_VALUE)));
+        resource.accountUpdateAdmin(update);
+        verify(accounts).updatePassword(eq(account), any(), eq(Optional.of("super")));
+
+        // Authenticated by API key while signed in to another account
+        when(principal.getAccountSessionOpt()).thenReturn(Optional.of(new AccountStore.AccountSession("foreign", "other", EMAIL, Long.MAX_VALUE)));
+        when(principal.getSuperAccountSessionOpt()).thenReturn(Optional.empty());
+        resource.accountUpdateAdmin(update);
+        verify(accounts).updatePassword(eq(account), any(), eq(Optional.empty()));
+    }
+
+    @Test
+    public void loginIsRefusedIfSessionsWereRevokedMeanwhile() {
+        Account account = account("hash", null, null);
+        when(accounts.getAccountByEmail(EMAIL)).thenReturn(Optional.of(account));
+        when(passwords.verify(any(), any(), any(), any())).thenReturn(true);
+        when(accounts.getAccount("owner", false)).thenReturn(Optional.of(account.toBuilder().sessionGeneration("next").build()));
+        assertThrows(ApiException.class, () -> resource.accountLoginAdmin(new AccountLogin(EMAIL, "password")));
+        verify(accounts).revokeSession("new");
+    }
+
+    @Test
     public void invitationIsViewedWithoutCaptcha() throws Exception {
         assertEquals(-1, AccountResource.class.getMethod("accountViewInvitationAdmin", String.class)
                 .getAnnotation(Limit.class).challengeAfter());

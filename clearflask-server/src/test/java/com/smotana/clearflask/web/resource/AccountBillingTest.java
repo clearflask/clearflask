@@ -154,7 +154,7 @@ public class AccountBillingTest {
 
     @Test
     public void accountRecordCannotBeFilledUp() {
-        when(accounts.updateAttrs(any(), any(), anyBoolean())).thenReturn(account);
+        when(accounts.updateAttrs(any(), any())).thenReturn(Optional.of(account));
         when(account.getProjectIds()).thenReturn(ImmutableSet.of("own"));
         when(account.getExternalProjectIds()).thenReturn(ImmutableSet.of("shared"));
         when(accounts.setWeeklyDigestOptOut(any(), any())).thenReturn(account);
@@ -165,19 +165,42 @@ public class AccountBillingTest {
         assertAttrsRefused(ImmutableMap.of("k".repeat(101), "value"));
         assertAttrsRefused(attrs(51, "v"));
         assertAttrsRefused(attrs(30, "v".repeat(1_000)));
+        // The database counts bytes
+        assertAttrsRefused(attrs(15, "\u20ac".repeat(500)));
         when(account.getAttrs()).thenReturn(attrs(50, "v"));
         assertAttrsRefused(ImmutableMap.of("another", "v"));
-        verify(accounts, never()).updateAttrs(any(), any(), anyBoolean());
+        verify(accounts, never()).updateAttrs(any(), any());
 
         resource.accountAttrsUpdateAdmin(new AccountAttrsUpdateAdmin(ImmutableMap.of("key1", "w")));
         // Stored before there was a limit
         when(account.getAttrs()).thenReturn(attrs(60, "v".repeat(2_000)));
         resource.accountAttrsUpdateAdmin(new AccountAttrsUpdateAdmin(ImmutableMap.of("key1", "")));
         resource.accountAttrsUpdateAdmin(new AccountAttrsUpdateAdmin(ImmutableMap.of("key1", "short")));
-        verify(accounts, times(3)).updateAttrs(any(), any(), anyBoolean());
+        verify(accounts, times(3)).updateAttrs(any(), any());
 
         assertStatus(Response.Status.BAD_REQUEST, () -> resource.accountUpdateAdmin(
                 AccountUpdateAdmin.builder().apiKey("k".repeat(201)).build()));
+    }
+
+    @Test
+    public void attributesAddedMeanwhileCountTowardsLimit() {
+        AccountStore.Account before = mock(AccountStore.Account.class);
+        when(before.getAccountId()).thenReturn("account");
+        when(before.getAttrs()).thenReturn(ImmutableMap.of("old", "v"));
+        when(account.getAttrs()).thenReturn(attrs(49, "v"));
+        when(accounts.updateAttrs(eq(before), any())).thenReturn(Optional.empty());
+        when(accounts.updateAttrs(eq(account), any())).thenReturn(Optional.of(account));
+
+        when(accounts.getAccount("account", false)).thenReturn(Optional.of(before), Optional.of(account));
+        resource.accountAttrsUpdateAdmin(new AccountAttrsUpdateAdmin(ImmutableMap.of("a", "v")));
+        verify(accounts).updateAttrs(account, ImmutableMap.<String, String>builder().putAll(attrs(49, "v")).put("a", "v").build());
+
+        when(accounts.getAccount("account", false)).thenReturn(Optional.of(before), Optional.of(account));
+        assertStatus(Response.Status.BAD_REQUEST, () -> resource.accountAttrsUpdateAdmin(
+                new AccountAttrsUpdateAdmin(ImmutableMap.of("a", "v", "b", "v"))));
+
+        when(accounts.getAccount("account", false)).thenReturn(Optional.of(before));
+        assertStatus(Response.Status.CONFLICT, () -> resource.accountAttrsUpdateAdmin(new AccountAttrsUpdateAdmin(ImmutableMap.of("a", "v"))));
     }
 
     private void assertAttrsRefused(ImmutableMap<String, String> attrs) {

@@ -136,8 +136,10 @@ import javax.ws.rs.core.StreamingOutput;
 import java.io.PrintWriter;
 import java.time.Duration;
 import java.time.Instant;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -155,6 +157,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
     private static final int ATTRS_KEY_MAX_LENGTH = 100;
     private static final int ATTRS_VALUE_MAX_LENGTH = 1000;
     private static final int ATTRS_MAX_LENGTH = 20_000;
+    private static final int ATTRS_UPDATE_ATTEMPTS = 5;
 
     public interface Config {
         @DefaultValue("P30D")
@@ -408,6 +411,9 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                     }
                 }
                 if (accountOpt.isPresent()) {
+                    // The lookup by provider may be slightly outdated, a session for an outdated account is not valid
+                    Account accountFound = accountOpt.get();
+                    accountOpt = accountStore.getAccount(accountFound.getAccountId(), false).or(() -> Optional.of(accountFound));
                     AccountStore.AccountSession accountSession = accountStore.createSession(
                             accountOpt.get(),
                             Instant.now().plus(config.sessionExpiry()).getEpochSecond());
@@ -482,11 +488,11 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
     }
 
     /**
-     * The password may have been changed since it was verified. Must be called after creating a session, as only the
-     * sessions that exist at the time of the change are revoked.
+     * The password may have been changed since it was verified, in which case the session created for it is not valid.
      */
     private boolean isPasswordCurrent(Account accountVerified, String password) {
         return accountStore.getAccount(accountVerified.getAccountId(), false)
+                .filter(account -> Objects.equals(account.getSessionGeneration(), accountVerified.getSessionGeneration()))
                 .map(Account::getPassword)
                 .filter(passwordHash -> passwordHash.equals(accountVerified.getPassword())
                         || passwordUtil.verify(PasswordUtil.Type.ACCOUNT, password, accountVerified.getEmail(), passwordHash))
@@ -791,8 +797,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         }
         if (accountUpdateAdmin.getAttrs() != null && !accountUpdateAdmin.getAttrs().isEmpty()) {
             log.info("{} using deprecated call to update attrs via accountUpdateAdmin", accountUpdateAdmin.getName());
-            assertAttrsWithinLimits(account, accountUpdateAdmin.getAttrs());
-            account = accountStore.updateAttrs(account.getAccountId(), accountUpdateAdmin.getAttrs(), account.getAttrs() == null || account.getAttrs().isEmpty());
+            account = updateAttrs(account, accountUpdateAdmin.getAttrs());
         }
         if (!Strings.isNullOrEmpty(accountUpdateAdmin.getApiKey())) {
             if (accountUpdateAdmin.getApiKey().length() > API_KEY_MAX_LENGTH) {
@@ -822,9 +827,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         if (!Strings.isNullOrEmpty(accountUpdateAdmin.getPassword())) {
             assertPasswordLength(accountUpdateAdmin.getPassword());
             String passwordHashed = passwordUtil.saltHashPassword(PasswordUtil.Type.ACCOUNT, accountUpdateAdmin.getPassword(), account.getEmail());
-            account = accountStore.updatePassword(accountAuthenticated, passwordHashed, getExtendedPrincipal()
-                            .flatMap(ExtendedPrincipal::getAccountSessionOpt)
-                            .map(AccountSession::getSessionId))
+            account = accountStore.updatePassword(accountAuthenticated, passwordHashed, getSessionId(account.getAccountId()))
                     .orElseThrow(() -> new ApiException(Response.Status.CONFLICT, "Your password was changed at the same time, please try again"));
         }
         if (accountUpdateAdmin.getUnlinkOauth() == Boolean.TRUE && !Strings.isNullOrEmpty(account.getOauthGuid())) {
@@ -833,11 +836,9 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
             }
             account = accountStore.updateOauthGuid(account.getAccountId(), Optional.empty());
             String accountId = account.getAccountId();
-            getExtendedPrincipal()
-                    .flatMap(ExtendedPrincipal::getAccountSessionOpt)
-                    .ifPresentOrElse(
-                            session -> accountStore.revokeSessions(accountId, session.getSessionId()),
-                            () -> accountStore.revokeSessions(accountId));
+            getSessionId(accountId).ifPresentOrElse(
+                    sessionId -> accountStore.revokeSessions(accountId, sessionId),
+                    () -> accountStore.revokeSessions(accountId));
         }
         if (!Strings.isNullOrEmpty(accountUpdateAdmin.getEmail())) {
             throw new ApiException(Response.Status.BAD_REQUEST, "Email cannot be changed, please contact support");
@@ -945,17 +946,39 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         return toAccountAdmin(account);
     }
 
+    /** Session of this request, unless it belongs to another account than the one the request is authenticated for. */
+    private Optional<String> getSessionId(String accountId) {
+        return getExtendedPrincipal().flatMap(principal -> principal.getAccountSessionOpt()
+                .filter(session -> accountId.equals(session.getAccountId()))
+                .or(() -> principal.getSuperAccountSessionOpt()
+                        .filter(session -> accountId.equals(session.getAccountId())))
+                .map(AccountSession::getSessionId));
+    }
+
     private void assertPasswordLength(String password) {
         if (password.length() > PASSWORD_MAX_LENGTH) {
             throw new ApiException(Response.Status.BAD_REQUEST, "Password is too long");
         }
     }
 
+    private Account updateAttrs(Account account, Map<String, String> attrs) {
+        String accountId = account.getAccountId();
+        for (int attempt = 0; attempt < ATTRS_UPDATE_ATTEMPTS; attempt++) {
+            Optional<Account> accountUpdatedOpt = accountStore.updateAttrs(account, mergeAttrsWithinLimits(account, attrs));
+            if (accountUpdatedOpt.isPresent()) {
+                return accountUpdatedOpt.get();
+            }
+            account = accountStore.getAccount(accountId, false)
+                    .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Account does not exist"));
+        }
+        throw new ApiException(Response.Status.CONFLICT, "Your account was changed at the same time, please try again");
+    }
+
     /**
      * Attributes share a database record of limited size with everything else about the account. If that is full, the
      * account can no longer be updated.
      */
-    private void assertAttrsWithinLimits(Account account, Map<String, String> attrs) {
+    private Map<String, String> mergeAttrsWithinLimits(Account account, Map<String, String> attrs) {
         Map<String, String> attrsBefore = account.getAttrs() == null ? ImmutableMap.of() : account.getAttrs();
         Map<String, String> attrsAfter = Maps.newHashMap(attrsBefore);
         attrs.forEach((key, value) -> {
@@ -973,11 +996,13 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                 || (attrsLength(attrsAfter) > ATTRS_MAX_LENGTH && attrsLength(attrsAfter) > attrsLength(attrsBefore))) {
             throw new ApiException(Response.Status.BAD_REQUEST, "Too many attributes");
         }
+        return attrsAfter;
     }
 
+    /** In bytes, as counted by the database. */
     private static long attrsLength(Map<String, String> attrs) {
         return attrs.entrySet().stream()
-                .mapToLong(attr -> attr.getKey().length() + attr.getValue().length())
+                .mapToLong(attr -> attr.getKey().getBytes(StandardCharsets.UTF_8).length + attr.getValue().getBytes(StandardCharsets.UTF_8).length)
                 .sum();
     }
 
@@ -1447,8 +1472,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                 .get();
 
         if (accountAttrsUpdateAdmin.getAttrs() != null && !accountAttrsUpdateAdmin.getAttrs().isEmpty()) {
-            assertAttrsWithinLimits(account, accountAttrsUpdateAdmin.getAttrs());
-            account = accountStore.updateAttrs(account.getAccountId(), accountAttrsUpdateAdmin.getAttrs(), account.getAttrs() == null || account.getAttrs().isEmpty());
+            account = updateAttrs(account, accountAttrsUpdateAdmin.getAttrs());
         }
 
         return toAccountAdmin(account);
