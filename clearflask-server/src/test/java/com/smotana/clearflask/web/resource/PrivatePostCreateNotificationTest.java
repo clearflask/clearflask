@@ -5,6 +5,7 @@ package com.smotana.clearflask.web.resource;
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.Futures;
 import com.smotana.clearflask.api.model.IdeaCreateAdmin;
+import com.smotana.clearflask.api.model.IdeaStatus;
 import com.smotana.clearflask.api.model.IdeaVisibility;
 import com.smotana.clearflask.api.model.NotifySubscribers;
 import com.smotana.clearflask.billing.Billing;
@@ -54,6 +55,7 @@ public class PrivatePostCreateNotificationTest {
         ProjectStore.Project project = mock(ProjectStore.Project.class, RETURNS_DEEP_STUBS);
         when(project.getCategory("category")).thenReturn(Optional.of(
                 ModelUtil.createEmptyConfig(PROJECT_ID).getConfig().getContent().getCategories().get(0)));
+        when(project.getStatus("category", "status")).thenReturn(Optional.of(mock(IdeaStatus.class)));
         when(project.isVotingAllowed(any(), any(), any())).thenReturn(false);
         when(projectStore.getProject(anyString(), anyBoolean())).thenReturn(Optional.of(project));
         author = mock(UserStore.UserModel.class);

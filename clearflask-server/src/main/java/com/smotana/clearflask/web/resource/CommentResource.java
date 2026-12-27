@@ -231,6 +231,8 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
     @Limit(requiredPermits = 10)
     @Override
     public IdeaCommentSearchResponse ideaCommentSearch(String projectId, String ideaId, IdeaCommentSearch ideaCommentSearch) {
+        sanitizer.id(ideaCommentSearch.getParentCommentId());
+        sanitizer.searchExcludeIds(ideaCommentSearch.getExcludeChildrenCommentIds());
         boolean isParent = ideaCommentSearch.getParentCommentId() != null;
         boolean isInitial = isParent && (ideaCommentSearch.getExcludeChildrenCommentIds() == null || ideaCommentSearch.getExcludeChildrenCommentIds().isEmpty());
         Project project = projectStore.getProject(projectId, true)

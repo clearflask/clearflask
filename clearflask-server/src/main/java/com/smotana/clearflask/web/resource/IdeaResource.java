@@ -107,6 +107,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     public IdeaWithVote ideaCreate(String projectId, IdeaCreate ideaCreate) {
         sanitizer.postTitle(ideaCreate.getTitle());
         sanitizer.content(ideaCreate.getDescription());
+        sanitizer.postTagIds(ideaCreate.getTagIds());
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         Category category = project.getCategory(ideaCreate.getCategoryId())
@@ -190,6 +191,37 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         }
     }
 
+    private void assertStatusExists(Project project, String categoryId, String statusId) {
+        if (project.getStatus(categoryId, statusId).isEmpty()) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Cannot find this status");
+        }
+    }
+
+    /**
+     * Title is not included, it may still be empty in a draft.
+     */
+    private void sanitizeIdeaCreateAdmin(IdeaCreateAdmin ideaCreateAdmin) {
+        sanitizer.content(ideaCreateAdmin.getDescription());
+        sanitizer.content(ideaCreateAdmin.getResponse());
+        sanitizer.content(ideaCreateAdmin.getAdminNotes());
+        sanitizer.coverImg(ideaCreateAdmin.getCoverImg());
+        sanitizer.id(ideaCreateAdmin.getAuthorUserId());
+        sanitizer.id(ideaCreateAdmin.getCategoryId());
+        sanitizer.id(ideaCreateAdmin.getStatusId());
+        sanitizer.postTagIds(ideaCreateAdmin.getTagIds());
+        sanitizer.postLinkIds(ideaCreateAdmin.getLinkedFromPostIds());
+        if (ideaCreateAdmin.getNotifySubscribers() != null) {
+            sanitizer.notifySubscribers(ideaCreateAdmin.getNotifySubscribers());
+        }
+    }
+
+    private void sanitizeDraft(IdeaCreateAdmin ideaCreateAdmin) {
+        if (!Strings.isNullOrEmpty(ideaCreateAdmin.getTitle())) {
+            sanitizer.postTitle(ideaCreateAdmin.getTitle());
+        }
+        sanitizeIdeaCreateAdmin(ideaCreateAdmin);
+    }
+
     @RolesAllowed({Role.PROJECT_ADMIN})
     @Limit(requiredPermits = 1)
     @Override
@@ -202,11 +234,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     @Override
     public IdeaWithVote ideaCreateAdmin(String projectId, IdeaCreateAdmin ideaCreateAdmin, @Nullable String deleteDraftId) {
         sanitizer.postTitle(ideaCreateAdmin.getTitle());
-        sanitizer.content(ideaCreateAdmin.getDescription());
-        sanitizer.content(ideaCreateAdmin.getAdminNotes());
-        if (ideaCreateAdmin.getNotifySubscribers() != null) {
-            sanitizer.notifySubscribers(ideaCreateAdmin.getNotifySubscribers());
-        }
+        sanitizeIdeaCreateAdmin(ideaCreateAdmin);
 
         // Validate that only admins/mods can set visibility to Private
         // (method is already @RolesAllowed, but extra check for clarity)
@@ -224,6 +252,9 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         assertTagsExist(project.getCategory(ideaCreateAdmin.getCategoryId())
                 .orElseThrow(() -> new ApiException(Response.Status.BAD_REQUEST, "Cannot find this category")), ideaCreateAdmin.getTagIds());
+        if (!Strings.isNullOrEmpty(ideaCreateAdmin.getStatusId())) {
+            assertStatusExists(project, ideaCreateAdmin.getCategoryId(), ideaCreateAdmin.getStatusId());
+        }
         UserModel author = userStore.getUser(projectId, ideaCreateAdmin.getAuthorUserId())
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "User not found"));
         String ideaId = ideaStore.genIdeaId(ideaCreateAdmin.getTitle());
@@ -245,7 +276,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                 Strings.isNullOrEmpty(ideaCreateAdmin.getResponse()) ? null : author.getPicUrl(),
                 Strings.isNullOrEmpty(ideaCreateAdmin.getResponse()) ? null : Instant.now(),
                 ideaCreateAdmin.getCategoryId(),
-                Optional.ofNullable(ideaCreateAdmin.getStatusId())
+                Optional.ofNullable(Strings.emptyToNull(ideaCreateAdmin.getStatusId()))
                         .orElseGet(() -> project.getCategory(ideaCreateAdmin.getCategoryId())
                                 .map(Category::getWorkflow)
                                 .map(Workflow::getEntryStatus)
@@ -292,7 +323,9 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         }
 
         if (ideaCreateAdmin.getLinkedFromPostIds() != null) {
-            ideaCreateAdmin.getLinkedFromPostIds()
+            ideaCreateAdmin.getLinkedFromPostIds().stream()
+                    .filter(linkedFromPostId -> !Strings.isNullOrEmpty(linkedFromPostId))
+                    .distinct()
                     .forEach(linkedFromPostId -> ideaStore.linkIdeas(
                             projectId,
                             linkedFromPostId,
@@ -343,18 +376,22 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     }
 
     @RolesAllowed({Role.PROJECT_ANON})
-    @Limit(requiredPermits = 1)
+    @Limit(requiredPermits = 10)
     @Override
     public IdeaGetAllResponse ideaGetAll(String projectId, IdeaGetAll ideaGetAll) {
+        ImmutableSet<String> postIds = ideaGetAll.getPostIds().stream()
+                .filter(Objects::nonNull)
+                .collect(ImmutableSet.toImmutableSet());
+        if (postIds.size() > DYNAMO_READ_BATCH_MAX_SIZE) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Too many posts requested, must be at most " + DYNAMO_READ_BATCH_MAX_SIZE);
+        }
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         Optional<UserModel> userOpt = getExtendedPrincipal()
                 .flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedUserSessionOpt)
                 .map(UserSession::getUserId)
                 .flatMap(userId -> userStore.getUser(projectId, userId));
-        ImmutableCollection<IdeaModel> ideaModels = withReadableReferences(project, ideaStore, ideaStore.getIdeas(projectId, ideaGetAll.getPostIds().stream()
-                .filter(Objects::nonNull)
-                .collect(ImmutableList.toImmutableList())).values().stream()
+        ImmutableCollection<IdeaModel> ideaModels = withReadableReferences(project, ideaStore, ideaStore.getIdeas(projectId, postIds).values().stream()
                 .filter(ideaReadableFilter(project))
                 .collect(ImmutableList.toImmutableList()));
         return new IdeaGetAllResponse(userOpt.map(user -> toIdeasWithVotes(user, ideaModels))
@@ -378,6 +415,10 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     @Limit(requiredPermits = 10)
     @Override
     public HistogramResponse ideaHistogramAdmin(String projectId, IdeaHistogramSearchAdmin ideaHistogramSearchAdmin) {
+        sanitizer.searchFilterIds(ideaHistogramSearchAdmin.getFilterCategoryIds());
+        sanitizer.searchFilterIds(ideaHistogramSearchAdmin.getFilterStatusIds());
+        sanitizer.searchFilterIds(ideaHistogramSearchAdmin.getFilterTagIds());
+
         return ideaStore.histogram(projectId, ideaHistogramSearchAdmin);
     }
 
@@ -457,6 +498,11 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     @Override
     public IdeaWithVoteSearchResponse ideaSearch(String projectId, IdeaSearch ideaSearch, String cursor) {
         sanitizer.searchText(ideaSearch.getSearchText());
+        sanitizer.id(ideaSearch.getFilterAuthorId());
+        sanitizer.id(ideaSearch.getSimilarToIdeaId());
+        sanitizer.searchFilterIds(ideaSearch.getFilterCategoryIds());
+        sanitizer.searchFilterIds(ideaSearch.getFilterStatusIds());
+        sanitizer.searchFilterIds(ideaSearch.getFilterTagIds());
 
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
@@ -540,11 +586,20 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                         isTotalHitsGte || requestCursorOpt.isPresent() || nextCursorOpt.isPresent() ? true : null));
     }
 
+    private void sanitizeSearch(IdeaSearchAdmin ideaSearchAdmin) {
+        sanitizer.searchText(ideaSearchAdmin.getSearchText());
+        sanitizer.id(ideaSearchAdmin.getFilterAuthorId());
+        sanitizer.id(ideaSearchAdmin.getSimilarToIdeaId());
+        sanitizer.searchFilterIds(ideaSearchAdmin.getFilterCategoryIds());
+        sanitizer.searchFilterIds(ideaSearchAdmin.getFilterStatusIds());
+        sanitizer.searchFilterIds(ideaSearchAdmin.getFilterTagIds());
+    }
+
     @RolesAllowed({Role.PROJECT_ADMIN, Role.PROJECT_MODERATOR})
     @Limit(requiredPermits = 10)
     @Override
     public IdeaSearchResponse ideaSearchAdmin(String projectId, IdeaSearchAdmin ideaSearchAdmin, String cursor) {
-        sanitizer.searchText(ideaSearchAdmin.getSearchText());
+        sanitizeSearch(ideaSearchAdmin);
 
         SearchResponse searchResponse = ideaStore.searchIdeas(
                 projectId,
@@ -595,7 +650,11 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     public Idea ideaUpdateAdmin(String projectId, String ideaId, IdeaUpdateAdmin ideaUpdateAdmin) {
         sanitizer.postTitle(ideaUpdateAdmin.getTitle());
         sanitizer.content(ideaUpdateAdmin.getDescription());
+        sanitizer.content(ideaUpdateAdmin.getResponse());
         sanitizer.content(ideaUpdateAdmin.getAdminNotes());
+        sanitizer.coverImg(ideaUpdateAdmin.getCoverImg());
+        sanitizer.id(ideaUpdateAdmin.getStatusId());
+        sanitizer.postTagIds(ideaUpdateAdmin.getTagIds());
 
         // Validate that only admins/mods can set visibility to Private
         // (method is already @RolesAllowed, but extra check for clarity)
@@ -611,11 +670,16 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
 
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
-        if (ideaUpdateAdmin.getTagIds() != null && !ideaUpdateAdmin.getTagIds().isEmpty()) {
+        boolean hasTags = ideaUpdateAdmin.getTagIds() != null && !ideaUpdateAdmin.getTagIds().isEmpty();
+        if (hasTags || !Strings.isNullOrEmpty(ideaUpdateAdmin.getStatusId())) {
             IdeaModel ideaPrevious = ideaStore.getIdea(projectId, ideaId)
                     .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Idea not found"));
-            // Post may still have tags that were since deleted from the project
-            ImmutableList<String> tagIdsAdded = ideaUpdateAdmin.getTagIds().stream()
+            // Post may still have a status or tags that were since deleted from the project
+            if (!Strings.isNullOrEmpty(ideaUpdateAdmin.getStatusId())
+                    && !ideaUpdateAdmin.getStatusId().equals(ideaPrevious.getStatusId())) {
+                assertStatusExists(project, ideaPrevious.getCategoryId(), ideaUpdateAdmin.getStatusId());
+            }
+            ImmutableList<String> tagIdsAdded = (hasTags ? ideaUpdateAdmin.getTagIds() : ImmutableList.<String>of()).stream()
                     .filter(tagId -> !ideaPrevious.getTagIds().contains(tagId))
                     .collect(ImmutableList.toImmutableList());
             if (!tagIdsAdded.isEmpty()) {
@@ -721,7 +785,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     @Limit(requiredPermits = 1)
     @Override
     public void ideaDeleteBulkAdmin(String projectId, IdeaSearchAdmin ideaSearchAdmin) {
-        sanitizer.searchText(ideaSearchAdmin.getSearchText());
+        sanitizeSearch(ideaSearchAdmin);
 
         // Limit is the maximum number of posts to delete. Without a limit, all matching posts are deleted.
         long limit = ideaSearchAdmin.getLimit() == null ? Long.MAX_VALUE : Math.max(0L, ideaSearchAdmin.getLimit());
@@ -753,6 +817,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     @Limit(requiredPermits = 1)
     @Override
     public IdeaDraftAdmin ideaDraftCreateAdmin(String projectId, IdeaCreateAdmin ideaCreateAdmin) {
+        sanitizeDraft(ideaCreateAdmin);
         String userId = getExtendedPrincipal()
                 .flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedUserSessionOpt)
                 .map(UserSession::getUserId)
@@ -795,6 +860,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     @Limit(requiredPermits = 1)
     @Override
     public IdeaDraftSearchResponse ideaDraftSearchAdmin(String projectId, IdeaDraftSearch ideaDraftSearch, @Nullable String cursor) {
+        sanitizer.searchFilterIds(ideaDraftSearch.getFilterCategoryIds());
         String userId = getExtendedPrincipal()
                 .flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedUserSessionOpt)
                 .map(UserSession::getUserId)
@@ -813,6 +879,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     @Limit(requiredPermits = 1)
     @Override
     public void ideaDraftUpdateAdmin(String projectId, String draftId, IdeaCreateAdmin ideaCreateAdmin) {
+        sanitizeDraft(ideaCreateAdmin);
         String userId = getExtendedPrincipal()
                 .flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedUserSessionOpt)
                 .map(UserSession::getUserId)
