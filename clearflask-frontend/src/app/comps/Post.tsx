@@ -791,6 +791,7 @@ class Post extends Component<Props & ConnectProps & WithTranslation<'app'> & Wit
     }
 
     areCommentsAllowed() {
+        if (!this.props.category?.support.comment) return false;
         return !this.props.idea?.statusId
             || this.props.category?.workflow.statuses.find(s => s.statusId === this.props.idea!.statusId)?.disableComments !== true;
     }

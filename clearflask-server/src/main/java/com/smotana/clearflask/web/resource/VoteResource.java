@@ -3,6 +3,7 @@
 package com.smotana.clearflask.web.resource;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.CharMatcher;
 import com.google.common.base.Charsets;
 import com.google.common.base.Strings;
 import com.google.common.base.Suppliers;
@@ -59,8 +60,6 @@ public class VoteResource extends AbstractResource implements VoteApi, VoteAdmin
     /** Longest emoji sequences have around 15 chars */
     @VisibleForTesting
     static final int EXPRESSION_LENGTH_MAX = 32;
-    @VisibleForTesting
-    static final int EXPRESSIONS_PER_IDEA_MAX = 200;
     /** The only emoji classified as a letter */
     private static final int INFORMATION_EMOJI = 0x2139;
 
@@ -195,7 +194,7 @@ public class VoteResource extends AbstractResource implements VoteApi, VoteAdmin
         if (voteUpdate.getFundDiff() != null) {
             assertCreditAmountInRange(voteUpdate.getFundDiff());
         }
-        assertExpressionAllowed(project, idea, voteUpdate.getExpressions());
+        assertExpressionAllowed(project, idea, userId, voteUpdate.getExpressions());
 
         Optional<VoteOption> voteOptionOpt = Optional.empty();
         if (voteUpdate.getVote() != null) {
@@ -298,30 +297,40 @@ public class VoteResource extends AbstractResource implements VoteApi, VoteAdmin
     /**
      * Without a configured set of allowed emoji, limits what can be added to a post. Removal is always allowed.
      */
-    private void assertExpressionAllowed(Project project, IdeaModel idea, @Nullable IdeaVoteUpdateExpressions expressions) {
+    private void assertExpressionAllowed(Project project, IdeaModel idea, String userId, @Nullable IdeaVoteUpdateExpressions expressions) {
         if (expressions == null
                 || (expressions.getAction() != IdeaVoteUpdateExpressions.ActionEnum.SET
                 && expressions.getAction() != IdeaVoteUpdateExpressions.ActionEnum.ADD)) {
             return;
         }
-        boolean hasLimitEmojiSet = project.getCategory(idea.getCategoryId())
+        Optional<Expressing> expressingOpt = project.getCategory(idea.getCategoryId())
                 .map(Category::getSupport)
-                .map(Support::getExpress)
-                .map(Expressing::getLimitEmojiSet)
-                .isPresent();
-        if (hasLimitEmojiSet) {
+                .map(Support::getExpress);
+        if (expressingOpt.map(Expressing::getLimitEmojiSet).isPresent()) {
             return;
         }
         String expression = expressions.getExpression();
         if (Strings.isNullOrEmpty(expression)
                 || expression.length() > EXPRESSION_LENGTH_MAX
+                || CharMatcher.ascii().matchesAllOf(expression)
                 || expression.codePoints().anyMatch(VoteResource::isText)) {
             throw new ApiException(Response.Status.BAD_REQUEST, "Expression not allowed");
         }
         if (idea.getExpressions() != null
                 && idea.getExpressions().getOrDefault(expression, 0L) <= 0L
-                && idea.getExpressions().values().stream().filter(count -> count > 0L).count() >= EXPRESSIONS_PER_IDEA_MAX) {
+                && idea.getExpressions().values().stream().filter(count -> count > 0L).count() >= IdeaStore.EXPRESSIONS_PER_IDEA_MAX) {
             throw new ApiException(Response.Status.BAD_REQUEST, "Too many different expressions");
+        }
+        // Otherwise a single user could use up the limit of the entire post
+        boolean replacesPrevious = expressions.getAction() == IdeaVoteUpdateExpressions.ActionEnum.SET
+                || expressingOpt.map(Expressing::getLimitEmojiPerIdea).orElse(false);
+        if (!replacesPrevious) {
+            ImmutableSet<String> userExpressions = Optional.ofNullable(voteStore.expressSearch(idea.getProjectId(), userId, ImmutableSet.of(idea.getIdeaId())).get(idea.getIdeaId()))
+                    .map(VoteStore.ExpressModel::getExpressions)
+                    .orElse(ImmutableSet.of());
+            if (userExpressions.size() >= IdeaStore.EXPRESSIONS_PER_USER_MAX && !userExpressions.contains(expression)) {
+                throw new ApiException(Response.Status.BAD_REQUEST, "Too many different expressions");
+            }
         }
     }
 

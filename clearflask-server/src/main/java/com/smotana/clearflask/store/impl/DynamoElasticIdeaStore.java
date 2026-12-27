@@ -506,16 +506,20 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                 .onDuplicateKeyUpdate()
                 .set(ideaRecord));
         if (!idea.getTagIds().isEmpty()) {
-            InsertValuesStep3<JooqIdeaTagsRecord, String, String, String> tagsInsert = mysql.get().insertInto(JooqIdeaTags.IDEA_TAGS,
-                    JooqIdeaTags.IDEA_TAGS.PROJECTID, JooqIdeaTags.IDEA_TAGS.POSTID, JooqIdeaTags.IDEA_TAGS.TAGID);
-            for (String tagId : idea.getTagIds()) {
-                tagsInsert = tagsInsert.values(idea.getProjectId(), idea.getIdeaId(), tagId);
-            }
-            queries.add(tagsInsert
-                    .onDuplicateKeyUpdate()
-                    .set(JooqIdeaTags.IDEA_TAGS.TAGID, JooqIdeaTags.IDEA_TAGS.TAGID));
+            queries.add(tagsToMysqlInsert(idea.getProjectId(), idea.getIdeaId(), idea.getTagIds()));
         }
         return mysql.get().queries(queries);
+    }
+
+    private Query tagsToMysqlInsert(String projectId, String ideaId, ImmutableSet<String> tagIds) {
+        InsertValuesStep3<JooqIdeaTagsRecord, String, String, String> tagsInsert = mysql.get().insertInto(JooqIdeaTags.IDEA_TAGS,
+                JooqIdeaTags.IDEA_TAGS.PROJECTID, JooqIdeaTags.IDEA_TAGS.POSTID, JooqIdeaTags.IDEA_TAGS.TAGID);
+        for (String tagId : tagIds) {
+            tagsInsert = tagsInsert.values(projectId, ideaId, tagId);
+        }
+        return tagsInsert
+                .onDuplicateKeyUpdate()
+                .set(JooqIdeaTags.IDEA_TAGS.TAGID, JooqIdeaTags.IDEA_TAGS.TAGID);
     }
 
     private IndexRequest ideaToEsIndexRequest(IdeaModel idea, boolean setRefreshPolicy) {
@@ -697,6 +701,11 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                 if (!Strings.isNullOrEmpty(parentIdea.getMergedToPostId())) {
                     throw new ApiException(Response.Status.BAD_REQUEST, "Cannot merge into a post that's already merged");
                 }
+                Set<String> parentExpressions = getExpressionsInUse(parentIdea);
+                Set<String> mergedExpressions = Sets.union(parentExpressions, getExpressionsInUse(idea));
+                if (mergedExpressions.size() > EXPRESSIONS_PER_IDEA_MAX && mergedExpressions.size() > parentExpressions.size()) {
+                    throw new ApiException(Response.Status.BAD_REQUEST, "Too many different expressions");
+                }
                 parentIdeaExpressionBuilder.conditionFieldNotExists("mergedToPostId");
                 parentIdeaExpressionBuilder.add("mergedPostIds", ImmutableSet.of(idea.getIdeaId()));
             } else {
@@ -814,8 +823,12 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                     if (express.getExpressions().size() == 0) {
                         continue;
                     }
-                    ImmutableSet<String> prevExpressions = voteStore.expressMultiAdd(projectId, express.getUserId(), parentIdeaId, express.getExpressions());
-                    for (String expression : express.getExpressions()) {
+                    ImmutableSet<String> expressions = limitExpressionsToMove(projectId, express, parentIdeaId);
+                    if (expressions.isEmpty()) {
+                        continue;
+                    }
+                    ImmutableSet<String> prevExpressions = voteStore.expressMultiAdd(projectId, express.getUserId(), parentIdeaId, expressions);
+                    for (String expression : expressions) {
                         if (prevExpressions.contains(expression)) {
                             continue;
                         }
@@ -904,9 +917,43 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         }
 
         updateIdea(projectId, parentIdeaId, countersBuilder.build());
+        Map<Boolean, List<Map.Entry<String, Long>>> parentIdeaExpressionDiffByIsNew = parentIdeaExpressionDiff.entrySet().stream()
+                .collect(Collectors.partitioningBy(entry -> !undo
+                        && (parentIdea.getExpressions() == null || !parentIdea.getExpressions().containsKey(entry.getKey()))));
+        updateExpressionCounts(projectId, parentIdeaId, parentIdeaExpressionDiffByIsNew.get(false), false);
+        updateExpressionCounts(projectId, parentIdeaId, parentIdeaExpressionDiffByIsNew.get(true), true);
+    }
+
+    private static Set<String> getExpressionsInUse(IdeaModel idea) {
+        return idea.getExpressions() == null
+                ? ImmutableSet.of()
+                : Maps.filterValues(idea.getExpressions(), count -> count > 0L).keySet();
+    }
+
+    /**
+     * Merging several posts must not give a user more expressions on the parent than they could add directly.
+     */
+    private ImmutableSet<String> limitExpressionsToMove(String projectId, VoteStore.ExpressModel express, String parentIdeaId) {
+        ImmutableSet<String> parentExpressions = Optional.ofNullable(voteStore.expressSearch(projectId, express.getUserId(), ImmutableSet.of(parentIdeaId)).get(parentIdeaId))
+                .map(VoteStore.ExpressModel::getExpressions)
+                .orElse(ImmutableSet.of());
+        return Sets.difference(express.getExpressions(), parentExpressions).stream()
+                .limit(Math.max(0, EXPRESSIONS_PER_USER_MAX - parentExpressions.size()))
+                .collect(ImmutableSet.toImmutableSet());
+    }
+
+    /**
+     * @param isNew Whether expressions are not yet present on the post. Concurrent merges into the same post
+     *              each pass the initial limit check, here the size is limited again to keep the post within the
+     *              DynamoDB item limit.
+     */
+    private void updateExpressionCounts(String projectId, String ideaId, List<Map.Entry<String, Long>> expressionDiff, boolean isNew) {
         // Batched to stay within the DynamoDB limit on expression length
-        Iterables.partition(parentIdeaExpressionDiff.entrySet(), 25).forEach(expressionDiffBatch -> {
+        Iterables.partition(expressionDiff, 25).forEach(expressionDiffBatch -> {
             ExpressionBuilder expressionsBuilder = ideaSchema.expressionBuilder().conditionExists();
+            if (isNew) {
+                expressionsBuilder.condition("size(expressions) < " + expressionsBuilder.constantMapping("sizeMax", 2 * EXPRESSIONS_PER_IDEA_MAX));
+            }
             String zeroValue = expressionsBuilder.constantMapping("zero", 0L);
             int expressionCounter = 0;
             for (Map.Entry<String, Long> entry : expressionDiffBatch) {
@@ -917,9 +964,17 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                         expressionField, expressionField, zeroValue, diffValue));
                 expressionCounter++;
             }
-            updateIdea(projectId, parentIdeaId, expressionsBuilder.build())
-                    .ifPresent(parentIdeaUpdated -> removeUnusedExpressions(parentIdeaUpdated,
-                            expressionDiffBatch.stream().map(Map.Entry::getKey).collect(ImmutableList.toImmutableList())));
+            try {
+                updateIdea(projectId, ideaId, expressionsBuilder.build())
+                        .ifPresent(ideaUpdated -> removeUnusedExpressions(ideaUpdated,
+                                expressionDiffBatch.stream().map(Map.Entry::getKey).collect(ImmutableList.toImmutableList())));
+            } catch (ConditionalCheckFailedException ex) {
+                if (!isNew) {
+                    throw ex;
+                }
+                log.warn("Skipped merging {} expressions, post has too many, projectId {} postId {}",
+                        expressionDiffBatch.size(), projectId, ideaId);
+            }
         });
     }
 
@@ -1636,26 +1691,25 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
             }
         }
         if (ideaUpdateAdmin.getTagIds() != null) {
-            if (ideaUpdateAdmin.getTagIds().isEmpty()) {
+            ImmutableSet<String> tagIds = ImmutableSet.copyOf(ideaUpdateAdmin.getTagIds());
+            if (tagIds.isEmpty()) {
                 updateItemSpec.addAttributeUpdate(new AttributeUpdate("tagIds")
                         .delete());
             } else {
                 updateItemSpec.addAttributeUpdate(new AttributeUpdate("tagIds")
-                        .put(ideaSchema.toDynamoValue("tagIds", ImmutableSet.copyOf(ideaUpdateAdmin.getTagIds()))));
+                        .put(ideaSchema.toDynamoValue("tagIds", tagIds)));
             }
             if (searchEngine.isWriteElastic()) {
-                indexUpdatesElastic.put("tagIds", ideaUpdateAdmin.getTagIds());
+                indexUpdatesElastic.put("tagIds", tagIds);
             }
             if (searchEngine.isWriteMysql()) {
                 indexQueriesMysql.add(mysql.get().deleteFrom(JooqIdeaTags.IDEA_TAGS)
                         .where(JooqIdeaTags.IDEA_TAGS.PROJECTID.eq(projectId)
                                 .and(JooqIdeaTags.IDEA_TAGS.POSTID.eq(ideaId))
-                                .and(JooqIdeaTags.IDEA_TAGS.TAGID.notIn(ideaUpdateAdmin.getTagIds()))));
-                indexQueriesMysql.addAll(ideaUpdateAdmin.getTagIds().stream()
-                        .map(tagId -> (Query) mysql.get().insertInto(JooqIdeaTags.IDEA_TAGS, JooqIdeaTags.IDEA_TAGS.fields())
-                                .values(projectId, ideaId, tagId)
-                                .onDuplicateKeyIgnore())
-                        .collect(Collectors.toList()));
+                                .and(JooqIdeaTags.IDEA_TAGS.TAGID.notIn(tagIds))));
+                if (!tagIds.isEmpty()) {
+                    indexQueriesMysql.add(tagsToMysqlInsert(projectId, ideaId, tagIds));
+                }
             }
         }
         if (ideaUpdateAdmin.getFundGoal() != null) {

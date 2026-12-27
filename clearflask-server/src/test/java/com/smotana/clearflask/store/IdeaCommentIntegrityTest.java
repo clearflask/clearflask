@@ -13,6 +13,7 @@ import com.google.inject.util.Modules;
 import com.google.inject.AbstractModule;
 import com.kik.config.ice.ConfigSystem;
 import com.smotana.clearflask.api.model.CommentUpdate;
+import com.smotana.clearflask.api.model.IdeaUpdateAdmin;
 import com.smotana.clearflask.store.CommentStore.CommentModel;
 import com.smotana.clearflask.store.IdeaStore.IdeaModel;
 import com.smotana.clearflask.store.ProjectStore.SearchEngine;
@@ -146,10 +147,80 @@ public class IdeaCommentIntegrityTest extends AbstractTest {
         IdeaModel idea = createIdea();
         IdeaModel parent = createIdea();
         for (int i = 0; i < 120; i++) {
-            ideaStore.expressIdeaAdd(projectId, idea.getIdeaId(), "user1", e -> 1d, new String(Character.toChars(0x1F300 + i)));
+            ideaStore.expressIdeaAdd(projectId, idea.getIdeaId(), "user" + i / 20, e -> 1d, emoji(i));
         }
         assertEquals(120, ideaStore.mergeIdeas(projectId, idea.getIdeaId(), parent.getIdeaId(), false, (c, e) -> 1d)
                 .getParentIdea().getExpressions().size());
+    }
+
+    @Test(timeout = 30_000L)
+    public void mergeLimitsDifferentExpressionsPerPost() {
+        IdeaModel parent = createIdea();
+        IdeaModel first = createIdea();
+        IdeaModel second = createIdea();
+        IdeaModel third = createIdea();
+        for (int i = 0; i < 150; i++) {
+            ideaStore.expressIdeaAdd(projectId, first.getIdeaId(), "user" + i / 20, e -> 1d, emoji(i));
+            // Overlaps with first by 100
+            ideaStore.expressIdeaAdd(projectId, second.getIdeaId(), "other" + i / 20, e -> 1d, emoji(i + 50));
+        }
+        ideaStore.expressIdeaAdd(projectId, third.getIdeaId(), "user1", e -> 1d, emoji(200));
+        ideaStore.voteIdea(projectId, third.getIdeaId(), "user1", VoteValue.Upvote);
+        ideaStore.mergeIdeas(projectId, first.getIdeaId(), parent.getIdeaId(), false, (c, e) -> 1d);
+        assertEquals(200, ideaStore.mergeIdeas(projectId, second.getIdeaId(), parent.getIdeaId(), false, (c, e) -> 1d)
+                .getParentIdea().getExpressions().size());
+
+        assertStatus(Response.Status.BAD_REQUEST, () -> ideaStore.mergeIdeas(projectId, third.getIdeaId(), parent.getIdeaId(), false, (c, e) -> 1d));
+        assertEquals(null, ideaStore.getIdea(projectId, third.getIdeaId()).get().getMergedToPostId());
+        assertEquals(VoteValue.None, voteValue("user1", parent));
+
+        // Nothing new is added by this one
+        IdeaModel fourth = createIdea();
+        ideaStore.expressIdeaAdd(projectId, fourth.getIdeaId(), "user9", e -> 1d, emoji(0));
+        assertEquals(Long.valueOf(2L), ideaStore.mergeIdeas(projectId, fourth.getIdeaId(), parent.getIdeaId(), false, (c, e) -> 1d)
+                .getParentIdea().getExpressions().get(emoji(0)));
+    }
+
+    @Test(timeout = 30_000L)
+    public void mergeLimitsDifferentExpressionsPerUser() {
+        IdeaModel parent = createIdea();
+        ideaStore.expressIdeaAdd(projectId, parent.getIdeaId(), "user1", e -> 1d, emoji(0));
+        IdeaModel lastMerged = null;
+        for (int post = 0; post < 3; post++) {
+            lastMerged = createIdea();
+            for (int i = 0; i < 15; i++) {
+                ideaStore.expressIdeaAdd(projectId, lastMerged.getIdeaId(), "user1", e -> 1d, emoji(post * 15 + i));
+            }
+            ideaStore.mergeIdeas(projectId, lastMerged.getIdeaId(), parent.getIdeaId(), false, (c, e) -> 1d);
+        }
+        IdeaModel merged = ideaStore.getIdea(projectId, parent.getIdeaId()).get();
+        assertEquals(IdeaStore.EXPRESSIONS_PER_USER_MAX, merged.getExpressions().size());
+        assertEquals(IdeaStore.EXPRESSIONS_PER_USER_MAX, merged.getExpressionsValue(), 0.001);
+        assertEquals(merged.getExpressions().keySet(), voteStore.expressSearch(projectId, "user1", ImmutableSet.of(parent.getIdeaId()))
+                .get(parent.getIdeaId()).getExpressions());
+
+        // Expressions that were not moved are not subtracted either
+        assertEquals(merged.getExpressions(), ideaStore.mergeIdeas(projectId, lastMerged.getIdeaId(), parent.getIdeaId(), true, (c, e) -> 1d)
+                .getParentIdea().getExpressions());
+    }
+
+    @Test(timeout = 30_000L)
+    public void mergeLimitsStoredExpressions() {
+        // Unused expressions do not count towards the limit but still take up space, same as those added by a concurrent merge
+        ImmutableMap<String, Long> stored = IntStream.range(0, 2 * IdeaStore.EXPRESSIONS_PER_IDEA_MAX).boxed()
+                .collect(ImmutableMap.toImmutableMap(IdeaCommentIntegrityTest::emoji, i -> 0L));
+        IdeaModel parent = MockModelUtil.getRandomIdea().toBuilder().projectId(projectId).expressions(stored).build();
+        ideaStore.createIdea(parent);
+        IdeaModel idea = createIdea();
+        ideaStore.expressIdeaAdd(projectId, idea.getIdeaId(), "user1", e -> 1d, emoji(1));
+        ideaStore.expressIdeaAdd(projectId, idea.getIdeaId(), "user1", e -> 1d, emoji(1000));
+        IdeaModel merged = ideaStore.mergeIdeas(projectId, idea.getIdeaId(), parent.getIdeaId(), false, (c, e) -> 1d).getParentIdea();
+        assertEquals(stored.keySet(), merged.getExpressions().keySet());
+        assertEquals(Long.valueOf(1L), merged.getExpressions().get(emoji(1)));
+    }
+
+    private static String emoji(int index) {
+        return new String(Character.toChars(0x1F300 + index));
     }
 
     @Test(timeout = 30_000L)
@@ -214,6 +285,18 @@ public class IdeaCommentIntegrityTest extends AbstractTest {
         List<String> tagStatements = sqlStatements.stream().filter(sql -> sql.contains("idea_tags")).collect(Collectors.toList());
         assertEquals(tagStatements.toString(), 1, tagStatements.size());
         assertTrue(tagStatements.get(0), tagStatements.get(0).contains("'tag0'") && tagStatements.get(0).contains("'tag49'"));
+        sqlStatements.clear();
+        ImmutableList<String> repeatedTagIds = IntStream.range(0, 100).mapToObj(i -> "tag" + i % 2).collect(ImmutableList.toImmutableList());
+        IdeaStore.IdeaAndIndexingFuture updated = ideaStore.updateIdea(projectId, idea.getIdeaId(),
+                IdeaUpdateAdmin.builder().tagIds(repeatedTagIds).build(), Optional.empty());
+        updated.getIndexingFuture().get();
+        assertEquals(ImmutableSet.of("tag0", "tag1"), updated.getIdea().getTagIds());
+        tagStatements = sqlStatements.stream().filter(sql -> sql.contains("idea_tags")).collect(Collectors.toList());
+        assertEquals(tagStatements.toString(), 2, tagStatements.size());
+        tagStatements.forEach(sql -> assertEquals(sql, sql.indexOf("'tag0'"), sql.lastIndexOf("'tag0'")));
+        sqlStatements.clear();
+        ideaStore.updateIdea(projectId, idea.getIdeaId(), IdeaUpdateAdmin.builder().tagIds(ImmutableList.of()).build(), Optional.empty()).getIndexingFuture().get();
+        assertEquals(1, sqlStatements.stream().filter(sql -> sql.contains("idea_tags")).count());
         sqlStatements.clear();
         ideaStore.createIdea(idea.toBuilder().ideaId(IdUtil.randomId()).tagIds(ImmutableSet.of()).build()).get();
         assertEquals(0, sqlStatements.stream().filter(sql -> sql.contains("idea_tags")).count());

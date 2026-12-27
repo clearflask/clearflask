@@ -98,6 +98,7 @@ public class ContentIntegrityTest {
         when(ideaStore.updateIdea(anyString(), anyString(), any(), any())).thenReturn(new IdeaStore.IdeaAndIndexingFuture(idea("open", null), null));
         when(commentStore.genCommentId(any())).thenReturn("new-comment");
         when(commentStore.createCommentAndUpvote(any())).thenAnswer(i -> new CommentStore.CommentAndIndexingFuture<>(i.getArgument(0), null));
+        when(voteStore.expressSearch(anyString(), anyString(), any())).thenReturn(ImmutableMap.of());
         givenIdea("open", null);
     }
 
@@ -195,7 +196,7 @@ public class ContentIntegrityTest {
     public void ideaVoteUpdate_textExpression_nothingApplied() throws Exception {
         for (IdeaVoteUpdateExpressions.ActionEnum action : new IdeaVoteUpdateExpressions.ActionEnum[]{
                 IdeaVoteUpdateExpressions.ActionEnum.SET, IdeaVoteUpdateExpressions.ActionEnum.ADD}) {
-            for (String expression : new String[]{null, "", "text", "👀 text", "текст", Strings.repeat("👀", 17)}) {
+            for (String expression : new String[]{null, "", "text", "1", "!!1", "👀 text", "текст", Strings.repeat("👀", 17)}) {
                 assertStatus(Response.Status.BAD_REQUEST, () -> express(action, expression));
             }
         }
@@ -222,13 +223,29 @@ public class ContentIntegrityTest {
     @Test
     public void ideaVoteUpdate_tooManyExpressions() throws Exception {
         ImmutableMap.Builder<String, Long> expressions = ImmutableMap.builder();
-        IntStream.range(0, VoteResource.EXPRESSIONS_PER_IDEA_MAX).forEach(i -> expressions.put("e" + i, 1L));
+        IntStream.range(0, IdeaStore.EXPRESSIONS_PER_IDEA_MAX).forEach(i -> expressions.put("e" + i, 1L));
         IdeaModel full = idea("open", null).toBuilder().expressions(expressions.put("👍", 1L).put("👎", 0L).build()).build();
         when(ideaStore.getIdea(PROJECT_ID, IDEA_ID)).thenReturn(Optional.of(full));
         assertStatus(Response.Status.BAD_REQUEST, () -> express(IdeaVoteUpdateExpressions.ActionEnum.ADD, "👀"));
         assertNothingVoted();
         assertAllowed(() -> express(IdeaVoteUpdateExpressions.ActionEnum.ADD, "👍"));
         verify(ideaStore).expressIdeaAdd(anyString(), anyString(), anyString(), any(), eq("👍"));
+    }
+
+    @Test
+    public void ideaVoteUpdate_tooManyExpressionsByUser() throws Exception {
+        ImmutableSet<String> own = IntStream.range(0, IdeaStore.EXPRESSIONS_PER_USER_MAX)
+                .mapToObj(i -> new String(Character.toChars(0x1F300 + i))).collect(ImmutableSet.toImmutableSet());
+        when(voteStore.expressSearch(PROJECT_ID, USER_ID, ImmutableSet.of(IDEA_ID))).thenReturn(ImmutableMap.of(
+                IDEA_ID, new VoteStore.ExpressModel(USER_ID, PROJECT_ID, IDEA_ID, own)));
+        assertStatus(Response.Status.BAD_REQUEST, () -> express(IdeaVoteUpdateExpressions.ActionEnum.ADD, "👀"));
+        assertNothingVoted();
+        String existing = own.iterator().next();
+        assertAllowed(() -> express(IdeaVoteUpdateExpressions.ActionEnum.ADD, existing));
+        verify(ideaStore).expressIdeaAdd(anyString(), anyString(), anyString(), any(), eq(existing));
+        // Replaces all of the previous ones
+        assertAllowed(() -> express(IdeaVoteUpdateExpressions.ActionEnum.SET, "👀"));
+        verify(ideaStore).expressIdeaSet(anyString(), anyString(), anyString(), any(), eq(Optional.of("👀")));
     }
 
     private void express(IdeaVoteUpdateExpressions.ActionEnum action, String expression) {
@@ -308,12 +325,40 @@ public class ContentIntegrityTest {
         assertStatus(Response.Status.FORBIDDEN, () -> comment(null));
         givenIdea("closed", null);
         assertStatus(Response.Status.FORBIDDEN, () -> comment(null));
-        when(ideaStore.getIdea(PROJECT_ID, "merged")).thenReturn(Optional.of(idea("open", null)));
-        assertStatus(Response.Status.FORBIDDEN, () -> comment("merged"));
         verify(commentStore, never()).createCommentAndUpvote(any());
         givenModerator();
         comment(null);
         verify(commentStore).createCommentAndUpvote(any());
+    }
+
+    @Test
+    public void commentCreate_mergedPostFollowsParent() throws Exception {
+        givenStatus("frozen", true, true);
+        // Merged post is open, parent is frozen, regardless of which ids are sent
+        givenMergedIdea("open", null);
+        when(ideaStore.getIdea(PROJECT_ID, "unrelated")).thenReturn(Optional.of(idea("open", null)));
+        for (String[] ids : new String[][]{{IDEA_ID, "merged"}, {"merged", null}, {"merged", "merged"}, {"missing", "merged"}, {"unrelated", "merged"}}) {
+            givenIdea("open", "frozen");
+            assertStatus(Response.Status.FORBIDDEN, () -> commentOn(ids[0], ids[1], null));
+            givenIdea("closed", null);
+            assertStatus(Response.Status.FORBIDDEN, () -> commentOn(ids[0], ids[1], null));
+        }
+        when(ideaStore.getIdea(PROJECT_ID, IDEA_ID)).thenReturn(Optional.of(idea("open", null).toBuilder().visibility(IdeaVisibility.PRIVATE).build()));
+        assertStatus(Response.Status.NOT_FOUND, () -> commentOn("merged", null, null));
+        verify(commentStore, never()).createCommentAndUpvote(any());
+
+        // Merged post is frozen, parent is open
+        givenIdea("open", null);
+        givenMergedIdea("open", "frozen");
+        commentOn(IDEA_ID, "merged", null);
+        givenMergedIdea("closed", null);
+        commentOn(IDEA_ID, "merged", null);
+        verify(commentStore, times(2)).createCommentAndUpvote(any());
+    }
+
+    private void givenMergedIdea(String categoryId, String statusId) {
+        when(ideaStore.getIdea(PROJECT_ID, "merged")).thenReturn(Optional.of(idea(categoryId, statusId).toBuilder()
+                .ideaId("merged").mergedToPostId(IDEA_ID).build()));
     }
 
     @Test
@@ -339,7 +384,11 @@ public class ContentIntegrityTest {
     }
 
     private void comment(String mergedPostId, String parentCommentId) {
-        init(new CommentResource()).commentCreate(PROJECT_ID, IDEA_ID, CommentCreate.builder()
+        commentOn(IDEA_ID, mergedPostId, parentCommentId);
+    }
+
+    private void commentOn(String ideaId, String mergedPostId, String parentCommentId) {
+        init(new CommentResource()).commentCreate(PROJECT_ID, ideaId, CommentCreate.builder()
                 .content("content").mergedPostId(mergedPostId).parentCommentId(parentCommentId).build());
     }
 

@@ -98,13 +98,11 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
         ConfigAdmin configAdmin = project.getVersionedConfigAdmin().getConfig();
         IdeaStore.IdeaModel idea = assertIdeaVisible(ideaStore.getIdea(projectId, ideaIdOrMergedIdeaId)
                 .orElseThrow(() -> new BadRequestException("Cannot create comment, containing idea doesn't exist")));
-        assertCommentingAllowed(project, idea);
-        if (!ideaIdOrMergedIdeaId.equals(ideaId)) {
-            ideaStore.getIdea(projectId, ideaId).ifPresent(parentIdea -> {
-                assertIdeaVisible(parentIdea);
-                assertCommentingAllowed(project, parentIdea);
-            });
-        }
+        // Comments of a merged post are shown under the post it was merged into, whose settings then apply
+        assertCommentingAllowed(project, Optional.ofNullable(Strings.emptyToNull(idea.getMergedToPostId()))
+                .flatMap(parentIdeaId -> ideaStore.getIdea(projectId, parentIdeaId))
+                .map(this::assertIdeaVisible)
+                .orElse(idea));
         Optional<CommentModel> parentCommentOpt = Optional.ofNullable(Strings.emptyToNull(create.getParentCommentId()))
                 .map(parentCommentId -> commentStore.getComment(projectId, ideaIdOrMergedIdeaId, parentCommentId)
                         .orElseThrow(() -> new BadRequestException("Cannot create comment, parent comment doesn't exist")));
