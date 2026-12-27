@@ -29,7 +29,7 @@ import static io.dataspray.singletable.TableType.Primary;
  * Outbound (ClearFlask → Slack):
  * - New posts → Slack channel messages
  * - New comments → Slack thread replies
- * - Post status changes → Slack message updates
+ * - Post status changes → Slack message updates, or thread replies for posts created from a Slack message
  * - Admin responses → Slack thread replies
  * <p>
  * Inbound (Slack → ClearFlask):
@@ -145,7 +145,7 @@ public interface SlackStore {
     ListenableFuture<Optional<SlackMessageResult>> cfCommentUpdatedAsync(Project project, IdeaModel idea, CommentModel comment, UserModel author);
 
     /**
-     * Post status changed → update Slack message.
+     * Post status changed → update Slack message, or reply to it if it was written by someone else.
      * Only updates if syncStatusUpdates is enabled for the category's channel link.
      */
     ListenableFuture<Optional<SlackMessageResult>> cfPostStatusChangedAsync(Project project, IdeaModel idea);
@@ -348,5 +348,46 @@ public interface SlackStore {
 
         /** Channel picked during OAuth, Slack only offers those the user has access to. */
         String selectedChannelId;
+    }
+
+    /**
+     * Authorization of another workspace than the one the project is connected to. Kept aside until a config with that
+     * workspace is published, so that an abandoned change does not break the existing connection.
+     */
+    @Value
+    @Builder(toBuilder = true)
+    @AllArgsConstructor
+    @DynamoTable(type = Primary, partitionKeys = "projectId", rangePrefix = "slackPendingAuth")
+    class SlackPendingAuth {
+        @NonNull
+        String projectId;
+
+        @NonNull
+        String accountId;
+
+        @NonNull
+        String teamId;
+
+        @NonNull
+        String accessToken;
+
+        @NonNull
+        String botUserId;
+
+        @NonNull
+        Long updatedEpochMs;
+
+        String authedUserId;
+
+        String selectedChannelId;
+
+        public SlackPendingAuth(SlackAuth auth) {
+            this(auth.getProjectId(), auth.getAccountId(), auth.getTeamId(), auth.getAccessToken(), auth.getBotUserId(),
+                    auth.getUpdatedEpochMs(), auth.getAuthedUserId(), auth.getSelectedChannelId());
+        }
+
+        public SlackAuth toAuth() {
+            return new SlackAuth(projectId, accountId, teamId, accessToken, botUserId, updatedEpochMs, authedUserId, selectedChannelId);
+        }
     }
 }

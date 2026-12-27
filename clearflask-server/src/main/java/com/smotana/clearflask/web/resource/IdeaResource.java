@@ -708,11 +708,11 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                 .flatMap(userId -> userStore.getUser(projectId, userId));
         boolean statusChanged = !Strings.isNullOrEmpty(ideaUpdateAdmin.getStatusId());
         boolean responseChanged = !Strings.isNullOrEmpty(ideaUpdateAdmin.getResponse());
-        boolean notifyStatusChanged = statusChanged
-                && ideaUpdateAdmin.getSuppressNotifications() != Boolean.TRUE
+        boolean isStatusDifferent = statusChanged
                 && !ideaStore.getIdea(projectId, ideaId)
                 .filter(ideaPrevious -> ideaUpdateAdmin.getStatusId().equals(ideaPrevious.getStatusId()))
                 .isPresent();
+        boolean notifyStatusChanged = isStatusDifferent && ideaUpdateAdmin.getSuppressNotifications() != Boolean.TRUE;
         IdeaModel idea = ideaStore.updateIdea(projectId, ideaId, ideaUpdateAdmin, authorUserOpt).getIdea();
         if (ideaUpdateAdmin.getSuppressNotifications() != Boolean.TRUE) {
             if (notifyStatusChanged || responseChanged) {
@@ -728,7 +728,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
             gitHubStore.cfStatusAndOrResponseChangedAsync(project, idea, statusChanged, responseChanged);
             jiraStore.cfStatusAndOrResponseChangedAsync(project, idea, statusChanged, responseChanged);
         }
-        if (statusChanged) {
+        if (isStatusDifferent) {
             slackStore.cfPostStatusChangedAsync(project, idea);
         }
         if (responseChanged) {

@@ -130,9 +130,10 @@ public class ImportedContentStoreTest extends AbstractTest {
 
     @Test(timeout = 20_000L)
     public void deletedImportedPostsAreRemembered() {
-        ideaStore.markImportedIdeasDeleted(projectId, ImmutableSet.of(ideaId, "jira-AB-1-cloud", "my-idea-abc"));
+        ideaStore.markImportedIdeasDeleted(projectId, ImmutableSet.of(ideaId, "jira-AB-1-cloud", "slack-C1-1-1", "my-idea-abc"));
         assertTrue(ideaStore.isImportedIdeaDeleted(projectId, ideaId));
         assertTrue(ideaStore.isImportedIdeaDeleted(projectId, "jira-AB-1-cloud"));
+        assertTrue(ideaStore.isImportedIdeaDeleted(projectId, "slack-C1-1-1"));
         assertFalse(ideaStore.isImportedIdeaDeleted(projectId, "my-idea-abc"));
         assertFalse(ideaStore.isImportedIdeaDeleted(projectId, "jira-AB-2-cloud"));
         assertFalse(ideaStore.isImportedIdeaDeleted("other", ideaId));
