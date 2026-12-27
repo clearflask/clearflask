@@ -174,6 +174,12 @@ public interface JiraStore {
     }
 
     /**
+     * @return ID of the post of a Jira issue, which for posts imported earlier may differ from
+     * {@link #genDeterministicIdeaIdForJiraIssue}
+     */
+    String getIdeaIdForJiraIssue(String projectId, String issueKey, String cloudId);
+
+    /**
      * Used to be the format for all issues.
      */
     default String genFullIdeaIdForJiraIssue(String issueKey, String cloudId) {

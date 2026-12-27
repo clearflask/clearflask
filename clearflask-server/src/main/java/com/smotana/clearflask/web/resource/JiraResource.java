@@ -252,7 +252,7 @@ public class JiraResource {
         try {
             JiraIssueEvent event = eventBuilder.build();
             Optional<IdeaModel> ideaPreviousOpt = "jira:issue_updated".equals(webhookEvent) && jiraConfig != null
-                    ? ideaStore.getIdea(project.getProjectId(), jiraStore.genDeterministicIdeaIdForJiraIssue(event.getIssueKey(), jiraConfig.getCloudId()))
+                    ? ideaStore.getIdea(project.getProjectId(), jiraStore.getIdeaIdForJiraIssue(project.getProjectId(), event.getIssueKey(), jiraConfig.getCloudId()))
                     : Optional.empty();
             Optional<IdeaAndIndexingFuture> resultOpt = jiraStore.jiraIssueEvent(project, event);
             if (ideaPreviousOpt.isPresent()) {

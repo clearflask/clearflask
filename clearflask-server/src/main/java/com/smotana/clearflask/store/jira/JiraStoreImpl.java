@@ -1199,7 +1199,10 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
         }
 
         ideaStore.deleteIdea(project.getProjectId(), ideaId, true);
-        commentStore.deleteCommentsForIdea(project.getProjectId(), ideaId);
+        if (ideaOpt.get().getMergedToPostId() == null) {
+            // Otherwise comments are part of the discussion of the parent post
+            commentStore.deleteCommentsForIdea(project.getProjectId(), ideaId);
+        }
         log.info("Deleted idea {} for deleted Jira issue", ideaId);
         return Optional.empty();
     }
@@ -1756,7 +1759,8 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
         return userStore.createIntegrationUser(user);
     }
 
-    private String getIdeaIdForJiraIssue(String projectId, String issueKey, String cloudId) {
+    @Override
+    public String getIdeaIdForJiraIssue(String projectId, String issueKey, String cloudId) {
         String ideaId = genDeterministicIdeaIdForJiraIssue(issueKey, cloudId);
         String ideaIdFull = genFullIdeaIdForJiraIssue(issueKey, cloudId);
         if (!ideaId.equals(ideaIdFull)

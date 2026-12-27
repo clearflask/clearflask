@@ -4,6 +4,7 @@ package com.smotana.clearflask.store.jira;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.util.concurrent.Futures;
 import com.google.gson.Gson;
 import com.google.inject.Inject;
 import com.kik.config.ice.ConfigSystem;
@@ -113,6 +114,7 @@ public class JiraStoreTest extends AbstractTest {
     private final JiraApiClient client = mock(JiraApiClient.class);
     private final Project project = mock(Project.class);
     private final ProjectModel projectModel = mock(ProjectModel.class);
+    private final LinkedToolNotifier linkedToolNotifier = mock(LinkedToolNotifier.class);
     private final JiraResource resource = new JiraResource();
 
     @Override
@@ -175,7 +177,7 @@ public class JiraStoreTest extends AbstractTest {
         set("jiraStore", store);
         set("projectStore", projectStore);
         set("ideaStore", ideaStore);
-        set("linkedToolNotifier", mock(LinkedToolNotifier.class));
+        set("linkedToolNotifier", linkedToolNotifier);
         set("gson", gson);
     }
 
@@ -241,17 +243,31 @@ public class JiraStoreTest extends AbstractTest {
     }
 
     @Test(timeout = 20_000L)
-    public void deletedIssueTakesCommentsAlong() {
+    public void deletedIssueTakesCommentsAlongUnlessMerged() {
         IdeaModel idea = MockModelUtil.getRandomIdea().toBuilder().projectId(PROJECT_ID).ideaId(IDEA_ID).build();
         when(ideaStore.getIdea(PROJECT_ID, IDEA_ID)).thenReturn(Optional.of(idea.toBuilder().mergedToPostId("parent").build()));
         issueEvent("jira:issue_deleted", null);
         verify(ideaStore).deleteIdea(PROJECT_ID, IDEA_ID, true);
-        verify(commentStore).deleteCommentsForIdea(PROJECT_ID, IDEA_ID);
+        verify(commentStore, never()).deleteCommentsForIdea(any(), any());
 
         when(ideaStore.getIdea(PROJECT_ID, IDEA_ID)).thenReturn(Optional.of(idea));
         issueEvent("jira:issue_deleted", null);
         verify(ideaStore, times(2)).deleteIdea(PROJECT_ID, IDEA_ID, true);
-        verify(commentStore, times(2)).deleteCommentsForIdea(PROJECT_ID, IDEA_ID);
+        verify(commentStore).deleteCommentsForIdea(PROJECT_ID, IDEA_ID);
+    }
+
+    @Test(timeout = 20_000L)
+    public void statusOfPostImportedEarlierUnderLongIdIsNotified() {
+        String issueKey = "A".repeat(50) + "-1";
+        String ideaId = "jira-" + issueKey + "-" + CLOUD_ID;
+        IdeaModel idea = MockModelUtil.getRandomIdea().toBuilder().projectId(PROJECT_ID).ideaId(ideaId)
+                .categoryId("category").statusId("open").visibility(null).build();
+        when(ideaStore.getIdea(PROJECT_ID, ideaId)).thenReturn(Optional.of(idea));
+        IdeaStore.IdeaAndIndexingFuture updated = new IdeaStore.IdeaAndIndexingFuture(idea.toBuilder().statusId("done").build(), Futures.immediateFuture(null));
+        when(ideaStore.updateIdea(eq(PROJECT_ID), eq(ideaId), any(IdeaUpdateAdmin.class), any())).thenReturn(updated);
+        send("{\"webhookEvent\":\"jira:issue_updated\",\"issue\":{\"id\":\"1\",\"key\":\"" + issueKey + "\",\"fields\":{\"status\":{\"name\":\"Done\"}}}"
+                + ",\"changelog\":{\"items\":[{\"field\":\"status\",\"fieldId\":\"status\"}]}}");
+        verify(linkedToolNotifier).onStatusEvent(project, Optional.of(updated));
     }
 
     @Test(timeout = 20_000L)
