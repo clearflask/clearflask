@@ -4,13 +4,14 @@ import {Button, makeStyles} from '@material-ui/core';
 import {createStyles, Theme, WithStyles, withStyles} from '@material-ui/core/styles';
 import {Alert} from '@material-ui/lab';
 import classNames from 'classnames';
-import React, {Component, useState} from 'react';
+import React, {Component, useContext, useState} from 'react';
 import {connect} from 'react-redux';
 import {Link} from 'react-router-dom';
 import * as Admin from '../../../api/admin';
 import {ReduxStateAdmin} from '../../../api/serverAdmin';
 import {AddonExtraTeammate, AddonPrivateProjects, AddonWhitelabel,} from '../../../site/dashboard/BillingPage';
 import {Path, pathEquals} from '../configEditor';
+import {ProjectOwnerPlanContext} from './ProjectOwnerPlanContext';
 
 /** If changed, also change in PlanStore.java */
 export const TeammatePlanId = 'teammate-unlimited';
@@ -166,6 +167,7 @@ export enum Action {
 
 /** If changed, also change in PlanConstants.java */
 export const RestrictedActions: { [basePlanId: string]: Set<Action> } = {
+    [TeammatePlanId]: new Set([Action.API_KEY]),
     'starter-unlimited': new Set([Action.API_KEY]),
     'starter3-monthly': new Set([Action.API_KEY]),
     'growth-monthly': new Set([Action.API_KEY]),
@@ -173,6 +175,7 @@ export const RestrictedActions: { [basePlanId: string]: Set<Action> } = {
     'pitchground-a-lifetime': new Set([Action.API_KEY]),
     'pitchground-b-lifetime': new Set([Action.API_KEY]),
     'selfhost-free': new Set([Action.API_KEY]),
+    'self-host': new Set([Action.API_KEY]),
     'cloud-free': new Set([Action.API_KEY]),
     'cloud-starter-monthly': new Set([Action.API_KEY]),
     'cloud-monthly': new Set([Action.API_KEY]),
@@ -218,6 +221,7 @@ interface Props {
     teammatesCount?: number;
     overrideUpgradeMsg?: string,
     hideInsteadOfCover?: boolean;
+    isPlanOfOwner?: boolean;
 }
 
 interface ConnectProps {
@@ -235,7 +239,10 @@ class UpgradeWrapper extends Component<Props & ConnectProps & WithStyles<typeof 
         }
 
         return this.props.hideInsteadOfCover ? null : (
-            <UpgradeCover overrideUpgradeMsg={this.props.overrideUpgradeMsg}>
+            <UpgradeCover
+                overrideUpgradeMsg={this.props.isPlanOfOwner ? 'Project owner needs to upgrade their plan' : this.props.overrideUpgradeMsg}
+                hidePlans={this.props.isPlanOfOwner}
+            >
                 {this.props.children}
             </UpgradeCover>
         );
@@ -292,6 +299,7 @@ class UpgradeWrapper extends Component<Props & ConnectProps & WithStyles<typeof 
 export const UpgradeCover = (props: {
     children: any,
     overrideUpgradeMsg?: string,
+    hidePlans?: boolean,
 }) => {
     const classes = useStyles();
 
@@ -312,7 +320,7 @@ export const UpgradeCover = (props: {
                 )}
                 variant='outlined'
                 severity='info'
-                action={(
+                action={!props.hidePlans && (
                     <Button component={Link} to='/dashboard/billing'>Plans</Button>
                 )}
             >
@@ -330,10 +338,23 @@ export const UpgradeCover = (props: {
     );
 };
 
-export default connect<ConnectProps, {}, Props, ReduxStateAdmin>((state, ownProps) => {
+const ConnectedUpgradeWrapper = connect<ConnectProps, {}, Props, ReduxStateAdmin>((state, ownProps) => {
     return {
         accountBasePlanId: ownProps.accountBasePlanId !== undefined ? ownProps.accountBasePlanId : state.account.account.account?.basePlanId,
         accountAddons: ownProps.accountAddons !== undefined ? ownProps.accountAddons : state.account.account.account?.addons,
         subscriptionStatus: ownProps.subscriptionStatus !== undefined ? ownProps.subscriptionStatus : state.account.account.account?.subscriptionStatus,
     };
 })(withStyles(styles, {withTheme: true})(UpgradeWrapper));
+
+const ProjectUpgradeWrapper = (props: Props) => {
+    const owner = useContext(ProjectOwnerPlanContext);
+    // API key belongs to the account, everything else to the project
+    const ownerProps = !owner || props.action === Action.API_KEY ? {} : {
+        accountBasePlanId: owner.basePlanId,
+        accountAddons: owner.addons || {},
+        subscriptionStatus: owner.subscriptionStatus,
+        isPlanOfOwner: true,
+    };
+    return <ConnectedUpgradeWrapper {...props} {...ownerProps} />;
+};
+export default ProjectUpgradeWrapper;

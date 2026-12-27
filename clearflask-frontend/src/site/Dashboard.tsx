@@ -60,6 +60,7 @@ import Layout, { LayoutSize, Section } from '../common/Layout';
 import { MenuButton, MenuItems } from '../common/menus';
 import { TourDefinitionGuideState } from '../common/tour';
 import { isSelfHostLike, detectEnv, Environment, isProd } from '../common/util/detectEnv';
+import { getOAuthProjectIdFromUrl } from '../common/util/oauthUtil';
 import { getProjectLink, getProjectName } from '../common/util/projectUtil';
 import { createMutableRef, MutableRef } from '../common/util/refUtil';
 import { RedirectIso, redirectIso } from '../common/util/routerUtil';
@@ -325,6 +326,7 @@ interface State {
   previewShowOnPage?: string;
   saveIsSubmitting?: boolean;
   saveDiscardDialogOpen?: boolean;
+  settingsDiscardCount?: number;
   dragDropSensorApi?: SensorAPI;
   // Below is state for individual pages
   // It's not very nice to be here in one place, but it does allow for state
@@ -370,7 +372,10 @@ export class Dashboard extends Component<Props & ConnectProps & WithTranslation<
   draggingPostIdSubscription = new Subscription<string | undefined>(undefined);
   readonly feedbackListRef = createMutableRef<PanelPostNavigator>();
   readonly changelogPostDraftExternalControlRef = createMutableRef<ExternalControl>();
-  state: State = {};
+  state: State = {
+    // The project shown last may have changed in another tab since
+    selectedProjectId: getOAuthProjectIdFromUrl(),
+  };
 
   constructor(props) {
     super(props);

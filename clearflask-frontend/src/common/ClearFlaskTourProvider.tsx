@@ -9,6 +9,8 @@ import { ChangelogInstance } from './config/template/changelog';
 import { FeedbackInstance } from './config/template/feedback';
 import { RoadmapInstance } from './config/template/roadmap';
 import { TourDefinitionGuideState, TourProvider } from './tour';
+import { isSelfHostLike } from './util/detectEnv';
+import windowIso from './windowIso';
 
 const getGuideState = (guideId: string, account?: Admin.AccountAdmin): TourDefinitionGuideState => {
   return (account?.attrs?.[getGuideAttrId(guideId)] || TourDefinitionGuideState.Available) as TourDefinitionGuideState;
@@ -202,7 +204,7 @@ const ClearFlaskTourProvider = (props: {
             title: t('setup-a-custom-domain-for-your-portal'),
             steps: {
               'dns-settings': {
-                title: 'DNS ' + t('settings'), description: t('first-you-need-to-configure-your-dns', { cname: 'sni.clearflask.com' }),
+                title: 'DNS ' + t('settings'), description: t('first-you-need-to-configure-your-dns', { cname: isSelfHostLike() ? windowIso.parentDomain : 'sni.clearflask.com' }),
                 openPath: '/dashboard/settings/project/domain',
                 showButtonNext: t('done'),
                 anchorId: 'settings-domain-dns-info',

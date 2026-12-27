@@ -79,6 +79,7 @@ export interface OAuthState {
   cid: string;
   accountType: string;
   extraData?: string;
+  projectId?: string;
 }
 export interface OAuthProvider {
   clientId: string;
@@ -90,6 +91,26 @@ export interface OAuthFlowProps {
   // Set unique if you have multiple account types (ie portal, dashboard)
   accountType: string;
   redirectPath: string;
+  // Set if authorizing on behalf of a project, the result is not accepted for another project
+  projectId?: string;
+}
+
+const getOAuthStateFromUrl = (): Partial<OAuthState> | undefined => {
+  if (windowIso.isSsr) return undefined;
+  const oauthStateStr = new URL(windowIso.location.href).searchParams.get(OAUTH_STATE_PARAM_NAME);
+  if (!oauthStateStr) return undefined;
+  try {
+    const oauthState = JSON.parse(oauthStateStr);
+    return oauthState && typeof oauthState === 'object' ? oauthState : undefined;
+  } catch (e) {
+    return undefined;
+  }
+}
+
+/** Project that an authorization, which we are just returning from, was started for */
+export const getOAuthProjectIdFromUrl = (): string | undefined => {
+  const projectId = getOAuthStateFromUrl()?.projectId;
+  return typeof projectId === 'string' ? projectId : undefined;
 }
 export class OAuthFlow {
   props: OAuthFlowProps;
@@ -207,11 +228,21 @@ export class OAuthFlow {
       cid: provider.clientId,
       accountType: this.props.accountType,
       extraData,
+      ...(this.props.projectId ? { projectId: this.props.projectId } : {}),
     };
     const oauthStateStr = encodeURIComponent(JSON.stringify(oauthState));
     // Use sessionStorage for CSRF tokens (more secure, per-tab isolation)
     sessionStorage.setItem(`${OAUTH_CSRF_SESSIONSTORAGE_KEY_PREFIX}-${provider.clientId}`, oauthCsrfToken);
     return oauthStateStr;
+  }
+
+  /** Whether the project was switched since, such as in another tab, or is no longer accessible */
+  isResultForAnotherProject(): boolean {
+    const oauthState = getOAuthStateFromUrl();
+    return !!this.props.projectId
+      && oauthState?.accountType === this.props.accountType
+      && !!oauthState.projectId
+      && oauthState.projectId !== this.props.projectId;
   }
 
   checkResult(): OAuthToken | undefined {
@@ -247,6 +278,7 @@ export class OAuthFlow {
       console.log("Account type mismatch", oauthState.accountType, this.props.accountType)
       return undefined;
     }
+    if (this.isResultForAnotherProject()) return undefined;
 
     const storageKey = `${OAUTH_CSRF_SESSIONSTORAGE_KEY_PREFIX}-${oauthState.cid}`;
     const oauthCsrfExpected = sessionStorage.getItem(storageKey);

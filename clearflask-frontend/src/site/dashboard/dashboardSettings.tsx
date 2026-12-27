@@ -4,6 +4,7 @@ import { Button, Dialog, DialogActions, DialogContent, DialogContentText, Dialog
 import ServerAdmin from '../../api/serverAdmin';
 import * as ConfigEditor from '../../common/config/configEditor';
 import Menu, { MenuHeading, MenuItem } from '../../common/config/settings/Menu';
+import { ProjectOwnerPlanContext } from '../../common/config/settings/ProjectOwnerPlanContext';
 import SettingsDynamicPage from '../../common/config/settings/SettingsDynamicPage';
 import { Orientation } from '../../common/ContentScroll';
 import { SectionContent } from '../../common/Layout';
@@ -207,6 +208,15 @@ export async function renderSettings(this: Dashboard, context: DashboardPageCont
           break;
       }
     }
+    mainContent = mainContent && (
+      // Fields keep what was typed in them, start over when it is discarded
+      <ProjectOwnerPlanContext.Provider
+        key={`${activeProject?.projectId}-${this.state.settingsDiscardCount || 0}`}
+        value={this.props.bindByProjectId?.[activeProject?.projectId || '']?.owner}
+      >
+        {mainContent}
+      </ProjectOwnerPlanContext.Provider>
+    );
   } else if (activeSubPath[0] === 'account') {
     context.sections.push({
       name: 'menu',
@@ -384,7 +394,10 @@ export async function renderSettings(this: Dashboard, context: DashboardPageCont
                   const oldVersionedConfigAdmin = ServerAdmin.get().getStore().getState().configs.configs.byProjectId?.[activeProject.projectId]?.config;
                   if (oldVersionedConfigAdmin) {
                     activeProject.resetUnsavedChanges(oldVersionedConfigAdmin);
-                    this.setState({ saveDiscardDialogOpen: false });
+                    this.setState(prevState => ({
+                      saveDiscardDialogOpen: false,
+                      settingsDiscardCount: (prevState.settingsDiscardCount || 0) + 1,
+                    }));
                   }
                 } finally {
                   this.setState({ saveIsSubmitting: false });

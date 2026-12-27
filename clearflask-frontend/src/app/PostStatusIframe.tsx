@@ -4,14 +4,15 @@ import { createStyles, Theme, withStyles, WithStyles } from '@material-ui/core/s
 import classNames from 'classnames';
 import QueryString from 'query-string';
 import React, { Component } from 'react';
+import { getProjectLink } from '../common/util/projectUtil';
 import windowIso from '../common/windowIso';
 import { PostStatusConfig } from './PostStatus';
 
 export const getPostStatusIframeSrc = (
   postId: string,
-  projectId?: string, // Defaults to ClearFlask
+  project?: Parameters<typeof getProjectLink>[0], // Defaults to ClearFlask
   config?: PostStatusConfig
-) => `${windowIso.location.protocol}//${projectId || 'product'}.${windowIso.location.host}/embed-status/post/${postId}${config ? '?' + QueryString.stringify(config) : ''}`;
+) => `${project ? getProjectLink(project) : `${windowIso.location.protocol}//product.${windowIso.location.host}`}/embed-status/post/${postId}${config ? '?' + QueryString.stringify(config) : ''}`;
 
 const styles = (theme: Theme) => createStyles({
   iframe: {
@@ -28,7 +29,6 @@ const styles = (theme: Theme) => createStyles({
 interface Props {
   className?: string;
   postId: string;
-  projectId?: string; // Defaults to ClearFlask
   config?: PostStatusConfig;
   height?: string | number;
   width?: string | number;
@@ -45,7 +45,7 @@ class PostStatusIframe extends Component<Props & WithStyles<typeof styles, true>
         scrolling='no'
         src={getPostStatusIframeSrc(
           this.props.postId,
-          this.props.projectId,
+          undefined,
           this.props.config,
         )}
         title='Status frame'

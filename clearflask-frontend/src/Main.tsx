@@ -70,6 +70,9 @@ const AccountEnterPage = loadable(() => import(/* webpackChunkName: "AccountEnte
 const BathtubOauthProvider = loadable(() => import(/* webpackChunkName: "BathtubOauthProvider" */'./common/BathtubOauthProvider').then(importSuccess).catch(importFailed), {
   fallback: (<Loading />),
 });
+const DemoOnboardingLogin = loadable(() => import(/* webpackChunkName: "DemoOnboardingLogin" */'./app/DemoOnboardingLogin').then(importSuccess).catch(importFailed), {
+  fallback: (<Loading />),
+});
 const ApiDocs = loadable(() => import(/* webpackChunkName: "ApiDocs" */'./ApiDocs').then(importSuccess).catch(importFailed), {
   fallback: (<Loading />),
 });
@@ -284,6 +287,11 @@ class Main extends Component<Props> {
                                      </Provider>
                                    )} />
                           )] : []),
+                          ...(isSelfHost ? (['sso', 'oauth'] as const).map(type => (
+                            <Route key={`${type}-demo`} exact path={`/${type}-demo`} render={() => (
+                              <DemoOnboardingLogin type={type} />
+                            )} />
+                          )) : []),
                           ...(showProject ? [(
                             <Route key="embed-status" path="/embed-status/post/:postId" render={props => (
                               <>
