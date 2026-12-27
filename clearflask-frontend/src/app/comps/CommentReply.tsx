@@ -80,6 +80,20 @@ export class CommentReply extends Component<Props & WithTranslation<'app'> & Wit
       && this.props.collapseIn === true) {
       this.inputFocus();
     };
+    if (this.isAuthorOutdated()) this.resetAuthor();
+  }
+
+  /** After a demotion the selection is not shown anymore */
+  isAuthorOutdated(): boolean {
+    return !!this.state.selectedAuthorId && !this.props.server.isModOrAdminLoggedIn();
+  }
+
+  resetAuthor() {
+    this.setState({
+      selectedAuthorId: undefined,
+      // Remount as the selection keeps showing the previous author
+      authorSelectionKey: (this.state.authorSelectionKey || 0) + 1,
+    });
   }
 
   inputFocus() {
@@ -91,6 +105,11 @@ export class CommentReply extends Component<Props & WithTranslation<'app'> & Wit
     await this.props.logIn();
     // The log in may never finish, only the request itself has to hold off another click
     if (this.submitInProgress || !this.state.newCommentInput) return;
+    if (this.isAuthorOutdated()) {
+      // Show first that the comment would now be posted under the own name
+      this.resetAuthor();
+      return;
+    }
     this.submitInProgress = true;
     this.setState({ isSubmitting: true });
     try {
@@ -99,7 +118,8 @@ export class CommentReply extends Component<Props & WithTranslation<'app'> & Wit
         parentCommentId: this.props.mergedPostId === this.props.parentCommentId ? undefined : this.props.parentCommentId,
         mergedPostId: this.props.mergedPostId,
       };
-      if (this.state.selectedAuthorId) {
+      const loggedInUserId = this.props.server.getStore().getState().users.loggedIn.user?.userId;
+      if (this.state.selectedAuthorId && this.state.selectedAuthorId !== loggedInUserId) {
         await (await this.props.server.dispatchAdmin()).commentCreateAdmin({
           projectId: this.props.server.getProjectId(),
           ideaId: this.props.ideaId,
@@ -115,12 +135,8 @@ export class CommentReply extends Component<Props & WithTranslation<'app'> & Wit
           commentCreate: commentData,
         });
       }
-      this.setState({
-        newCommentInput: undefined,
-        selectedAuthorId: undefined,
-        // Remount as the selection keeps showing the previous author
-        authorSelectionKey: (this.state.authorSelectionKey || 0) + 1,
-      });
+      this.setState({ newCommentInput: undefined });
+      this.resetAuthor();
       this.props.onSubmitted?.();
     } catch (err) {
       // Error will be displayed by the server's error handling

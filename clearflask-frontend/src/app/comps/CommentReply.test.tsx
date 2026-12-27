@@ -4,7 +4,7 @@ import React from 'react';
 import UserSelection from '../../site/dashboard/UserSelection';
 import { CommentReply } from './CommentReply';
 
-const setup = () => {
+const setup = (isMod: () => boolean = () => true) => {
   const commentCreate = jest.fn();
   const commentCreateAdmin = jest.fn();
   const onSubmitted = jest.fn();
@@ -16,7 +16,7 @@ const setup = () => {
     onSubmitted,
     server: {
       getProjectId: () => 'project',
-      isModOrAdminLoggedIn: () => true,
+      isModOrAdminLoggedIn: isMod,
       getStore: () => ({ getState: () => ({ users: { loggedIn: { user: { userId: 'mod' } } } }) }),
       dispatch: async () => ({ commentCreate }),
       dispatchAdmin: async () => ({ commentCreateAdmin }),
@@ -75,4 +75,31 @@ test('author selection is reset together with the author', async () => {
   expect(commentCreateAdmin.mock.calls[0][0].commentCreateAdmin.authorUserId).toBe('customer');
   expect(reply.state.selectedAuthorId).toBeUndefined();
   expect(selection().key).not.toBe(keyBefore);
+});
+
+test('moderator selecting themselves comments as any other user', async () => {
+  const { reply, commentCreate, commentCreateAdmin } = setup();
+  reply.state = { newCommentInput: 'text', selectedAuthorId: 'mod' };
+  await reply.submit();
+  expect(commentCreate).toHaveBeenCalledTimes(1);
+  expect(commentCreateAdmin).not.toHaveBeenCalled();
+});
+
+test('selected author is dropped visibly once not a moderator anymore', async () => {
+  let isMod = true;
+  const { reply, commentCreate, commentCreateAdmin } = setup(() => isMod);
+  reply.state = { newCommentInput: 'text', selectedAuthorId: 'customer' };
+  reply.componentDidUpdate(reply.props, reply.state, undefined);
+  expect(reply.state.selectedAuthorId).toBe('customer');
+  isMod = false;
+  reply.componentDidUpdate(reply.props, reply.state, undefined);
+  expect(reply.state.selectedAuthorId).toBeUndefined();
+
+  reply.setState({ selectedAuthorId: 'customer' });
+  await reply.submit();
+  expect(commentCreate).not.toHaveBeenCalled();
+  expect(reply.state).toEqual(expect.objectContaining({ newCommentInput: 'text', selectedAuthorId: undefined }));
+  await reply.submit();
+  expect(commentCreate).toHaveBeenCalledTimes(1);
+  expect(commentCreateAdmin).not.toHaveBeenCalled();
 });
