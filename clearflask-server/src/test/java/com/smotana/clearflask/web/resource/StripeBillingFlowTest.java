@@ -13,6 +13,7 @@ import com.smotana.clearflask.core.push.NotificationService;
 import com.smotana.clearflask.store.AccountStore;
 import com.smotana.clearflask.store.AccountStore.Account;
 import com.smotana.clearflask.store.AccountStore.AccountAndIndexingFuture;
+import com.smotana.clearflask.store.ServiceSecretStore;
 import com.smotana.clearflask.store.WebhookEventDedupStore;
 import com.smotana.clearflask.store.WebhookEventDedupStore.Claim;
 import com.smotana.clearflask.testutil.FakeStripe;
@@ -22,13 +23,20 @@ import com.smotana.clearflask.web.Application;
 import com.stripe.Stripe;
 import com.stripe.model.Event;
 import com.stripe.net.ApiResource;
+import com.stripe.net.Webhook;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import javax.servlet.ReadListener;
+import javax.servlet.ServletInputStream;
+import javax.servlet.http.HttpServletRequest;
 import javax.ws.rs.core.Response;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.HashSet;
 import java.util.Map;
@@ -375,6 +383,183 @@ public class StripeBillingFlowTest {
             assertAccount(planId, ACTIVE);
         }
         assertEquals(3, stripe.requests("POST", "/v1/subscriptions/sub_1").size());
+    }
+
+    @Test(timeout = 30_000L)
+    public void addingPaymentMethodAfterTrialStartsSubscription() throws Exception {
+        addAccount("cloud-monthly2", NOPAYMENTMETHOD, "cus_1");
+        JsonObject sub = stripe.addSubscription("sub_1", "cus_1", "acct", "cloud-monthly2", "paused", 1);
+        stripe.addInvoice("in_trial", sub, "paid");
+        stripe.setPaymentMethod("cus_1", "pm_1");
+
+        assertEquals(200, customerUpdated("{\"invoice_settings\":{\"default_payment_method\":null}}"));
+        assertEquals("active", sub.get("status").getAsString());
+        assertEquals("now", stripe.requests("POST", "/v1/subscriptions/sub_1/resume").get(0).getParams().get("billing_cycle_anchor"));
+        assertAccount("cloud-monthly2", ACTIVE);
+
+        assertEquals(200, customerUpdated("{\"invoice_settings\":{\"default_payment_method\":null}}"));
+        assertEquals(1, stripe.requests("POST", "/v1/subscriptions/sub_1/resume").size());
+    }
+
+    @Test(timeout = 30_000L)
+    public void paymentMethodOnFileIsNotChargedWithoutCustomerAsking() throws Exception {
+        addAccount("cloud-monthly2", NOPAYMENTMETHOD, "cus_1");
+        JsonObject sub = stripe.addSubscription("sub_1", "cus_1", "acct", "cloud-monthly2", "paused", 1);
+        stripe.setPaymentMethod("cus_1", "pm_1");
+
+        openBillingPage();
+        assertEquals(200, deliver("customer.subscription.updated", sub));
+        assertEquals(200, customerUpdated("{\"email\":\"previous@example.com\"}"));
+        assertEquals(200, customerUpdated("{\"invoice_settings\":{\"footer\":null}}"));
+        // Event of a payment method that has been replaced since
+        JsonObject previous = stripe.customer("cus_1").deepCopy();
+        previous.getAsJsonObject("invoice_settings").addProperty("default_payment_method", "pm_0");
+        assertEquals(200, customerUpdated("{\"invoice_settings\":{\"default_payment_method\":null}}", previous));
+        // Asked to cancel
+        sub.addProperty("cancel_at_period_end", true);
+        assertEquals(200, customerUpdated("{\"invoice_settings\":{\"default_payment_method\":null}}"));
+        // Moved to a plan that is not billed, but the subscription was left behind
+        sub.addProperty("cancel_at_period_end", false);
+        addAccount("pro-lifetime", ACTIVE, "cus_1");
+        stripeBilling.startAfterPaymentMethodAdded("acct", "pm_1");
+
+        assertEquals("paused", sub.get("status").getAsString());
+        assertTrue(stripe.requests("POST", "/v1/subscriptions/").isEmpty());
+    }
+
+    @Test(timeout = 30_000L)
+    public void customerResumesPausedSubscription() throws Exception {
+        addAccount("cloud-monthly2", NOPAYMENTMETHOD, "cus_1");
+        JsonObject sub = stripe.addSubscription("sub_1", "cus_1", "acct", "cloud-monthly2", "paused", 1);
+        assertStatus(Response.Status.BAD_REQUEST, () -> router.resumeSubscription("acct"));
+        assertFalse(stripeBilling.hasPaymentMethod("acct"));
+
+        stripe.setPaymentMethod("cus_1", "pm_1");
+        assertTrue(stripeBilling.hasPaymentMethod("acct"));
+        router.resumeSubscription("acct");
+        assertEquals("active", sub.get("status").getAsString());
+        openBillingPage();
+        assertAccount("cloud-monthly2", ACTIVE);
+    }
+
+    @Test(timeout = 30_000L)
+    public void openInvoiceIsPaidInsteadOfCreatingAnother() throws Exception {
+        for (String status : new String[]{"paused", "incomplete"}) {
+            addAccount("selfhost-monthly2", NOPAYMENTMETHOD, "cus_1");
+            stripe.setPaymentMethod("cus_1", "pm_1");
+            JsonObject sub = stripe.addSubscription("sub_1", "cus_1", "acct", "selfhost-monthly2", status, 1);
+            JsonObject invoice = stripe.addInvoice("in_1", sub, "open");
+            router.resumeSubscription("acct");
+            assertEquals("paid", invoice.get("status").getAsString());
+            assertEquals("active", sub.get("status").getAsString());
+        }
+        assertTrue(stripe.requests("POST", "/v1/subscriptions/sub_1/resume").isEmpty());
+    }
+
+    @Test(timeout = 30_000L)
+    public void declinedPaymentMethodIsNotRetried() throws Exception {
+        addAccount("cloud-monthly2", NOPAYMENTMETHOD, "cus_1");
+        stripe.addSubscription("sub_1", "cus_1", "acct", "cloud-monthly2", "paused", 1);
+        stripe.setPaymentMethod("cus_1", "pm_1");
+        stripe.failOn = "POST /v1/subscriptions/sub_1/resume";
+        assertEquals(500, customerUpdated("{\"invoice_settings\":{\"default_payment_method\":null}}"));
+
+        stripe.failStatus = 402;
+        stripe.failWith = "{\"error\":{\"type\":\"card_error\",\"code\":\"card_declined\",\"message\":\"declined\"}}";
+        assertStatus(Response.Status.BAD_REQUEST, () -> router.resumeSubscription("acct"));
+        assertEquals(200, customerUpdated("{\"invoice_settings\":{\"default_payment_method\":null}}"));
+        assertAccount("cloud-monthly2", NOPAYMENTMETHOD);
+    }
+
+    @Test(timeout = 30_000L)
+    public void accountCannotBeClosedWhileSubscriptionCannotBeCancelled() throws Exception {
+        addAccount("cloud-monthly2", ACTIVE, "cus_1");
+        JsonObject sub = stripe.addSubscription("sub_1", "cus_1", "acct", "cloud-monthly2", "active", 1);
+        for (String failOn : new String[]{"DELETE /v1/subscriptions/", "GET /v1/subscriptions"}) {
+            stripe.failOn = failOn;
+            assertThrows(ApiException.class, () -> router.closeAccount("acct"));
+        }
+
+        stripe.failWith = "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"resource_missing\",\"message\":\"No such customer\"}}";
+        router.closeAccount("acct");
+
+        stripe.failOn = null;
+        router.closeAccount("acct");
+        assertEquals("canceled", sub.get("status").getAsString());
+    }
+
+    @Test(timeout = 30_000L)
+    public void customerBalanceIsCreditIfNegative() throws Exception {
+        addAccount("cloud-monthly2", ACTIVE, "cus_1");
+        assertBalance("0", "0");
+        router.creditAdjustment("acct", 450L, "credit");
+        assertBalance("0", "450");
+        router.creditAdjustment("acct", -600L, "charge");
+        assertBalance("150", "0");
+    }
+
+    private void assertBalance(String owed, String credit) {
+        assertEquals(0, new BigDecimal(owed).compareTo(router.getAccount("acct").getAccountBalance()));
+        assertEquals(0, new BigDecimal(credit).compareTo(router.getAccount("acct").getAccountCBA()));
+    }
+
+    @Test(timeout = 30_000L)
+    public void unsignedBodyIsNotParsed() throws Exception {
+        ServiceSecretStore secrets = mock(ServiceSecretStore.class);
+        when(secrets.get(anyString())).thenReturn(Optional.of("whsec_test"));
+        inject(stripeBilling, "serviceSecretStore", secrets);
+        StripeBilling.Config config = mock(StripeBilling.Config.class);
+        when(config.webhookToleranceSeconds()).thenReturn(300L);
+        inject(webhook, "stripeConfig", config);
+
+        for (String signature : new String[]{"x", "t=x", "t", "t=1,v1", "t=" + Instant.now().getEpochSecond() + ",v1=00"}) {
+            assertEquals(signature, 401, post("{\"" + "a".repeat(10_000) + "\":", signature));
+        }
+
+        addAccount("cloud-monthly2", NOPAYMENTMETHOD, "cus_1");
+        JsonObject sub = stripe.addSubscription("sub_1", "cus_1", "acct", "cloud-monthly2", "active", 1);
+        String body = "{\"id\":\"evt_signed\",\"object\":\"event\",\"type\":\"customer.subscription.updated\",\"api_version\":\""
+                + Stripe.API_VERSION + "\",\"data\":{\"object\":" + sub + "}}";
+        long now = Instant.now().getEpochSecond();
+        assertEquals(200, post(body, "t=" + now + ",v1=" + Webhook.Util.computeHmacSha256("whsec_test", now + "." + body)));
+        assertAccount("cloud-monthly2", ACTIVE);
+    }
+
+    private int post(String body, String signature) throws Exception {
+        HttpServletRequest request = mock(HttpServletRequest.class);
+        when(request.getHeader("Stripe-Signature")).thenReturn(signature);
+        ByteArrayInputStream in = new ByteArrayInputStream(body.getBytes(StandardCharsets.UTF_8));
+        when(request.getInputStream()).thenReturn(new ServletInputStream() {
+            @Override
+            public int read() {
+                return in.read();
+            }
+
+            @Override
+            public boolean isFinished() {
+                return in.available() == 0;
+            }
+
+            @Override
+            public boolean isReady() {
+                return true;
+            }
+
+            @Override
+            public void setReadListener(ReadListener listener) {
+            }
+        });
+        return webhook.webhook(request).getStatus();
+    }
+
+    private int customerUpdated(String previousAttributes) {
+        return customerUpdated(previousAttributes, stripe.customer("cus_1"));
+    }
+
+    private int customerUpdated(String previousAttributes, JsonObject customer) {
+        return webhook.process(ApiResource.GSON.fromJson("{\"id\":\"evt_" + (++eventCount)
+                + "\",\"object\":\"event\",\"type\":\"customer.updated\",\"api_version\":\"" + Stripe.API_VERSION
+                + "\",\"data\":{\"object\":" + customer + ",\"previous_attributes\":" + previousAttributes + "}}", Event.class)).getStatus();
     }
 
     private void openBillingPage() {

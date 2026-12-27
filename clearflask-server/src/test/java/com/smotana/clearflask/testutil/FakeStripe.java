@@ -39,6 +39,7 @@ public class FakeStripe implements AutoCloseable {
     public final List<Request> requests = new CopyOnWriteArrayList<>();
     public final Map<String, JsonObject> subscriptions = new LinkedHashMap<>();
     public final Map<String, JsonObject> sessions = new LinkedHashMap<>();
+    public final Map<String, JsonObject> invoices = new LinkedHashMap<>();
     private final Map<String, JsonObject> customers = new LinkedHashMap<>();
     private final Map<String, String> replays = new ConcurrentHashMap<>();
     private final Set<String> failedKeys = ConcurrentHashMap.newKeySet();
@@ -47,6 +48,9 @@ public class FakeStripe implements AutoCloseable {
     private final String prevApiKey = Stripe.apiKey;
     /** Fails requests that start with this method and path */
     public volatile String failOn = null;
+    /** Error returned for {@link #failOn} instead of a server error */
+    public volatile String failWith = null;
+    public volatile int failStatus = 404;
 
     public FakeStripe() throws IOException {
         server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
@@ -100,6 +104,32 @@ public class FakeStripe implements AutoCloseable {
         sessions.put(id, session);
     }
 
+    public void setPaymentMethod(String customerId, String paymentMethodId) {
+        JsonObject invoiceSettings = new JsonObject();
+        invoiceSettings.addProperty("default_payment_method", paymentMethodId);
+        customer(customerId).add("invoice_settings", invoiceSettings);
+    }
+
+    public JsonObject addInvoice(String id, JsonObject subscription, String status) {
+        JsonObject invoice = new JsonObject();
+        invoice.addProperty("id", id);
+        invoice.addProperty("object", "invoice");
+        invoice.addProperty("subscription", subscription.get("id").getAsString());
+        invoice.addProperty("status", status);
+        invoices.put(id, invoice);
+        subscription.addProperty("latest_invoice", id);
+        return invoice;
+    }
+
+    public JsonObject customer(String id) {
+        return customers.computeIfAbsent(id, i -> {
+            JsonObject customer = new JsonObject();
+            customer.addProperty("id", i);
+            customer.addProperty("object", "customer");
+            return customer;
+        });
+    }
+
     public List<Request> requests(String method, String pathPrefix) {
         return requests.stream()
                 .filter(r -> r.getMethod().equals(method) && r.getPath().startsWith(pathPrefix))
@@ -113,6 +143,10 @@ public class FakeStripe implements AutoCloseable {
         Map<String, String> params = parse("GET".equals(method) ? exchange.getRequestURI().getRawQuery() : body);
         String key = exchange.getRequestHeaders().getFirst("Idempotency-Key");
         if (failOn != null && (method + " " + path).startsWith(failOn) || key != null && failedKeys.contains(key)) {
+            if (failWith != null) {
+                respond(exchange, failStatus, failWith);
+                return;
+            }
             if (key != null) {
                 failedKeys.add(key);
             }
@@ -137,6 +171,25 @@ public class FakeStripe implements AutoCloseable {
             return list(subscriptions.values().stream()
                     .filter(s -> !params.containsKey("customer") || params.get("customer").equals(s.get("customer").getAsString()))
                     .collect(Collectors.toList()));
+        } else if (path.startsWith("/v1/subscriptions/") && id.equals("resume")) {
+            JsonObject sub = subscriptions.get(parts.get(parts.size() - 2));
+            if (!"paused".equals(sub.get("status").getAsString())) {
+                throw new IllegalStateException("Not paused");
+            }
+            sub.addProperty("status", "active");
+            return sub;
+        } else if (path.startsWith("/v1/invoices/") && id.equals("pay")) {
+            JsonObject invoice = invoices.get(parts.get(parts.size() - 2));
+            invoice.addProperty("status", "paid");
+            subscriptions.get(invoice.get("subscription").getAsString()).addProperty("status", "active");
+            return invoice;
+        } else if (path.startsWith("/v1/invoices/")) {
+            return invoices.get(id);
+        } else if (path.startsWith("/v1/payment_methods/")) {
+            JsonObject paymentMethod = new JsonObject();
+            paymentMethod.addProperty("id", id);
+            paymentMethod.addProperty("object", "payment_method");
+            return paymentMethod;
         } else if (path.startsWith("/v1/subscriptions/")) {
             JsonObject sub = subscriptions.get(id);
             if ("DELETE".equals(method)) {
@@ -151,12 +204,7 @@ public class FakeStripe implements AutoCloseable {
             }
             return sub;
         } else if (path.startsWith("/v1/customers/")) {
-            JsonObject customer = customers.computeIfAbsent(id, i -> {
-                JsonObject c = new JsonObject();
-                c.addProperty("id", i);
-                c.addProperty("object", "customer");
-                return c;
-            });
+            JsonObject customer = customer(id);
             if (params.containsKey("balance")) {
                 customer.addProperty("balance", Long.parseLong(params.get("balance")));
             }

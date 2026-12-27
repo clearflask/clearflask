@@ -3,6 +3,7 @@
 package com.smotana.clearflask.web.resource;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Strings;
 import com.google.inject.AbstractModule;
 import com.google.inject.Module;
 import com.google.inject.multibindings.Multibinder;
@@ -20,6 +21,7 @@ import com.smotana.clearflask.web.Application;
 import com.stripe.Stripe;
 import com.stripe.exception.EventDataObjectDeserializationException;
 import com.stripe.exception.SignatureVerificationException;
+import com.stripe.model.Customer;
 import com.stripe.model.Event;
 import com.stripe.model.EventDataObjectDeserializer;
 import com.stripe.model.StripeObject;
@@ -41,10 +43,11 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.util.Map;
 import java.util.Optional;
 
 /**
- * Stripe webhook receiver. Verifies signatures via {@link Webhook#constructEvent}.
+ * Stripe webhook receiver. Verifies signatures via {@link Webhook.Signature#verifyHeader}.
  *
  * <p>Dedup on {@code event.id} via {@link WebhookEventDedupStore}. If handling fails, a non-2xx response
  * makes Stripe deliver the event again, so handlers must tolerate being re-run after a failure.
@@ -52,6 +55,7 @@ import java.util.Optional;
  * <p>Events handled:
  * <ul>
  *   <li>{@code checkout.session.completed} - finalize stripeCustomerId on local Account.
+ *   <li>{@code customer.updated} - start a subscription waiting for the payment method that was just added.
  *   <li>{@code customer.subscription.*} - sync local account.planid and account.status.
  *   <li>{@code customer.subscription.trial_will_end} - trigger trial-ending email.
  *   <li>{@code invoice.payment_succeeded} - emit success notification + credit sync.
@@ -98,11 +102,14 @@ public class StripeWebhookResource {
             log.warn("Stripe webhook missing Stripe-Signature header");
             return Response.status(Response.Status.BAD_REQUEST).build();
         }
+        String secret = stripeBilling.webhookSecret();
         Event event;
         try {
-            event = Webhook.constructEvent(body, signature, stripeBilling.webhookSecret(),
-                    stripeConfig.webhookToleranceSeconds());
-        } catch (SignatureVerificationException ex) {
+            // Webhook#constructEvent parses the body first, which until verified can be sent by anyone
+            Webhook.Signature.verifyHeader(body, signature, secret, stripeConfig.webhookToleranceSeconds());
+            event = Webhook.constructEvent(body, signature, secret, stripeConfig.webhookToleranceSeconds());
+        } catch (SignatureVerificationException | NumberFormatException | IndexOutOfBoundsException ex) {
+            // Runtime exceptions are caused by a malformed header
             if (LogUtil.rateLimitAllowLog("stripe-webhook-bad-signature")) {
                 log.warn("Stripe webhook signature verification failed", ex);
             }
@@ -153,6 +160,9 @@ public class StripeWebhookResource {
             case "checkout.session.completed":
                 onCheckoutSessionCompleted(event);
                 return;
+            case "customer.updated":
+                onCustomerUpdated(event);
+                return;
             case "customer.subscription.created":
             case "customer.subscription.updated":
             case "customer.subscription.deleted":
@@ -182,6 +192,33 @@ public class StripeWebhookResource {
         // The subscription events may have arrived before the account was linked
         stripeBilling.findOrLinkAccount(session.getCustomer(), session.getMetadata(), false)
                 .ifPresent(account -> syncAccount(account.getAccountId(), event.getType()));
+    }
+
+    private void onCustomerUpdated(Event event) {
+        // Any other change must not charge a payment method that was already there
+        Map<String, Object> previous = event.getData().getPreviousAttributes();
+        Object previousInvoiceSettings = previous == null ? null : previous.get("invoice_settings");
+        if (!(previousInvoiceSettings instanceof Map)
+                || !((Map<?, ?>) previousInvoiceSettings).containsKey("default_payment_method")) {
+            return;
+        }
+        Customer customer = (Customer) deserialize(event);
+        String paymentMethodId = customer.getInvoiceSettings() == null
+                ? null : customer.getInvoiceSettings().getDefaultPaymentMethod();
+        AccountStore.Account account = accountStore.getAccountByStripeCustomerId(customer.getId()).orElse(null);
+        if (account == null || Strings.isNullOrEmpty(paymentMethodId)) {
+            return;
+        }
+        try {
+            stripeBilling.startAfterPaymentMethodAdded(account.getAccountId(), paymentMethodId);
+        } catch (ApiException ex) {
+            if (ex.getStatus().getFamily() != Response.Status.Family.CLIENT_ERROR) {
+                throw ex;
+            }
+            // Declined, the customer has to act
+            log.info("Stripe webhook: could not start subscription of account {}: {}", account.getAccountId(), ex.getMessage());
+        }
+        syncAccount(account.getAccountId(), event.getType());
     }
 
     private void onSubscriptionChanged(Event event) {
@@ -313,7 +350,7 @@ public class StripeWebhookResource {
         // readLine() here -- it strips line terminators, and Stripe's HMAC is computed
         // over the exact bytes of the payload. Stripe sends compact single-line JSON;
         // appending a synthetic '\n' would corrupt the signed payload, and
-        // Webhook.constructEvent would reject every event with SignatureVerificationException.
+        // Webhook.Signature.verifyHeader would reject every event with SignatureVerificationException.
         try (InputStream in = req.getInputStream()) {
             return new String(in.readAllBytes(), StandardCharsets.UTF_8);
         }

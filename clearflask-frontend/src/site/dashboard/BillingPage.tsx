@@ -348,6 +348,8 @@ class BillingPage extends Component<Props & ConnectProps & WithStyles<typeof sty
       cardExpiry = (<span className={this.props.classes.blurry}>06 / 32</span>);
     }
     const isSelfhost = isSelfHostLike();
+    // Applying the current license again checks it anew, e.g. after it was renewed
+    const license = this.state.license !== undefined ? this.state.license : this.props.accountBilling?.appliedLicenseKey;
     var hasAvailablePlansToSwitch: boolean = (this.props.accountBilling?.availablePlans || [])
       .filter(p => p.basePlanId !== this.props.accountBilling?.plan.basePlanId)
       .length > 0;
@@ -513,6 +515,18 @@ class BillingPage extends Component<Props & ConnectProps & WithStyles<typeof sty
         setPaymentTitle = 'Add payment method';
         planTitle = 'Your trial plan has expired';
         planDesc = `To continue using your ${this.props.accountBilling.plan.title} plan, please add a payment method.`;
+        if (this.props.accountBilling?.isStripeBilled) {
+          if (this.props.accountBilling?.payment) {
+            // A payment method on file is not charged until the customer asks for it
+            paymentDesc = 'Your subscription has not started yet. Resume payments to continue using our service with your payment method on file.';
+            planTitle = 'Your plan is inactive';
+            planDesc = `To continue using your ${this.props.accountBilling.plan.title} plan, please resume payments.`;
+            showResumePlan = true;
+            resumePlanDesc = 'Your payment method on file will be billed for our service starting now.';
+          } else {
+            paymentDesc = 'Your trial has expired. To continue using our service, add a payment method. You will be billed starting now.';
+          }
+        }
         break;
       case Admin.SubscriptionStatus.Blocked:
         if (isSelfhost) {
@@ -535,6 +549,14 @@ class BillingPage extends Component<Props & ConnectProps & WithStyles<typeof sty
         }
         break;
       case Admin.SubscriptionStatus.Cancelled:
+        if (isSelfhost) {
+          planTitle = 'Your activity is blocked';
+          planDesc = 'You need to provide a license to resume your project.';
+          if (hasAvailablePlansToSwitch) {
+            showPlanChange = true;
+          }
+          break;
+        }
         paymentTitle = 'Automatic renewal is inactive';
         paymentDesc = 'Resume automatic renewal to continue using our service.';
         cardState = 'error';
@@ -743,7 +765,7 @@ class BillingPage extends Component<Props & ConnectProps & WithStyles<typeof sty
                     <TextField
                       label="License"
                       variant="outlined"
-                      value={(this.state.license !== undefined ? this.state.license : this.props.accountBilling?.appliedLicenseKey) || ''}
+                      value={license || ''}
                       onChange={e => this.setState({ license: e.target.value })}
                     />
                   </DialogContent>
@@ -771,14 +793,14 @@ class BillingPage extends Component<Props & ConnectProps & WithStyles<typeof sty
                     >Remove</SubmitButton>
                     <SubmitButton
                       isSubmitting={this.state.isSubmitting}
-                      disabled={!this.state.license}
+                      disabled={!license}
                       color="primary"
                       onClick={() => {
-                        if (!this.state.license) return;
+                        if (!license) return;
                         this.setState({ isSubmitting: true });
                         ServerAdmin.get().dispatchAdmin().then(d => d.accountUpdateAdmin({
                           accountUpdateAdmin: {
-                            applyLicenseKey: this.state.license,
+                            applyLicenseKey: license,
                           },
                         }).then(() => d.accountBillingAdmin({})))
                           .then(() => this.setState({
