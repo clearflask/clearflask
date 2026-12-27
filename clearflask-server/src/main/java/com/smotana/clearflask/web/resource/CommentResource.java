@@ -32,6 +32,7 @@ import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext;
 import com.smotana.clearflask.web.security.Role;
 import com.smotana.clearflask.web.security.Sanitizer;
+import com.smotana.clearflask.web.util.DeletedCommentIds;
 import com.smotana.clearflask.web.util.WebhookService;
 import lombok.extern.slf4j.Slf4j;
 
@@ -64,6 +65,8 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
     private DynamoElasticCommentStore.Config configCommentStore;
     @Inject
     private CommentStore commentStore;
+    @Inject
+    private DeletedCommentIds deletedCommentIds;
     @Inject
     private IdeaStore ideaStore;
     @Inject
@@ -106,6 +109,7 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
                 .map(parentIdea -> assertIdeaVisible(project, parentIdea))
                 .orElse(idea));
         Optional<CommentModel> parentCommentOpt = Optional.ofNullable(Strings.emptyToNull(create.getParentCommentId()))
+                .map(deletedCommentIds::resolve)
                 .map(parentCommentId -> commentStore.getComment(projectId, ideaIdOrMergedIdeaId, parentCommentId)
                         .orElseThrow(() -> new BadRequestException("Cannot create comment, parent comment doesn't exist")));
         ImmutableList<String> parentCommentIds = parentCommentOpt.map(parentComment -> ImmutableList.<String>builder()
@@ -143,7 +147,7 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
         jiraStore.cfCommentCreatedAsync(project, idea, commentModel, user);
         slackStore.cfCommentCreatedAsync(project, idea, commentModel, user);
         webhookService.eventCommentNew(idea, commentModel, user);
-        return commentModel.toCommentWithVote(VoteOption.UPVOTE, sanitizer);
+        return commentModel.toCommentWithVote(VoteOption.UPVOTE, sanitizer, commentModel.getCommentId(), Optional.ofNullable(Strings.emptyToNull(create.getParentCommentId())));
     }
 
     private void assertCommentingAllowed(Project project, IdeaStore.IdeaModel idea) {
@@ -189,6 +193,7 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
         IdeaStore.IdeaModel idea = ideaStore.getIdea(projectId, ideaIdOrMergedIdeaId)
                 .orElseThrow(() -> new BadRequestException("Cannot create comment, containing idea doesn't exist"));
         Optional<CommentModel> parentCommentOpt = Optional.ofNullable(Strings.emptyToNull(create.getParentCommentId()))
+                .map(deletedCommentIds::resolve)
                 .map(parentCommentId -> commentStore.getComment(projectId, ideaIdOrMergedIdeaId, parentCommentId)
                         .orElseThrow(() -> new BadRequestException("Cannot create comment, parent comment doesn't exist")));
         ImmutableList<String> parentCommentIds = parentCommentOpt.map(parentComment -> ImmutableList.<String>builder()
@@ -225,7 +230,7 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
         gitHubStore.cfCommentCreatedAsync(project, idea, commentModel, user);
         jiraStore.cfCommentCreatedAsync(project, idea, commentModel, user);
         webhookService.eventCommentNew(idea, commentModel, user);
-        return commentModel.toCommentWithVote(VoteOption.UPVOTE, sanitizer);
+        return commentModel.toCommentWithVote(VoteOption.UPVOTE, sanitizer, commentModel.getCommentId(), Optional.ofNullable(Strings.emptyToNull(create.getParentCommentId())));
     }
 
     @RolesAllowed({Role.PROJECT_ANON})
@@ -241,20 +246,25 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
         IdeaStore.IdeaModel idea = ideaStore.getIdea(projectId, ideaId)
                 .filter(ideaModel -> isIdeaReadable(project, ideaModel))
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Post not found"));
+        Optional<String> parentCommentIdOpt = Optional.ofNullable(Strings.emptyToNull(ideaCommentSearch.getParentCommentId()));
+        List<String> excludeChildrenCommentIds = ideaCommentSearch.getExcludeChildrenCommentIds() == null
+                ? ImmutableList.of() : ideaCommentSearch.getExcludeChildrenCommentIds();
         ImmutableSet<String> mergedPostIds = filterReadableIdeaIds(project, ideaStore, idea.getMergedPostIds());
         ImmutableSet<CommentModel> comments = commentStore.getCommentsForPost(
                 projectId,
                 ideaId,
                 mergedPostIds,
-                Optional.ofNullable(Strings.emptyToNull(ideaCommentSearch.getParentCommentId())),
-                ideaCommentSearch.getExcludeChildrenCommentIds() == null ? ImmutableSet.of() : ImmutableSet.copyOf(ideaCommentSearch.getExcludeChildrenCommentIds()));
+                parentCommentIdOpt.map(deletedCommentIds::resolve),
+                excludeChildrenCommentIds.stream().map(deletedCommentIds::resolve).collect(ImmutableSet.toImmutableSet()));
         return new IdeaCommentSearchResponse(toCommentWithVotesAndAddMergedPostsAsComments(
                 projectId,
                 comments,
                 Optional.of(ideaId),
                 mergedPostIds,
                 isInitial ? configCommentStore.searchInitialFetchMax() : configCommentStore.searchSubsequentFetchMax(),
-                ideaCommentSearch.getExcludeChildrenCommentIds() == null ? ImmutableList.of() : ideaCommentSearch.getExcludeChildrenCommentIds()));
+                excludeChildrenCommentIds,
+                deletedCommentIds.present(projectId, comments, Stream.concat(parentCommentIdOpt.stream(), excludeChildrenCommentIds.stream())
+                        .collect(ImmutableSet.toImmutableSet()))));
     }
 
     @RolesAllowed({Role.COMMENT_OWNER})
@@ -277,7 +287,7 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
                 .orElse(null);
         slackStore.cfCommentUpdatedAsync(project, idea, commentModel, author);
 
-        return commentModel.toComment(sanitizer);
+        return toComment(commentModel);
     }
 
     @RolesAllowed({Role.COMMENT_OWNER})
@@ -287,8 +297,8 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         ideaStore.getIdea(projectId, ideaId).ifPresent(idea -> assertIdeaVisible(project, idea));
-        return commentStore.markAsDeletedComment(projectId, ideaId, commentId)
-                .getCommentModel().toComment(sanitizer);
+        return toComment(commentStore.markAsDeletedComment(projectId, ideaId, commentId)
+                .getCommentModel());
     }
 
     @RolesAllowed({Role.PROJECT_ANON})
@@ -303,17 +313,18 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
                         .build(),
                 false,
                 Optional.ofNullable(Strings.emptyToNull(cursor)));
+        ImmutableList<CommentModel> comments = filterCommentsOnUnreadablePosts(projectId, response.getComments());
         return new CommentSearchResponse(
                 response.getCursorOpt().orElse(null),
-                toCommentWithVotes(projectId, filterCommentsOnUnreadablePosts(projectId, response.getComments())));
+                toCommentWithVotes(projectId, comments, deletedCommentIds.present(projectId, comments, ImmutableSet.of())));
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE, Role.PROJECT_MODERATOR_ACTIVE})
     @Limit(requiredPermits = 1)
     @Override
     public Comment commentDeleteAdmin(String projectId, String ideaId, String commentId) {
-        return commentStore.markAsDeletedComment(projectId, ideaId, commentId)
-                .getCommentModel().toComment(sanitizer);
+        return toComment(commentStore.markAsDeletedComment(projectId, ideaId, commentId)
+                .getCommentModel());
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN})
@@ -336,7 +347,7 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
                 Optional.ofNullable(Strings.emptyToNull(cursor)));
         return new CommentSearchResponse(
                 response.getCursorOpt().orElse(null),
-                toCommentWithVotes(projectId, response.getComments()));
+                toCommentWithVotes(projectId, response.getComments(), DeletedCommentIds.asStored()));
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE})
@@ -381,11 +392,16 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
                 .collect(ImmutableList.toImmutableList());
     }
 
-    private ImmutableList<CommentWithVote> toCommentWithVotes(String projectId, ImmutableCollection<CommentModel> comments) {
-        return toCommentWithVotesAndAddMergedPostsAsComments(projectId, comments, Optional.empty(), ImmutableSet.of(), 0, ImmutableList.of());
+    private Comment toComment(CommentModel comment) {
+        return comment.toComment(sanitizer, deletedCommentIds.present(comment.getProjectId(), ImmutableSet.of(comment), ImmutableSet.of())
+                .parentCommentId(comment));
     }
 
-    private ImmutableList<CommentWithVote> toCommentWithVotesAndAddMergedPostsAsComments(String projectId, ImmutableCollection<CommentModel> comments, Optional<String> parentIdeaIdOpt, ImmutableSet<String> mergedPostIds, int fillUntilResultSize, List<String> excludeMergedPostIds) {
+    private ImmutableList<CommentWithVote> toCommentWithVotes(String projectId, ImmutableCollection<CommentModel> comments, DeletedCommentIds.Presenter idPresenter) {
+        return toCommentWithVotesAndAddMergedPostsAsComments(projectId, comments, Optional.empty(), ImmutableSet.of(), 0, ImmutableList.of(), idPresenter);
+    }
+
+    private ImmutableList<CommentWithVote> toCommentWithVotesAndAddMergedPostsAsComments(String projectId, ImmutableCollection<CommentModel> comments, Optional<String> parentIdeaIdOpt, ImmutableSet<String> mergedPostIds, int fillUntilResultSize, List<String> excludeMergedPostIds, DeletedCommentIds.Presenter idPresenter) {
         Optional<UserModel> userOpt = getExtendedPrincipal().flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedUserSessionOpt)
                 .map(UserStore.UserSession::getUserId)
                 .flatMap(userId -> userStore.getUser(projectId, userId));
@@ -408,6 +424,7 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
         ImmutableList<CommentWithVote> commentsWithVote = comments.stream().map(comment -> comment.toCommentWithVote(
                         finalVoteResults.get(comment.getCommentId()),
                         listSanitizer,
+                        idPresenter.commentId(comment),
                         // When a post is merged into another one,
                         // top level comments for the other merged posts should be
                         // repointed to a mocked up comment representing the merged post
@@ -417,7 +434,8 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
                                 .map(parentIdeaId -> {
                                     additionalMergedPostIds.add(comment.getIdeaId());
                                     return comment.getIdeaId();
-                                })))
+                                })
+                                .or(() -> idPresenter.parentCommentId(comment))))
                 .collect(ImmutableList.toImmutableList());
 
         for (String mergedPostId : mergedPostIds) {

@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.web.resource;
 
+import com.google.common.base.Charsets;
 import com.google.common.collect.ImmutableCollection;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.io.BaseEncoding;
 import com.smotana.clearflask.api.model.*;
 import com.smotana.clearflask.billing.Billing;
 import com.smotana.clearflask.core.push.NotificationService;
@@ -23,10 +25,12 @@ import com.smotana.clearflask.store.SlackStore;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.store.VoteStore;
 import com.smotana.clearflask.store.impl.DynamoElasticCommentStore;
+import com.smotana.clearflask.util.ServerSecret;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext;
 import com.smotana.clearflask.web.security.Role;
 import com.smotana.clearflask.web.security.Sanitizer;
+import com.smotana.clearflask.web.util.DeletedCommentIds;
 import com.smotana.clearflask.web.util.WebhookService;
 import org.junit.Before;
 import org.junit.Test;
@@ -363,6 +367,56 @@ public class PostVisibilityTest {
         verify(commentStore).getCommentsForPost(any(), any(), eq(ideas.get("public").getMergedPostIds()), any(), any());
     }
 
+    /** Until recently the id of a comment was made from its content */
+    @Test
+    public void deletedCommentsAreFoundWithoutRevealingTheirContent() throws Exception {
+        String deletedId = "call-jane-roe-at-5550134-x7k";
+        String githubId = "github-123";
+        CommentModel deleted = comment("public").toBuilder().commentId(deletedId).parentCommentIds(ImmutableList.of()).level(0)
+                .content(null).authorUserId(null).authorName(null).build();
+        CommentModel deletedOnGithub = deleted.toBuilder().commentId(githubId).build();
+        CommentModel reply = comment("public").toBuilder().commentId("reply-abc").parentCommentIds(ImmutableList.of(deletedId)).level(1).build();
+        CommentModel replyToReply = comment("public").toBuilder().commentId("nested-abc").parentCommentIds(ImmutableList.of(deletedId, "reply-abc")).level(2).build();
+        when(commentStore.getCommentsForPost(any(), any(), any(), any(), any())).thenReturn(ImmutableSet.of(deleted, deletedOnGithub, reply, replyToReply));
+        when(commentStore.getComments(PROJECT_ID, "public", ImmutableSet.of(deletedId))).thenReturn(ImmutableMap.of(deletedId, deleted));
+        CommentResource resource = init(new CommentResource());
+
+        List<CommentWithVote> comments = ownComments(resource, new IdeaCommentSearch(null, null));
+        String presentedId = comments.get(0).getCommentId();
+        assertTrue(presentedId, presentedId.startsWith("deleted-") && !presentedId.contains("jane"));
+        assertEquals(ImmutableList.of(presentedId, githubId, "reply-abc", "nested-abc"), comments.stream().map(CommentWithVote::getCommentId).collect(Collectors.toList()));
+        assertEquals(presentedId, comments.get(2).getParentCommentId());
+        assertEquals("reply-abc", comments.get(3).getParentCommentId());
+
+        // Presented id can be used to load more
+        comments = ownComments(resource, new IdeaCommentSearch(presentedId, ImmutableList.of(presentedId, "reply-abc", "deleted-my-comment-abc")));
+        verify(commentStore).getCommentsForPost(any(), any(), any(), eq(Optional.of(deletedId)), eq(ImmutableSet.of(deletedId, "reply-abc", "deleted-my-comment-abc")));
+        assertEquals(presentedId, comments.get(2).getParentCommentId());
+
+        // Page opened before the comment was deleted
+        comments = ownComments(resource, new IdeaCommentSearch(deletedId, null));
+        assertEquals(deletedId, comments.get(0).getCommentId());
+        assertEquals(deletedId, comments.get(2).getParentCommentId());
+
+        when(commentStore.searchComments(any(), any(), anyBoolean(), any())).thenReturn(new CommentStore.SearchCommentsResponse(ImmutableList.of(reply), Optional.empty()));
+        assertEquals(presentedId, resource.commentSearch(PROJECT_ID, CommentSearch.builder().filterAuthorId(AUTHOR_ID).build(), null).getResults().get(0).getParentCommentId());
+        logIn(USER_ID);
+        when(commentStore.voteComment(any(), any(), any(), any(), any())).thenReturn(new CommentStore.CommentAndIndexingFuture<>(reply, null));
+        assertEquals(presentedId, init(new VoteResource()).commentVoteUpdate(PROJECT_ID, "public", "reply-abc", new CommentVoteUpdate(VoteOption.UPVOTE)).getComment().getParentCommentId());
+        when(commentStore.updateComment(any(), any(), any(), any(), any())).thenReturn(new CommentStore.CommentAndIndexingFuture<>(reply, null));
+        inject(resource, "slackStore", mock(SlackStore.class));
+        assertEquals(presentedId, resource.commentUpdate(PROJECT_ID, "public", "reply-abc", new CommentUpdate("edited")).getParentCommentId());
+        // Admins find the comment as it is stored
+        assertEquals(deletedId, resource.commentSearchAdmin(PROJECT_ID, CommentSearchAdmin.builder().build(), null).getResults().get(0).getParentCommentId());
+    }
+
+    /** Without comments representing merged posts */
+    private List<CommentWithVote> ownComments(CommentResource resource, IdeaCommentSearch search) {
+        return resource.ideaCommentSearch(PROJECT_ID, "public", search).getResults().stream()
+                .filter(comment -> comment.getMergedPostId() == null)
+                .collect(Collectors.toList());
+    }
+
     @Test
     public void ideaCommentSearchWithManyMergedPosts() throws Exception {
         CommentResource resource = init(new CommentResource());
@@ -497,6 +551,17 @@ public class PostVisibilityTest {
                 .statusId(VISIBLE_STATUS_ID);
     }
 
+    private static ServerSecret serverSecret() {
+        ServerSecret serverSecret = mock(ServerSecret.class);
+        when(serverSecret.encryptStringDeterministic(any())).thenAnswer(i -> BaseEncoding.base64().encode(("secret:" + i.getArgument(0)).getBytes(Charsets.UTF_8)));
+        when(serverSecret.decryptString(any())).thenAnswer(i -> {
+            String plainText = new String(BaseEncoding.base64().decode(i.getArgument(0)), Charsets.UTF_8);
+            if (!plainText.startsWith("secret:")) throw new ApiException(Response.Status.BAD_REQUEST, "Invalid cursor");
+            return plainText.substring("secret:".length());
+        });
+        return serverSecret;
+    }
+
     private static CommentModel comment(String ideaId) {
         return MockModelUtil.getRandomComment().toBuilder().projectId(PROJECT_ID).ideaId(ideaId).build();
     }
@@ -527,6 +592,7 @@ public class PostVisibilityTest {
         inject(resource, "configCommentStore", configCommentStore);
         inject(resource, "ideaStore", ideaStore);
         inject(resource, "commentStore", commentStore);
+        inject(resource, "deletedCommentIds", new DeletedCommentIds(commentStore, serverSecret()));
         inject(resource, "projectStore", projectStore);
         inject(resource, "userStore", userStore);
         inject(resource, "voteStore", voteStore);

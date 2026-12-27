@@ -10,6 +10,9 @@ public interface ServerSecret {
 
     String encryptString(String plainText);
 
+    /** Same text always results in the same value, which reveals that two values are equal. */
+    String encryptStringDeterministic(String plainText);
+
     byte[] decryptBytes(EncryptedData encryptedData);
 
     String decryptString(String encryptedData);

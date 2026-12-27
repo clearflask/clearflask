@@ -20,6 +20,7 @@ import lombok.extern.slf4j.Slf4j;
 import javax.crypto.BadPaddingException;
 import javax.crypto.Cipher;
 import javax.crypto.IllegalBlockSizeException;
+import javax.crypto.Mac;
 import javax.crypto.NoSuchPaddingException;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
@@ -28,6 +29,7 @@ import java.security.InvalidAlgorithmParameterException;
 import java.security.InvalidKeyException;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
+import java.util.Arrays;
 import java.util.Base64;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -39,6 +41,7 @@ public final class DefaultServerSecret implements ServerSecret {
     static final String KEY_SPEC = "AES";
     static final String KEY_SIZE = "256";
     static final String ENCRYPTION_ALGORITHM = "AES/GCM/NoPadding";
+    static final String INIT_VECTOR_ALGORITHM = "HmacSHA256";
     static final int AUTH_TAG_LENGTH = 16 * Byte.SIZE;
 
     public interface Config {
@@ -75,8 +78,11 @@ public final class DefaultServerSecret implements ServerSecret {
     @Override
     public EncryptedData encryptBytes(byte[] plainText) {
         checkArgument(plainText != null);
+        return encryptBytes(plainText, getRandomInitVector());
+    }
+
+    private EncryptedData encryptBytes(byte[] plainText, byte[] initVector) {
         try {
-            byte[] initVector = getRandomInitVector();
             Cipher encryptCipher = getEncryptionCipher(getSharedKey(), initVector);
             return EncryptedData.newBuilder()
                     .setCipherText(ByteString.copyFrom(encryptCipher.doFinal(plainText)))
@@ -91,6 +97,13 @@ public final class DefaultServerSecret implements ServerSecret {
     public String encryptString(String plainText) {
         checkArgument(plainText != null);
         return Base64.getEncoder().encodeToString(encryptBytes(plainText.getBytes(Charsets.UTF_8)).toByteArray());
+    }
+
+    @Override
+    public String encryptStringDeterministic(String plainText) {
+        checkArgument(plainText != null);
+        byte[] plainTextBytes = plainText.getBytes(Charsets.UTF_8);
+        return Base64.getEncoder().encodeToString(encryptBytes(plainTextBytes, getInitVectorFor(plainTextBytes)).toByteArray());
     }
 
     @Override
@@ -127,6 +140,17 @@ public final class DefaultServerSecret implements ServerSecret {
         byte[] bytes = new byte[16];
         this.random.nextBytes(bytes);
         return bytes;
+    }
+
+    /** An init vector must never repeat for different texts, hence it is derived from the text. */
+    private byte[] getInitVectorFor(byte[] plainText) {
+        try {
+            Mac mac = Mac.getInstance(INIT_VECTOR_ALGORITHM);
+            mac.init(new SecretKeySpec(getSharedKey(), INIT_VECTOR_ALGORITHM));
+            return Arrays.copyOf(mac.doFinal(plainText), 16);
+        } catch (NoSuchAlgorithmException | InvalidKeyException ex) {
+            throw new RuntimeException("Unable to derive init vector", ex);
+        }
     }
 
     private Cipher getEncryptionCipher(byte[] key, byte[] initVector) {
