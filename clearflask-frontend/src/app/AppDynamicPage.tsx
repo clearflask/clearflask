@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2019-2022 Matus Faro <matus@smotana.com>
 // SPDX-License-Identifier: Apache-2.0
-import { CardActionArea, Typography } from '@material-ui/core';
+import { CardActionArea, NoSsr, Typography } from '@material-ui/core';
 import { createStyles, makeStyles, Theme, useTheme, withStyles, WithStyles } from '@material-ui/core/styles';
 import GoIcon from '@material-ui/icons/ArrowRightAlt';
 import classNames from 'classnames';
@@ -12,8 +12,10 @@ import * as Client from '../api/client';
 import { getSearchKey, ReduxState, Server, Status } from '../api/server';
 import DynamicMuiIcon from '../common/icon/DynamicMuiIcon';
 import RichViewer from '../common/RichViewer';
+import { isSharedAccountOrigin } from '../common/util/accountOrigin';
 import { preserveEmbed } from '../common/util/historyUtil';
 import { getProjectLink } from '../common/util/projectUtil';
+import { safeLinkUrl } from '../common/util/safeUrl';
 import IdeaExplorer from './comps/IdeaExplorer';
 import { Direction, PanelTitle } from './comps/Panel';
 import PanelPost from './comps/PanelPost';
@@ -352,9 +354,13 @@ export const PageTitleDescription = (props: {
 
   var desc;
   if (props.page.description) {
+    const description = (
+      <RichViewer key={props.page.description} iAgreeInputIsSanitized html={props.page.description} />
+    );
     desc = (
       <div className={classes.description}>
-        <RichViewer key={props.page.description} iAgreeInputIsSanitized html={props.page.description} />
+        {/* The server does not sanitize descriptions and RichViewer cannot do so during SSR */}
+        {isSharedAccountOrigin() ? (<NoSsr>{description}</NoSsr>) : description}
       </div>
     );
   }
@@ -408,7 +414,7 @@ export const LandingLink = (props: {
   var linkToPage = !props.link.linkToPageId ? undefined
     : props.config?.layout.pages.find(p => p.pageId === props.link?.linkToPageId);
   var linkToSlug = linkToPage?.slug;
-  var linkUrl = props.link.url;
+  var linkUrl = safeLinkUrl(props.link.url);
   if (linkToSlug !== undefined && props.openInNew && props.config) {
     linkUrl = `${getProjectLink(props.config)}/${linkToSlug}`;
     linkToSlug = undefined;

@@ -12,6 +12,7 @@ import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.ImmutableSetMultimap;
 import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
@@ -92,7 +93,9 @@ import java.time.Instant;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.Callable;
@@ -103,6 +106,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
@@ -379,6 +384,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
 
         validateOutboundUrls(Optional.of(project.getVersionedConfigAdmin().getConfig()), configAdmin);
+        validateBrowserUrls(Optional.of(project.getVersionedConfigAdmin().getConfig()), configAdmin);
 
         Account projectAccount = accountStore.getAccount(project.getAccountId(), true).get();
         try {
@@ -603,6 +609,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         sanitizer.subdomain(configAdmin.getSlug(), isSuperAdmin);
         Optional.ofNullable(Strings.emptyToNull(configAdmin.getDomain())).ifPresent(domain -> sanitizer.domain(domain, isSuperAdmin));
         validateOutboundUrls(Optional.empty(), configAdmin);
+        validateBrowserUrls(Optional.empty(), configAdmin);
         Account account = getExtendedPrincipal()
                 .flatMap(ExtendedPrincipal::getAuthenticatedAccountIdOpt)
                 .flatMap(accountId -> accountStore.getAccount(accountId, true))
@@ -1285,6 +1292,94 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         return Objects.equals(a.getTokenUrl(), b.getTokenUrl())
                 && Objects.equals(a.getUserProfileUrl(), b.getUserProfileUrl())
                 && Objects.equals(a.getEmailUrl(), b.getEmailUrl());
+    }
+
+    /**
+     * URLs in project config that are only ever visited by the browser. Unlike {@link #validateOutboundUrls}, these may
+     * be internal hosts, relative, without a scheme or contain placeholders such as &lt;return_uri&gt;, so only the
+     * scheme is checked and the URL is not otherwise parsed. Unchanged URLs are skipped for the same reasons as above.
+     */
+    static void validateBrowserUrls(Optional<ConfigAdmin> configPrevious, ConfigAdmin configAdmin) {
+        ImmutableSetMultimap<BrowserUrlType, String> previousUrls = configPrevious
+                .map(ProjectResource::getBrowserUrls)
+                .orElse(ImmutableSetMultimap.of());
+        getBrowserUrls(configAdmin).forEach((type, url) -> {
+            if (!previousUrls.containsEntry(type, url) && !type.isAllowed(url)) {
+                throw new ApiException(Response.Status.BAD_REQUEST, type.description + " must start with https:// or http://");
+            }
+        });
+    }
+
+    private static ImmutableSetMultimap<BrowserUrlType, String> getBrowserUrls(ConfigAdmin configAdmin) {
+        ImmutableSetMultimap.Builder<BrowserUrlType, String> urls = ImmutableSetMultimap.builder();
+        Optional.ofNullable(configAdmin.getWebsite())
+                .ifPresent(url -> urls.put(BrowserUrlType.WEBSITE, url));
+        Optional.ofNullable(configAdmin.getLayout())
+                .map(Layout::getPages)
+                .stream().flatMap(Collection::stream)
+                .flatMap(page -> Optional.ofNullable(page.getLanding()).map(LayoutLanding::getLinks).stream())
+                .flatMap(Collection::stream)
+                .map(LandingLink::getUrl)
+                .filter(Objects::nonNull)
+                .forEach(url -> urls.put(BrowserUrlType.LANDING_LINK, url));
+        Optional<Users> users = Optional.ofNullable(configAdmin.getUsers());
+        users.map(Users::getCredits)
+                .map(Credits::getCreditPurchase)
+                .map(CreditsCreditPurchase::getRedirectUrl)
+                .ifPresent(url -> urls.put(BrowserUrlType.CREDIT_PURCHASE, url));
+        users.map(Users::getOnboarding)
+                .map(Onboarding::getTerms)
+                .map(CustomTerms::getDocuments)
+                .stream().flatMap(Collection::stream)
+                .map(CustomTermsDocuments::getLink)
+                .filter(Objects::nonNull)
+                .forEach(url -> urls.put(BrowserUrlType.TERMS, url));
+        users.map(Users::getOnboarding)
+                .map(Onboarding::getNotificationMethods)
+                .map(NotificationMethods::getSso)
+                .map(SsoSignup::getRedirectUrl)
+                .ifPresent(url -> urls.put(BrowserUrlType.SSO_REDIRECT, url));
+        getOauthProviders(configAdmin).stream()
+                .map(NotificationMethodsOauth::getAuthorizeUrl)
+                .filter(Objects::nonNull)
+                .forEach(url -> urls.put(BrowserUrlType.OAUTH_AUTHORIZE, url));
+        return urls.build();
+    }
+
+    /** If changed, also change in safeUrl.ts */
+    private enum BrowserUrlType {
+        WEBSITE("Website"),
+        LANDING_LINK("Landing page link", "http", "https", "mailto", "tel"),
+        CREDIT_PURCHASE("Credit purchase link", "http", "https", "mailto", "tel"),
+        TERMS("Terms document link", "http", "https", "mailto", "tel"),
+        SSO_REDIRECT("SSO redirect URL", "http", "https"),
+        OAUTH_AUTHORIZE("OAuth authorize URL", "http", "https");
+
+        private static final Pattern SCHEME = Pattern.compile("^([a-zA-Z][a-zA-Z0-9+.-]*):");
+        private static final ImmutableSet<String> SCRIPT_SCHEMES = ImmutableSet.of("javascript", "data", "vbscript");
+
+        private final String description;
+        private final ImmutableSet<String> allowedSchemes;
+
+        BrowserUrlType(String description, String... allowedSchemes) {
+            this.description = description;
+            this.allowedSchemes = ImmutableSet.copyOf(allowedSchemes);
+        }
+
+        boolean isAllowed(String url) {
+            // Browsers ignore leading control characters and spaces as well as tabs and newlines anywhere
+            Matcher matcher = SCHEME.matcher(url
+                    .replaceAll("[\\t\\r\\n]", "")
+                    .replaceAll("^[\\x00-\\x20]+", ""));
+            if (!matcher.find()) {
+                return true;
+            }
+            String scheme = matcher.group(1).toLowerCase(Locale.ROOT);
+            // Website is commonly entered without a scheme, where a host with a port looks just like one
+            return this == WEBSITE
+                    ? !SCRIPT_SCHEMES.contains(scheme)
+                    : allowedSchemes.contains(scheme);
+        }
     }
 
     private static ImmutableSet<NotificationMethodsOauth> getOauthProviders(ConfigAdmin configAdmin) {

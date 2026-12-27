@@ -6,6 +6,7 @@ import classNames from 'classnames';
 import React from 'react';
 import { MaxContentWidth } from '../app/comps/Post';
 import { contentScrollApplyStyles, Orientation, Side } from './ContentScroll';
+import { sanitizeRichHtml } from './util/sanitizeRichHtml';
 
 const contentBackgroundColor = (theme: Theme): string => theme.palette.grey[theme.palette.type === 'dark' ? 900 : 100];
 /**
@@ -313,12 +314,12 @@ interface Props {
   html: string;
   toneDownHeadings?: boolean;
 }
-class RichViewer extends React.Component<Props & WithStyles<typeof styles, true>> {
+class RichViewer extends React.PureComponent<Props & WithStyles<typeof styles, true>> {
   render() {
     return (
       <div
         className={classNames(this.props.classes.container, this.props.toneDownHeadings && this.props.classes.toneDownHeadings)}
-        dangerouslySetInnerHTML={{ __html: this.props.html }}
+        dangerouslySetInnerHTML={{ __html: sanitizeRichHtml(this.props.html) }}
       />
     );
   }

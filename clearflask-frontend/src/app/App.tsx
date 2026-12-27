@@ -191,7 +191,8 @@ class App extends Component<Props> {
             overflowY: this.props.settings?.demoScrollY ? 'scroll' : undefined,
           })}
         >
-          <CookieConsenter />
+          {/* An embedded preview shares the page with the dashboard, where the project's third-party scripts do not belong */}
+          {!this.props.isInsideContainer && (<CookieConsenter />)}
           <PushNotificationListener server={this.server} />
           <ServerErrorNotifier />
           <CaptchaChallenger />
@@ -211,8 +212,8 @@ class App extends Component<Props> {
           >
             <PrivateProjectLogin server={this.server} slug={this.props.slug}>
               <MyLoadingBar />
-              <CustomerExternalTrackers />
-              <IntercomWrapperCustomer />
+              {!this.props.isInsideContainer && (<CustomerExternalTrackers />)}
+              {!this.props.isInsideContainer && (<IntercomWrapperCustomer />)}
               <Route key='header' path='/:page?' render={props => (
                 this.props.settings?.forceEmbed
                 || ['embed', 'sso', 'oauth'].includes(props.match.params['page']))

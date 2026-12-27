@@ -113,7 +113,7 @@ import { Bag } from '../../common/util/bag';
 import debounce, { SearchTypeDebounceTime } from '../../common/util/debounce';
 import { isSelfHostLike, detectEnv, Environment } from '../../common/util/detectEnv';
 import { OAUTH_CODE_PARAM_NAME, OAuthFlow } from '../../common/util/oauthUtil';
-import { getProjectLink } from '../../common/util/projectUtil';
+import { getEmbedPath, getProjectLink } from '../../common/util/projectUtil';
 import randomUuid from '../../common/util/uuid';
 import windowIso from '../../common/windowIso';
 import { getProject, Project } from '../DemoApp';
@@ -842,7 +842,7 @@ export const ProjectSettingsInstallWidgetPath = (props: {
   pages.forEach(page => {
     const pageLabel: Label = {
       label: page.name,
-      value: `/embed/${page.slug}`,
+      value: getEmbedPath(page.slug),
     };
     options.push(pageLabel);
     if (pageLabel.value === props.widgetPath) {

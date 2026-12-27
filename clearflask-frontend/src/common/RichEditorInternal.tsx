@@ -33,6 +33,7 @@ import QuillFormatLinkExtended, { sanitize } from './quill-format-link';
 import ToolbarExtended from './quill-image-resize-toolbar';
 import debounce from './util/debounce';
 import { dataImageToBlob } from './util/imageUtil';
+import { sanitizeRichHtmlPreserveFormatting } from './util/sanitizeRichHtml';
 
 Quill.register('modules/imageResize', ImageResize, true);
 Quill.register('formats/link', QuillFormatLinkExtended, true);
@@ -308,6 +309,8 @@ class RichEditorQuill extends React.Component<PropsQuill & Omit<InputProps, 'onC
   readonly dropzoneRef: React.RefObject<DropzoneRef> = React.createRef();
   inputIsFocused: boolean = false;
   isFocused: boolean = false;
+  emittedValue?: string;
+  sanitizedValue?: { input: string, output: string };
   handleFocusBlurDebounced: () => void;
 
   constructor(props) {
@@ -406,9 +409,25 @@ class RichEditorQuill extends React.Component<PropsQuill & Omit<InputProps, 'onC
       editor.setSelection(0, editor.getLength(), 'api');
     }
   }
+
+  /**
+   * Quill assigns HTML to innerHTML before applying its format whitelist, so it must be sanitized beforehand.
+   *
+   * Values that came out of this editor are handed back verbatim: any difference makes ReactQuill replace its
+   * contents and lose the cursor. For the same reason a difference in formatting alone is not introduced, as it
+   * would be reported as an edit by the user.
+   */
+  sanitizeValue(value: unknown): unknown {
+    if (typeof value !== 'string' || value === this.emittedValue) return value;
+    if (this.sanitizedValue?.input !== value) {
+      this.sanitizedValue = { input: value, output: sanitizeRichHtmlPreserveFormatting(value) };
+    }
+    return this.sanitizedValue.output;
+  }
+
   counter = 0;
   render() {
-    const { value, onChange, onFocus, onBlur, ...otherInputProps } = this.props;
+    const { value, defaultValue, onChange, onFocus, onBlur, ...otherInputProps } = this.props;
 
     return (
       <Dropzone
@@ -456,8 +475,10 @@ class RichEditorQuill extends React.Component<PropsQuill & Omit<InputProps, 'onC
               className={classNames(!!this.props.hidePlaceholder && 'hidePlaceholder', this.props.classes.quill)}
               theme={'' /** core theme */}
               ref={this.editorRef}
-              value={value}
+              {...(defaultValue !== undefined ? { defaultValue: this.sanitizeValue(defaultValue) as any } : {})}
+              value={this.sanitizeValue(value) as any}
               onChange={(valueNew, delta, source, editor) => {
+                this.emittedValue = valueNew;
                 this.props.onChange && this.props.onChange({
                   target: {
                     value: this.isQuillEmpty(editor) ? '' : valueNew,

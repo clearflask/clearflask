@@ -15,6 +15,7 @@ import InViewObserver from '../../common/InViewObserver';
 import { preserveEmbed } from '../../common/util/historyUtil';
 import minmax from '../../common/util/mathutil';
 import { MutableRef } from '../../common/util/refUtil';
+import { safeLinkUrl } from '../../common/util/safeUrl';
 import { animateWrapper } from '../../site/landing/animateUtil';
 import FundingBar, { FundingMaxWidth } from './FundingBar';
 import LoadMoreButton from './LoadMoreButton';
@@ -242,7 +243,7 @@ class FundingControl extends Component<Props & ConnectProps & WithStyles<typeof 
               <MuiLink
                 className={classNames(this.props.classes.link, this.props.classes.linkGetMore)}
                 color='inherit'
-                href={this.props.credits.creditPurchase.redirectUrl}
+                href={safeLinkUrl(this.props.credits.creditPurchase.redirectUrl)}
                 target='_blank'
                 underline='none'
                 rel='noopener nofollow'

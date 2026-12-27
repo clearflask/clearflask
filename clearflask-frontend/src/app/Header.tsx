@@ -15,6 +15,7 @@ import DropdownTab, { tabHoverApplyStyles } from '../common/DropdownTab';
 import DynamicMuiIcon from '../common/icon/DynamicMuiIcon';
 import InViewObserver from '../common/InViewObserver';
 import { notEmpty } from '../common/util/arrayUtil';
+import { websiteUrl } from '../common/util/safeUrl';
 import { LanguageSelect } from '../LanguageSelect';
 import { animateWrapper } from '../site/landing/animateUtil';
 import LogIn from './comps/LogIn';
@@ -462,10 +463,7 @@ export const HeaderLogo = (props: {
     </Link>
   );
 
-  const website = !props.config?.website ? undefined
-    : (props.config.website.match(/http(s):\/\//)
-      ? props.config.website
-      : `https://${props.config.website}`)
+  const website = websiteUrl(props.config?.website);
 
   return props.config && (props.config.logoUrl || props.config.name) ? (
     <div className={classes.logo}>

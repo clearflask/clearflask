@@ -23,6 +23,7 @@ import CreditView from '../../common/config/CreditView';
 import WebNotification, { Status as WebNotificationStatus } from '../../common/notification/webNotification';
 import { saltHashPassword } from '../../common/util/auth';
 import { WithMediaQuery, withMediaQuery } from '../../common/util/MediaQuery';
+import { safeLinkUrl } from '../../common/util/safeUrl';
 import { truncateWithElipsis } from '../../common/util/stringUtil';
 import LoadingPage from '../LoadingPage';
 import TimeAgoI18n from '../utils/TimeAgoI18n';
@@ -470,7 +471,7 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
                       component={'a' as any}
                       className={this.props.classes.linkGetMore}
                       color='primary'
-                      href={this.props.credits.creditPurchase.redirectUrl}
+                      href={safeLinkUrl(this.props.credits.creditPurchase.redirectUrl)}
                       target='_blank'
                       underline='none'
                       rel='noopener nofollow'

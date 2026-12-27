@@ -3,6 +3,7 @@
 import { createStyles, Theme, withStyles, WithStyles } from '@material-ui/core/styles';
 import React from 'react';
 import Delimited from '../app/utils/Delimited';
+import { safeLinkUrl } from './util/safeUrl';
 import windowIso from './windowIso';
 
 export interface Term {
@@ -48,7 +49,7 @@ class AcceptTerms extends React.Component<Props & WithStyles<typeof styles, true
         {this.props.overrideText || 'You agree to our '}
         <Delimited delimiter={', '} delimiterLast={' and '}>
           {legalDocs.map(doc => ( // eslint-disable-next-line react/jsx-no-target-blank
-            <a key={doc.shortName} href={doc.link} target="_blank" rel="noopener nofollow" className={this.props.classes.legalLink}>{doc.shortName}</a>
+            <a key={doc.shortName} href={safeLinkUrl(doc.link)} target="_blank" rel="noopener nofollow" className={this.props.classes.legalLink}>{doc.shortName}</a>
           ))}
         </Delimited>
       </div>
