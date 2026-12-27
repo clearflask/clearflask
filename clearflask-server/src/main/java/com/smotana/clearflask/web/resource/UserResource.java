@@ -42,6 +42,7 @@ import com.smotana.clearflask.api.model.UserUpdateAdmin;
 import com.smotana.clearflask.billing.Billing;
 import com.smotana.clearflask.core.push.NotificationService;
 import com.smotana.clearflask.security.limiter.Limit;
+import com.smotana.clearflask.store.ContentStore;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.ProjectStore.WebhookListener.ResourceType;
@@ -103,6 +104,8 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
     private UserStore userStore;
     @Inject
     private VoteStore voteStore;
+    @Inject
+    private ContentStore contentStore;
     @Inject
     private ProjectStore projectStore;
     @Inject
@@ -394,7 +397,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
     @Override
     public void userDelete(String projectId, String userId) {
         assertUserIsSelf(userId);
-        userStore.deleteUsers(projectId, ImmutableList.of(userId));
+        deleteUsers(projectId, ImmutableList.of(userId));
     }
 
     @RolesAllowed({Role.PROJECT_ANON})
@@ -410,7 +413,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
     @Limit(requiredPermits = 1)
     @Override
     public void userDeleteAdmin(String projectId, String userId) {
-        userStore.deleteUsers(projectId, ImmutableList.of(userId));
+        deleteUsers(projectId, ImmutableList.of(userId));
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE})
@@ -427,8 +430,17 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
                     true,
                     searchResponse == null ? Optional.empty() : searchResponse.getCursorOpt(),
                     Optional.empty());
-            userStore.deleteUsers(projectId, searchResponse.getUserIds());
+            deleteUsers(projectId, searchResponse.getUserIds());
         } while (!searchResponse.getCursorOpt().isPresent());
+    }
+
+    private void deleteUsers(String projectId, ImmutableList<String> userIds) {
+        userStore.deleteUsers(projectId, userIds);
+        try {
+            contentStore.deleteProfilePics(projectId, userIds);
+        } catch (Exception ex) {
+            log.warn("Failed to delete profile pictures of deleted users in project {}", projectId, ex);
+        }
     }
 
     @PermitAll

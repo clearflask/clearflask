@@ -28,6 +28,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.Optional;
 import java.util.regex.Matcher;
@@ -50,7 +51,7 @@ public class LocalDiskContentStore extends ManagedService implements ContentStor
     private static final Pattern CONTENT_TYPE_URL_MATCHER_S3 = Pattern.compile("^(?<scheme>[^:]+)://(?<domain>[^/]+)/" + KEY_PREFIX + "(?<projectId>[^/]+)/(?<userId>[^/]+)/(?<fileName>[^/?]+\\.(?<extension>[^.?]+))(?<query>\\?[^#]*)?$");
     private static final Pattern CONTENT_TYPE_URL_MATCHER_PROXY = Pattern.compile("^(?<scheme>[^:]+)://(?<domain>[^/]+)/api" + Application.RESOURCE_VERSION + "/project/(?<projectId>[^/]+)/content/proxy/userId/(?<userId>[^/]+)/file/(?<fileName>[^/?]+\\.(?<extension>[^.?]+))(?<query>\\?[^#]*)?$");
     /** Reject any path segment that could escape the base directory or nest into subdirectories. */
-    private static final Pattern SAFE_SEGMENT = Pattern.compile("[A-Za-z0-9._-]+");
+    private static final Pattern SAFE_SEGMENT = Pattern.compile("(?!\\.{1,2}$)[A-Za-z0-9._-]+");
 
     public interface Config {
         @DefaultValue("/opt/clearflask/content")
@@ -153,6 +154,16 @@ public class LocalDiskContentStore extends ManagedService implements ContentStor
             return;
         }
         Files.deleteIfExists(resolveKeyToPath(contentUrlOpt.get().getKey()));
+    }
+
+    @Override
+    @SneakyThrows
+    public void deleteProfilePics(String projectId, Collection<String> userIds) {
+        for (String userId : userIds) {
+            for (ContentType contentType : ContentType.values()) {
+                Files.deleteIfExists(resolveKeyToPath(getContentKey(projectId, userId, contentType.getProfilePicFileName())));
+            }
+        }
     }
 
     @Override

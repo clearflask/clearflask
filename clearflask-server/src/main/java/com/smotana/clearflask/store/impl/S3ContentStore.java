@@ -11,6 +11,7 @@ import com.amazonaws.services.s3.model.ObjectListing;
 import com.amazonaws.services.s3.model.ObjectMetadata;
 import com.amazonaws.services.s3.model.S3ObjectSummary;
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.Iterables;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.Module;
@@ -48,15 +49,19 @@ import java.net.URISyntaxException;
 import java.net.UnknownHostException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Arrays;
+import java.util.Collection;
 import java.util.Date;
 import java.util.Optional;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 @Slf4j
 public class S3ContentStore extends ManagedService implements ContentStore {
 
     private static final String KEY_PREFIX = "img/ugc/";
+    private static final int DELETE_OBJECTS_MAX_SIZE = 1000;
     private static final Pattern CONTENT_TYPE_URL_MATCHER_S3 = Pattern.compile("^(?<scheme>[^:]+)://(?<domain>[^/]+)/" + KEY_PREFIX + "(?<projectId>[^/]+)/(?<userId>[^/]+)/(?<fileName>[^/?]+\\.(?<extension>[^.?]+))(?<query>\\?[^#]*)?$");
     private static final Pattern CONTENT_TYPE_URL_MATCHER_PROXY = Pattern.compile("^(?<scheme>[^:]+)://(?<domain>[^/]+)/api" + Application.RESOURCE_VERSION + "/project/(?<projectId>[^/]+)/content/proxy/userId/(?<userId>[^/]+)/file/(?<fileName>[^/?]+\\.(?<extension>[^.?]+))(?<query>\\?[^#]*)?$");
 
@@ -217,6 +222,16 @@ public class S3ContentStore extends ManagedService implements ContentStore {
     }
 
     @Override
+    public void deleteProfilePics(String projectId, Collection<String> userIds) {
+        Iterables.partition(userIds.stream()
+                        .flatMap(userId -> Arrays.stream(ContentType.values())
+                                .map(contentType -> getContentKey(projectId, userId, contentType.getProfilePicFileName())))
+                        .collect(Collectors.toList()), DELETE_OBJECTS_MAX_SIZE)
+                .forEach(keys -> s3.deleteObjects(new DeleteObjectsRequest(config.bucketName())
+                        .withKeys(keys.toArray(String[]::new))));
+    }
+
+    @Override
     public void deleteAllForUser(String projectId, String userId) {
         deleteAllForPrefix(KEY_PREFIX + projectId + "/" + userId + "/");
     }
@@ -229,10 +244,13 @@ public class S3ContentStore extends ManagedService implements ContentStore {
     private void deleteAllForPrefix(String prefix) {
         ObjectListing objectListing = s3.listObjects(config.bucketName(), prefix);
         while (true) {
-            s3.deleteObjects(new DeleteObjectsRequest(config.bucketName())
-                    .withKeys(objectListing.getObjectSummaries().stream()
-                            .map(S3ObjectSummary::getKey)
-                            .toArray(String[]::new)));
+            // S3 rejects a request without any keys
+            if (!objectListing.getObjectSummaries().isEmpty()) {
+                s3.deleteObjects(new DeleteObjectsRequest(config.bucketName())
+                        .withKeys(objectListing.getObjectSummaries().stream()
+                                .map(S3ObjectSummary::getKey)
+                                .toArray(String[]::new)));
+            }
             if (objectListing.isTruncated()) {
                 objectListing = s3.listNextBatchOfObjects(objectListing);
             } else {
