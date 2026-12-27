@@ -276,15 +276,28 @@ public class StripeBillingFlowTest {
     public void failedCreditSyncIsRetriedBeforeEmailIsSent() throws Exception {
         addAccount("cloud-monthly2", ACTIVE, "cus_1");
         Event event = event("invoice.payment_succeeded",
-                "{\"id\":\"in_1\",\"object\":\"invoice\",\"customer\":\"cus_1\",\"amount_paid\":2900}");
+                "{\"id\":\"in_1\",\"object\":\"invoice\",\"customer\":\"cus_1\",\"amount_paid\":2900,\"hosted_invoice_url\":\"https://invoice.stripe.com/i/1\"}");
 
         doThrow(new IOException("test")).when(creditSync).process(any(), any(), anyDouble(), any());
         assertEquals(500, webhook.process(event).getStatus());
-        verify(notifications, never()).onInvoicePaymentSuccess(any(), any(), any(), anyBoolean());
+        verify(notifications, never()).onInvoicePaymentSuccess(any(), any(), any(), any(), anyBoolean());
 
         doNothing().when(creditSync).process(any(), any(), anyDouble(), any());
         assertEquals(200, webhook.process(event).getStatus());
-        verify(notifications).onInvoicePaymentSuccess(any(), any(), eq("in_1"), anyBoolean());
+        verify(notifications).onInvoicePaymentSuccess(any(), any(), eq("in_1"), eq(Optional.of("https://invoice.stripe.com/i/1")), anyBoolean());
+    }
+
+    @Test(timeout = 30_000L)
+    public void invoiceIsOnlyShownToItsOwner() throws Exception {
+        addAccount("cloud-monthly2", ACTIVE, "cus_1");
+        JsonObject sub = stripe.addSubscription("sub_1", "cus_1", "acct", "cloud-monthly2", "active", 1);
+        JsonObject invoice = stripe.addInvoice("in_1", sub, "paid");
+        invoice.addProperty("customer", "cus_1");
+        invoice.addProperty("hosted_invoice_url", "https://invoice.stripe.com/i/1");
+        assertTrue(router.getInvoiceHtml("in_1", Optional.of("acct")).contains("https://invoice.stripe.com/i/1"));
+
+        invoice.addProperty("customer", "cus_2");
+        assertStatus(Response.Status.NOT_FOUND, () -> router.getInvoiceHtml("in_1", Optional.of("acct")));
     }
 
     @Test(timeout = 30_000L)
@@ -294,7 +307,7 @@ public class StripeBillingFlowTest {
                 "{\"id\":\"in_1\",\"object\":\"invoice\",\"customer\":\"cus_1\",\"amount_paid\":0}");
 
         assertEquals(200, webhook.process(event).getStatus());
-        verify(notifications, never()).onInvoicePaymentSuccess(any(), any(), any(), anyBoolean());
+        verify(notifications, never()).onInvoicePaymentSuccess(any(), any(), any(), any(), anyBoolean());
         verify(creditSync, never()).process(any(), any(), anyDouble(), any());
     }
 

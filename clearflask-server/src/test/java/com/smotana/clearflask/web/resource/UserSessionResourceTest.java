@@ -101,6 +101,7 @@ public class UserSessionResourceTest {
         when(project.getIntercomEmailToIdentityFun()).thenReturn(email -> null);
         when(projectStore.getProject("project", true)).thenReturn(Optional.of(project));
         when(userStore.getUserByIdentifier("project", UserStore.IdentifierType.EMAIL, EMAIL)).thenReturn(Optional.of(user));
+        when(userStore.getUser("project", "user", true)).thenReturn(Optional.of(user));
         when(userStore.createSession(any(), anyLong(), anyBoolean())).thenReturn(new UserSession("hsession", "project", "user", 1L, null));
         PasswordUtil passwordUtil = mock(PasswordUtil.class);
         when(passwordUtil.verify(any(), any(), any(), any())).thenReturn(true);

@@ -63,6 +63,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.Iterator;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -1166,13 +1167,17 @@ public class StripeBilling extends ManagedService implements Billing {
     }
 
     @Override
-    public String getInvoiceHtml(UUID invoiceId, Optional<String> accountIdOpt) {
+    public String getInvoiceHtml(String invoiceId, Optional<String> accountIdOpt) {
         // For Stripe-billed accounts, we return a link to the Stripe-hosted invoice page
         // rather than rendering HTML ourselves. The frontend can either redirect to it or
         // open it in a new tab. We return a tiny HTML stub with a meta-refresh redirect.
         // The actual lookup uses the Stripe invoice id which we exposed as the InvoiceItem.invoiceId.
         try {
-            com.stripe.model.Invoice invoice = com.stripe.model.Invoice.retrieve(invoiceId.toString());
+            com.stripe.model.Invoice invoice = com.stripe.model.Invoice.retrieve(invoiceId);
+            if (accountIdOpt.isPresent()
+                    && !Objects.equals(invoice.getCustomer(), Strings.emptyToNull(requireAccount(accountIdOpt.get()).getStripeCustomerId()))) {
+                throw new ApiException(Response.Status.NOT_FOUND, "Invoice not found");
+            }
             String url = invoice.getHostedInvoiceUrl();
             if (Strings.isNullOrEmpty(url)) {
                 throw new ApiException(Response.Status.NOT_FOUND, "Invoice has no hosted URL");
@@ -1180,7 +1185,7 @@ public class StripeBilling extends ManagedService implements Billing {
             return "<!DOCTYPE html><html><head><meta http-equiv=\"refresh\" content=\"0; url="
                     + url + "\"/></head><body><a href=\"" + url + "\">View invoice on Stripe</a></body></html>";
         } catch (StripeException ex) {
-            throw stripeError("getInvoiceHtml", invoiceId.toString(), ex);
+            throw stripeError("getInvoiceHtml", invoiceId, ex);
         }
     }
 

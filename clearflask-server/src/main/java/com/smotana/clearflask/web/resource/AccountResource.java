@@ -137,7 +137,6 @@ import java.time.Instant;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.Optional;
-import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.google.common.base.Preconditions.checkState;
@@ -286,9 +285,10 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
 
         // TODO OAuth login/signup should be refactored outside of bind into is own separate API
         boolean created = false;
-        if (accountOpt.isEmpty()
-                && accountBindAdmin != null
+        if (accountBindAdmin != null
                 && accountBindAdmin.getOauthToken() != null) {
+            // Whoever just signed in with a provider may not be who is signed in already
+            accountOpt = Optional.empty();
             // Challenge before consuming the provider's one-use OAuth code.
             registrationCaptcha.requireCaptcha(request, getExtendedPrincipal());
             Optional<OAuthUtil.OAuthResult> oauthResult;
@@ -359,6 +359,10 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                             "OAuth provider did not give us your email, please sign up using an email directly."));
                     if (trustEmailVerified) {
                         accountOpt = accountStore.getAccountByEmail(email);
+                        if (accountOpt.isPresent() && !Boolean.TRUE.equals(accountOpt.get().getEmailVerified())
+                                && Strings.isNullOrEmpty(accountOpt.get().getPassword())) {
+                            throw new ApiException(Response.Status.CONFLICT, "This email signs in with a different provider (Google or GitHub). Sign in with that one and verify your email first.");
+                        }
                         if (accountOpt.isPresent() && !Boolean.TRUE.equals(accountOpt.get().getEmailVerified())) {
                             throw new ApiException(Response.Status.CONFLICT, "Sign in with your password and verify your email before linking another sign-in method.");
                         }
@@ -437,7 +441,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
 
         if (Strings.isNullOrEmpty(account.getPassword())) {
             log.info("Account login with password for OAuth account with email {}", credentials.getEmail());
-            throw new ApiException(Response.Status.UNAUTHORIZED, "You must login using OAuth provider.");
+            throw new ApiException(Response.Status.UNAUTHORIZED, "This email signs in with Google or GitHub, not with a password.");
         }
 
         if (!passwordUtil.verify(PasswordUtil.Type.ACCOUNT, credentials.getPassword(), account.getEmail(), account.getPassword())) {
@@ -446,20 +450,37 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         }
         if (passwordUtil.needsRehash(account.getPassword())) {
             // Upgrade legacy hashes now that we have the plaintext
-            account = accountStore.rehashPassword(account.getAccountId(),
-                    passwordUtil.saltHashPassword(PasswordUtil.Type.ACCOUNT, credentials.getPassword(), account.getEmail()));
+            account = accountStore.rehashPassword(account.getAccountId(), account.getPassword(),
+                            passwordUtil.saltHashPassword(PasswordUtil.Type.ACCOUNT, credentials.getPassword(), account.getEmail()))
+                    .orElse(account);
         }
         log.debug("Successful account login for email {}", credentials.getEmail());
 
         AccountStore.AccountSession accountSession = accountStore.createSession(
                 account,
                 Instant.now().plus(config.sessionExpiry()).getEpochSecond());
+        if (!isPasswordCurrent(account, credentials.getPassword())) {
+            accountStore.revokeSession(accountSession.getSessionId());
+            throw new ApiException(Response.Status.UNAUTHORIZED, "Email or password incorrect");
+        }
         authCookie.setAuthCookie(request, response, ACCOUNT_AUTH_COOKIE_NAME, accountSession.getSessionId(), accountSession.getTtlInEpochSec());
         if (superAdminPredicate.isEmailSuperAdmin(account.getEmail()) && !Boolean.FALSE.equals(account.getEmailVerified())) {
             authCookie.setAuthCookie(request, response, SUPER_ADMIN_AUTH_COOKIE_NAME, accountSession.getSessionId(), accountSession.getTtlInEpochSec());
         }
 
         return toAccountAdmin(account);
+    }
+
+    /**
+     * The password may have been changed since it was verified. Must be called after creating a session, as only the
+     * sessions that exist at the time of the change are revoked.
+     */
+    private boolean isPasswordCurrent(Account accountVerified, String password) {
+        return accountStore.getAccount(accountVerified.getAccountId(), false)
+                .map(Account::getPassword)
+                .filter(passwordHash -> passwordHash.equals(accountVerified.getPassword())
+                        || passwordUtil.verify(PasswordUtil.Type.ACCOUNT, password, accountVerified.getEmail(), passwordHash))
+                .isPresent();
     }
 
     @PermitAll
@@ -479,6 +500,9 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         if (Strings.isNullOrEmpty(account.getPassword())) {
             // Account uses OAuth, no password to reset
             log.info("Forgot password request for OAuth account {}", accountForgotPassword.getEmail());
+            if (tokenVerifyStore.tryAcquireRecoveryEmail(account.getEmail())) {
+                notificationService.onAdminForgotPasswordOauth(account);
+            }
             return;
         }
 
@@ -540,6 +564,10 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         AccountStore.AccountSession accountSession = accountStore.createSession(
                 account,
                 Instant.now().plus(config.sessionExpiry()).getEpochSecond());
+        if (!isPasswordCurrent(account, accountPasswordReset.getPassword())) {
+            accountStore.revokeSession(accountSession.getSessionId());
+            throw new ApiException(Response.Status.BAD_REQUEST, "Invalid or expired reset link");
+        }
         authCookie.setAuthCookie(request, response, ACCOUNT_AUTH_COOKIE_NAME, accountSession.getSessionId(), accountSession.getTtlInEpochSec());
         if (superAdminPredicate.isEmailSuperAdmin(account.getEmail()) && !Boolean.FALSE.equals(account.getEmailVerified())) {
             authCookie.setAuthCookie(request, response, SUPER_ADMIN_AUTH_COOKIE_NAME, accountSession.getSessionId(), accountSession.getTtlInEpochSec());
@@ -747,6 +775,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                 .flatMap(ExtendedPrincipal::getAuthenticatedAccountIdOpt)
                 .flatMap(accountId -> accountStore.getAccount(accountId, false))
                 .orElseThrow();
+        Account accountAuthenticated = account;
         if (!Strings.isNullOrEmpty(accountUpdateAdmin.getName())) {
             String accountName = sanitizer.accountName(accountUpdateAdmin.getName());
             account = accountStore.updateName(account.getAccountId(), accountName).getAccount();
@@ -779,9 +808,10 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         }
         if (!Strings.isNullOrEmpty(accountUpdateAdmin.getPassword())) {
             String passwordHashed = passwordUtil.saltHashPassword(PasswordUtil.Type.ACCOUNT, accountUpdateAdmin.getPassword(), account.getEmail());
-            account = accountStore.updatePassword(account.getAccountId(), passwordHashed, getExtendedPrincipal()
-                    .flatMap(ExtendedPrincipal::getAccountSessionOpt)
-                    .map(AccountSession::getSessionId));
+            account = accountStore.updatePassword(accountAuthenticated, passwordHashed, getExtendedPrincipal()
+                            .flatMap(ExtendedPrincipal::getAccountSessionOpt)
+                            .map(AccountSession::getSessionId))
+                    .orElseThrow(() -> new ApiException(Response.Status.CONFLICT, "Your password was changed at the same time, please try again"));
         }
         if (accountUpdateAdmin.getUnlinkOauth() == Boolean.TRUE && !Strings.isNullOrEmpty(account.getOauthGuid())) {
             if (Strings.isNullOrEmpty(account.getPassword())) {
@@ -1151,14 +1181,8 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
     @Limit(requiredPermits = 100)
     @Override
     public InvoiceHtmlResponse invoiceHtmlGetAdmin(String invoiceIdStr) {
-        if (invoiceIdStr == null) {
+        if (invoiceIdStr == null || !invoiceIdStr.matches("[a-zA-Z0-9_-]{1,100}")) {
             throw new ApiException(Response.Status.BAD_REQUEST, "Invalid invoice number");
-        }
-        UUID invoiceId;
-        try {
-            invoiceId = UUID.fromString(invoiceIdStr);
-        } catch (IllegalArgumentException ex) {
-            throw new ApiException(Response.Status.BAD_REQUEST, "Invalid invoice number", ex);
         }
         boolean isSuperAdmin = getExtendedPrincipal()
                 .flatMap(ExtendedPrincipal::getAuthenticatedSuperAccountIdOpt)
@@ -1173,7 +1197,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                     .map(Account::getAccountId);
             checkState(assertInvoiceBelongsToAccountId.isPresent());
         }
-        String invoiceHtml = billing.getInvoiceHtml(invoiceId, assertInvoiceBelongsToAccountId);
+        String invoiceHtml = billing.getInvoiceHtml(invoiceIdStr, assertInvoiceBelongsToAccountId);
         return new InvoiceHtmlResponse(invoiceHtml);
     }
 

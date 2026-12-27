@@ -207,7 +207,7 @@ public class NoOpBilling implements Billing {
     }
 
     @Override
-    public String getInvoiceHtml(UUID invoiceId, Optional<String> accountIdOpt) {
+    public String getInvoiceHtml(String invoiceId, Optional<String> accountIdOpt) {
         throw new ApiException(Response.Status.NOT_FOUND, "No invoices on this plan");
     }
 

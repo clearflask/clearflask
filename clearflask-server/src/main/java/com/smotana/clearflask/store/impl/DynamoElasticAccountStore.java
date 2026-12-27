@@ -293,6 +293,8 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
         ImmutableMap.Builder<String, Account> resultBuilder = ImmutableMap.builder();
         singleTable.retryUnprocessed(dynamoDoc.batchGetItem(new TableKeysAndAttributes(accountSchema.tableName())
                         .withPrimaryKeys(accountIds.stream()
+                                // An account may be listed under more than one spelling of its email
+                                .distinct()
                                 .filter(accountId -> {
                                     if (!useCache) {
                                         return true;
@@ -947,9 +949,36 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
     @Extern
     @Override
     public Account updatePassword(String accountId, String password, Optional<String> sessionToLeaveOpt) {
-        Account account = rehashPassword(accountId, password);
+        Account account = setPassword(accountId, password, "attribute_exists(#partitionKey)", new NameMap(), new ValueMap());
         revokeSessions(account.getAccountId(), sessionToLeaveOpt);
         return account;
+    }
+
+    @Override
+    public Optional<Account> updatePassword(Account expectedAccount, String password, Optional<String> sessionToLeaveOpt) {
+        NameMap names = new NameMap().with("#generation", "passwordResetGeneration");
+        ValueMap values = new ValueMap();
+        String condition = "attribute_exists(#partitionKey) AND ";
+        if (Strings.isNullOrEmpty(expectedAccount.getPassword())) {
+            condition += "attribute_not_exists(#password)";
+        } else {
+            condition += "#password = :expectedPassword";
+            values.withString(":expectedPassword", expectedAccount.getPassword());
+        }
+        if (expectedAccount.getPasswordResetGeneration() == null) {
+            condition += " AND attribute_not_exists(#generation)";
+        } else {
+            condition += " AND #generation = :expectedGeneration";
+            values.withString(":expectedGeneration", expectedAccount.getPasswordResetGeneration());
+        }
+        Account account;
+        try {
+            account = setPassword(expectedAccount.getAccountId(), password, condition, names, values);
+        } catch (ConditionalCheckFailedException ex) {
+            return Optional.empty();
+        }
+        revokeSessions(account.getAccountId(), sessionToLeaveOpt);
+        return Optional.of(account);
     }
 
     @Extern
@@ -1003,15 +1032,24 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
     }
 
     @Override
-    public Account rehashPassword(String accountId, String password) {
+    public Optional<Account> rehashPassword(String accountId, String verifiedPasswordHash, String passwordHash) {
+        try {
+            return Optional.of(setPassword(accountId, passwordHash, "attribute_exists(#partitionKey) AND #password = :verifiedPassword",
+                    new NameMap(), new ValueMap().withString(":verifiedPassword", verifiedPasswordHash)));
+        } catch (ConditionalCheckFailedException ex) {
+            return Optional.empty();
+        }
+    }
+
+    private Account setPassword(String accountId, String password, String condition, NameMap names, ValueMap values) {
         Account account = accountSchema.fromItem(accountSchema.table().updateItem(new UpdateItemSpec()
                         .withPrimaryKey(accountSchema.primaryKey(Map.of("accountId", accountId)))
-                        .withConditionExpression("attribute_exists(#partitionKey)")
+                        .withConditionExpression(condition)
                         .withUpdateExpression("SET #password = :password")
-                        .withNameMap(new NameMap()
+                        .withNameMap(names
                                 .with("#password", "password")
                                 .with("#partitionKey", accountSchema.partitionKeyName()))
-                        .withValueMap(new ValueMap().withString(":password", password))
+                        .withValueMap(values.withString(":password", password))
                         .withReturnValues(ReturnValue.ALL_NEW))
                 .getItem());
         accountCache.put(accountId, Optional.of(account));
@@ -1100,12 +1138,25 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
             updateExpression += " REMOVE " + API_KEY_ATTRIBUTES;
             names.putAll(removeApiKeyNames());
         }
+        ImmutableList.Builder<TransactWriteItem> writes = ImmutableList.builder();
+        String canonicalEmail = AdminEmailIdentity.canonical(expectedEmail);
+        if (!canonicalEmail.equals(expectedEmail)) {
+            AccountEmail entry = accountIdByEmailSchema.fromItem(accountIdByEmailSchema.table().getItem(new GetItemSpec()
+                    .withPrimaryKey(accountIdByEmailSchema.primaryKey(Map.of("email", expectedEmail))).withConsistentRead(true)));
+            if (entry != null && accountId.equals(entry.getAccountId())) {
+                writes.add(new TransactWriteItem().withDelete(new Delete()
+                        .withTableName(accountIdByEmailSchema.tableName())
+                        .withKey(ItemUtils.toAttributeValueMap(accountIdByEmailSchema.primaryKey(Map.of("email", expectedEmail))))
+                        .withConditionExpression("attribute_not_exists(#pk) OR #owner = :owner")
+                        .withExpressionAttributeNames(Map.of("#pk", accountIdByEmailSchema.partitionKeyName(), "#owner", "accountId"))
+                        .withExpressionAttributeValues(Map.of(":owner", accountIdByEmailSchema.toAttrValue("accountId", accountId)))));
+            }
+        }
         try {
-            dynamo.transactWriteItems(new TransactWriteItemsRequest().withTransactItems(
+            dynamo.transactWriteItems(new TransactWriteItemsRequest().withTransactItems(writes.add(
                     new TransactWriteItem().withPut(new Put()
                             .withTableName(accountIdByEmailSchema.tableName())
-                            .withItem(accountIdByEmailSchema.toAttrMap(new AccountEmail(
-                                    AdminEmailIdentity.canonical(expectedEmail), accountId)))
+                            .withItem(accountIdByEmailSchema.toAttrMap(new AccountEmail(canonicalEmail, accountId)))
                             .withConditionExpression("attribute_not_exists(#pk) OR #owner = :owner")
                             .withExpressionAttributeNames(Map.of("#pk", accountIdByEmailSchema.partitionKeyName(), "#owner", "accountId"))
                             .withExpressionAttributeValues(Map.of(":owner", accountIdByEmailSchema.toAttrValue("accountId", accountId)))),
@@ -1116,7 +1167,7 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
                             .withUpdateExpression(updateExpression)
                             .withExpressionAttributeNames(names)
                             .withExpressionAttributeValues(Map.of(":email", accountSchema.toAttrValue("email", expectedEmail),
-                                    ":verified", accountSchema.toAttrValue("emailVerified", true))))));
+                                    ":verified", accountSchema.toAttrValue("emailVerified", true))))).build()));
         } catch (TransactionCanceledException ex) {
             if (ex.getCancellationReasons() != null && ex.getCancellationReasons().stream()
                     .anyMatch(reason -> "ConditionalCheckFailed".equals(reason.getCode()))) {

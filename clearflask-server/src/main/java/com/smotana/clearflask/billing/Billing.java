@@ -72,7 +72,7 @@ public interface Billing {
 
     Invoices getInvoices(String accountId, Optional<String> cursorOpt);
 
-    String getInvoiceHtml(UUID invoiceId, Optional<String> accountIdOpt);
+    String getInvoiceHtml(String invoiceId, Optional<String> accountIdOpt);
 
     Optional<PaymentMethodDetails> getDefaultPaymentMethodDetails(String accountId);
 

@@ -509,13 +509,13 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
     }
 
     @Override
-    public void onInvoicePaymentSuccess(String accountId, String accountEmail, String invoiceIdStr, boolean isCardExpiringSoon) {
+    public void onInvoicePaymentSuccess(String accountId, String accountEmail, String invoiceIdStr, Optional<String> hostedInvoiceUrlOpt, boolean isCardExpiringSoon) {
         if (!config.enabled()) {
             log.debug("Not enabled, skipping");
             return;
         }
         submit(() -> {
-            String link = "https://" + configApp.domain() + "/invoice/" + invoiceIdStr;
+            String link = hostedInvoiceUrlOpt.orElseGet(() -> "https://" + configApp.domain() + "/dashboard/billing");
             checkState(!Strings.isNullOrEmpty(accountEmail));
 
             try {
@@ -823,6 +823,24 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                 emailService.send(onAdminForgotPassword.email(account, link, resetToken));
             } catch (Exception ex) {
                 log.warn("Failed to send admin forgot password email", ex);
+            }
+        });
+    }
+
+    @Override
+    public void onAdminForgotPasswordOauth(Account account) {
+        if (!config.enabled()) {
+            log.debug("Not enabled, skipping");
+            return;
+        }
+        submit(() -> {
+            String link = "https://" + configApp.domain() + "/login";
+            checkState(!Strings.isNullOrEmpty(account.getEmail()));
+
+            try {
+                emailService.send(onAdminForgotPassword.emailOauth(account, link));
+            } catch (Exception ex) {
+                log.warn("Failed to send admin sign-in method email", ex);
             }
         });
     }

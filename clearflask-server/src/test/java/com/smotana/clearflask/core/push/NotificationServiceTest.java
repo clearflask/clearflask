@@ -1030,6 +1030,29 @@ public class NotificationServiceTest extends AbstractTest {
         assertFalse(email.getContentHtml(), email.getContentHtml().contains("?token="));
     }
 
+    @Test(timeout = 10_000L)
+    public void testOnAdminForgotPasswordOauth() throws Exception {
+        Account account = mock(Account.class);
+        when(account.getAccountId()).thenReturn("myAccount");
+        when(account.getName()).thenReturn("Joe");
+        when(account.getEmail()).thenReturn("joe@email.com");
+
+        service.onAdminForgotPasswordOauth(account);
+
+        Email email = mockEmailService.sent.take();
+        assertTrue(email.getContentHtml(), email.getContentHtml().contains("/login\""));
+        assertTrue(email.getContentText(), email.getContentText().contains("Google or GitHub"));
+        assertFalse(email.getContentText(), email.getContentText().contains("__"));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testInvoiceLink() throws Exception {
+        service.onInvoicePaymentSuccess("myAccount", "joe@email.com", "in_1", Optional.of("https://invoice.stripe.com/i/1"), false);
+        assertTrue(mockEmailService.sent.take().getContentText().contains("https://invoice.stripe.com/i/1"));
+        service.onInvoicePaymentSuccess("myAccount", "joe@email.com", "in_1", Optional.empty(), false);
+        assertTrue(mockEmailService.sent.take().getContentText().contains("/dashboard/billing"));
+    }
+
     private KeyPair generateKeyPair() {
         try {
             Security.addProvider(new org.bouncycastle.jce.provider.BouncyCastleProvider());

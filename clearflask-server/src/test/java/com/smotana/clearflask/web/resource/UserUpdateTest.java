@@ -71,8 +71,8 @@ public class UserUpdateTest {
 
         user("me", null, OWN_EMAIL);
         user("other", null, "other@example.com");
-        when(userStore.updateUser(anyString(), anyString(), any(UserUpdate.class), anyBoolean()))
-                .thenAnswer(call -> new UserStore.UserAndIndexingFuture(userStore.getUser(PROJECT_ID, call.getArgument(1)).get(), Futures.immediateFuture(null)));
+        when(userStore.updateUser(any(UserModel.class), any(UserUpdate.class), anyBoolean()))
+                .thenAnswer(call -> new UserStore.UserAndIndexingFuture(call.getArgument(0), Futures.immediateFuture(null)));
         when(userStore.updateUser(anyString(), anyString(), any(UserUpdateAdmin.class)))
                 .thenAnswer(call -> new UserStore.UserAndIndexingFuture(userStore.getUser(PROJECT_ID, call.getArgument(1)).get(), Futures.immediateFuture(null)));
         when(tokenVerifyStore.tryAcquireVerificationEmail(eq("userUpdateEmailVerify"), eq(PROJECT_ID), anyString())).thenReturn(true);
@@ -162,7 +162,7 @@ public class UserUpdateTest {
 
         when(tokenVerifyStore.useToken("code", "userUpdateEmailVerify/" + PROJECT_ID + "/me/new@example.com")).thenReturn(true);
         resource.userUpdate(PROJECT_ID, "me", requestWithCode);
-        verify(userStore).updateUser(eq(PROJECT_ID), eq("me"), argThat((UserUpdate u) -> "new@example.com".equals(u.getEmail())), eq(true));
+        verify(userStore).updateUser(argThat((UserModel u) -> "me".equals(u.getUserId())), argThat((UserUpdate u) -> "new@example.com".equals(u.getEmail())), eq(true));
         verify(notificationService).onEmailChanged(any(), any(), eq(OWN_EMAIL), eq(true), eq(true));
     }
 
@@ -384,7 +384,7 @@ public class UserUpdateTest {
 
     private UserUpdate update(String userId) {
         ArgumentCaptor<UserUpdate> captor = ArgumentCaptor.forClass(UserUpdate.class);
-        verify(userStore).updateUser(eq(PROJECT_ID), eq(userId), captor.capture(), anyBoolean());
+        verify(userStore).updateUser(argThat((UserModel u) -> userId.equals(u.getUserId())), captor.capture(), anyBoolean());
         return captor.getValue();
     }
 
@@ -400,7 +400,7 @@ public class UserUpdateTest {
     }
 
     private void assertNotUpdated() {
-        verify(userStore, never()).updateUser(any(), any(), any(UserUpdate.class), anyBoolean());
+        verify(userStore, never()).updateUser(any(), any(UserUpdate.class), anyBoolean());
         verify(userStore, never()).updateUser(any(), any(), any(UserUpdateAdmin.class));
     }
 

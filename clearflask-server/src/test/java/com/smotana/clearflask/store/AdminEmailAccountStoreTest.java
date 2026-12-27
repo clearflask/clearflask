@@ -20,6 +20,9 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import static org.junit.Assert.*;
 import static org.mockito.Mockito.*;
@@ -54,6 +57,41 @@ public class AdminEmailAccountStoreTest extends AbstractTest {
         assertEquals(Boolean.TRUE, verified.getEmailVerified());
         assertEquals(Boolean.TRUE, store.getAccount("owner", false).orElseThrow().getEmailVerified());
         assertEquals("owner", store.getAccountByEmail("OWNER@example.com").orElseThrow().getAccountId());
+    }
+    @Test public void verifyingReplacesOriginalSpelling() {
+        seed("owner", "Owner@Example.com", null); seed("other", "other@example.com", true);
+        var schema = singleTable.parseTableSchema(AccountStore.AccountEmail.class);
+        for (String email : new String[]{"Owner@Example.com", "owner@example.com"}) {
+            schema.table().putItem(schema.toItem(new AccountStore.AccountEmail(email, "owner")));
+        }
+        schema.table().putItem(schema.toItem(new AccountStore.AccountEmail("other@example.com", "other")));
+        // Accounts verified earlier have both
+        List<String> listed = new ArrayList<>();
+        store.listAllAccounts(account -> listed.add(account.getAccountId()));
+        assertEquals(ImmutableSet.of("owner", "other"), ImmutableSet.copyOf(listed));
+
+        store.verifyEmail("owner", "Owner@Example.com");
+        assertNull(schema.table().getItem(schema.primaryKey(Map.of("email", "Owner@Example.com"))));
+        assertEquals("owner", store.getAccountByEmail("Owner@Example.com").orElseThrow().getAccountId());
+    }
+    @Test public void passwordIsOnlyReplacedIfUnchanged() {
+        AccountStore.Account account = seed("owner", "owner@example.com", true).toBuilder().password("legacy").build();
+        var schema = singleTable.parseTableSchema(AccountStore.Account.class);
+        schema.table().putItem(schema.toItem(account));
+        assertEquals("upgraded", store.rehashPassword("owner", "legacy", "upgraded").orElseThrow().getPassword());
+        assertFalse(store.rehashPassword("owner", "legacy", "late").isPresent());
+
+        AccountStore.Account loaded = store.getAccount("owner", false).orElseThrow();
+        AccountStore.AccountSession session = store.createSession(loaded, Instant.now().plusSeconds(1000).getEpochSecond());
+        AccountStore.Account reset = store.resetPassword(loaded, "reset").orElseThrow();
+        assertFalse(store.updatePassword(loaded, "late", Optional.of(session.getSessionId())).isPresent());
+        assertFalse(store.updatePassword(reset.toBuilder().passwordResetGeneration(null).build(), "late", Optional.empty()).isPresent());
+        assertEquals("reset", store.getAccount("owner", false).orElseThrow().getPassword());
+        assertEquals("changed", store.updatePassword(reset, "changed", Optional.empty()).orElseThrow().getPassword());
+
+        AccountStore.Account oauth = seed("oauth", "oauth@example.com", true);
+        assertEquals("first", store.updatePassword(oauth, "first", Optional.empty()).orElseThrow().getPassword());
+        assertFalse(store.updatePassword(oauth, "second", Optional.empty()).isPresent());
     }
     @Test public void signupRequirementPersistsWithoutBeingInferredFromVerificationFlag() {
         AccountStore.Account account = seed("owner", "owner@example.com", false).toBuilder()

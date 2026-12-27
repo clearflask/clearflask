@@ -94,13 +94,22 @@ public interface AccountStore {
     Account updatePassword(String accountId, String password, Optional<String> sessionToLeaveOpt);
 
     /**
+     * Same, unless the password was changed or reset since the given account was loaded.
+     */
+    Optional<Account> updatePassword(Account expectedAccount, String password, Optional<String> sessionToLeaveOpt);
+
+    /**
      * Updates the verified credentials and invalidates the account's outstanding reset links. Also drops the API key of
      * an account with an unverified email, since someone other than the owner of the mailbox may have set it.
      */
     Optional<Account> resetPassword(Account expectedAccount, String passwordHash);
 
-    /** Replaces the stored hash without touching sessions; for upgrading the hash scheme after a successful login. */
-    Account rehashPassword(String accountId, String passwordHash);
+    /**
+     * Replaces the stored hash without touching sessions; for upgrading the hash scheme after a successful login.
+     *
+     * @return Empty if the password is no longer the verified one
+     */
+    Optional<Account> rehashPassword(String accountId, String verifiedPasswordHash, String passwordHash);
 
     AccountAndIndexingFuture updateEmail(String accountId, String emailNew, String sessionIdToLeave);
 

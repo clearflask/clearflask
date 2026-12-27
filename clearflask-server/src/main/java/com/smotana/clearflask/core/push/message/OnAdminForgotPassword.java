@@ -38,6 +38,23 @@ public class OnAdminForgotPassword {
                 + "\n\nIf you didn't request this, you can safely ignore this email."
                 + "\n\nClearFlask Team")
         String contentText();
+
+        @DefaultValue("How to sign in to ClearFlask")
+        String oauthSubjectTemplate();
+
+        @DefaultValue("<p>Hi __NAME__,</p>"
+                + "<p>We received a request to reset your ClearFlask password, but your account does not have one. You sign in with Google or GitHub instead.</p>"
+                + "<p>Click the button below and choose the one you signed up with.</p>"
+                + "<p>If you didn't request this, you can safely ignore this email.</p>"
+                + "<p>ClearFlask Team</p>")
+        String oauthContentHtml();
+
+        @DefaultValue("Hi __NAME__,"
+                + "\n\nWe received a request to reset your ClearFlask password, but your account does not have one. You sign in with Google or GitHub instead."
+                + "\n\nOpen the link below and choose the one you signed up with."
+                + "\n\nIf you didn't request this, you can safely ignore this email."
+                + "\n\nClearFlask Team")
+        String oauthContentText();
     }
 
     @Inject
@@ -48,23 +65,27 @@ public class OnAdminForgotPassword {
     private EmailTemplates emailTemplates;
 
     public Email email(Account account, String link, String resetToken) {
-
-        String subject = config.subjectTemplate();
-        String contentHtml = config.contentHtml();
-        String contentText = config.contentText();
-
-        String nameSanitized = emailTemplates.nameForEmail(account.getName());
         // In the fragment, so the token is not sent to servers or included in referrers
         String fullLink = link + "#token=" + URLEncoder.encode(resetToken, StandardCharsets.UTF_8);
+        return email(account, config.subjectTemplate(), config.contentHtml(), config.contentText(), "Reset Password", fullLink, "ADMIN_FORGOT_PASSWORD");
+    }
+
+    /** Sent instead if the account only signs in with a provider. */
+    public Email emailOauth(Account account, String link) {
+        return email(account, config.oauthSubjectTemplate(), config.oauthContentHtml(), config.oauthContentText(), "Sign in", link, "ADMIN_FORGOT_PASSWORD_OAUTH");
+    }
+
+    private Email email(Account account, String subject, String contentHtml, String contentText, String buttonText, String buttonUrl, String typeTag) {
+        String nameSanitized = emailTemplates.nameForEmail(account.getName());
         String templateHtml = emailTemplates.render(emailTemplates.getNotificationNoUnsubTemplateHtml().replace("__CONTENT__", contentHtml), ImmutableMap.<String, String>builder()
                 .put("__NAME__", emailTemplates.escapeHtml(nameSanitized))
-                .put("__BUTTON_TEXT__", "Reset Password")
-                .put("__BUTTON_URL__", fullLink)
+                .put("__BUTTON_TEXT__", buttonText)
+                .put("__BUTTON_URL__", buttonUrl)
                 .build());
         String templateText = emailTemplates.render(emailTemplates.getNotificationNoUnsubTemplateText().replace("__CONTENT__", contentText), ImmutableMap.<String, String>builder()
                 .put("__NAME__", nameSanitized)
-                .put("__BUTTON_TEXT__", "Reset Password")
-                .put("__BUTTON_URL__", fullLink)
+                .put("__BUTTON_TEXT__", buttonText)
+                .put("__BUTTON_URL__", buttonUrl)
                 .build());
 
         return new Email(
@@ -73,7 +94,7 @@ public class OnAdminForgotPassword {
                 templateHtml,
                 templateText,
                 account.getAccountId(),
-                "ADMIN_FORGOT_PASSWORD"
+                typeTag
         );
     }
 

@@ -52,6 +52,8 @@ public interface UserStore {
 
     Optional<UserModel> getUser(String projectId, String userId);
 
+    Optional<UserModel> getUser(String projectId, String userId, boolean consistentRead);
+
     ImmutableMap<String, UserModel> getUsers(String projectId, ImmutableCollection<String> userIds);
 
     Optional<UserModel> getUserByIdentifier(String projectId, IdentifierType type, String identifier);
@@ -76,6 +78,11 @@ public interface UserStore {
     UserAndIndexingFuture updateUser(String projectId, String userId, UserUpdate updates, boolean newEmailVerified);
 
     /**
+     * Same, but refuses to change the password if the way the user signs in was changed since the given user was loaded.
+     */
+    UserAndIndexingFuture updateUser(UserModel expectedUser, UserUpdate updates, boolean newEmailVerified);
+
+    /**
      * Call once an account lost access to the project. Revokes links sent earlier and remembers what the account's user
      * was, see {@link UserModel#getFormerModGuid()} and {@link UserModel#getFormerAccountId()}.
      */
@@ -83,8 +90,12 @@ public interface UserStore {
 
     UserModel userVoteUpdateBloom(String projectId, String userId, String ideaId);
 
-    /** Replaces the stored password hash without any other side effect; for upgrading the hash scheme after a successful login. */
-    UserModel rehashPassword(String projectId, String userId, String passwordHash);
+    /**
+     * Replaces the stored password hash without any other side effect; for upgrading the hash scheme after a successful login.
+     *
+     * @return Empty if the password is no longer the verified one
+     */
+    Optional<UserModel> rehashPassword(String projectId, String userId, String verifiedPasswordHash, String passwordHash);
 
     UserModel userCommentVoteUpdateBloom(String projectId, String userId, String commentId);
 

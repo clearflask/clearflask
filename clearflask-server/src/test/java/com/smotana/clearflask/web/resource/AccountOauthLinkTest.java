@@ -5,17 +5,22 @@ package com.smotana.clearflask.web.resource;
 import com.google.common.collect.ImmutableSet;
 import com.smotana.clearflask.api.model.AccountBindAdmin;
 import com.smotana.clearflask.api.model.AccountBindAdminOauthToken;
+import com.smotana.clearflask.api.model.AccountForgotPassword;
+import com.smotana.clearflask.api.model.AccountLogin;
 import com.smotana.clearflask.api.model.AccountUpdateAdmin;
 import com.smotana.clearflask.api.model.SubscriptionStatus;
 import com.smotana.clearflask.billing.PlanStore;
 import com.smotana.clearflask.core.ServiceInjector.Environment;
+import com.smotana.clearflask.core.push.NotificationService;
 import com.smotana.clearflask.security.ClearFlaskSso;
 import com.smotana.clearflask.security.limiter.Limit;
 import com.smotana.clearflask.store.AccountStore;
 import com.smotana.clearflask.store.AccountStore.Account;
+import com.smotana.clearflask.store.TokenVerifyStore;
 import com.smotana.clearflask.util.ChatwootUtil;
 import com.smotana.clearflask.util.IntercomUtil;
 import com.smotana.clearflask.util.OAuthUtil;
+import com.smotana.clearflask.util.PasswordUtil;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.security.AdminEmailVerification;
@@ -23,6 +28,7 @@ import com.smotana.clearflask.web.security.AuthCookie;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext.ExtendedPrincipal;
 import com.smotana.clearflask.web.security.RegistrationCaptcha;
+import com.smotana.clearflask.web.security.Sanitizer;
 import com.smotana.clearflask.web.security.SuperAdminPredicate;
 import org.junit.Before;
 import org.junit.Test;
@@ -39,9 +45,11 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -52,6 +60,9 @@ public class AccountOauthLinkTest {
     private final AccountStore accounts = mock(AccountStore.class);
     private final AuthCookie authCookie = mock(AuthCookie.class);
     private final ExtendedPrincipal principal = mock(ExtendedPrincipal.class);
+    private final PasswordUtil passwords = mock(PasswordUtil.class);
+    private final TokenVerifyStore tokens = mock(TokenVerifyStore.class);
+    private final NotificationService notifications = mock(NotificationService.class);
     private final AccountResource resource = new AccountResource();
 
     @Before
@@ -63,9 +74,11 @@ public class AccountOauthLinkTest {
         ExtendedSecurityContext context = mock(ExtendedSecurityContext.class);
         when(context.getUserPrincipal()).thenReturn(principal);
         resource.securityContext = context;
+        resource.sanitizer = mock(Sanitizer.class);
         AccountResource.Config config = mock(AccountResource.Config.class);
         when(config.oauthGithubClientId()).thenReturn("github");
         when(config.sessionExpiry()).thenReturn(Duration.ofDays(1));
+        when(config.sessionRenewIfExpiringIn()).thenReturn(Duration.ZERO);
         AdminEmailVerification verification = mock(AdminEmailVerification.class);
         when(verification.mode()).thenReturn(AdminEmailVerification.Mode.optional);
         ClearFlaskSso sso = mock(ClearFlaskSso.class);
@@ -87,6 +100,9 @@ public class AccountOauthLinkTest {
         inject("superAdminPredicate", mock(SuperAdminPredicate.class));
         inject("adminEmailVerification", verification);
         inject("cfSso", sso);
+        inject("passwordUtil", passwords);
+        inject("tokenVerifyStore", tokens);
+        inject("notificationService", notifications);
         inject("planStore", plans);
         inject("intercomUtil", intercom);
         inject("chatwootUtil", chatwoot);
@@ -121,6 +137,61 @@ public class AccountOauthLinkTest {
     }
 
     @Test
+    public void providerReplacesAccountSignedInAlready() {
+        login(account("hash", "other-guid", null).toBuilder().accountId("other").build());
+        when(accounts.getAccountByOauthGuid("guid")).thenReturn(Optional.of(account("hash", "guid", null)));
+        when(accounts.getAccount("owner", false)).thenReturn(Optional.of(account("hash", "guid", null)));
+        assertEquals("owner", signInWithGitHub().getAccountId());
+        verify(authCookie).setAuthCookie(any(), any(), any(), eq("new"), anyLong());
+    }
+
+    @Test
+    public void accountWithoutPasswordIsToldToUseItsProvider() {
+        Account account = account(null, "google-guid", null).toBuilder().emailVerified(null).build();
+        when(accounts.getAccountByEmail(EMAIL)).thenReturn(Optional.of(account));
+        ApiException ex = assertThrows(ApiException.class, this::signInWithGitHub);
+        assertEquals(Response.Status.CONFLICT, ex.getStatus());
+        assertTrue(ex.getUserFacingMessageOpt().get(), ex.getUserFacingMessageOpt().get().contains("different provider"));
+
+        when(tokens.tryAcquireRecoveryEmail(EMAIL)).thenReturn(true, false);
+        resource.accountForgotPassword(new AccountForgotPassword(EMAIL));
+        resource.accountForgotPassword(new AccountForgotPassword(EMAIL));
+        verify(notifications, times(1)).onAdminForgotPasswordOauth(account);
+        verify(notifications, never()).onAdminForgotPassword(any(), any());
+    }
+
+    @Test
+    public void sessionIsNotIssuedIfPasswordChangesDuringLogin() {
+        AccountLogin login = new AccountLogin(EMAIL, "password");
+        Account account = account("hash", null, null);
+        when(accounts.getAccountByEmail(EMAIL)).thenReturn(Optional.of(account));
+        when(passwords.verify(any(), eq("password"), eq(EMAIL), eq("hash"))).thenReturn(true);
+        when(passwords.verify(any(), eq("password"), eq(EMAIL), eq("upgraded"))).thenReturn(true);
+        when(passwords.needsRehash("hash")).thenReturn(true);
+        when(accounts.rehashPassword(any(), any(), any())).thenReturn(Optional.empty());
+
+        when(accounts.getAccount("owner", false)).thenReturn(Optional.of(account("new-hash", null, "generation")));
+        ApiException ex = assertThrows(ApiException.class, () -> resource.accountLoginAdmin(login));
+        assertEquals(Response.Status.UNAUTHORIZED, ex.getStatus());
+        verify(accounts).revokeSession("new");
+        verify(authCookie, never()).setAuthCookie(any(), any(), any(), any(), anyLong());
+
+        // Another login has upgraded the hash of the same password
+        when(accounts.getAccount("owner", false)).thenReturn(Optional.of(account("upgraded", null, null)));
+        assertEquals("owner", resource.accountLoginAdmin(login).getAccountId());
+    }
+
+    @Test
+    public void passwordIsNotChangedAfterReset() {
+        Account account = account("hash", null, null);
+        login(account);
+        when(accounts.updatePassword(eq(account), any(), any())).thenReturn(Optional.empty());
+        ApiException ex = assertThrows(ApiException.class, () ->
+                resource.accountUpdateAdmin(AccountUpdateAdmin.builder().password("mine").build()));
+        assertEquals(Response.Status.CONFLICT, ex.getStatus());
+    }
+
+    @Test
     public void invitationIsViewedWithoutCaptcha() throws Exception {
         assertEquals(-1, AccountResource.class.getMethod("accountViewInvitationAdmin", String.class)
                 .getAnnotation(Limit.class).challengeAfter());
@@ -143,7 +214,7 @@ public class AccountOauthLinkTest {
 
     private void login(Account account) {
         when(principal.getAuthenticatedAccountIdOpt()).thenReturn(Optional.of("owner"));
-        when(principal.getAccountSessionOpt()).thenReturn(Optional.of(new AccountStore.AccountSession("current", "owner", EMAIL, 1L)));
+        when(principal.getAccountSessionOpt()).thenReturn(Optional.of(new AccountStore.AccountSession("current", "owner", EMAIL, Long.MAX_VALUE)));
         when(accounts.getAccount("owner", false)).thenReturn(Optional.of(account));
     }
 
