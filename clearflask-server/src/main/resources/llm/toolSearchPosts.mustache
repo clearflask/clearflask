@@ -1,7 +1,3 @@
-{{^posts}}
-No results found based on the provided criteria
-{{/posts}}
-{{#posts}}
 *{{post.title}}*
 postId:{{post.ideaId}}
 created:{{post.created}}
@@ -23,11 +19,16 @@ voters:{{.}}
 {{#post.voteValue}}
 voteValue:{{.}}
 {{/post.voteValue}}
+{{#post.funded}}
+funded:{{.}}
+{{/post.funded}}
+{{#post.fundersCount}}
+funders:{{.}}
+{{/post.fundersCount}}
+{{#post.expressionsValue}}
+reactionsValue:{{.}}
+{{/post.expressionsValue}}
 {{#post.response}}
-response:{{post.response}}
-responseAuthor:userId:{{post.responseAuthorUserId}} name:"{{post.responseAuthorName}}" isMod
+response:{{responseAsText}}
+responseAuthor:{{#post.responseAuthorUserId}}userId:{{.}} {{/post.responseAuthorUserId}}{{#post.responseAuthorName}}name:"{{.}}" {{/post.responseAuthorName}}isMod
 {{/post.response}}
-{{^-last}}
----
-{{/-last}}
-{{/posts}}
