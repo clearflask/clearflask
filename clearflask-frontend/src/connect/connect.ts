@@ -186,7 +186,6 @@ function addAcmeRoute(server) {
       console.log('Challenge failed for key', key, response);
       res.status(500);
       res.send('Internal server error');
-      throw response;
     }
   }
   );
