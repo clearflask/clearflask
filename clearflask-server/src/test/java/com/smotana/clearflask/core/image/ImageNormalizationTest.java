@@ -47,8 +47,6 @@ public class ImageNormalizationTest extends AbstractTest {
     @Parameterized.Parameters(name = "{0}")
     public static Iterable<String> data() {
         return ImmutableList.of(
-                "smotana-logo-master.svg",
-                "favicon.ico",
                 "example.png",
                 "profile.jpg",
                 "example.jpeg",

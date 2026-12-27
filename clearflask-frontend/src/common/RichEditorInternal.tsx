@@ -413,6 +413,7 @@ class RichEditorQuill extends React.Component<PropsQuill & Omit<InputProps, 'onC
     return (
       <Dropzone
         ref={this.dropzoneRef}
+        accept="image/png,image/jpeg,image/gif"
         maxSize={10 * 1024 * 1024}
         multiple
         noClick

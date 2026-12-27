@@ -26,6 +26,9 @@ import LoadingPage from '../LoadingPage';
 import TimeAgoI18n from '../utils/TimeAgoI18n';
 import { PanelTitle } from './Panel';
 
+/** Formats accepted by the server */
+const UPLOAD_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif'];
+
 const styles = (theme: Theme) => createStyles({
   settings: {
     minWidth: 400,
@@ -910,8 +913,8 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
       if (!file) return;
 
       // Validate file type
-      if (!file.type.startsWith('image/')) {
-        this.props.enqueueSnackbar('Please select an image file', { variant: 'error' });
+      if (!UPLOAD_IMAGE_TYPES.includes(file.type)) {
+        this.props.enqueueSnackbar('Please select a PNG, JPEG or GIF image', { variant: 'error' });
         return;
       }
 
@@ -997,7 +1000,7 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
         <input
           ref={fileInputRef}
           type="file"
-          accept="image/*"
+          accept={UPLOAD_IMAGE_TYPES.join(',')}
           className={this.props.classes.hiddenInput}
           onChange={(e) => handleFileSelect(e.target.files?.[0])}
         />
@@ -1034,8 +1037,8 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
       if (!file) return;
 
       // Validate file type
-      if (!file.type.startsWith('image/')) {
-        this.props.enqueueSnackbar('Please select an image file', { variant: 'error' });
+      if (!UPLOAD_IMAGE_TYPES.includes(file.type)) {
+        this.props.enqueueSnackbar('Please select a PNG, JPEG or GIF image', { variant: 'error' });
         return;
       }
 
@@ -1179,7 +1182,7 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept="image/*"
+                  accept={UPLOAD_IMAGE_TYPES.join(',')}
                   className={this.props.classes.hiddenInput}
                   onChange={(e) => handleFileSelect(e.target.files?.[0])}
                 />

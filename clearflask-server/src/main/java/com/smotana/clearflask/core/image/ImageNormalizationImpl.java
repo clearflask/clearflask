@@ -21,7 +21,11 @@ import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.Iterator;
+import java.util.Optional;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 
 @Slf4j
 public class ImageNormalizationImpl implements ImageNormalization {
@@ -47,12 +51,35 @@ public class ImageNormalizationImpl implements ImageNormalization {
          */
         @DefaultValue("25000000")
         long maxPixels();
+
+        /**
+         * The JPEG decoder walks the whole image once per scan, so decoding time grows with this number. Progressive
+         * files have about 10 scans, plus a few for embedded thumbnails.
+         */
+        @DefaultValue("50")
+        int maxJpegScans();
+
+        /** Bounds the memory and CPU taken by decoding, across all uploads. */
+        @DefaultValue("2")
+        int maxConcurrentDecodes();
+
+        /** How long an upload waits for its turn to be decoded before it is refused. */
+        @DefaultValue("PT10S")
+        Duration decodeWaitTimeout();
     }
 
     private static final String COMMENT_INDEX = "comment";
+    private static final int BITS_PER_PIXEL_BASELINE = 32;
 
     @Inject
     private Config config;
+
+    private Semaphore decodeSemaphore;
+
+    @Inject
+    private void setup() {
+        decodeSemaphore = new Semaphore(config.maxConcurrentDecodes(), true);
+    }
 
     @Override
     public Image normalize(byte[] imgBytes) throws ApiException {
@@ -61,22 +88,47 @@ public class ImageNormalizationImpl implements ImageNormalization {
 
     @Override
     public Image normalize(byte[] imgBytes, double maxWidth, double maxHeight) throws ApiException {
+        String format = detectFormat(imgBytes)
+                .orElseThrow(() -> new ApiException(Response.Status.UNSUPPORTED_MEDIA_TYPE, "Unsupported format, must be PNG, JPEG or GIF"));
+        if ("jpeg".equals(format) && countJpegScans(imgBytes) > config.maxJpegScans()) {
+            throw new ApiException(Response.Status.UNSUPPORTED_MEDIA_TYPE, "Image is too complex");
+        }
+
+        try {
+            if (!decodeSemaphore.tryAcquire(config.decodeWaitTimeout().toMillis(), TimeUnit.MILLISECONDS)) {
+                throw new ApiException(Response.Status.SERVICE_UNAVAILABLE, "Too many images are being processed, please try again");
+            }
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new ApiException(Response.Status.SERVICE_UNAVAILABLE, "Interrupted while processing image", ex);
+        }
+        try {
+            return decode(imgBytes, format, maxWidth, maxHeight);
+        } finally {
+            decodeSemaphore.release();
+        }
+    }
+
+    private Image decode(byte[] imgBytes, String format, double maxWidth, double maxHeight) {
+        ImageReader imageReader = ImageIO.getImageReadersByFormatName(format).next();
         try (ByteArrayInputStream bais = new ByteArrayInputStream(imgBytes);
              ImageInputStream iis = ImageIO.createImageInputStream(bais)) {
-            Iterator<ImageReader> imageReaders = ImageIO.getImageReaders(iis);
-            if (!imageReaders.hasNext()) {
-                throw new ApiException(Response.Status.UNSUPPORTED_MEDIA_TYPE, "Unsupported format");
-            }
-            ImageReader imageReader = imageReaders.next();
-            String format = imageReader.getFormatName();
-            imageReader.setInput(iis);
+            // Metadata is not used, and PNG text chunks are compressed without a bound on their inflated size
+            imageReader.setInput(iis, false, true);
             int numImages = imageReader.getNumImages(true);
 
             if (numImages < 1) {
                 throw new ApiException(Response.Status.UNSUPPORTED_MEDIA_TYPE, "Empty image");
             }
             long pixels = (long) imageReader.getWidth(0) * (long) imageReader.getHeight(0);
-            if (pixels > config.maxPixels()) {
+            // The pixel limit assumes 4 bytes per pixel, a 16-bit PNG takes twice that
+            Iterator<ImageTypeSpecifier> imageTypes = imageReader.getImageTypes(0);
+            int bitsPerPixel = imageTypes.hasNext()
+                    ? Math.max(BITS_PER_PIXEL_BASELINE, imageTypes.next().getColorModel().getPixelSize())
+                    : BITS_PER_PIXEL_BASELINE;
+            // One image may take at most a quarter of the heap, which is as little as 256MB on small installs
+            long maxPixels = Math.min(config.maxPixels(), Runtime.getRuntime().maxMemory() / 4 / (BITS_PER_PIXEL_BASELINE / 8));
+            if (pixels > maxPixels * BITS_PER_PIXEL_BASELINE / bitsPerPixel) {
                 throw new ApiException(Response.Status.UNSUPPORTED_MEDIA_TYPE, "Image dimensions are too large");
             }
             if ("gif".equals(format) && numImages > 1 && config.keepGifsAsIs()) {
@@ -86,7 +138,52 @@ public class ImageNormalizationImpl implements ImageNormalization {
             }
         } catch (IOException ex) {
             throw new ApiException(Response.Status.UNSUPPORTED_MEDIA_TYPE, "Corrupted image", ex);
+        } finally {
+            imageReader.dispose();
         }
+    }
+
+    /**
+     * Only formats whose decoded size is known from the header are accepted. Others on the classpath are not: SVG
+     * expands references without a limit, ICO and BMP can embed a PNG of any size, TIFF allocates by tile size. Matched
+     * by magic bytes so that no other registered reader ever sees the data.
+     */
+    private static Optional<String> detectFormat(byte[] imgBytes) {
+        if (startsWith(imgBytes, 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n')) {
+            return Optional.of("png");
+        } else if (startsWith(imgBytes, 0xFF, 0xD8, 0xFF)) {
+            return Optional.of("jpeg");
+        } else if (startsWith(imgBytes, 'G', 'I', 'F', '8')) {
+            return Optional.of("gif");
+        } else {
+            return Optional.empty();
+        }
+    }
+
+    private static boolean startsWith(byte[] bytes, int... prefix) {
+        if (bytes.length < prefix.length) {
+            return false;
+        }
+        for (int i = 0; i < prefix.length; i++) {
+            if ((bytes[i] & 0xFF) != prefix[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Counts start of scan markers anywhere in the file instead of walking its segments, which could disagree with the
+     * decoder on malformed input. Compressed data never contains the marker.
+     */
+    private static int countJpegScans(byte[] imgBytes) {
+        int scans = 0;
+        for (int i = 0; i < imgBytes.length - 1; i++) {
+            if (imgBytes[i] == (byte) 0xFF && imgBytes[i + 1] == (byte) 0xDA) {
+                scans++;
+            }
+        }
+        return scans;
     }
 
     /**
