@@ -176,14 +176,17 @@ public class GitHubResource {
         switch (eventType) {
             case "issues":
                 GHEventPayload.Issue issue = parseEventPayload(installation.getClient(), payload, GHEventPayload.Issue.class);
+                checkRepository(issue, repositoryId, eventGuid);
                 gitHubStore.ghIssueEvent(project, issue);
                 break;
             case "issue_comment":
                 GHEventPayload.IssueComment issueComment = parseEventPayload(installation.getClient(), payload, GHEventPayload.IssueComment.class);
+                checkRepository(issueComment, repositoryId, eventGuid);
                 gitHubStore.ghIssueCommentEvent(project, issueComment, payload);
                 break;
             case "release":
                 GHEventPayload.Release release = parseEventPayload(installation.getClient(), payload, GHEventPayload.Release.class);
+                checkRepository(release, repositoryId, eventGuid);
                 gitHubStore.ghReleaseEvent(project, release, payload);
                 break;
             case "ping":
@@ -220,6 +223,18 @@ public class GitHubResource {
     private void checkSignature(String payload, String eventGuid) {
         String signature = Strings.nullToEmpty(request.getHeader(GITHUB_SIGNATURE_HEADER));
         GitHubSignatureVerifier.verifySignature(payload, signature, config.webhookSecret(), eventGuid);
+    }
+
+    /**
+     * All repository webhooks share one secret, so a valid signature does not prove which repository sent the event.
+     */
+    private void checkRepository(GHEventPayload event, long repositoryId, String eventGuid) {
+        if (event.getRepository() == null || event.getRepository().getId() != repositoryId) {
+            if (LogUtil.rateLimitAllowLog("github-resource-repository-mismatch")) {
+                log.warn("GitHub event is not for the linked repository {} guid {}", repositoryId, eventGuid);
+            }
+            throw new BadRequestException("Repository mismatch");
+        }
     }
 
     private String getEventType(String eventGuid) {

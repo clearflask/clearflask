@@ -8,6 +8,7 @@ import com.smotana.clearflask.api.model.EmailSignup;
 import com.smotana.clearflask.api.model.NotificationMethods;
 import com.smotana.clearflask.api.model.Onboarding;
 import com.smotana.clearflask.store.ProjectStore.Project;
+import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.store.UserStore.UserModel;
 
 import java.time.Instant;
@@ -44,8 +45,7 @@ public class ProjectAccess {
     public static Admission check(Project project, UserModel user) {
         if (!isPrivate(project)
                 || user.getIsMod() == Boolean.TRUE
-                // Vouched for by SSO, OAuth or an account
-                || !Strings.isNullOrEmpty(user.getSsoGuid())) {
+                || isVouchedFor(user)) {
             return Admission.ADMITTED;
         }
         NotificationMethods methods = project.getVersionedConfigAdmin().getConfig().getUsers().getOnboarding().getNotificationMethods();
@@ -66,17 +66,40 @@ public class ProjectAccess {
         if (emailSignup == null) {
             return Admission.REFUSED;
         }
-        List<String> allowedDomains = emailSignup.getAllowedDomains();
-        if (allowedDomains != null) {
-            String domain = user.getEmail().substring(user.getEmail().lastIndexOf('@') + 1);
-            if (allowedDomains.stream().noneMatch(domain::equalsIgnoreCase)) {
-                return Admission.REFUSED;
-            }
+        if (!isDomainAllowed(emailSignup, user.getEmail())) {
+            return Admission.REFUSED;
         }
-        boolean verificationRequired = allowedDomains != null
+        boolean verificationRequired = emailSignup.getAllowedDomains() != null
                 || EmailSignup.VerificationEnum.REQUIRED.equals(emailSignup.getVerification());
         return verificationRequired && !user.hasProvenEmail()
                 ? Admission.EMAIL_UNVERIFIED : Admission.ADMITTED;
+    }
+
+    /** By SSO, OAuth or an account. A guid given by an import only identifies the author of imported content. */
+    private static boolean isVouchedFor(UserModel user) {
+        return !Strings.isNullOrEmpty(user.getSsoGuid())
+                // Before this was tracked, an import may have replaced the guid of an existing member
+                && (user.getImportedOnly() == null || !UserStore.IMPORTED_SSO_GUID_PATTERN.matcher(user.getSsoGuid()).matches());
+    }
+
+    /**
+     * Users created by an integration as the author of imported content may only sign in if they could have signed up
+     * with that email themselves.
+     */
+    public static boolean canImportedUserSignIn(Project project, UserModel user) {
+        EmailSignup emailSignup = project.getVersionedConfigAdmin().getConfig().getUsers().getOnboarding().getNotificationMethods().getEmail();
+        return !Strings.isNullOrEmpty(user.getEmail())
+                && emailSignup != null
+                && emailSignup.getMode() != EmailSignup.ModeEnum.LOGINONLY
+                && isDomainAllowed(emailSignup, user.getEmail());
+    }
+
+    public static boolean isDomainAllowed(EmailSignup emailSignup, String email) {
+        if (emailSignup.getAllowedDomains() == null) {
+            return true;
+        }
+        String domain = email.substring(email.lastIndexOf('@') + 1);
+        return emailSignup.getAllowedDomains().stream().anyMatch(domain::equalsIgnoreCase);
     }
 
     /** Whether a config change makes the project private or narrows who may sign in to a private project. */

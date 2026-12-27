@@ -62,13 +62,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertNotEquals;
-import static org.junit.Assert.assertNotNull;
-import static org.junit.Assert.assertNull;
-import static org.junit.Assert.assertThrows;
-import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.*;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.*;
 
@@ -642,6 +636,62 @@ public class UserEmailLinkTest extends AbstractTest {
         createUser(false);
     }
 
+    @Test(timeout = 20_000L)
+    public void importedAuthorIsMarkedUntilRealSignIn() {
+        UserModel author = importUser("gh-1", EMAIL, true);
+        assertTrue(author.isImportedAuthorOnly());
+        assertEquals(author.getUserId(), importUser("gh-1", EMAIL, true).getUserId());
+        assertTrue(reload(author).isImportedAuthorOnly());
+        // Another integration recognizing the same email is still not a sign in
+        assertEquals(author.getUserId(), importUser("gl-1", EMAIL, false).getUserId());
+        assertTrue(reload(author).isImportedAuthorOnly());
+
+        assertEquals(author.getUserId(), sso("guid", EMAIL, null).get().getUserId());
+        assertFalse(reload(author).isImportedAuthorOnly());
+        // Nor does it take the membership away again
+        importUser("gh-2", EMAIL, true);
+        assertFalse(reload(author).isImportedAuthorOnly());
+    }
+
+    @Test(timeout = 20_000L)
+    public void existingMemberMatchedByImportStaysMember() {
+        UserModel member = createUser(false);
+        assertEquals(member.getUserId(), importUser("gh-1", EMAIL, true).getUserId());
+        assertEquals("gh-1", reload(member).getSsoGuid());
+        assertFalse(reload(member).isImportedAuthorOnly());
+    }
+
+    @Test(timeout = 20_000L)
+    public void importMatchesModeratorOnlyIfAllowed() {
+        UserModel moderator = createUser(true);
+        UserModel author = importUser("gl-1", EMAIL, false);
+        assertNotEquals(moderator.getUserId(), author.getUserId());
+        assertNull(author.getEmail());
+        assertNull(author.getIsMod());
+        assertEquals(author.getUserId(), importUser("gl-1", EMAIL, false).getUserId());
+
+        assertEquals(moderator.getUserId(), importUser("gh-1", EMAIL, true).getUserId());
+    }
+
+    @Test(timeout = 20_000L)
+    public void importedAuthorsBeforeTrackingAreRecognized() {
+        UserModel untracked = createUser(false).toBuilder().importedOnly(null).build();
+        assertFalse(untracked.isImportedAuthorOnly());
+        assertTrue(untracked.toBuilder().ssoGuid("gh-12").build().isImportedAuthorOnly());
+        assertTrue(untracked.toBuilder().ssoGuid("gl-12").build().isImportedAuthorOnly());
+        assertTrue(untracked.toBuilder().userId("slack-U0123ABC").build().isImportedAuthorOnly());
+        assertTrue(untracked.toBuilder().userId("jira-712020:0a1b-2c3d").build().isImportedAuthorOnly());
+        assertTrue(untracked.toBuilder().userId("jira-qm:0a1b-2c3d:4e5f_6a").build().isImportedAuthorOnly());
+        assertFalse(untracked.toBuilder().userId("jira-expert-x1y2z").build().isImportedAuthorOnly());
+        assertFalse(untracked.toBuilder().ssoGuid("gh-12").emailLastUpdated(Instant.now()).build().isImportedAuthorOnly());
+        assertFalse(untracked.toBuilder().ssoGuid("customer-12").build().isImportedAuthorOnly());
+        assertFalse(untracked.toBuilder().userId("slack-fan-x1y2z").build().isImportedAuthorOnly());
+        assertFalse(untracked.toBuilder().ssoGuid("gh-12").password("hash").build().isImportedAuthorOnly());
+        assertFalse(untracked.toBuilder().ssoGuid("gh-12").emailVerified(true).build().isImportedAuthorOnly());
+        assertFalse(untracked.toBuilder().ssoGuid("gh-12").isMod(true).build().isImportedAuthorOnly());
+        assertFalse(untracked.toBuilder().ssoGuid("gh-12").importedOnly(false).build().isImportedAuthorOnly());
+    }
+
     @Test
     public void sessionIsMarkedOnlyForHostCookies() {
         assertTrue(store.genUserSessionId(true).startsWith(UserStore.HOST_COOKIE_SESSION_ID_PREFIX));
@@ -659,6 +709,14 @@ public class UserEmailLinkTest extends AbstractTest {
     private UserModel createUser(String name, String email, String guid, Boolean emailVerified) {
         return store.createUser(createUserModel(false, email).toBuilder()
                 .name(name).ssoGuid(guid).emailVerified(emailVerified).build()).getUser();
+    }
+
+    private UserModel importUser(String guid, String email, boolean canLinkModerator) {
+        return store.importCreateOrGet(projectId, guid, () -> Optional.of(email), () -> Optional.of("author"), canLinkModerator);
+    }
+
+    private UserModel reload(UserModel user) {
+        return store.getUser(projectId, user.getUserId()).get();
     }
 
     private void assertIdentityRevoked(String guid) {

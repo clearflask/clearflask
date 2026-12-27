@@ -8,6 +8,7 @@ import com.amazonaws.services.dynamodbv2.document.*;
 import com.amazonaws.services.dynamodbv2.document.spec.DeleteItemSpec;
 import com.amazonaws.services.dynamodbv2.document.spec.GetItemSpec;
 import com.amazonaws.services.dynamodbv2.document.spec.QuerySpec;
+import com.amazonaws.services.dynamodbv2.document.spec.PutItemSpec;
 import com.amazonaws.services.dynamodbv2.document.spec.UpdateItemSpec;
 import com.amazonaws.services.dynamodbv2.model.ConditionalCheckFailedException;
 import com.amazonaws.services.dynamodbv2.model.ReturnValue;
@@ -356,6 +357,28 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
                 .upvotes(comment.getUpvotes() + 1).build();
 
         commentSchema.table().putItem(commentSchema.toItem(commentWithVote));
+        return onCommentCreated(commentWithVote);
+    }
+
+    @Override
+    public Optional<CommentAndIndexingFuture<List<Void>>> createCommentAndUpvoteIfNotExists(CommentModel comment) {
+        checkArgument(comment.getParentCommentIds().size() == comment.getLevel());
+
+        CommentModel commentWithVote = comment.toBuilder()
+                .upvotes(comment.getUpvotes() + 1).build();
+        try {
+            commentSchema.table().putItem(new PutItemSpec()
+                    .withItem(commentSchema.toItem(commentWithVote))
+                    .withConditionExpression("attribute_not_exists(#partitionKey)")
+                    .withNameMap(Map.of("#partitionKey", commentSchema.partitionKeyName())));
+        } catch (ConditionalCheckFailedException ex) {
+            return Optional.empty();
+        }
+        voteStore.vote(comment.getProjectId(), comment.getAuthorUserId(), comment.getCommentId(), VoteValue.Upvote);
+        return Optional.of(onCommentCreated(commentWithVote));
+    }
+
+    private CommentAndIndexingFuture<List<Void>> onCommentCreated(CommentModel commentWithVote) {
         Optional<SettableFuture<Void>> parentIndexingFutureOpt = Optional.empty();
         if (commentWithVote.getLevel() > 0) {
             String parentCommentId = commentWithVote.getParentCommentIds().get(commentWithVote.getParentCommentIds().size() - 1);
@@ -755,17 +778,30 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
 
     @Override
     public CommentAndIndexingFuture<Void> updateComment(String projectId, String ideaId, String commentId, Instant updated, CommentUpdate commentUpdate) {
-        CommentModel comment = updateExistingComment(new UpdateItemSpec()
-                .withPrimaryKey(commentSchema.primaryKey(Map.of(
-                        "projectId", projectId,
-                        "ideaId", ideaId,
-                        "commentId", commentId)))
-                .withExpected(new Expected(commentSchema.partitionKeyName()).exists())
-                .withReturnValues(ReturnValue.ALL_NEW)
-                .addAttributeUpdate(new AttributeUpdate("edited")
-                        .put(commentSchema.toDynamoValue("edited", updated)))
-                .addAttributeUpdate(new AttributeUpdate("content")
-                        .put(commentSchema.toDynamoValue("content", commentUpdate.getContent()))));
+        return updateCommentIfNotDeleted(projectId, ideaId, commentId, updated, commentUpdate)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Comment not found"));
+    }
+
+    @Override
+    public Optional<CommentAndIndexingFuture<Void>> updateCommentIfNotDeleted(String projectId, String ideaId, String commentId, Instant updated, CommentUpdate commentUpdate) {
+        CommentModel comment;
+        try {
+            comment = commentSchema.fromItem(commentSchema.table().updateItem(new UpdateItemSpec()
+                            .withPrimaryKey(commentSchema.primaryKey(Map.of(
+                                    "projectId", projectId,
+                                    "ideaId", ideaId,
+                                    "commentId", commentId)))
+                            .withReturnValues(ReturnValue.ALL_NEW)
+                            // Deleting a comment keeps the row but removes the author
+                            .withExpected(new Expected("authorUserId").exists())
+                            .addAttributeUpdate(new AttributeUpdate("edited")
+                                    .put(commentSchema.toDynamoValue("edited", updated)))
+                            .addAttributeUpdate(new AttributeUpdate("content")
+                                    .put(commentSchema.toDynamoValue("content", commentUpdate.getContent()))))
+                    .getItem());
+        } catch (ConditionalCheckFailedException ex) {
+            return Optional.empty();
+        }
 
         SettableFuture<Void> indexingFuture = SettableFuture.create();
         SearchEngine searchEngine = projectStore.getSearchEngineForProject(projectId);
@@ -795,7 +831,7 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
             }
         }
 
-        return new CommentAndIndexingFuture<>(comment, indexingFuture);
+        return Optional.of(new CommentAndIndexingFuture<>(comment, indexingFuture));
     }
 
     @Override

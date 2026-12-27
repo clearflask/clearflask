@@ -815,6 +815,11 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
 
     /** Content of a private project is only sent to users that may access it. */
     private Optional<UserModel> getRecipient(Optional<Project> projectOpt, UserModel user) {
+        if (user.isImportedAuthorOnly()
+                && projectOpt.filter(project -> ProjectAccess.isPrivate(project) && !ProjectAccess.canImportedUserSignIn(project, user)).isPresent()) {
+            log.debug("Not notifying imported author without access, projectId {} userId {}", user.getProjectId(), user.getUserId());
+            return Optional.empty();
+        }
         ProjectAccess.Admission admission = projectOpt.map(project -> ProjectAccess.check(project, user))
                 .orElse(ProjectAccess.Admission.ADMITTED);
         switch (admission) {

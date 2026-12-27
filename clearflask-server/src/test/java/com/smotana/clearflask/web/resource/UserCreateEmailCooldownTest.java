@@ -16,6 +16,7 @@ import com.smotana.clearflask.store.TokenVerifyStore;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.security.Sanitizer;
+import com.smotana.clearflask.web.security.UserBindUtil;
 import org.junit.Before;
 import org.junit.Test;
 
@@ -56,6 +57,10 @@ public class UserCreateEmailCooldownTest {
         when(userStore.getUserByIdentifier(any(), any(), any())).thenReturn(Optional.empty());
         when(tokenVerifyStore.createToken(any(), any(), any())).thenReturn(new TokenVerifyStore.Token("target", "token", 0L));
         resource.sanitizer = mock(Sanitizer.class);
+        UserBindUtil userBindUtil = mock(UserBindUtil.class);
+        when(userBindUtil.canSignIn(any())).thenReturn(true);
+        when(userBindUtil.tryAdmit(any())).thenReturn(true);
+        inject("userBindUtil", userBindUtil);
         inject("antiSpam", mock(AntiSpam.class));
         inject("projectStore", projectStore);
         inject("userStore", userStore);

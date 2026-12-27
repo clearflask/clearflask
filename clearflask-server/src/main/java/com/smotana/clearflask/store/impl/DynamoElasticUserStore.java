@@ -1460,7 +1460,8 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
         Optional<UserModel> userModelOpt = createOrGet(projectId, guid, () -> emailOpt, () -> nameOpt, false,
                 existingUser -> emailVerifiedOpt.orElse(existingUser.getIsMod() != Boolean.TRUE),
                 emailVerifiedOpt.orElse(null),
-                Optional.of(isAccessReset));
+                Optional.of(isAccessReset),
+                false);
         if (userModelOpt.isEmpty()) {
             if (LogUtil.rateLimitAllowLog("ssoCreateOrGet-email-link-refused")) {
                 log.warn("SSO token refused, email belongs to an existing user and is not verified, projectId {}", projectId);
@@ -1524,7 +1525,8 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                 false,
                 existingUser -> result.isEmailVerified(),
                 result.isEmailVerified(),
-                Optional.of(new AtomicBoolean()))
+                Optional.of(new AtomicBoolean()),
+                false)
                 .orElseThrow(() -> new ApiException(Response.Status.CONFLICT,
                         "User with your email already exists, please sign in using your email instead"));
     }
@@ -1555,8 +1557,27 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
 
     @Override
     public UserModel createOrGet(String projectId, String guid, Supplier<Optional<String>> emailOptSupplier, Supplier<Optional<String>> nameOptSupplier, boolean isMod) {
-        return createOrGet(projectId, guid, emailOptSupplier, nameOptSupplier, isMod, existingUser -> true, null, Optional.empty())
+        return createOrGet(projectId, guid, emailOptSupplier, nameOptSupplier, isMod, existingUser -> true, null, Optional.empty(), false)
                 .orElseThrow();
+    }
+
+    @Override
+    public UserModel importCreateOrGet(String projectId, String guid, Supplier<Optional<String>> emailOptSupplier, Supplier<Optional<String>> nameOptSupplier, boolean canLinkModerator) {
+        return createOrGet(projectId, guid, emailOptSupplier, nameOptSupplier, false,
+                existingUser -> canLinkModerator || existingUser.getIsMod() != Boolean.TRUE, null, Optional.empty(), true)
+                .or(() -> createOrGet(projectId, guid, Optional::empty, nameOptSupplier, false, existingUser -> false, null, Optional.empty(), true))
+                .orElseThrow();
+    }
+
+    @Override
+    public void admitImportedUser(String projectId, String userId) {
+        userSchema.table().updateItem(new UpdateItemSpec()
+                .withPrimaryKey(userSchema.primaryKey(Map.of(
+                        "projectId", projectId,
+                        "userId", userId)))
+                .withExpected(new Expected(userSchema.partitionKeyName()).exists())
+                .addAttributeUpdate(new AttributeUpdate("importedOnly")
+                        .put(userSchema.toDynamoValue("importedOnly", false))));
     }
 
     /**
@@ -1567,9 +1588,13 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
      * @param signInAccessReset Present if the holder of this guid is signing in. If that links to a user whose email was
      *                          never proven, or is the first sign in of a guid attached without one, whoever had access
      *                          to that user loses it. This is then set to true.
+     * @param isImport          Whether the user is needed as an author of imported content.
      */
-    private Optional<UserModel> createOrGet(String projectId, String guid, Supplier<Optional<String>> emailOptSupplier, Supplier<Optional<String>> nameOptSupplier, boolean isMod, Predicate<UserModel> canLinkByEmail, @Nullable Boolean emailVerified, Optional<AtomicBoolean> signInAccessReset) {
+    private Optional<UserModel> createOrGet(String projectId, String guid, Supplier<Optional<String>> emailOptSupplier, Supplier<Optional<String>> nameOptSupplier, boolean isMod, Predicate<UserModel> canLinkByEmail, @Nullable Boolean emailVerified, Optional<AtomicBoolean> signInAccessReset, boolean isImport) {
         Optional<UserModel> userOpt = getUserByIdentifier(projectId, IdentifierType.GUID, guid);
+        if (!isImport && userOpt.isPresent() && userOpt.get().isImportedAuthorOnly()) {
+            admitImportedUser(projectId, userOpt.get().getUserId());
+        }
         Optional<String> emailOpt = emailOptSupplier.get();
         if (userOpt.isPresent()) {
             // The guid may have been attached without a login to a user created by someone else
@@ -1578,7 +1603,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                     && userOpt.get().getEmailVerified() == Boolean.FALSE
                     && emailOpt.isPresent()
                     && emailOpt.get().equals(userOpt.get().getEmail())) {
-                return Optional.of(linkGuid(userOpt.get(), guid, true, emailVerified, signInAccessReset));
+                return Optional.of(linkGuid(userOpt.get(), guid, true, emailVerified, signInAccessReset, isImport));
             }
             return Optional.of(updateEmailVerified(userOpt.get(), emailOpt, emailVerified));
         }
@@ -1598,7 +1623,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                         && !Strings.isNullOrEmpty(existingUser.getSsoGuid())) {
                     return userOpt;
                 }
-                UserModel linkedUser = linkGuid(existingUser, guid, false, emailVerified, signInAccessReset);
+                UserModel linkedUser = linkGuid(existingUser, guid, false, emailVerified, signInAccessReset, isImport);
                 if (isMod && linkedUser.getIsMod() != Boolean.TRUE) {
                     linkedUser = updateUser(projectId, linkedUser.getUserId(), UserUpdateAdmin.builder().isMod(true).build()).getUser();
                 }
@@ -1631,23 +1656,30 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                     null,
                     null,
                     null,  // isTracked
-                    ImmutableSet.of()))
+                    ImmutableSet.of(),
+                    null,  // formerModGuid
+                    isImport))
                     .getUser());
         }
         return userOpt;
     }
 
     /** @param isGuidOfUser Whether the guid already identifies this user, false if it is yet unknown */
-    private UserModel linkGuid(UserModel user, String guid, boolean isGuidOfUser, @Nullable Boolean emailVerified, Optional<AtomicBoolean> signInAccessReset) {
+    private UserModel linkGuid(UserModel user, String guid, boolean isGuidOfUser, @Nullable Boolean emailVerified, Optional<AtomicBoolean> signInAccessReset, boolean isImport) {
         ImmutableList.Builder<TransactWriteItem> transactionsBuilder = ImmutableList.builder();
         Map<String, String> nameMap = Maps.newHashMap(Map.of(
                 "#partitionKey", userSchema.partitionKeyName(),
                 "#email", "email",
-                "#ssoGuid", "ssoGuid"));
+                "#ssoGuid", "ssoGuid",
+                "#importedOnly", "importedOnly"));
+        // Nobody signs in with a guid added without a login, it must not replace the one that the user does sign in with
+        String ssoGuid = signInAccessReset.isEmpty() && !Strings.isNullOrEmpty(user.getSsoGuid()) ? user.getSsoGuid() : guid;
         Map<String, AttributeValue> valMap = Maps.newHashMap(Map.of(
                 ":email", userSchema.toAttrValue("email", user.getEmail()),
-                ":ssoGuid", userSchema.toAttrValue("ssoGuid", guid)));
-        List<String> setUpdates = Lists.newArrayList("#ssoGuid = :ssoGuid");
+                ":ssoGuid", userSchema.toAttrValue("ssoGuid", ssoGuid),
+                // An existing member doesn't lose access by being matched to an imported author
+                ":importedOnly", userSchema.toAttrValue("importedOnly", isImport && user.isImportedAuthorOnly())));
+        List<String> setUpdates = Lists.newArrayList("#ssoGuid = :ssoGuid", "#importedOnly = :importedOnly");
         List<String> removeUpdates = Lists.newArrayList();
         // What is known about the email must not end up on another one changed meanwhile, and an identity linked meanwhile
         // would not be revoked
@@ -1760,7 +1792,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
     @Override
     public UserModel accountCreateOrGet(String projectId, AccountStore.Account account) {
         return createOrGet(projectId, account.getAccountId(), () -> Optional.of(account.getEmail()), () -> Optional.of(account.getName()), true,
-                existingUser -> true, account.getEmailVerified(), Optional.of(new AtomicBoolean()))
+                existingUser -> true, account.getEmailVerified(), Optional.of(new AtomicBoolean()), false)
                 .orElseThrow();
     }
 
@@ -1785,6 +1817,12 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                 ":emailVerified", userSchema.toAttrValue("emailVerified", true)));
         List<String> setUpdates = Lists.newArrayList("#emailVerified = :emailVerified");
         List<String> removeUpdates = Lists.newArrayList("#emailLastUpdated");
+        if (user.isImportedAuthorOnly()) {
+            // Confirming the email is not enough to be let in, see UserBindUtil#tryAdmit
+            nameMap.put("#importedOnly", "importedOnly");
+            valMap.put(":importedOnly", userSchema.toAttrValue("importedOnly", true));
+            setUpdates.add("#importedOnly = :importedOnly");
+        }
         resetUnprovenAccess(nameMap, valMap, setUpdates, removeUpdates);
         if (!revokeIdentity.isEmpty()) {
             removeUpdates.add("#ssoGuid");
@@ -1870,6 +1908,10 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
      * for the email.
      */
     private boolean isIdentityKept(UserModel user) {
+        if (IMPORTED_SSO_GUID_PATTERN.matcher(user.getSsoGuid()).matches()) {
+            // Nobody signs in with these, but further content of the same author is matched by it
+            return true;
+        }
         return projectStore.getProject(user.getProjectId(), true)
                 .filter(project -> project.isAdmin(user.getSsoGuid())
                         || (user.getIsMod() == Boolean.TRUE

@@ -117,7 +117,39 @@ public interface IdeaStore {
 
     ListenableFuture<Void> deleteIdeas(String projectId, ImmutableCollection<String> ideaIds);
 
+    /**
+     * Remembers that posts were deleted on the portal so integrations do not import them again. Posts that did not
+     * originate from an integration are ignored.
+     */
+    void markImportedIdeasDeleted(String projectId, ImmutableCollection<String> ideaIds);
+
+    boolean isImportedIdeaDeleted(String projectId, String ideaId);
+
+    /**
+     * Private posts must not leave the portal, a linked issue may well be public. A merged post is discussed inside its
+     * parent, so it is as private as the parent.
+     */
+    default boolean isSyncedOutward(IdeaModel idea) {
+        return idea.getVisibility() != IdeaVisibility.PRIVATE
+                && (Strings.isNullOrEmpty(idea.getMergedToPostId())
+                || getIdea(idea.getProjectId(), idea.getMergedToPostId())
+                .map(parentIdea -> parentIdea.getVisibility() != IdeaVisibility.PRIVATE)
+                .orElse(true));
+    }
+
     ListenableFuture<Void> deleteAllForProject(String projectId);
+
+    @Value
+    @AllArgsConstructor
+    @DynamoTable(type = Primary, partitionKeys = {"ideaId", "projectId"}, rangePrefix = "importedIdeaDeleted")
+    @DynamoTable(type = Gsi, indexNumber = 2, partitionKeys = {"projectId"}, rangePrefix = "importedIdeaDeletedByProjectId", rangeKeys = "ideaId")
+    class ImportedIdeaDeleted {
+        @NonNull
+        String projectId;
+
+        @NonNull
+        String ideaId;
+    }
 
     @Value
     class GitHubIssueMetadata {

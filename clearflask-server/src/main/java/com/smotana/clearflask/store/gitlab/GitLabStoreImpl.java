@@ -82,6 +82,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static com.smotana.clearflask.store.dynamo.DefaultDynamoDbProvider.DYNAMO_WRITE_BATCH_MAX_SIZE;
@@ -665,6 +666,11 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
         String action = issueEvent.getObjectAttributes().getAction();
         switch (action != null ? action : "") {
             case "open":
+                // Same event may be delivered again, long after the post was changed or deleted on the portal
+                if (ideaStore.getIdea(project.getProjectId(), ideaId).isPresent()
+                        || ideaStore.isImportedIdeaDeleted(project.getProjectId(), ideaId)) {
+                    break;
+                }
                 UserModel user = getCfUserFromGlUser(project.getProjectId(), issueEvent.getUser());
                 return Optional.of(ideaStore.createIdeaAndUpvote(new IdeaModel(
                         project.getProjectId(),
@@ -743,7 +749,7 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                         updated = true;
                     }
                 }
-                if (updated) {
+                if (updated && ideaStore.getIdea(project.getProjectId(), ideaId).isPresent()) {
                     return Optional.of(ideaStore.updateIdea(project.getProjectId(), ideaId, updateBuilder.build(), Optional.empty()));
                 }
                 break;
@@ -775,10 +781,13 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                 noteEvent.getProject().getId());
         String commentId = commentStore.genDeterministicCommentIdForGitlabNote(noteEvent.getObjectAttributes().getId());
 
-        Optional<IdeaModel> ideaOpt = ideaStore.getIdea(project.getProjectId(), postId);
-        if (ideaOpt.isPresent()) {
+        if (ideaStore.getIdea(project.getProjectId(), postId).isEmpty()) {
+            return Optional.empty();
+        }
+        // The event does not tell apart a new note from an edited one
+        if (commentStore.getComment(project.getProjectId(), postId, commentId).isEmpty()) {
             UserModel user = getCfUserFromGlUser(project.getProjectId(), noteEvent.getUser());
-            return Optional.of(commentStore.createCommentAndUpvote(new CommentModel(
+            return commentStore.createCommentAndUpvoteIfNotExists(new CommentModel(
                     project.getProjectId(),
                     postId,
                     commentId,
@@ -794,10 +803,12 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                     null,
                     markdownAndQuillUtil.markdownToQuill(project.getProjectId(), "gl-new-comment", commentId, noteEvent.getObjectAttributes().getNote()),
                     0,
-                    0)));
+                    0)).map(Function.identity());
         }
 
-        return Optional.empty();
+        return commentStore.updateCommentIfNotDeleted(project.getProjectId(), postId, commentId, Instant.now(), CommentUpdate.builder()
+                .content(markdownAndQuillUtil.markdownToQuill(project.getProjectId(), "gl-comment", commentId, noteEvent.getObjectAttributes().getNote()))
+                .build()).map(Function.identity());
     }
 
     @Override
@@ -819,7 +830,7 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
         String action = releaseEvent.getAction();
         if ("create".equals(action)) {
             Optional<IdeaModel> ideaOpt = ideaStore.getIdea(project.getProjectId(), ideaId);
-            if (ideaOpt.isEmpty()) {
+            if (ideaOpt.isEmpty() && !ideaStore.isImportedIdeaDeleted(project.getProjectId(), ideaId)) {
                 UserModel user = userStore.createOrGet(
                         project.getProjectId(),
                         USER_GUID_GITLAB_PREFIX + "release",
@@ -888,6 +899,9 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
     public ListenableFuture<Optional<Note>> cfCommentCreatedAsync(Project project, IdeaModel idea, CommentModel comment, UserModel user) {
         if (!config.enabled()) {
             log.debug("Not enabled, skipping");
+            return Futures.immediateFuture(Optional.empty());
+        }
+        if (!ideaStore.isSyncedOutward(idea)) {
             return Futures.immediateFuture(Optional.empty());
         }
 
@@ -962,6 +976,9 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
             log.debug("Not enabled, skipping");
             return Futures.immediateFuture(Optional.empty());
         }
+        if (!ideaStore.isSyncedOutward(idea)) {
+            return Futures.immediateFuture(Optional.empty());
+        }
 
         if (!statusChanged && !responseChanged) {
             return Futures.immediateFuture(Optional.empty());
@@ -1025,21 +1042,22 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                     IdeaStatus statusToSet = project.getStatus(idea.getCategoryId(), idea.getStatusId()).get();
 
                     // Find or create label
-                    Optional<Label> labelOpt = client.getApi().getLabelsApi().getProjectLabels(integration.get().getProjectId())
-                            .stream()
-                            .filter(label -> statusToSet.getName().equals(label.getName()))
-                            .findAny();
-                    Label labelToAdd;
-                    if (labelOpt.isEmpty()) {
-                        labelToAdd = client.getApi().getLabelsApi().createProjectLabel(
-                                integration.get().getProjectId(),
-                                new Label()
-                                        .withName(statusToSet.getName())
-                                        .withColor(colorUtil.colorToHex(colorUtil.parseColor(statusToSet.getColor())
-                                                .orElse(Color.BLACK)))
-                                        .withDescription("Managed by ClearFlask"));
-                    } else {
-                        labelToAdd = labelOpt.get();
+                    Optional<Label> labelToAddOpt = Optional.empty();
+                    // Don't reveal a status hidden from public view, only clear the label of the previous one
+                    if (statusToSet.getDisablePublicDisplay() != Boolean.TRUE) {
+                        labelToAddOpt = client.getApi().getLabelsApi().getProjectLabels(integration.get().getProjectId())
+                                .stream()
+                                .filter(label -> statusToSet.getName().equals(label.getName()))
+                                .findAny();
+                        if (labelToAddOpt.isEmpty()) {
+                            labelToAddOpt = Optional.of(client.getApi().getLabelsApi().createProjectLabel(
+                                    integration.get().getProjectId(),
+                                    new Label()
+                                            .withName(statusToSet.getName())
+                                            .withColor(colorUtil.colorToHex(colorUtil.parseColor(statusToSet.getColor())
+                                                    .orElse(Color.BLACK)))
+                                            .withDescription("Managed by ClearFlask")));
+                        }
                     }
 
                     // Update issue labels
@@ -1050,7 +1068,7 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                     List<String> newLabels = currentLabels.stream()
                             .filter(label -> !categoryAllStatusNames.contains(label))
                             .collect(Collectors.toList());
-                    newLabels.add(labelToAdd.getName());
+                    labelToAddOpt.map(Label::getName).ifPresent(newLabels::add);
 
                     // Validate labels before sending to GitLab
                     validateLabels(newLabels);
@@ -1114,11 +1132,13 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
     }
 
     private UserModel getCfUserFromGlUser(String projectId, User glUser) {
-        return userStore.createOrGet(
+        return userStore.importCreateOrGet(
                 projectId,
                 USER_GUID_GITLAB_PREFIX + glUser.getId(),
-                () -> Optional.ofNullable(Strings.emptyToNull(glUser.getEmail())),
+                // GitLab sends the text "[REDACTED]" for users without a public email
+                () -> Optional.ofNullable(glUser.getEmail()).filter(email -> email.contains("@")),
                 () -> Optional.ofNullable(Strings.emptyToNull(glUser.getName())),
+                // The email is only as trustworthy as the sender of the webhook
                 false);
     }
 

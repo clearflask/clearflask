@@ -18,6 +18,7 @@ import com.smotana.clearflask.util.PasswordUtil;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.security.AuthCookie;
 import com.smotana.clearflask.web.security.Sanitizer;
+import com.smotana.clearflask.web.security.UserBindUtil;
 import org.junit.Test;
 
 import javax.servlet.http.Cookie;
@@ -109,6 +110,10 @@ public class UserSessionResourceTest {
         when(config.sessionExpiry()).thenReturn(Duration.ofDays(1));
 
         UserResource resource = new UserResource();
+        UserBindUtil userBindUtil = mock(UserBindUtil.class);
+        when(userBindUtil.canSignIn(any())).thenReturn(true);
+        when(userBindUtil.tryAdmit(any())).thenReturn(true);
+        inject(resource, "userBindUtil", userBindUtil);
         inject(resource, "sanitizer", mock(Sanitizer.class));
         inject(resource, "config", config);
         inject(resource, "userStore", userStore);

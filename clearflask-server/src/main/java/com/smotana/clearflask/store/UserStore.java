@@ -21,11 +21,16 @@ import java.util.Optional;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 import static io.dataspray.singletable.TableType.Gsi;
 import static io.dataspray.singletable.TableType.Primary;
 
 public interface UserStore {
+
+    Pattern IMPORTED_SSO_GUID_PATTERN = Pattern.compile("g[hl]-[0-9]+");
+    // Other user ids are generated in lowercase without a colon, so a user merely named "Slack ..." doesn't match
+    Pattern IMPORTED_USER_ID_PATTERN = Pattern.compile("slack-[UW][A-Z0-9]+|jira-([0-9a-f]{24}|[A-Za-z0-9]+:[A-Za-z0-9:_-]+)");
 
     default String genUserId(Optional<String> nameOpt) {
         return nameOpt.map(IdUtil::contentUnique).orElseGet(IdUtil::randomId);
@@ -119,6 +124,21 @@ public interface UserStore {
     UserModel createOrGet(String projectId, String guid, Optional<String> emailOpt, Optional<String> nameOpt, boolean isMod);
 
     UserModel createOrGet(String projectId, String guid, Supplier<Optional<String>> emailOptSupplier, Supplier<Optional<String>> nameOptSupplier, boolean isMod);
+
+    /**
+     * Create or return existing user that authored content imported by an integration. A newly created user is marked
+     * as {@link UserModel#getImportedOnly()}.
+     *
+     * @param canLinkModerator Whether an existing moderator may be matched by email. If not, a separate user without an
+     *                         email is created instead.
+     */
+    UserModel importCreateOrGet(String projectId, String guid, Supplier<Optional<String>> emailOptSupplier, Supplier<Optional<String>> nameOptSupplier, boolean canLinkModerator);
+
+    /**
+     * Call once a user created by an integration signs in under the project's own sign up rules, or is let in by an
+     * admin.
+     */
+    void admitImportedUser(String projectId, String userId);
 
     /**
      * Marks sessions that were issued for a cookie with the {@code __Host-} prefix. A marked session is refused when it
@@ -294,6 +314,12 @@ public interface UserStore {
          */
         String formerModGuid;
 
+        /**
+         * True if created by an integration as the author of imported content and not admitted since. Null for users
+         * created before this was tracked, see {@link #isImportedAuthorOnly()}.
+         */
+        Boolean importedOnly;
+
         public UserModel(
                 String projectId,
                 String userId,
@@ -323,7 +349,26 @@ public interface UserStore {
                     emailVerified, emailLastUpdated, password, authTokenValidityStart, emailNotify, balance,
                     iosPushToken, androidPushToken, browserPushToken, created, pic, picUrl,
                     expressBloom, fundBloom, voteBloom, commentVoteBloom, isTracked, subscribedCategoryIds,
-                    null);
+                    null, null);
+        }
+
+        /**
+         * Whether this user merely authored content elsewhere, such as a GitHub issue, and was never let into the
+         * portal. Opening an issue must not be a way around the portal's sign up rules.
+         */
+        public boolean isImportedAuthorOnly() {
+            if (isMod == Boolean.TRUE) {
+                return false;
+            }
+            if (importedOnly != null) {
+                return importedOnly;
+            }
+            return Strings.isNullOrEmpty(password)
+                    && emailVerified != Boolean.TRUE
+                    // Integrations also link existing members. Once linked only an admin can change the email, before
+                    // that only a member could have.
+                    && (ssoGuid != null && emailLastUpdated == null && IMPORTED_SSO_GUID_PATTERN.matcher(ssoGuid).matches()
+                    || IMPORTED_USER_ID_PATTERN.matcher(userId).matches());
         }
 
         /**

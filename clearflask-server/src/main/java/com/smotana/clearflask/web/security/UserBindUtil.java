@@ -112,7 +112,8 @@ public class UserBindUtil {
                     : userStore.verifyToken(authTokenOpt.get()))
                     // All projects share the signing key, a token is only good for the project it was issued for
                     .filter(tokenUser -> projectId.equals(tokenUser.getProjectId()))
-                    .filter(tokenUser -> isAdmitted(projectId, tokenUser));
+                    .filter(tokenUser -> isAdmitted(projectId, tokenUser))
+                    .filter(this::tryAdmit);
             if (tokenUserOpt.isPresent()
                     && (!userOpt.isPresent() || !userOpt.get().getUserId().equals(tokenUserOpt.get().getUserId())
                     // The token has just confirmed the email which revokes existing sessions
@@ -227,6 +228,30 @@ public class UserBindUtil {
         return projectStore.getProject(projectId, true)
                 .map(project -> ProjectAccess.isAdmitted(project, user))
                 .orElse(true);
+    }
+
+    /**
+     * Whether a user that proved to own their email may sign in. Users created by an integration as the author of
+     * imported content may only do so if they could have signed up with that email themselves.
+     */
+    public boolean tryAdmit(UserModel user) {
+        if (!user.isImportedAuthorOnly()) {
+            return true;
+        }
+        if (!canSignIn(user)) {
+            log.info("Refused sign in of imported user {} projectId {}", user.getUserId(), user.getProjectId());
+            return false;
+        }
+        userStore.admitImportedUser(user.getProjectId(), user.getUserId());
+        return true;
+    }
+
+    /** Same as {@link #tryAdmit} without admitting the user yet. */
+    public boolean canSignIn(UserModel user) {
+        return !user.isImportedAuthorOnly()
+                || projectStore.getProject(user.getProjectId(), true)
+                .map(project -> ProjectAccess.canImportedUserSignIn(project, user))
+                .orElse(false);
     }
 
     public static Module module() {

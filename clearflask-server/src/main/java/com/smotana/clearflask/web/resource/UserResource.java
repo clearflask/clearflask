@@ -373,6 +373,15 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         sanitizer.pushToken(userCreateAdmin.getAndroidPushToken());
         sanitizer.pushToken(userCreateAdmin.getBrowserPushToken());
 
+        if (!Strings.isNullOrEmpty(userCreateAdmin.getEmail())
+                && Strings.isNullOrEmpty(userCreateAdmin.getSsoGuid())) {
+            Optional<UserModel> importedUserOpt = userStore.getUserByIdentifier(projectId, UserStore.IdentifierType.EMAIL, userCreateAdmin.getEmail())
+                    .filter(UserModel::isImportedAuthorOnly);
+            if (importedUserOpt.isPresent()) {
+                return admitImportedUserAdmin(projectId, importedUserOpt.get(), userCreateAdmin);
+            }
+        }
+
         String userId = userStore.genUserId(Optional.ofNullable(Strings.emptyToNull(userCreateAdmin.getName())));
         Optional<String> passwordHashed = Optional.empty();
         if (!Strings.isNullOrEmpty(userCreateAdmin.getPassword())) {
@@ -412,6 +421,29 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
                     .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"))
                     .getVersionedConfigAdmin().getConfig();
             notificationService.onModInvite(configAdmin, user);
+        }
+        return user.toUserAdmin(sanitizer);
+    }
+
+    /** The person already exists as an author of imported content, so there is no other way for an admin to add them. */
+    private UserAdmin admitImportedUserAdmin(String projectId, UserModel importedUser, UserCreateAdmin userCreateAdmin) {
+        String userId = importedUser.getUserId();
+        UserModel user = userStore.updateUser(projectId, userId, UserUpdateAdmin.builder()
+                        .name(Strings.emptyToNull(userCreateAdmin.getName()))
+                        .password(Strings.isNullOrEmpty(userCreateAdmin.getPassword())
+                                ? null : passwordUtil.saltHashPassword(PasswordUtil.Type.USER, userCreateAdmin.getPassword(), userId))
+                        .isMod(userCreateAdmin.getIsMod() == Boolean.TRUE ? true : null)
+                        .build())
+                .getUser();
+        if (userCreateAdmin.getBalance() != null && userCreateAdmin.getBalance() != 0L) {
+            user = userStore.updateUserBalance(projectId, userId, userCreateAdmin.getBalance(), Optional.empty()).getUser();
+        }
+        userStore.admitImportedUser(projectId, userId);
+
+        Project project = projectStore.getProject(projectId, true)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
+        if (user.getIsMod() == Boolean.TRUE) {
+            notificationService.onModInvite(project.getVersionedConfigAdmin().getConfig(), user);
         }
         return user.toUserAdmin(sanitizer);
     }
@@ -567,6 +599,9 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
                 log.info("Account login incorrect token for email {}", user.getEmail());
                 throw new ApiException(Response.Status.UNAUTHORIZED, "Email or password incorrect");
             }
+            if (!userBindUtil.tryAdmit(user)) {
+                throw new ApiException(Response.Status.UNAUTHORIZED, "Email or password incorrect");
+            }
             user = userStore.confirmEmail(user, userLogin.getEmail())
                     .orElseThrow(() -> new ApiException(Response.Status.UNAUTHORIZED, "Email or password incorrect"));
             log.debug("Successful user login for email {} via token", userLogin.getEmail());
@@ -597,7 +632,9 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             return true;
         }
         EmailSignup emailSignup = getEmailSignup(project);
-        return emailSignup != null && isEmailDomainAllowed(emailSignup, user.getEmail());
+        return emailSignup != null
+                && ProjectAccess.isDomainAllowed(emailSignup, user.getEmail())
+                && userBindUtil.canSignIn(user);
     }
 
     /** The domain only means something if the user has access to the mailbox, a password does not show that. */
@@ -612,14 +649,6 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
 
     private EmailSignup getEmailSignup(Project project) {
         return project.getVersionedConfigAdmin().getConfig().getUsers().getOnboarding().getNotificationMethods().getEmail();
-    }
-
-    private boolean isEmailDomainAllowed(EmailSignup emailSignup, String email) {
-        if (emailSignup.getAllowedDomains() == null) {
-            return true;
-        }
-        String domain = email.substring(email.lastIndexOf('@') + 1);
-        return emailSignup.getAllowedDomains().stream().anyMatch(domain::equalsIgnoreCase);
     }
 
     @PermitAll
@@ -741,7 +770,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
 
     /** @return Whether the user must prove to own the email */
     private boolean assertDomainAllowed(EmailSignup emailSignup, String email) {
-        if (!isEmailDomainAllowed(emailSignup, email)) {
+        if (!ProjectAccess.isDomainAllowed(emailSignup, email)) {
             throw new ApiException(
                     Response.Status.BAD_REQUEST,
                     "Allowed domains are " + String.join(", ", emailSignup.getAllowedDomains()));
@@ -813,6 +842,12 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
                 projectId,
                 userId,
                 userUpdateAdmin.toBuilder().password(hashPassword(userUpdateAdmin.getPassword(), userId)).build()).getUser();
+        if (!Strings.isNullOrEmpty(userUpdateAdmin.getEmail())
+                || !Strings.isNullOrEmpty(userUpdateAdmin.getPassword())
+                || userUpdateAdmin.getIsMod() == Boolean.TRUE) {
+            // Setting up how someone signs in lets them in, even if so far only known as an author of imported content
+            userStore.admitImportedUser(projectId, userId);
+        }
         onCredentialsUpdated(project, user, userUpdateAdmin.getEmail(), userUpdateAdmin.getPassword(), false);
         return userUpdated.toUserAdmin(sanitizer);
     }

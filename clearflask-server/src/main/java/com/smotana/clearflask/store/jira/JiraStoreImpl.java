@@ -74,6 +74,7 @@ import java.util.Optional;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -553,6 +554,10 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
             log.debug("Idea {} already exists, skipping creation", ideaId);
             return Optional.empty();
         }
+        if (ideaStore.isImportedIdeaDeleted(project.getProjectId(), ideaId)) {
+            log.debug("Idea {} was deleted on the portal, skipping creation", ideaId);
+            return Optional.empty();
+        }
 
         // Get or create user for the reporter
         UserModel user = getCfUserFromJiraUser(
@@ -793,7 +798,7 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
                 0, // upvotes
                 0); // downvotes
 
-        return Optional.of(commentStore.createCommentAndUpvote(comment));
+        return commentStore.createCommentAndUpvoteIfNotExists(comment).map(Function.identity());
     }
 
     private Optional<CommentAndIndexingFuture<?>> handleCommentUpdated(Project project,
@@ -814,14 +819,14 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
             return Optional.empty();
         }
 
-        return Optional.of(commentStore.updateComment(
+        return commentStore.updateCommentIfNotDeleted(
                 project.getProjectId(),
                 ideaId,
                 commentId,
                 Instant.now(), // updated
                 CommentUpdate.builder()
                         .content(contentQuill)
-                        .build()));
+                        .build()).map(Function.identity());
     }
 
     private Optional<CommentAndIndexingFuture<?>> handleCommentDeleted(Project project, String ideaId, String commentId) {
@@ -838,6 +843,9 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
 
         if (!config.enabled()) {
             log.debug("Jira integration not enabled in config");
+            return Futures.immediateFuture(Optional.empty());
+        }
+        if (!ideaStore.isSyncedOutward(idea)) {
             return Futures.immediateFuture(Optional.empty());
         }
 
@@ -941,6 +949,9 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
         if (!config.enabled()) {
             return Futures.immediateFuture(Optional.empty());
         }
+        if (!ideaStore.isSyncedOutward(idea)) {
+            return Futures.immediateFuture(Optional.empty());
+        }
 
         var jiraConfig = project.getVersionedConfigAdmin().getConfig().getJira();
         if (jiraConfig == null || !Boolean.TRUE.equals(jiraConfig.getCommentSync())) {
@@ -1004,6 +1015,9 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
     public ListenableFuture<Optional<JiraStatusAndOrResponse>> cfStatusAndOrResponseChangedAsync(
             Project project, IdeaModel idea, boolean statusChanged, boolean responseChanged) {
         if (!config.enabled()) {
+            return Futures.immediateFuture(Optional.empty());
+        }
+        if (!ideaStore.isSyncedOutward(idea)) {
             return Futures.immediateFuture(Optional.empty());
         }
 
@@ -1148,7 +1162,9 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
                 null, // voteBloom
                 null, // commentVoteBloom
                 null, // isTracked
-                ImmutableSet.of()); // subscribedCategoryIds
+                ImmutableSet.of(), // subscribedCategoryIds
+                null, // formerModGuid
+                true); // importedOnly
 
         return userStore.createUser(user).getUser();
     }

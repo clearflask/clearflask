@@ -690,6 +690,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         ideaStore.getIdea(projectId, ideaId).ifPresent(idea -> assertIdeaVisible(project, idea));
+        ideaStore.markImportedIdeasDeleted(projectId, ImmutableSet.of(ideaId));
         ideaStore.deleteIdea(projectId, ideaId, false);
         commentStore.deleteCommentsForIdea(projectId, ideaId);
 
@@ -704,6 +705,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     @Limit(requiredPermits = 1)
     @Override
     public void ideaDeleteAdmin(String projectId, String ideaId) {
+        ideaStore.markImportedIdeasDeleted(projectId, ImmutableSet.of(ideaId));
         ideaStore.deleteIdea(projectId, ideaId, true);
         commentStore.deleteCommentsForIdea(projectId, ideaId);
 
@@ -734,6 +736,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
             cursorOpt = searchResponse.getCursorOpt();
         } while (cursorOpt.isPresent() && hasProgress && ideaIds.size() < limit);
         Iterables.partition(Iterables.limit(ideaIds, Ints.saturatedCast(limit)), DefaultDynamoDbProvider.DYNAMO_WRITE_BATCH_MAX_SIZE).forEach(ideaIdsBatch -> {
+            ideaStore.markImportedIdeasDeleted(projectId, ImmutableList.copyOf(ideaIdsBatch));
             ideaStore.deleteIdeas(projectId, ImmutableList.copyOf(ideaIdsBatch));
             ideaIdsBatch.forEach(ideaId -> commentStore.deleteCommentsForIdea(projectId, ideaId));
         });

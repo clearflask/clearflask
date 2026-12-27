@@ -32,6 +32,7 @@ import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.security.AuthCookie;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext;
 import com.smotana.clearflask.web.security.Sanitizer;
+import com.smotana.clearflask.web.security.UserBindUtil;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.InOrder;
@@ -84,6 +85,10 @@ public class PortalUserLoginTest {
         when(tokenVerifyStore.tryAcquireRecoveryEmail(EMAIL)).thenReturn(true);
         when(tokenVerifyStore.tryAcquireVerificationEmail(any(), any(), any())).thenReturn(true);
         resource.sanitizer = mock(Sanitizer.class);
+        UserBindUtil userBindUtil = mock(UserBindUtil.class);
+        when(userBindUtil.canSignIn(any())).thenReturn(true);
+        when(userBindUtil.tryAdmit(any())).thenReturn(true);
+        inject("userBindUtil", userBindUtil);
         inject("userStore", userStore);
         inject("voteStore", voteStore);
         inject("ideaStore", ideaStore);

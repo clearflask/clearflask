@@ -19,6 +19,7 @@ import com.smotana.clearflask.util.LogUtil;
 import com.smotana.clearflask.util.WebhookTokenUtil;
 import com.smotana.clearflask.web.Application;
 import lombok.extern.slf4j.Slf4j;
+import org.gitlab4j.api.webhook.EventProject;
 import org.gitlab4j.api.webhook.IssueEvent;
 import org.gitlab4j.api.webhook.NoteEvent;
 import org.gitlab4j.api.webhook.ReleaseEvent;
@@ -60,6 +61,10 @@ public class GitLabResource {
          * Webhooks created before per-project tokens existed carry the raw global secret. Accepting it keeps those
          * links working, at the cost that anyone who learned the secret from their own GitLab instance can still
          * forge events for any project. Re-link GitLab projects and then set this to false.
+         * <p>
+         * If webhookSecret was in use before per-project tokens and any linked GitLab instance is not your own, disabling
+         * this is not enough: the per-project tokens can be derived from the secret. Change webhookSecret, which
+         * invalidates every existing link, and then re-link GitLab projects.
          */
         @DefaultValue("true")
         boolean acceptLegacyGlobalToken();
@@ -119,14 +124,17 @@ public class GitLabResource {
         switch (eventType) {
             case "Issue Hook":
                 IssueEvent issueEvent = gson.fromJson(payload, IssueEvent.class);
+                checkProject(issueEvent.getProject(), gitlabProjectId);
                 gitLabStore.glIssueEvent(project, issueEvent);
                 break;
             case "Note Hook":
                 NoteEvent noteEvent = gson.fromJson(payload, NoteEvent.class);
+                checkProject(noteEvent.getProject(), gitlabProjectId);
                 gitLabStore.glNoteEvent(project, noteEvent);
                 break;
             case "Release Hook":
                 ReleaseEvent releaseEvent = gson.fromJson(payload, ReleaseEvent.class);
+                checkProject(releaseEvent.getProject(), gitlabProjectId);
                 gitLabStore.glReleaseEvent(project, releaseEvent);
                 break;
             case "Push Hook":
@@ -164,6 +172,15 @@ public class GitLabResource {
             log.warn("GitLab webhook token mismatch for projectId {} gitlabProjectId {}", projectId, gitlabProjectId);
         }
         throw new BadRequestException("Invalid token");
+    }
+
+    private void checkProject(EventProject eventProject, long gitlabProjectId) {
+        if (eventProject == null || eventProject.getId() == null || eventProject.getId() != gitlabProjectId) {
+            if (LogUtil.rateLimitAllowLog("gitlab-resource-project-mismatch")) {
+                log.warn("GitLab event is not for the linked gitlabProjectId {}", gitlabProjectId);
+            }
+            throw new BadRequestException("Project mismatch");
+        }
     }
 
     /** Token registered with GitLab for a given link; only valid for that one project pair. */
