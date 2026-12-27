@@ -69,7 +69,8 @@ public class OAuthUtil {
             log.warn("OAuth provider URL rejected for projectId {}: {}", projectId, ex.getMessage());
             return Optional.empty();
         }
-        try (CloseableHttpClient client = outboundUrlGuard.newClientBuilder().build()) {
+        try (CloseableHttpClient client = outboundUrlGuard.newClientBuilder().build();
+             OutboundUrlGuard.Deadline deadline = outboundUrlGuard.startDeadline()) {
             HttpPost reqAuthorize = new HttpPost(tokenUrl);
             reqAuthorize.setHeader("Accept", "application/json");
             reqAuthorize.setEntity(new UrlEncodedFormEntity(ImmutableList.of(
@@ -80,7 +81,7 @@ public class OAuthUtil {
                     new BasicNameValuePair("code", code)),
                     Charsets.UTF_8));
             DynamoElasticUserStore.OAuthAuthorizationResponse oAuthAuthorizationResponse;
-            try (CloseableHttpResponse res = client.execute(reqAuthorize)) {
+            try (CloseableHttpResponse res = deadline.execute(client, reqAuthorize)) {
                 if (res.getStatusLine().getStatusCode() < 200
                         || res.getStatusLine().getStatusCode() > 299) {
                     log.debug("OAuth provider failed authorization, projectId {} url {} response status {}",
@@ -88,7 +89,7 @@ public class OAuthUtil {
                     return Optional.empty();
                 }
                 try {
-                    oAuthAuthorizationResponse = gson.fromJson(outboundUrlGuard.readBodyBounded(res.getEntity()), DynamoElasticUserStore.OAuthAuthorizationResponse.class);
+                    oAuthAuthorizationResponse = gson.fromJson(outboundUrlGuard.readBodyBounded(res), DynamoElasticUserStore.OAuthAuthorizationResponse.class);
                 } catch (JsonSyntaxException | JsonIOException | IllegalArgumentException ex) {
                     log.warn("OAuth provider authorization response cannot parse, projectId {} url {} response status {}",
                             projectId, reqAuthorize.getURI(), res.getStatusLine().getStatusCode(), ex);
@@ -104,14 +105,14 @@ public class OAuthUtil {
             reqProfile.addHeader("Authorization", "Bearer " + oAuthAuthorizationResponse.getAccessToken());
             reqProfile.setHeader("Accept", "application/json");
             String profileResponse;
-            try (CloseableHttpResponse res = client.execute(reqProfile)) {
+            try (CloseableHttpResponse res = deadline.execute(client, reqProfile)) {
                 if (res.getStatusLine().getStatusCode() < 200
                         || res.getStatusLine().getStatusCode() > 299) {
                     log.debug("OAuth provider failed profile fetch, projectId {} url {} response status {}",
                             projectId, reqProfile.getURI(), res.getStatusLine().getStatusCode());
                     return Optional.empty();
                 }
-                profileResponse = outboundUrlGuard.readBodyBounded(res.getEntity());
+                profileResponse = outboundUrlGuard.readBodyBounded(res);
                 log.trace("OAuth profile url {} returned {} chars for projectId {}",
                         reqProfile.getURI(), profileResponse.length(), projectId);
             } catch (IOException ex) {
@@ -125,14 +126,14 @@ public class OAuthUtil {
                 HttpGet reqEmail = new HttpGet(emailUrlOpt.get());
                 reqEmail.addHeader("Authorization", "Bearer " + oAuthAuthorizationResponse.getAccessToken());
                 reqEmail.setHeader("Accept", "application/json");
-                try (CloseableHttpResponse res = client.execute(reqEmail)) {
+                try (CloseableHttpResponse res = deadline.execute(client, reqEmail)) {
                     if (res.getStatusLine().getStatusCode() < 200
                             || res.getStatusLine().getStatusCode() > 299) {
                         log.debug("OAuth provider failed email fetch, projectId {} url {} response status {}",
                                 projectId, reqEmail.getURI(), res.getStatusLine().getStatusCode());
                         return Optional.empty();
                     }
-                    emailResponse = outboundUrlGuard.readBodyBounded(res.getEntity());
+                    emailResponse = outboundUrlGuard.readBodyBounded(res);
                     log.trace("OAuth email url {} returned {} chars for projectId {}",
                             emailUrlOpt.get(), emailResponse.length(), projectId);
                 } catch (IOException ex) {

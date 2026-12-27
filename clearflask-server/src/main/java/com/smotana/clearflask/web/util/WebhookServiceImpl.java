@@ -25,6 +25,7 @@ import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.ProjectStore.WebhookListener;
 import com.smotana.clearflask.store.ProjectStore.WebhookListener.ResourceType;
 import com.smotana.clearflask.store.UserStore;
+import com.smotana.clearflask.util.KeyedConcurrencyLimiter;
 import com.smotana.clearflask.util.LogUtil;
 import com.smotana.clearflask.util.OutboundUrlGuard;
 import com.smotana.clearflask.web.ApiException;
@@ -35,7 +36,9 @@ import org.apache.http.client.methods.HttpPost;
 import org.apache.http.entity.StringEntity;
 import org.apache.http.impl.client.CloseableHttpClient;
 
+import java.time.Duration;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -48,7 +51,16 @@ public class WebhookServiceImpl extends ManagedService implements WebhookService
     public interface Config {
         @DefaultValue("false")
         boolean enabled();
+
+        @DefaultValue("10")
+        int maxConcurrentPerProject();
+
+        @DefaultValue("PT10S")
+        Duration concurrencyWaitTimeout();
     }
+
+    private static final int MAX_CONNECTIONS = 200;
+    private static final int MAX_CONNECTIONS_PER_ROUTE = 50;
 
     @Inject
     private Config config;
@@ -63,13 +75,19 @@ public class WebhookServiceImpl extends ManagedService implements WebhookService
 
     private ListeningExecutorService executor;
     private CloseableHttpClient client;
+    private KeyedConcurrencyLimiter projectLimiter;
 
     @Override
     protected void serviceStart() throws Exception {
         executor = MoreExecutors.listeningDecorator(new ThreadPoolExecutor(
                 2, Integer.MAX_VALUE, 60L, TimeUnit.SECONDS, new SynchronousQueue<>(),
                 new ThreadFactoryBuilder().setNameFormat("WebhookServiceImpl-worker-%d").build()));
-        client = outboundUrlGuard.newClientBuilder().build();
+        projectLimiter = new KeyedConcurrencyLimiter(config.maxConcurrentPerProject(), config.concurrencyWaitTimeout());
+        // Shared by all projects, each of which is held to its own limit above
+        client = outboundUrlGuard.newClientBuilder()
+                .setMaxConnTotal(MAX_CONNECTIONS)
+                .setMaxConnPerRoute(MAX_CONNECTIONS_PER_ROUTE)
+                .build();
     }
 
     @Override
@@ -269,7 +287,15 @@ public class WebhookServiceImpl extends ManagedService implements WebhookService
                     log.info("Sending webhook event {} to url {} for projectId {}", eventType, listener.getUrl(), projectId);
                     HttpPost req = new HttpPost(listener.getUrl());
                     req.setEntity(new StringEntity(payload, Charsets.UTF_8));
-                    try (CloseableHttpResponse res = client.execute(req)) {
+                    Optional<KeyedConcurrencyLimiter.Permit> permitOpt = projectLimiter.acquire(projectId);
+                    if (permitOpt.isEmpty()) {
+                        log.warn("Failed to send webhook, too many deliveries in progress. url {} projectId {} event {}",
+                                listener.getUrl(), projectId, eventType);
+                        continue;
+                    }
+                    try (KeyedConcurrencyLimiter.Permit permit = permitOpt.get();
+                         OutboundUrlGuard.Deadline deadline = outboundUrlGuard.startDeadline();
+                         CloseableHttpResponse res = deadline.execute(client, req)) {
                         int statusCode = res.getStatusLine().getStatusCode();
                         if (statusCode == 410) {
                             log.info("Webhook returned 410 Gone, removing listener. url {} projectId {} event {}",

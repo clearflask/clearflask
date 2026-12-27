@@ -7,6 +7,7 @@ import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.ListeningExecutorService;
 import com.google.common.util.concurrent.MoreExecutors;
@@ -49,6 +50,7 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -197,6 +199,8 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             String link = "https://" + Project.getHostname(configAdmin, configApp) + "/post/" + idea.getIdeaId();
 
             Set<String> userSeen = Sets.newHashSet();
+            // Sent last, since each one waits for an endpoint chosen by its recipient
+            List<Runnable> browserPushes = Lists.newArrayList();
             BiConsumer<SubscriptionAction, UserModel> sendToUser = (subscriptionAction, user) -> {
                 if (!userSeen.add(user.getUserId())) {
                     return;
@@ -230,23 +234,26 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                 } catch (Exception ex) {
                     log.warn("Failed to send email notification", ex);
                 }
-                try {
-                    if (!Strings.isNullOrEmpty(user.getBrowserPushToken())) {
-                        if (!authTokenOpt.isPresent()) {
-                            authTokenOpt = Optional.of(userStore.createToken(user.getProjectId(), user.getUserId(), config.autoLoginExpiry()));
+                if (!Strings.isNullOrEmpty(user.getBrowserPushToken())) {
+                    Optional<String> emailAuthTokenOpt = authTokenOpt;
+                    browserPushes.add(() -> {
+                        try {
+                            String authToken = emailAuthTokenOpt.orElseGet(() ->
+                                    userStore.createToken(user.getProjectId(), user.getUserId(), config.autoLoginExpiry()));
+                            browserPushService.send(onStatusOrResponseChange.browserPush(
+                                    user, idea, configAdmin, subscriptionAction,
+                                    link, changedStatus, changedResponse, authToken));
+                        } catch (Exception ex) {
+                            log.warn("Failed to send browser push notification", ex);
                         }
-                        browserPushService.send(onStatusOrResponseChange.browserPush(
-                                user, idea, configAdmin, subscriptionAction,
-                                link, changedStatus, changedResponse, authTokenOpt.get()));
-                    }
-                } catch (Exception ex) {
-                    log.warn("Failed to send browser push notification", ex);
+                    });
                 }
             };
             Subscribers subscribers = getSubscribers(idea, senderOpt);
             subscribers.usersExpressed.forEach(user -> sendToUser.accept(EXPRESSED, user));
             subscribers.usersFunded.forEach(user -> sendToUser.accept(FUNDED, user));
             subscribers.usersVoted.forEach(user -> sendToUser.accept(VOTED, user));
+            browserPushes.forEach(Runnable::run);
         });
     }
 
@@ -582,6 +589,8 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                     + idea.getIdeaId();
 
             Optional<String> cursor = Optional.empty();
+            // Sent last, since each one waits for an endpoint chosen by its recipient
+            List<Runnable> browserPushes = Lists.newArrayList();
             do {
                 ListResponse<VoteStore.VoteModel> subscriptionsBatch = voteStore.voteListByTarget(projectId, idea.getCategoryId(), cursor);
                 cursor = subscriptionsBatch.getCursorOpt();
@@ -620,19 +629,22 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                     } catch (Exception ex) {
                         log.warn("Failed to send email notification", ex);
                     }
-                    try {
-                        if (!Strings.isNullOrEmpty(user.getBrowserPushToken())) {
-                            if (!authTokenOpt.isPresent()) {
-                                authTokenOpt = Optional.of(userStore.createToken(user.getProjectId(), user.getUserId(), this.config.autoLoginExpiry()));
+                    if (!Strings.isNullOrEmpty(user.getBrowserPushToken())) {
+                        Optional<String> emailAuthTokenOpt = authTokenOpt;
+                        browserPushes.add(() -> {
+                            try {
+                                String authToken = emailAuthTokenOpt.orElseGet(() ->
+                                        userStore.createToken(user.getProjectId(), user.getUserId(), this.config.autoLoginExpiry()));
+                                browserPushService.send(onPostCreated.browserPush(notifySubscribers, configAdmin, user, link, authToken));
+                            } catch (Exception ex) {
+                                log.warn("Failed to send browser push notification", ex);
                             }
-                            browserPushService.send(onPostCreated.browserPush(notifySubscribers, configAdmin, user, link, authTokenOpt.get()));
-                        }
-                    } catch (Exception ex) {
-                        log.warn("Failed to send browser push notification", ex);
+                        });
                     }
                 });
 
             } while (cursor.isPresent());
+            browserPushes.forEach(Runnable::run);
         });
     }
 

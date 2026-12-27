@@ -6,6 +6,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.common.net.InetAddresses;
 import com.google.common.io.ByteStreams;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.Module;
@@ -14,10 +15,14 @@ import com.kik.config.ice.ConfigSystem;
 import com.kik.config.ice.annotations.DefaultValue;
 import com.smotana.clearflask.web.ApiException;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.http.HttpEntity;
 import org.apache.http.client.config.CookieSpecs;
 import org.apache.http.client.config.RequestConfig;
+import org.apache.http.client.methods.CloseableHttpResponse;
+import org.apache.http.client.methods.HttpUriRequest;
+import org.apache.http.config.ConnectionConfig;
+import org.apache.http.config.MessageConstraints;
 import org.apache.http.conn.DnsResolver;
+import org.apache.http.impl.client.CloseableHttpClient;
 import org.apache.http.impl.client.HttpClientBuilder;
 
 import java.io.IOException;
@@ -31,6 +36,11 @@ import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
 import static javax.ws.rs.core.Response.Status.BAD_REQUEST;
@@ -49,7 +59,8 @@ import static javax.ws.rs.core.Response.Status.BAD_REQUEST;
  *     immediate feedback.</li>
  *     <li>{@link #newClientBuilder} returns an HTTP client that re-checks every resolved address at connection time
  *     (which also defeats DNS rebinding), refuses to follow redirects (which would otherwise bypass the check), and
- *     bounds connect/read time.</li>
+ *     bounds connect/read time and header size. {@link #startDeadline} and {@link #readBodyBounded} bound the exchange
+ *     as a whole.</li>
  * </ul>
  */
 @Slf4j
@@ -74,9 +85,29 @@ public class OutboundUrlGuard {
         @DefaultValue("PT15S")
         Duration socketTimeout();
 
+        /**
+         * Upper bound on a whole exchange including reading the response. The socket timeout restarts with every byte
+         * received, so on its own it never ends a response that trickles in.
+         */
+        @DefaultValue("PT30S")
+        Duration totalTimeout();
+
         /** Upper bound on any response body read from a customer-chosen URL. */
         @DefaultValue("1048576")
         long maxResponseBytes();
+    }
+
+    private static final int MAX_HEADER_LINE_LENGTH = 16 * 1024;
+    private static final int MAX_HEADER_COUNT = 200;
+
+    private static final ScheduledThreadPoolExecutor DEADLINE_TIMER = new ScheduledThreadPoolExecutor(1,
+            new ThreadFactoryBuilder().setNameFormat("OutboundUrlGuard-deadline-%d").setDaemon(true).build());
+    /** Closing a TLS connection may block, so it is kept off the timer thread that all deadlines depend on */
+    private static final ExecutorService DEADLINE_ABORTER = Executors.newCachedThreadPool(
+            new ThreadFactoryBuilder().setNameFormat("OutboundUrlGuard-abort-%d").setDaemon(true).build());
+
+    static {
+        DEADLINE_TIMER.setRemoveOnCancelPolicy(true);
     }
 
     @Inject
@@ -150,6 +181,13 @@ public class OutboundUrlGuard {
         return HttpClientBuilder.create()
                 .disableRedirectHandling()
                 .setDnsResolver(policyEnforcingDnsResolver())
+                // Headers are buffered in memory and unbounded by default
+                .setDefaultConnectionConfig(ConnectionConfig.custom()
+                        .setMessageConstraints(MessageConstraints.custom()
+                                .setMaxLineLength(MAX_HEADER_LINE_LENGTH)
+                                .setMaxHeaderCount(MAX_HEADER_COUNT)
+                                .build())
+                        .build())
                 .setDefaultRequestConfig(RequestConfig.custom()
                         // Lenient cookie parsing, some providers send malformed expiry attributes
                         .setCookieSpec(CookieSpecs.STANDARD)
@@ -159,15 +197,66 @@ public class OutboundUrlGuard {
                         .build());
     }
 
+    /**
+     * Starts the clock for one or more requests made through {@link Deadline#execute}. Close it only after the last
+     * response has been read.
+     */
+    public Deadline startDeadline() {
+        return startDeadline(config.totalTimeout());
+    }
+
+    public Deadline startDeadline(Duration timeout) {
+        return new Deadline(timeout);
+    }
+
+    /** Aborts whichever request is in progress once time runs out, which fails it with an {@link IOException}. */
+    public static class Deadline implements AutoCloseable {
+        private final ScheduledFuture<?> timer;
+        private HttpUriRequest activeRequest;
+        private boolean expired;
+
+        private Deadline(Duration timeout) {
+            timer = DEADLINE_TIMER.schedule(() -> DEADLINE_ABORTER.execute(this::expire), timeout.toMillis(), TimeUnit.MILLISECONDS);
+        }
+
+        public CloseableHttpResponse execute(CloseableHttpClient client, HttpUriRequest request) throws IOException {
+            synchronized (this) {
+                if (expired) {
+                    throw new IOException("Request took too long");
+                }
+                activeRequest = request;
+            }
+            return client.execute(request);
+        }
+
+        private void expire() {
+            HttpUriRequest request;
+            synchronized (this) {
+                expired = true;
+                request = activeRequest;
+            }
+            if (request != null) {
+                request.abort();
+            }
+        }
+
+        @Override
+        public void close() {
+            timer.cancel(false);
+        }
+    }
+
     /** Reads a response body as UTF-8, refusing to read more than the configured maximum. */
-    public String readBodyBounded(HttpEntity entity) throws IOException {
-        if (entity == null) {
+    public String readBodyBounded(CloseableHttpResponse response) throws IOException {
+        if (response.getEntity() == null) {
             return "";
         }
         long max = config.maxResponseBytes();
-        try (InputStream in = entity.getContent()) {
+        try (InputStream in = response.getEntity().getContent()) {
             byte[] bytes = ByteStreams.toByteArray(ByteStreams.limit(in, max + 1));
             if (bytes.length > max) {
+                // Drops the connection. Closing the stream first would read the rest of the body.
+                response.close();
                 throw new IOException("Response exceeds maximum allowed size of " + max + " bytes");
             }
             return new String(bytes, StandardCharsets.UTF_8);
