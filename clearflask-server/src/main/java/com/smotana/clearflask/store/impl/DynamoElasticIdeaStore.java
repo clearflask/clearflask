@@ -153,7 +153,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
     private static final long EXP_DECAY_PERIOD_MILLIS = Duration.ofDays(7).toMillis();
     private static final Pattern EXTRACT_GITHUB_ISSUE_FROM_IDEA_ID_MATCHER = Pattern.compile("github-(?<issueNumber>[0-9]+)-(?<issueId>[0-9]+)-(?<repositoryId>[0-9]+)");
     private static final Pattern EXTRACT_GITLAB_ISSUE_FROM_IDEA_ID_MATCHER = Pattern.compile("gitlab-(?<issueIid>[0-9]+)-(?<issueId>[0-9]+)-(?<projectId>[0-9]+)");
-    private static final ImmutableSet<String> IMPORTED_IDEA_ID_PREFIXES = ImmutableSet.of("github-", "gitlab-", "jira-");
+    private static final ImmutableSet<String> IMPORTED_IDEA_ID_PREFIXES = ImmutableSet.of("github-", "gitlab-", "jira-", "slack-");
 
     @Inject
     private Config config;

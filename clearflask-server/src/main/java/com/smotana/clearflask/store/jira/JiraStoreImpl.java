@@ -5,12 +5,14 @@ package com.smotana.clearflask.store.jira;
 import com.amazonaws.services.dynamodbv2.AmazonDynamoDB;
 import com.amazonaws.services.dynamodbv2.document.DynamoDB;
 import com.amazonaws.services.dynamodbv2.document.spec.GetItemSpec;
+import com.google.common.base.Charsets;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import java.util.Map;
 import java.util.stream.Collectors;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.hash.Hashing;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListeningExecutorService;
@@ -81,6 +83,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+
+import static com.smotana.clearflask.store.mysql.DefaultMysqlProvider.ID_MAX_LENGTH;
 
 @Slf4j
 @Singleton
@@ -591,7 +595,7 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
             return Optional.empty();
         }
 
-        String ideaId = genDeterministicIdeaIdForJiraIssue(event.getIssueKey(), jiraConfig.getCloudId());
+        String ideaId = getIdeaIdForJiraIssue(project.getProjectId(), event.getIssueKey(), jiraConfig.getCloudId());
         log.info("Processing Jira event {} for issue {} → CF idea {}", event.getWebhookEvent(), event.getIssueKey(), ideaId);
 
         if (event.isRestricted() && !"jira:issue_deleted".equals(event.getWebhookEvent())) {
@@ -839,7 +843,7 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
             return Optional.empty();
         }
 
-        String ideaId = genDeterministicIdeaIdForJiraIssue(event.getIssueKey(), jiraConfig.getCloudId());
+        String ideaId = getIdeaIdForJiraIssue(project.getProjectId(), event.getIssueKey(), jiraConfig.getCloudId());
         String commentId = genDeterministicCommentIdForJiraComment(event.getCommentId(), jiraConfig.getCloudId());
 
         // Check if linked idea exists
@@ -1361,6 +1365,11 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
 
         Optional<UserModel> existingUser = userStore.getUser(projectId, cfUserId);
         if (existingUser.isPresent()) {
+        if (existingUser.isEmpty() && cfUserId.length() > ID_MAX_LENGTH) {
+            // Would not fit in the search index
+            cfUserId = USER_GUID_JIRA_PREFIX + Hashing.sha256().hashString(accountId, Charsets.UTF_8).toString().substring(0, 24);
+            existingUser = userStore.getUser(projectId, cfUserId);
+        }
             return existingUser.get();
         }
 
@@ -1397,6 +1406,17 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
     }
 
     public Optional<JiraIssueRef> extractJiraIssueFromIdeaId(String ideaId) {
+    private String getIdeaIdForJiraIssue(String projectId, String issueKey, String cloudId) {
+        String ideaId = genDeterministicIdeaIdForJiraIssue(issueKey, cloudId);
+        String ideaIdFull = genFullIdeaIdForJiraIssue(issueKey, cloudId);
+        if (!ideaId.equals(ideaIdFull)
+                && (ideaStore.getIdea(projectId, ideaIdFull).isPresent()
+                || ideaStore.isImportedIdeaDeleted(projectId, ideaIdFull))) {
+            return ideaIdFull;
+        }
+        return ideaId;
+    }
+
         Matcher matcher = JIRA_IDEA_ID_PATTERN.matcher(ideaId);
         if (matcher.matches()) {
             return Optional.of(new JiraIssueRef(matcher.group(1), matcher.group(2)));

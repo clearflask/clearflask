@@ -36,6 +36,7 @@ import com.smotana.clearflask.store.jira.JiraClientProvider.JiraIssue;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraItemInfo;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraUnauthorizedException;
 import com.smotana.clearflask.store.jira.JiraClientProvider.OAuthTokens;
+import com.smotana.clearflask.store.mysql.DefaultMysqlProvider;
 import com.smotana.clearflask.testutil.AbstractTest;
 import com.smotana.clearflask.util.ModelUtil;
 import com.smotana.clearflask.web.resource.JiraResource;
@@ -51,6 +52,7 @@ import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -174,6 +176,33 @@ public class JiraStoreTest extends AbstractTest {
         when(ideaStore.isImportedIdeaDeleted(PROJECT_ID, IDEA_ID)).thenReturn(false);
         issueEvent("jira:issue_updated", null);
         verify(ideaStore).createIdeaAndUpvote(any());
+    }
+
+    @Test(timeout = 20_000L)
+    public void longIssueKeysFitInSearchIndex() {
+        String cloudId = "11223344-a1b2-c3d4-e5f6-a1b2c3d4e5f6";
+        assertEquals("jira-MARKETING-10-" + cloudId, store.genDeterministicIdeaIdForJiraIssue("MARKETING-10", cloudId));
+        String ideaId = store.genDeterministicIdeaIdForJiraIssue("MARKETING-100", cloudId);
+        assertTrue(ideaId, ideaId.length() <= DefaultMysqlProvider.ID_MAX_LENGTH);
+        assertEquals("MARKETING-100", ((JiraStoreImpl) store).extractJiraIssueFromIdeaId(ideaId).get().getIssueKey());
+        assertNotEquals(ideaId, store.genDeterministicIdeaIdForJiraIssue("MARKETING-100", "99223344-a1b2-c3d4-e5f6-a1b2c3d4e5f6"));
+    }
+
+    @Test(timeout = 20_000L)
+    public void longIssueKeysImportedEarlierKeepTheirPost() {
+        String issueKey = "A".repeat(50) + "-1";
+        JiraStore.JiraIssueEvent deleted = JiraStore.JiraIssueEvent.builder()
+                .webhookEvent("jira:issue_deleted").issueKey(issueKey).issueId("1").build();
+        IdeaModel idea = MockModelUtil.getRandomIdea();
+        String ideaIdEarlier = "jira-" + issueKey + "-" + CLOUD_ID;
+        String ideaId = store.genDeterministicIdeaIdForJiraIssue(issueKey, CLOUD_ID);
+        assertNotEquals(ideaIdEarlier, ideaId);
+        when(ideaStore.getIdea(PROJECT_ID, ideaId)).thenReturn(Optional.of(idea));
+        store.jiraIssueEvent(project, deleted);
+        verify(ideaStore).deleteIdea(PROJECT_ID, ideaId, false);
+        when(ideaStore.getIdea(PROJECT_ID, ideaIdEarlier)).thenReturn(Optional.of(idea));
+        store.jiraIssueEvent(project, deleted);
+        verify(ideaStore).deleteIdea(PROJECT_ID, ideaIdEarlier, false);
     }
 
     @Test(timeout = 20_000L)

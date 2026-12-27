@@ -298,6 +298,15 @@ public class SlackStoreTest extends AbstractTest {
     }
 
     @Test(timeout = 20_000L)
+    public void postDeletedOnPortalIsNotImportedAgain() throws Exception {
+        Project project = project(config("p", slack(TEAM)));
+        mockSlackUser();
+        when(ideaStore.isImportedIdeaDeleted("p", "slack-" + CHANNEL + "-100-1")).thenReturn(true);
+        assertFalse(store.slackMessageCreated(project, event("U1", "100.1", null, "hello")).isPresent());
+        verify(ideaStore, never()).createIdeaAndUpvote(any());
+    }
+
+    @Test(timeout = 20_000L)
     public void projectsOfSameWorkspaceAllReceiveEvents() throws Exception {
         connect("a", TEAM);
         connect("b", TEAM);

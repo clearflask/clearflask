@@ -869,6 +869,11 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         // Generate deterministic post ID
         String postId = genDeterministicPostIdForSlackMessage(event.getChannelId(), event.getMessageTs());
 
+        if (ideaStore.isImportedIdeaDeleted(project.getProjectId(), postId)) {
+            log.debug("Post of Slack message {} was deleted", event.getMessageTs());
+            return Optional.empty();
+        }
+
         // Get or create user from Slack user
         UserModel user = getCfUserFromSlackUser(project.getProjectId(), event.getUserId());
 
