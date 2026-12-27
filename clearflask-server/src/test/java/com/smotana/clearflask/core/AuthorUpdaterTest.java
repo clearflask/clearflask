@@ -8,6 +8,9 @@ import com.smotana.clearflask.store.CommentStore;
 import com.smotana.clearflask.store.IdeaStore;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.store.UserStore.UserModel;
+import com.smotana.clearflask.store.dynamo.DefaultDynamoDbProvider;
+import com.smotana.clearflask.store.elastic.DefaultElasticSearchProvider;
+import com.smotana.clearflask.store.mysql.DefaultMysqlProvider;
 import com.smotana.clearflask.store.MockModelUtil;
 import com.smotana.clearflask.util.IdUtil;
 import org.junit.Before;
@@ -102,5 +105,12 @@ public class AuthorUpdaterTest {
         InOrder inOrder = inOrder(commentStore);
         inOrder.verify(commentStore).updateAuthor(eq(user.getProjectId()), any(), eq(user.getName()), any(), any());
         inOrder.verify(commentStore).updateAuthor(eq(user.getProjectId()), any(), isNull(), isNull(), isNull());
+    }
+
+    @Test
+    public void storesAreStillUsableWhileStopping() {
+        assertTrue(authorUpdater.serviceDependencies().containsAll(ImmutableList.of(
+                DefaultDynamoDbProvider.class, DefaultMysqlProvider.class, DefaultElasticSearchProvider.class,
+                IdeaStore.class, CommentStore.class, UserStore.class)));
     }
 }

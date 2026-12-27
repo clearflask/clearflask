@@ -19,6 +19,10 @@ import com.smotana.clearflask.store.CommentStore;
 import com.smotana.clearflask.store.IdeaStore;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.store.UserStore.UserModel;
+import com.smotana.clearflask.store.dynamo.DefaultDynamoDbProvider;
+import com.smotana.clearflask.store.dynamo.EmbeddedDynamoDbProvider;
+import com.smotana.clearflask.store.elastic.DefaultElasticSearchProvider;
+import com.smotana.clearflask.store.mysql.DefaultMysqlProvider;
 import com.smotana.clearflask.util.IdUtil;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -51,6 +55,18 @@ public class AuthorUpdater extends ManagedService {
     private final ThreadPoolExecutor executor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.SECONDS,
             new LinkedBlockingQueue<>(QUEUE_CAPACITY),
             new ThreadFactoryBuilder().setNameFormat("author-updater-%d").setDaemon(true).build());
+
+    @Override
+    protected ImmutableSet<Class> serviceDependencies() {
+        return ImmutableSet.of(
+                DefaultDynamoDbProvider.class,
+                EmbeddedDynamoDbProvider.class,
+                DefaultMysqlProvider.class,
+                DefaultElasticSearchProvider.class,
+                IdeaStore.class,
+                CommentStore.class,
+                UserStore.class);
+    }
 
     @Override
     protected void serviceStop() throws Exception {

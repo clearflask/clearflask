@@ -2287,9 +2287,9 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
             newUserIds.forEach((userId, newUserId) -> {
                 mysql.get().update(JooqIdea.IDEA)
                         .set(JooqIdea.IDEA.AUTHORNAME, name)
-                        .set(JooqIdea.IDEA.AUTHORUSERID, newUserId)
+                        .set(JooqIdea.IDEA.AUTHORUSERID, MysqlUtil.toAuthorUserId(newUserId))
                         .where(JooqIdea.IDEA.PROJECTID.eq(projectId)
-                                .and(JooqIdea.IDEA.AUTHORUSERID.eq(userId)))
+                                .and(JooqIdea.IDEA.AUTHORUSERID.eq(MysqlUtil.toAuthorUserId(userId))))
                         .execute();
                 mysql.get().update(JooqIdea.IDEA)
                         .set(JooqIdea.IDEA.RESPONSEAUTHORNAME, name)
@@ -2306,7 +2306,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
             return mysql.get().select(JooqIdea.IDEA.POSTID)
                     .from(JooqIdea.IDEA)
                     .where(JooqIdea.IDEA.PROJECTID.eq(projectId)
-                            .and(JooqIdea.IDEA.AUTHORUSERID.in(userIds)
+                            .and(JooqIdea.IDEA.AUTHORUSERID.in(Collections2.transform(userIds, MysqlUtil::toAuthorUserId))
                                     .or(JooqIdea.IDEA.RESPONSEAUTHORUSERID.in(userIds))))
                     .fetch(JooqIdea.IDEA.POSTID);
         }

@@ -3,6 +3,7 @@
 package com.smotana.clearflask.store;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
@@ -24,6 +25,7 @@ import com.smotana.clearflask.store.mysql.DefaultMysqlProvider;
 import com.smotana.clearflask.store.mysql.MysqlUtil;
 import com.smotana.clearflask.store.mysql.model.tables.JooqComment;
 import com.smotana.clearflask.store.mysql.model.tables.JooqCommentParentId;
+import com.smotana.clearflask.store.mysql.model.tables.JooqIdea;
 import com.smotana.clearflask.testutil.AbstractTest;
 import com.smotana.clearflask.util.IdUtil;
 import com.smotana.clearflask.util.ServerSecret;
@@ -32,6 +34,7 @@ import com.smotana.clearflask.web.security.Sanitizer;
 import com.smotana.clearflask.web.util.WebhookService;
 import org.elasticsearch.client.RestHighLevelClient;
 import org.jooq.DSLContext;
+import org.jooq.Record1;
 import org.jooq.Record3;
 import org.jooq.Result;
 import org.jooq.SQLDialect;
@@ -51,6 +54,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.stream.Collectors;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -77,6 +81,8 @@ public class MysqlProjectScopeTest extends AbstractTest {
     private final String projectId = "project-" + IdUtil.randomId();
     private final String userId = IdUtil.randomId();
     private final List<String> selects = new CopyOnWriteArrayList<>();
+    private final List<String> updates = new CopyOnWriteArrayList<>();
+    private final List<String> foundIdeaIds = new CopyOnWriteArrayList<>();
     private final List<CommentModel> foundComments = new CopyOnWriteArrayList<>();
 
     @Override
@@ -91,9 +97,17 @@ public class MysqlProjectScopeTest extends AbstractTest {
         bind(RestHighLevelClient.class).toInstance(mock(RestHighLevelClient.class));
         bind(DSLContext.class).toInstance(DSL.using(new MockConnection(ctx -> {
             if (!ctx.sql().startsWith("select")) {
+                if (ctx.sql().startsWith("update")) {
+                    updates.add(DSL.using(SQLDialect.MYSQL).query(ctx.sql(), ctx.bindings()).toString());
+                }
                 return new MockResult[]{new MockResult(1, null)};
             }
             selects.add(DSL.using(SQLDialect.MYSQL).query(ctx.sql(), ctx.bindings()).toString());
+            if (!foundIdeaIds.isEmpty() && ctx.sql().contains("from `idea`")) {
+                Result<Record1<String>> ideas = DSL.using(SQLDialect.MYSQL).newResult(JooqIdea.IDEA.POSTID);
+                foundIdeaIds.forEach(ideaId -> ideas.add(DSL.using(SQLDialect.MYSQL).newRecord(JooqIdea.IDEA.POSTID).values(ideaId)));
+                return new MockResult[]{new MockResult(ideas.size(), ideas)};
+            }
             if (foundComments.isEmpty()) {
                 return new MockResult[]{new MockResult(0, DSL.using(SQLDialect.MYSQL).newResult())};
             }
@@ -311,5 +325,40 @@ public class MysqlProjectScopeTest extends AbstractTest {
     private void assertSelectsLimitedToProject(String table, int expectedCount) {
         assertEquals(selects.toString(), expectedCount, selects.size());
         selects.forEach(sql -> assertTrue(sql, sql.contains("`" + table + "`.`projectId` = '" + projectId + "'")));
+    }
+
+    @Test(timeout = 30_000L)
+    public void authorWithLongIdIsUpdated() {
+        String authorId = "jira-qm:" + UUID.randomUUID() + ":" + UUID.randomUUID();
+        String authorIdIndexed = MysqlUtil.toAuthorUserId(authorId);
+        IdeaStore.IdeaModel idea = MockModelUtil.getRandomIdea().toBuilder().projectId(projectId)
+                .authorUserId(authorId).authorName("before").responseAuthorUserId(authorId).responseAuthorName("before").build();
+        ideaStore.createIdea(idea);
+        CommentModel comment = commentStore.createCommentAndUpvote(MockModelUtil.getRandomComment().toBuilder()
+                .projectId(projectId).ideaId(idea.getIdeaId()).authorUserId(authorId).authorName("before").build()).getCommentModel();
+        foundIdeaIds.add(idea.getIdeaId());
+        foundComments.add(comment);
+
+        for (String name : new String[]{"after", null}) {
+            selects.clear();
+            updates.clear();
+            ideaStore.updateAuthor(projectId, ImmutableMap.of(authorId, authorId), name, null, null);
+            commentStore.updateAuthor(projectId, ImmutableMap.of(authorId, authorId), name, null, null);
+            assertEquals(name, ideaStore.getIdea(projectId, idea.getIdeaId()).get().getAuthorName());
+            assertEquals(name, ideaStore.getIdea(projectId, idea.getIdeaId()).get().getResponseAuthorName());
+            assertEquals(name, commentStore.getComment(projectId, idea.getIdeaId(), comment.getCommentId()).get().getAuthorName());
+            assertEquals(authorId, ideaStore.getIdea(projectId, idea.getIdeaId()).get().getAuthorUserId());
+
+            assertEquals(2, selects.size());
+            selects.forEach(sql -> assertTrue(sql, sql.contains("`authorUserId` in ('" + authorIdIndexed + "')")));
+            assertTrue(selects.get(0), selects.get(0).contains("`responseAuthorUserId` in ('" + authorId + "')"));
+            List<String> authorUpdates = updates.stream().filter(sql -> sql.contains("`authorUserId`")).collect(Collectors.toList());
+            assertEquals(updates.toString(), 2, authorUpdates.size());
+            authorUpdates.forEach(sql -> {
+                assertEquals(sql, 3, sql.split("'" + authorIdIndexed + "'", -1).length);
+                assertFalse(sql, sql.contains(authorId));
+            });
+            assertTrue(updates.toString(), updates.stream().anyMatch(sql -> sql.contains("`responseAuthorUserId` = '" + authorId + "'")));
+        }
     }
 }

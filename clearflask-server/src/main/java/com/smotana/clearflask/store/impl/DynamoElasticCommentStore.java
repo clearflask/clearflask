@@ -984,9 +984,9 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
         if (searchEngine.isWriteMysql()) {
             newUserIds.forEach((userId, newUserId) -> mysql.get().update(JooqComment.COMMENT)
                     .set(JooqComment.COMMENT.AUTHORNAME, name)
-                    .set(JooqComment.COMMENT.AUTHORUSERID, newUserId)
+                    .set(JooqComment.COMMENT.AUTHORUSERID, MysqlUtil.toAuthorUserId(newUserId))
                     .where(JooqComment.COMMENT.PROJECTID.eq(projectId)
-                            .and(JooqComment.COMMENT.AUTHORUSERID.eq(userId)))
+                            .and(JooqComment.COMMENT.AUTHORUSERID.eq(MysqlUtil.toAuthorUserId(userId))))
                     .execute());
         }
     }
@@ -998,7 +998,7 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
             mysql.get().select(JooqComment.COMMENT.POSTID, JooqComment.COMMENT.COMMENTID)
                     .from(JooqComment.COMMENT)
                     .where(JooqComment.COMMENT.PROJECTID.eq(projectId)
-                            .and(JooqComment.COMMENT.AUTHORUSERID.in(userIds)))
+                            .and(JooqComment.COMMENT.AUTHORUSERID.in(Collections2.transform(userIds, MysqlUtil::toAuthorUserId))))
                     .forEach(hit -> commentIdToIdeaId.put(hit.component2(), hit.component1()));
             return commentIdToIdeaId;
         }
