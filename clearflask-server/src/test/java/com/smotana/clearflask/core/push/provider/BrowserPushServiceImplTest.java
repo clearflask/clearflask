@@ -91,6 +91,16 @@ public class BrowserPushServiceImplTest {
     }
 
     @Test
+    public void payloadHasTheLinkToOpen() {
+        BrowserPushServiceImpl.Payload payload = BrowserPushServiceImpl.payload(new BrowserPushService.BrowserPush(
+                "{}", "title", "body", "project", "user", "https://portal.example/post?authToken=secret-token"));
+        // Read by sw.js
+        assertEquals("https://portal.example/post?authToken=secret-token", new Gson().toJsonTree(payload).getAsJsonObject()
+                .getAsJsonObject("notificationOptions").getAsJsonObject("data").get("url").getAsString());
+        assertFalse(payload.toString(), payload.toString().contains("secret"));
+    }
+
+    @Test
     public void unparsableSubscriptionIsNotInTheException() throws Exception {
         BrowserPushServiceImpl.Config config = mock(BrowserPushServiceImpl.Config.class);
         when(config.enabled()).thenReturn(true);

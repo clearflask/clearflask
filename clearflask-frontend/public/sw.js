@@ -23,7 +23,7 @@ var notifyAllOpen = function (projectId) {
 }
 
 var showNotification = function (data) {
-  self['registration'].showNotification(
+  return self['registration'].showNotification(
     data.notificationTitle,
     data.notificationOptions)
 }
@@ -32,7 +32,7 @@ var pushListener = function (event) {
   var data = event.data.json();
   event['waitUntil'](notifyAllOpen(data.projectId).then(isFocused => {
     if (!isFocused) {
-      showNotification(data)
+      return showNotification(data);
     }
   }));
 };
@@ -40,12 +40,9 @@ var pushListener = function (event) {
 var notificationClickListener = function (event) {
   event.notification.close();
 
-  switch (event.action) {
-    case 'open_url':
-      if (clients.openWindow) {
-        clients.openWindow(event.notification.data.url);
-      }
-      break;
+  if (clients.openWindow) {
+    var data = event.notification.data;
+    event['waitUntil'](clients.openWindow((data && data.url) || '/'));
   }
 };
 

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.core.push.provider;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.gson.Gson;
 import com.google.gson.JsonSyntaxException;
 import com.google.inject.AbstractModule;
@@ -19,6 +20,7 @@ import com.smotana.clearflask.web.ApiException;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.NonNull;
+import lombok.ToString;
 import lombok.Value;
 import lombok.extern.slf4j.Slf4j;
 import nl.martijndwars.webpush.*;
@@ -88,6 +90,16 @@ public class BrowserPushServiceImpl implements BrowserPushService {
         public static class Options {
             private final String body;
             private final Boolean silent;
+            /** Opened by sw.js when the notification is clicked */
+            private final Data data;
+        }
+
+        @Value
+        @AllArgsConstructor
+        public static class Data {
+            /** Contains a login token */
+            @ToString.Exclude
+            private final String url;
         }
     }
 
@@ -176,13 +188,7 @@ public class BrowserPushServiceImpl implements BrowserPushService {
                     .userPublicKey(subscription.keys.p256dh)
                     .userAuth(subscription.keys.auth)
                     .urgency(config.urgency())
-                    .payload(gson.toJson(Payload.builder()
-                            .notificationTitle(browserPush.getTitle())
-                            .notificationOptions(Payload.Options.builder()
-                                    .silent(true)
-                                    .body(browserPush.getBody())
-                                    .build())
-                            .build()))
+                    .payload(gson.toJson(payload(browserPush)))
                     .build(), Encoding.AESGCM);
         } catch (GeneralSecurityException | IOException | JoseException ex) {
             throw new RuntimeException("Cannot parse public key for projectId " + browserPush.getProjectId()
@@ -197,6 +203,18 @@ public class BrowserPushServiceImpl implements BrowserPushService {
             throw new RuntimeException("Failed to send browser push for projectId " + browserPush.getProjectId()
                     + " userId " + browserPush.getUserId(), ex);
         }
+    }
+
+    @VisibleForTesting
+    static Payload payload(BrowserPush browserPush) {
+        return Payload.builder()
+                .notificationTitle(browserPush.getTitle())
+                .notificationOptions(Payload.Options.builder()
+                        .silent(true)
+                        .body(browserPush.getBody())
+                        .data(new Payload.Data(browserPush.getUrl()))
+                        .build())
+                .build();
     }
 
     private void handleResponse(BrowserPush browserPush, Subscription subscription, HttpResponse response) {
