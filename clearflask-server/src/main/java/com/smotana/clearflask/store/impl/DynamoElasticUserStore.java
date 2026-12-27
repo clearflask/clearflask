@@ -383,6 +383,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
 
     @Override
     public UserAndIndexingFuture createUser(UserModel user) {
+        releaseBrowserPushTokenFromOthers(user.getProjectId(), user.getUserId(), user.getBrowserPushToken());
         return createUser(user, false);
     }
 
@@ -1064,6 +1065,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
         }
         if (updates.getBrowserPush() == Boolean.FALSE) browserPushToken = "";
         if (browserPushToken != null) {
+            releaseBrowserPushTokenFromOthers(projectId, userId, browserPushToken);
             nameMap.put("#browserPushToken", "browserPushToken");
             if (browserPushToken.isEmpty()) {
                 removeUpdates.add("#browserPushToken");
@@ -1226,6 +1228,20 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                         .withValueMap(new ValueMap().withString(":password", passwordHash))
                         .withReturnValues(ReturnValue.ALL_NEW))
                 .getItem());
+    }
+
+    /**
+     * A token identifies a browser, whoever used that browser before should no longer be notified there. Users that can
+     * only sign in with the token keep it.
+     */
+    private void releaseBrowserPushTokenFromOthers(String projectId, String userId, String browserPushToken) {
+        if (Strings.isNullOrEmpty(browserPushToken)) {
+            return;
+        }
+        getUserByIdentifier(projectId, IdentifierType.BROWSER_PUSH, browserPushToken)
+                .filter(other -> !userId.equals(other.getUserId()) && browserPushToken.equals(other.getBrowserPushToken()))
+                .filter(other -> !Strings.isNullOrEmpty(other.getEmail()) || !Strings.isNullOrEmpty(other.getSsoGuid()))
+                .ifPresent(other -> updateUser(projectId, other.getUserId(), UserUpdate.builder().browserPushToken("").build()));
     }
 
     /** Otherwise the same device could not subscribe again */

@@ -8,14 +8,18 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.smotana.clearflask.api.model.*;
 import com.smotana.clearflask.billing.Billing;
+import com.smotana.clearflask.core.push.NotificationService;
 import com.smotana.clearflask.store.CommentStore;
 import com.smotana.clearflask.store.CommentStore.CommentModel;
 import com.smotana.clearflask.store.CommentStore.SearchCommentsResponse;
+import com.smotana.clearflask.store.GitHubStore;
 import com.smotana.clearflask.store.IdeaStore;
 import com.smotana.clearflask.store.IdeaStore.IdeaModel;
 import com.smotana.clearflask.store.IdeaStore.SearchResponse;
+import com.smotana.clearflask.store.JiraStore;
 import com.smotana.clearflask.store.MockModelUtil;
 import com.smotana.clearflask.store.ProjectStore;
+import com.smotana.clearflask.store.SlackStore;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.store.VoteStore;
 import com.smotana.clearflask.store.impl.DynamoElasticCommentStore;
@@ -23,6 +27,7 @@ import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext;
 import com.smotana.clearflask.web.security.Role;
 import com.smotana.clearflask.web.security.Sanitizer;
+import com.smotana.clearflask.web.util.WebhookService;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.function.ThrowingRunnable;
@@ -51,6 +56,7 @@ import static org.mockito.Mockito.atMost;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
@@ -181,6 +187,28 @@ public class PostVisibilityTest {
         // Author of a post in a hidden status can still read it
         assertEquals(ImmutableList.of("hidden", "linked"), resource.ideaUpdate(PROJECT_ID, "public", IdeaUpdate.builder().title("title").build()).getMergedPostIds());
         assertNotFound(() -> resource.ideaUpdate(PROJECT_ID, "hidden", IdeaUpdate.builder().title("title").build()));
+    }
+
+    @Test
+    public void repeatedStatusIsNotAnnouncedAgain() throws Exception {
+        IdeaResource resource = init(new IdeaResource());
+        NotificationService notificationService = mock(NotificationService.class);
+        inject(resource, "notificationService", notificationService);
+        for (Class<?> service : ImmutableList.of(GitHubStore.class, JiraStore.class, SlackStore.class, WebhookService.class)) {
+            String name = service.getSimpleName();
+            inject(resource, Character.toLowerCase(name.charAt(0)) + name.substring(1), mock(service));
+        }
+        when(projectStore.getProject(PROJECT_ID, true).get().getVersionedConfigAdmin()).thenReturn(mock(VersionedConfigAdmin.class));
+        logIn(USER_ID, Role.PROJECT_ADMIN);
+        when(ideaStore.updateIdea(any(), any(), any(IdeaUpdateAdmin.class), any()))
+                .thenReturn(new IdeaStore.IdeaAndIndexingFuture(ideas.get("hidden"), null));
+
+        resource.ideaUpdateAdmin(PROJECT_ID, "hidden", IdeaUpdateAdmin.builder().statusId(HIDDEN_STATUS_ID).build());
+        verifyNoInteractions(notificationService);
+        resource.ideaUpdateAdmin(PROJECT_ID, "hidden", IdeaUpdateAdmin.builder().statusId(HIDDEN_STATUS_ID).response("response").build());
+        verify(notificationService).onStatusOrResponseChanged(any(), any(), eq(false), eq(true), any());
+        resource.ideaUpdateAdmin(PROJECT_ID, "hidden", IdeaUpdateAdmin.builder().statusId(VISIBLE_STATUS_ID).build());
+        verify(notificationService).onStatusOrResponseChanged(any(), any(), eq(true), eq(false), any());
     }
 
     @Test
@@ -492,6 +520,7 @@ public class PostVisibilityTest {
         resource.sanitizer = mock(Sanitizer.class);
         when(resource.sanitizer.signCoverImg(any(), any())).thenReturn(Optional.empty());
         when(resource.sanitizer.forList()).thenReturn(resource.sanitizer);
+        when(resource.sanitizer.content(any())).thenAnswer(i -> i.getArgument(0));
         DynamoElasticCommentStore.Config configCommentStore = mock(DynamoElasticCommentStore.Config.class);
         when(configCommentStore.searchInitialFetchMax()).thenReturn(20);
         when(configCommentStore.searchSubsequentFetchMax()).thenReturn(50);

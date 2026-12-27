@@ -10,7 +10,6 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.ControllableSleepingStopwatch;
 import com.google.common.util.concurrent.GuavaRateLimiters;
-import com.google.common.util.concurrent.MoreExecutors;
 import com.google.common.util.concurrent.Uninterruptibles;
 import com.google.inject.Inject;
 import com.smotana.clearflask.api.model.ConfigAdmin;
@@ -46,6 +45,7 @@ import com.smotana.clearflask.store.VoteStore.TransactionModel;
 import com.smotana.clearflask.store.VoteStore.VoteModel;
 import com.smotana.clearflask.testutil.AbstractTest;
 import com.smotana.clearflask.util.IdUtil;
+import com.smotana.clearflask.util.KeyedFairExecutor;
 import com.smotana.clearflask.util.ModelUtil;
 import com.smotana.clearflask.web.security.Sanitizer;
 import lombok.extern.slf4j.Slf4j;
@@ -67,7 +67,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -235,7 +234,7 @@ public class NotificationServiceTest extends AbstractTest {
                     .projectId(projectId)
                     .userId(userId)
                     .emailNotify(false)
-                    .browserPushToken(i < 8 ? "slow" : "fast")
+                    .browserPushToken(i < 7 ? "slow" : "fast")
                     .build());
             votes.add(VoteModel.builder()
                     .userId(userId)
@@ -259,14 +258,53 @@ public class NotificationServiceTest extends AbstractTest {
         };
 
         service.onStatusOrResponseChanged(versionedConfigAdmin.getConfig(), idea, false, true, Optional.empty());
-        for (int i = 0; i < 22; i++) {
+        for (int i = 0; i < 23; i++) {
             assertEquals("fast", mockBrowserPushService.sent.take().getSubscription());
         }
         release.countDown();
-        for (int i = 0; i < 8; i++) {
+        for (int i = 0; i < 7; i++) {
             assertEquals("slow", mockBrowserPushService.sent.take().getSubscription());
         }
-        assertEquals(9, maxActive.get());
+        assertEquals(8, maxActive.get());
+    }
+
+    @Test(timeout = 20_000L)
+    public void testSlowBrowserPushesOfManyEventsDoNotHoldThreads() throws Exception {
+        VersionedConfigAdmin versionedConfigAdmin = ModelUtil.createEmptyConfig("slowProject");
+        when(this.mockUserStore.createToken(any(), any(), any())).thenReturn("myAuthToken");
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger active = new AtomicInteger();
+        AtomicInteger maxActive = new AtomicInteger();
+        mockBrowserPushService.onSend = push -> {
+            maxActive.accumulateAndGet(active.incrementAndGet(), Math::max);
+            if ("slow".equals(push.getSubscription())) {
+                Uninterruptibles.awaitUninterruptibly(release);
+            }
+            active.decrementAndGet();
+        };
+        TransactionModel transaction = MockModelUtil.getRandomTransaction().toBuilder()
+                .transactionType(TransactionType.INCOME.name())
+                .projectId("slowProject")
+                .targetId(null)
+                .build();
+        UserModel slowUser = MockModelUtil.getRandomUser().toBuilder()
+                .projectId("slowProject").emailNotify(false).browserPushToken("slow").build();
+        UserModel fastUser = slowUser.toBuilder().projectId("fastProject").browserPushToken("fast").build();
+
+        for (int i = 0; i < 100; i++) {
+            service.onCreditChanged(versionedConfigAdmin.getConfig(), slowUser, transaction);
+        }
+        // All events are handled even though none of their pushes complete
+        for (int i = 0; i < 100; i++) {
+            mockNotificationStore.sent.take();
+        }
+        service.onCreditChanged(ModelUtil.createEmptyConfig("fastProject").getConfig(), fastUser, transaction.toBuilder().projectId("fastProject").build());
+        assertEquals("fast", mockBrowserPushService.sent.take().getSubscription());
+        release.countDown();
+        for (int i = 0; i < 100; i++) {
+            assertEquals("slow", mockBrowserPushService.sent.take().getSubscription());
+        }
+        assertTrue(String.valueOf(maxActive.get()), maxActive.get() <= 9);
     }
 
     @Test(timeout = 10_000L)
@@ -881,11 +919,18 @@ public class NotificationServiceTest extends AbstractTest {
 
     private void assertRecipients(IdeaVisibility visibility, boolean isStatusHidden, boolean statusChanged, ImmutableSet<String> expected) throws Exception {
         // Run synchronously to be able to tell that a notification was not sent
-        Field executorField = NotificationServiceImpl.class.getDeclaredField("executor");
-        executorField.setAccessible(true);
-        ExecutorService executorPrevious = (ExecutorService) executorField.get(service);
-        executorField.set(service, MoreExecutors.newDirectExecutorService());
-        executorPrevious.shutdown();
+        for (String name : new String[]{"eventExecutor", "browserPushExecutor"}) {
+            Field executorField = NotificationServiceImpl.class.getDeclaredField(name);
+            executorField.setAccessible(true);
+            ((KeyedFairExecutor) executorField.get(service)).shutdownNow();
+            executorField.set(service, new KeyedFairExecutor(name, 1, 1, 1, 1) {
+                @Override
+                public boolean submit(String key, Runnable task) {
+                    task.run();
+                    return true;
+                }
+            });
+        }
 
         String projectId = "myProject";
         VersionedConfigAdmin versionedConfigAdmin = ModelUtil.createEmptyConfig(projectId);

@@ -136,6 +136,25 @@ public class UserEmailLinkTest extends AbstractTest {
     }
 
     @Test(timeout = 20_000L)
+    public void browserPushTokenMovesToNextUserOfTheBrowser() {
+        UserModel previous = store.createUser(createUserModel(false, null).toBuilder().ssoGuid("guid").browserPushToken("push").build()).getUser();
+        UserModel next = createUser(false);
+
+        store.updateUser(projectId, next.getUserId(), UserUpdate.builder().browserPushToken("push").build());
+        assertNull(reload(previous).getBrowserPushToken());
+        assertEquals("push", reload(next).getBrowserPushToken());
+        assertEquals(next.getUserId(), store.getUserByIdentifier(projectId, IdentifierType.BROWSER_PUSH, "push").get().getUserId());
+
+        UserModel guest = store.createUser(createUserModel(false, null).toBuilder().browserPushToken("push").build()).getUser();
+        assertNull(reload(next).getBrowserPushToken());
+        assertEquals(guest.getUserId(), store.getUserByIdentifier(projectId, IdentifierType.BROWSER_PUSH, "push").get().getUserId());
+
+        // The guest has no other way to sign in
+        assertThrows(ApiException.class, () -> store.updateUser(projectId, next.getUserId(), UserUpdate.builder().browserPushToken("push").build()));
+        assertEquals("push", reload(guest).getBrowserPushToken());
+    }
+
+    @Test(timeout = 20_000L)
     public void ssoLinksToModeratorOnlyWhenVerified() {
         UserModel existing = createUser(true);
         assertEquals(Optional.empty(), sso("guid", EMAIL, null));

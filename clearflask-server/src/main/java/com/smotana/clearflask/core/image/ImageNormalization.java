@@ -13,13 +13,15 @@ public interface ImageNormalization {
      * - Max dimensions
      * - Scale down quality
      * - Common format
+     *
+     * Animated GIFs keep their dimensions.
      */
-    Image normalize(byte[] imgBytes) throws ApiException;
+    Image normalize(String projectId, byte[] imgBytes) throws ApiException;
 
     /**
-     * Normalize image with custom max dimensions
+     * Normalize image with custom max dimensions. An animated GIF that does not fit is reduced to its first frame.
      */
-    Image normalize(byte[] imgBytes, double maxWidth, double maxHeight) throws ApiException;
+    Image normalize(String projectId, byte[] imgBytes, double maxWidth, double maxHeight) throws ApiException;
 
     @Value
     class Image {

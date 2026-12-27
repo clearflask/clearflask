@@ -31,7 +31,6 @@ export default class WebNotification {
   isMock: boolean;
   mockAskPermission?: () => Promise<WebNotificationSubscription | WebNotificationError>;
   status: Status = Status.Unsupported;
-  unsubscribeCall?: () => Promise<boolean>;
   swRegistration?: ServiceWorkerRegistration;
   token?: string;
 
@@ -131,7 +130,6 @@ export default class WebNotification {
       };
     }
 
-    this.unsubscribeCall = pushSubscription.unsubscribe;
     this.status = Status.Granted;
     return {
       type: 'success',
@@ -139,8 +137,18 @@ export default class WebNotification {
     };
   }
 
-  unsubscribe() {
-    this.unsubscribeCall && this.unsubscribeCall();
+  async isSubscribed(): Promise<boolean> {
+    return !!(await this._getSubscription());
+  }
+
+  async unsubscribe(): Promise<void> {
+    await (await this._getSubscription())?.unsubscribe();
+  }
+
+  async _getSubscription(): Promise<PushSubscription | null | undefined> {
+    if (windowIso.isSsr || this.isMock) return undefined;
+    const registration = await windowIso.navigator.serviceWorker?.getRegistration(SERVICE_WORKER_URL);
+    return registration?.pushManager?.getSubscription();
   }
 
   mockSetStatus(status: Status) { this.status = status };

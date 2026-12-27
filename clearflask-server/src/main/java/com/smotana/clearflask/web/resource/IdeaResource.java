@@ -706,15 +706,20 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                         .flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedUserSessionOpt)
                         .map(UserSession::getUserId))
                 .flatMap(userId -> userStore.getUser(projectId, userId));
-        IdeaModel idea = ideaStore.updateIdea(projectId, ideaId, ideaUpdateAdmin, authorUserOpt).getIdea();
         boolean statusChanged = !Strings.isNullOrEmpty(ideaUpdateAdmin.getStatusId());
         boolean responseChanged = !Strings.isNullOrEmpty(ideaUpdateAdmin.getResponse());
+        boolean notifyStatusChanged = statusChanged
+                && ideaUpdateAdmin.getSuppressNotifications() != Boolean.TRUE
+                && !ideaStore.getIdea(projectId, ideaId)
+                .filter(ideaPrevious -> ideaUpdateAdmin.getStatusId().equals(ideaPrevious.getStatusId()))
+                .isPresent();
+        IdeaModel idea = ideaStore.updateIdea(projectId, ideaId, ideaUpdateAdmin, authorUserOpt).getIdea();
         if (ideaUpdateAdmin.getSuppressNotifications() != Boolean.TRUE) {
-            if (statusChanged || responseChanged) {
+            if (notifyStatusChanged || responseChanged) {
                 notificationService.onStatusOrResponseChanged(
                         configAdmin,
                         idea,
-                        statusChanged,
+                        notifyStatusChanged,
                         responseChanged,
                         authorUserOpt);
             }

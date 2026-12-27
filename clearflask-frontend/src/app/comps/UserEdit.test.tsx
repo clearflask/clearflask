@@ -16,25 +16,26 @@ jest.mock('../../common/UserDisplay', () => ({ DisplayUserName: () => '' }));
 jest.mock('../../common/config/CreditView', () => () => <div />);
 jest.mock('../LoadingPage', () => () => <div />);
 jest.mock('../utils/TimeAgoI18n', () => () => <div />);
+const mockPush = { isSubscribed: jest.fn(), unsubscribe: jest.fn() };
 jest.mock('../../common/notification/webNotification', () => ({
-  __esModule: true, Status: { Unsupported: 'unsupported' }, default: { getInstance: () => ({ getStatus: () => 'unsupported' }) },
+  __esModule: true, Status: { Unsupported: 'unsupported' }, default: { getInstance: () => ({ getStatus: () => 'unsupported', ...mockPush }) },
 }));
 jest.mock('react-i18next', () => ({
   useTranslation: () => ({ t: k => k }),
   withTranslation: () => (C) => { const R = require('react'); return R.forwardRef((props, ref) => <C {...props} ref={ref} t={k => k} />); },
 }));
 
-const me = { userId: 'me', name: 'Me', email: 'me@example.com', isMod: true };
+const me: any = { userId: 'me', name: 'Me', email: 'me@example.com', isMod: true };
 const otherDefault = { userId: 'other', name: 'Other', email: 'other@example.com' };
 let other: any;
-let container: HTMLDivElement, isAdmin: boolean, userUpdate: jest.Mock, userUpdateAdmin: jest.Mock;
+let container: HTMLDivElement, isAdmin: boolean, userUpdate: jest.Mock, userUpdateAdmin: jest.Mock, userLogout: jest.Mock;
 const flush = async () => { await act(async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); }); };
 const render = async (userId: string) => {
   const state = { conf: { conf: { users: { onboarding: { notificationMethods: {} } }, content: { categories: [] } } }, users: { loggedIn: { user: me }, byId: {} }, credits: { myBalance: {} } };
   const server = {
     getProjectId: () => 'project',
     isModOrAdminLoggedIn: () => true,
-    dispatch: async () => ({ userUpdate }),
+    dispatch: async () => ({ userUpdate, userLogout }),
     dispatchAdmin: async () => ({ userUpdateAdmin, userGetAdmin: async () => other }),
   };
   act(() => {
@@ -56,6 +57,10 @@ const saveInput = async (id: string, value: string) => {
 beforeEach(() => {
   isAdmin = false;
   other = otherDefault;
+  delete me.browserPush;
+  userLogout = jest.fn().mockResolvedValue(undefined);
+  mockPush.isSubscribed = jest.fn().mockResolvedValue(false);
+  mockPush.unsubscribe = jest.fn().mockResolvedValue(undefined);
   userUpdate = jest.fn().mockResolvedValue(me);
   userUpdateAdmin = jest.fn().mockResolvedValue(other);
   (ServerAdmin.get as jest.Mock).mockReturnValue({ isAdminLoggedIn: () => isAdmin });
@@ -109,4 +114,27 @@ test('admin is told that the email of a future moderator is not verified', async
     expect(container.textContent!.includes('removes their password')).toBe(isShown && !(user as any).isExternal);
     ReactDOM.unmountComponentAtNode(container);
   }
+});
+const signOut = async () => {
+  act(() => { Simulate.click(Array.from(container.querySelectorAll('button')).find(b => b.textContent === 'sign-out')!); });
+  await flush();
+};
+test('signing out stops notifications in this browser', async () => {
+  me.browserPush = true; mockPush.isSubscribed.mockResolvedValue(true);
+  await render('me'); await signOut();
+  expect(mockPush.unsubscribe).toHaveBeenCalledTimes(1);
+  expect(userUpdate.mock.calls[0][0].userUpdate).toEqual({ browserPushToken: '' });
+  expect(userLogout).toHaveBeenCalledTimes(1);
+  expect(userUpdate.mock.invocationCallOrder[0]).toBeLessThan(userLogout.mock.invocationCallOrder[0]);
+});
+test('signing out keeps notifications of another browser', async () => {
+  me.browserPush = true;
+  await render('me'); await signOut();
+  expect(userUpdate).not.toHaveBeenCalled(); expect(userLogout).toHaveBeenCalledTimes(1);
+});
+test('signing out works even if notifications cannot be stopped', async () => {
+  me.browserPush = true; mockPush.isSubscribed.mockResolvedValue(true);
+  mockPush.unsubscribe.mockRejectedValue(new Error('offline')); userUpdate.mockRejectedValue(new Error('offline'));
+  await render('me'); await signOut();
+  expect(userUpdate).toHaveBeenCalledTimes(1); expect(userLogout).toHaveBeenCalledTimes(1);
 });
