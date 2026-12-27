@@ -55,6 +55,13 @@ public class OutboundUrlGuardTest {
     }
 
     @Test
+    public void idleTimerEndsItsThread() throws Exception {
+        java.lang.reflect.Field field = OutboundUrlGuard.class.getDeclaredField("DEADLINE_TIMER");
+        field.setAccessible(true);
+        assertTrue(((java.util.concurrent.ThreadPoolExecutor) field.get(null)).allowsCoreThreadTimeOut());
+    }
+
+    @Test
     public void rejectsNonHttpsAndMalformed() {
         OutboundUrlGuard guard = create(false, false);
         assertRejected(guard, "http://example.com/");

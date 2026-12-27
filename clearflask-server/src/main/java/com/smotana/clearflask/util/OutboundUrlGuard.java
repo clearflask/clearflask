@@ -110,6 +110,9 @@ public class OutboundUrlGuard {
 
     static {
         DEADLINE_TIMER.setRemoveOnCancelPolicy(true);
+        // An idle thread would keep this version of the application in memory after it is undeployed
+        DEADLINE_TIMER.setKeepAliveTime(10, TimeUnit.SECONDS);
+        DEADLINE_TIMER.allowCoreThreadTimeOut(true);
     }
 
     @Inject
