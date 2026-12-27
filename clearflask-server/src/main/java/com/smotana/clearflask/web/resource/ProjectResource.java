@@ -334,6 +334,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         }
         boolean isSuperAdmin = isSuperAdmin();
         planVerifyStore.verifyConfigChangeMeetsRestrictions(isSuperAdmin, Optional.of(project.getVersionedConfigAdmin().getConfig()), configAdmin);
+        slackStore.validateConfig(Optional.of(project.getVersionedConfigAdmin().getConfig()), configAdmin);
 
         gitHubStore.setupConfigGitHubIntegration(
                 accountId,
@@ -344,10 +345,6 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                 Optional.of(project.getVersionedConfigAdmin().getConfig()),
                 configAdmin);
         jiraStore.setupConfigJiraIntegration(
-                accountId,
-                Optional.of(project.getVersionedConfigAdmin().getConfig()),
-                configAdmin);
-        slackStore.setupConfigSlackIntegration(
                 accountId,
                 Optional.of(project.getVersionedConfigAdmin().getConfig()),
                 configAdmin);
@@ -526,6 +523,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
             }
         }
         planVerifyStore.verifyConfigChangeMeetsRestrictions(isSuperAdmin, Optional.empty(), configAdmin);
+        slackStore.validateConfig(Optional.empty(), configAdmin);
 
         gitHubStore.setupConfigGitHubIntegration(
                 account.getAccountId(),
@@ -589,6 +587,12 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         ImmutableSet<String> adminsAccountIds = projectStore.getProject(projectId, false)
                 .map(project -> project.getModel().getAdminsAccountIds())
                 .orElse(ImmutableSet.of());
+        // Reads the project's config, so it has to run before the project is deleted
+        try {
+            slackStore.removeIntegration(projectId);
+        } catch (Exception ex) {
+            log.warn("Failed to remove Slack integration of deleted project {}", projectId, ex);
+        }
         try {
             ListenableFuture<Void> projectFuture = accountStore.removeProject(account.getAccountId(), projectId).getIndexingFuture();
             projectStore.deleteProject(projectId);

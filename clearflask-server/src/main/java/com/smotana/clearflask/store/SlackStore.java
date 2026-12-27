@@ -77,12 +77,23 @@ public interface SlackStore {
     Optional<String> getProjectIdByTeamId(String teamId);
 
     /**
-     * Setup Slack integration when project config is updated.
+     * Whether the project's configured workspace is the given one and the project holds an authorization for it.
+     * The {@code teamId} in the project config is user-editable and proves nothing by itself.
      */
-    void setupConfigSlackIntegration(String accountId, Optional<ConfigAdmin> configPrevious, ConfigAdmin configAdmin);
+    boolean isAuthorizedForTeam(Project project, String teamId);
 
     /**
-     * Perform post-config-save actions for Slack integration.
+     * Route events of a Slack team to this project. Must only be called if {@link #isAuthorizedForTeam}.
+     */
+    void storeTeamMapping(Project project, String teamId);
+
+    /**
+     * Reject a config linking a workspace the project was not authorized for via OAuth. Has no side effects.
+     */
+    void validateConfig(Optional<ConfigAdmin> configPrevious, ConfigAdmin configAdmin);
+
+    /**
+     * Perform post-config-save actions for Slack integration, including routing of inbound events.
      * This is called AFTER the config is saved to the database, so webhook events can be properly handled.
      */
     void postConfigSaveActions(Optional<ConfigAdmin> configPrevious, ConfigAdmin configAdmin);
@@ -164,6 +175,9 @@ public interface SlackStore {
         String botUserId;
         @NonNull
         List<SlackChannel> channels;
+        /** Channel picked by the user during OAuth, if any. */
+        String selectedChannelId;
+        String selectedChannelName;
     }
 
     @Value

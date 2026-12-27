@@ -981,6 +981,8 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                                 .isMember(ch.isMember())
                                 .build())
                         .collect(java.util.stream.Collectors.toList()))
+                .selectedChannelId(workspaceInfo.getSelectedChannelId())
+                .selectedChannelName(workspaceInfo.getSelectedChannelName())
                 .build();
     }
 

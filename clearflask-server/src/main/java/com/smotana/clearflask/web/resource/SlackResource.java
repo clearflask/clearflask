@@ -3,6 +3,8 @@
 package com.smotana.clearflask.web.resource;
 
 import com.google.common.base.Strings;
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.gson.Gson;
@@ -33,6 +35,7 @@ import javax.ws.rs.core.Context;
 import javax.ws.rs.core.MediaType;
 import javax.ws.rs.core.Response;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.Optional;
 
 /**
@@ -71,6 +74,12 @@ public class SlackResource {
     private ProjectStore projectStore;
     @Inject
     private Gson gson;
+
+    /** Avoids scanning all projects on every event of a workspace no project is authorized for. */
+    private final Cache<String, Boolean> teamIdsWithoutProject = CacheBuilder.newBuilder()
+            .expireAfterWrite(Duration.ofMinutes(5L))
+            .maximumSize(1000L)
+            .build();
 
     /**
      * Handle Slack Events API webhook.
@@ -132,7 +141,8 @@ public class SlackResource {
             String subtype = event.has("subtype") ? event.get("subtype").getAsString() : null;
 
             // Find project by Slack team ID
-            Optional<Project> projectOpt = getProjectBySlackTeamId(teamId);
+            Optional<Project> projectOpt = getProjectBySlackTeamId(teamId)
+                    .filter(project -> slackStore.isAuthorizedForTeam(project, teamId));
             if (projectOpt.isEmpty()) {
                 // Fallback: Migration for existing projects that don't have the mapping yet
                 // This is a one-time scan - once the mapping is created, subsequent webhooks will be fast
@@ -164,7 +174,7 @@ public class SlackResource {
 
     private void handleMessageEvent(Project project, JsonObject event, String subtype) {
         String channelId = event.has("channel") ? event.get("channel").getAsString() : null;
-        String userId = event.has("user") ? event.get("user").getAsString() : null;
+        String userId = getAuthorId(event);
         String messageTs = event.has("ts") ? event.get("ts").getAsString() : null;
         String threadTs = event.has("thread_ts") ? event.get("thread_ts").getAsString() : null;
         String text = event.has("text") ? event.get("text").getAsString() : null;
@@ -177,11 +187,6 @@ public class SlackResource {
         if (Strings.isNullOrEmpty(channelId) || Strings.isNullOrEmpty(messageTs)) {
             log.warn("Missing required fields in Slack message event: channelId={}, messageTs={}", channelId, messageTs);
             return;
-        }
-
-        // For bot messages, user might be in bot_id
-        if (userId == null && event.has("bot_id")) {
-            userId = event.get("bot_id").getAsString();
         }
 
         // Handle different subtypes
@@ -206,15 +211,19 @@ public class SlackResource {
                 String editedThreadTs = message.has("thread_ts") ? message.get("thread_ts").getAsString() : threadTs;
 
                 SlackMessageEvent msgEvent = new SlackMessageEvent(
-                        teamId, channelId, userId, editedTs, editedThreadTs, editedText, "message_changed", subtype);
+                        teamId, channelId, getAuthorId(message), editedTs, editedThreadTs, editedText, "message_changed", subtype);
                 slackStore.slackMessageEdited(project, msgEvent);
             }
         } else if ("message_deleted".equals(subtype)) {
             // Message was deleted
             String deletedTs = event.has("deleted_ts") ? event.get("deleted_ts").getAsString() : messageTs;
 
+            // The outer event does not say who wrote the message nor which thread it was in
+            JsonObject previousMessage = event.has("previous_message") ? event.getAsJsonObject("previous_message") : new JsonObject();
+            String deletedThreadTs = previousMessage.has("thread_ts") ? previousMessage.get("thread_ts").getAsString() : threadTs;
+
             SlackMessageEvent msgEvent = new SlackMessageEvent(
-                    teamId, channelId, userId, deletedTs, threadTs, null, "message_deleted", subtype);
+                    teamId, channelId, getAuthorId(previousMessage), deletedTs, deletedThreadTs, null, "message_deleted", subtype);
             slackStore.slackMessageDeleted(project, msgEvent);
         } else if ("bot_message".equals(subtype)) {
             // Bot message - ignore to prevent loops
@@ -224,6 +233,14 @@ public class SlackResource {
                 log.debug("Ignoring message subtype: {}", subtype);
             }
         }
+    }
+
+    private String getAuthorId(JsonObject message) {
+        if (message.has("user")) {
+            return message.get("user").getAsString();
+        }
+        // For bot messages, user might be in bot_id
+        return message.has("bot_id") ? message.get("bot_id").getAsString() : null;
     }
 
     /**
@@ -240,6 +257,9 @@ public class SlackResource {
      * This is only called once for existing projects that don't have the mapping yet (migration).
      */
     private Optional<Project> findAndCreateMappingForTeamId(String teamId) {
+        if (teamIdsWithoutProject.getIfPresent(teamId) != null) {
+            return Optional.empty();
+        }
         log.info("Performing one-time fallback search for teamId {}, will create mapping if found", teamId);
         final Project[] foundProject = new Project[1];
         projectStore.listAllProjects(project -> {
@@ -250,17 +270,17 @@ public class SlackResource {
                     project.getVersionedConfigAdmin().getConfig().getSlack();
             if (slackConfig != null
                     && teamId.equals(slackConfig.getTeamId())
-                    && slackStore.getAccessTokenForProject(project).isPresent()) {
+                    && slackStore.isAuthorizedForTeam(project, teamId)) {
                 foundProject[0] = project;
                 // Create the mapping so we don't need to scan next time
-                slackStore.setupConfigSlackIntegration(
-                        project.getAccountId(),
-                        Optional.of(project.getVersionedConfigAdmin().getConfig()),
-                        project.getVersionedConfigAdmin().getConfig());
+                slackStore.storeTeamMapping(project, teamId);
                 log.info("Created missing Slack team mapping during fallback for teamId {} -> projectId {}",
                         teamId, project.getProjectId());
             }
         });
+        if (foundProject[0] == null) {
+            teamIdsWithoutProject.put(teamId, Boolean.TRUE);
+        }
         return Optional.ofNullable(foundProject[0]);
     }
 
