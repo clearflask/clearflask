@@ -84,8 +84,8 @@ public class UserBindUtil {
                     .filter(tokenUser -> projectId.equals(tokenUser.getProjectId()));
             if (tokenUserOpt.isPresent()
                     && (!userOpt.isPresent() || !userOpt.get().getUserId().equals(tokenUserOpt.get().getUserId())
-                    // The token may have just confirmed the email which revokes existing sessions
-                    || userStore.getSession(userSessionOpt.get().getSessionId()).isEmpty())) {
+                    // The token has just confirmed the email which revokes existing sessions
+                    || (!userOpt.get().hasProvenEmail() && tokenUserOpt.get().hasProvenEmail()))) {
                 userOpt = tokenUserOpt;
                 createSession = true;
             }

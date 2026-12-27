@@ -179,6 +179,9 @@ components:
           type: string
         picUrl:
           type: string
+        emailVerification:
+          type: string
+          description: Code sent to the new email. Only needed when changing the email on a project that requires verified emails; the first request without it sends the code and responds with status 428.
 
     UserUpdateAdmin:
       type: object

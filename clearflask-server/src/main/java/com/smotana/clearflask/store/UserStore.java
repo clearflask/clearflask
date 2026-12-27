@@ -58,6 +58,9 @@ public interface UserStore {
 
     UserAndIndexingFuture updateUser(String projectId, String userId, UserUpdate updates);
 
+    /** @param emailVerified Whether the user has shown access to the mailbox of the updated email */
+    UserAndIndexingFuture updateUser(String projectId, String userId, UserUpdate updates, boolean emailVerified);
+
     UserModel userVoteUpdateBloom(String projectId, String userId, String ideaId);
 
     /** Replaces the stored password hash without any other side effect; for upgrading the hash scheme after a successful login. */
@@ -102,9 +105,11 @@ public interface UserStore {
 
     /**
      * Call once a user has shown access to the mailbox. The first time, everything set up by somebody who never proved
-     * to own the email is revoked: sessions, password and push tokens.
+     * to own the email is revoked: sessions, password, push tokens and the SSO or OAuth identity.
+     *
+     * @param email The email that was proven. Empty is returned if it is no longer the user's email.
      */
-    UserModel confirmEmail(UserModel user);
+    Optional<UserModel> confirmEmail(UserModel user, String email);
 
     /**
      * Create or return existing user.

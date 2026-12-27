@@ -31,6 +31,7 @@ import com.smotana.clearflask.util.IdUtil;
 import com.smotana.clearflask.util.OAuthUtil.OAuthResult;
 import com.smotana.clearflask.util.ServerSecret;
 import com.smotana.clearflask.util.StringableSecretKey;
+import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.util.WebhookService;
 import io.jsonwebtoken.CompressionCodec;
 import io.jsonwebtoken.CompressionCodecs;
@@ -54,10 +55,13 @@ import java.util.Date;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.*;
@@ -238,6 +242,16 @@ public class UserEmailLinkTest extends AbstractTest {
     }
 
     @Test(timeout = 20_000L)
+    public void moderatorChangeAppliesToExistingSessions() {
+        UserModel user = createUser(false);
+        UserSession session = store.createSession(user, Instant.now().plusSeconds(1000).getEpochSecond());
+        store.updateUser(projectId, user.getUserId(), UserUpdateAdmin.builder().isMod(true).build());
+        assertEquals(true, store.getSession(session.getSessionId()).get().getIsMod());
+        store.updateUser(projectId, user.getUserId(), UserUpdateAdmin.builder().isMod(false).build());
+        assertNull(store.getSession(session.getSessionId()).get().getIsMod());
+    }
+
+    @Test(timeout = 20_000L)
     public void emailedLinkConfirmsEmailOnce() {
         UserModel existing = createUserWithPassword(null);
         UserSession session = store.createSession(existing, Instant.now().plusSeconds(1000).getEpochSecond());
@@ -256,6 +270,110 @@ public class UserEmailLinkTest extends AbstractTest {
         session = store.createSession(confirmed, Instant.now().plusSeconds(1000).getEpochSecond());
         assertTrue(store.verifyToken(token).isPresent());
         assertTrue(store.getSession(session.getSessionId()).isPresent());
+    }
+
+    @Test(timeout = 20_000L)
+    public void verifiedLinkRevokesIdentityOfUnprovenUser() {
+        UserModel existing = oauth("graph.facebook.com", "attacker", EMAIL, false);
+        UserModel linked = oauth("api.github.com", "owner", EMAIL, true);
+        assertEquals(existing.getUserId(), linked.getUserId());
+
+        assertIdentityRevoked("oauth:graph.facebook.com:attacker");
+        assertThrows(ApiException.class, () -> oauth("graph.facebook.com", "attacker", EMAIL, false));
+        // A second identity that proves the email is added without another eviction
+        assertEquals(existing.getUserId(), oauth("gitlab.com", "owner", EMAIL, true).getUserId());
+        assertEquals(existing.getUserId(), oauth("api.github.com", "owner", EMAIL, true).getUserId());
+    }
+
+    @Test(timeout = 20_000L)
+    public void ssoIdentityOfUnprovenUserIsRevokedByAnotherLogin() {
+        UserModel existing = sso("attacker", EMAIL, null).get();
+        assertEquals(existing.getUserId(), oauth("api.github.com", "owner", EMAIL, true).getUserId());
+        assertIdentityRevoked("attacker");
+        assertEquals(Optional.empty(), sso("attacker", EMAIL, false));
+    }
+
+    @Test(timeout = 20_000L)
+    public void moderatorIsNotReachableByEarlierIdentity() {
+        UserModel existing = oauth("graph.facebook.com", "attacker", EMAIL, false);
+        UserModel linked = accountLogin("account", EMAIL, null);
+        assertEquals(existing.getUserId(), linked.getUserId());
+        assertEquals(true, linked.getIsMod());
+        assertIdentityRevoked("oauth:graph.facebook.com:attacker");
+        assertThrows(ApiException.class, () -> oauth("graph.facebook.com", "attacker", EMAIL, false));
+    }
+
+    @Test(timeout = 20_000L)
+    public void integrationLinkDoesNotHideEarlierIdentity() {
+        UserModel existing = oauth("graph.facebook.com", "attacker", EMAIL, false);
+        assertEquals(existing.getUserId(), store.createOrGet(projectId, "github-1", Optional.of(EMAIL), Optional.empty(), false).getUserId());
+        assertEquals(existing.getUserId(), oauth("api.github.com", "owner", EMAIL, true).getUserId());
+        assertIdentityRevoked("oauth:graph.facebook.com:attacker");
+        assertEquals(existing.getUserId(), store.getUserByIdentifier(projectId, IdentifierType.GUID, "github-1").get().getUserId());
+    }
+
+    @Test(timeout = 20_000L)
+    public void emailedLinkRevokesIdentityOfUnprovenUser() {
+        UserModel existing = oauth("graph.facebook.com", "attacker", EMAIL, false);
+        UserModel confirmed = store.verifyToken(store.createEmailToken(existing, Duration.ofDays(1), false)).get();
+        assertEquals(existing.getUserId(), confirmed.getUserId());
+        assertEquals(true, confirmed.getEmailVerified());
+        // Email login is possible from now on
+        assertNull(confirmed.getSsoGuid());
+        assertIdentityRevoked("oauth:graph.facebook.com:attacker");
+        assertEquals(existing.getUserId(), oauth("api.github.com", "owner", EMAIL, true).getUserId());
+    }
+
+    @Test(timeout = 20_000L)
+    public void emailedLinkKeepsAccountIdOfTeammate() {
+        UserModel existing = accountLogin("account", EMAIL, null);
+        UserModel confirmed = store.verifyToken(store.createEmailToken(existing, Duration.ofDays(1), false)).get();
+        assertEquals(true, confirmed.getEmailVerified());
+        assertEquals("account", confirmed.getSsoGuid());
+        assertEquals(existing.getUserId(), store.getUserByIdentifier(projectId, IdentifierType.GUID, "account").get().getUserId());
+    }
+
+    @Test(timeout = 20_000L)
+    public void emailIsNotConfirmedIfChangedMeanwhile() {
+        UserModel stale = createUserWithPassword(null);
+        UserModel current = store.updateUser(projectId, stale.getUserId(), UserUpdate.builder().email("changed@example.com").build()).getUser();
+
+        assertEquals(Optional.empty(), store.confirmEmail(stale, EMAIL));
+        assertEquals(Optional.empty(), store.confirmEmail(current, EMAIL));
+        assertFalse(store.getUser(projectId, stale.getUserId()).get().hasProvenEmail());
+        assertTrue(store.confirmEmail(current, "changed@example.com").get().hasProvenEmail());
+        // Confirmed by a parallel request
+        assertTrue(store.confirmEmail(current, "changed@example.com").isPresent());
+    }
+
+    @Test(timeout = 20_000L)
+    public void linkIsRefusedIfEmailChangedMeanwhile() {
+        UserModel user = createUserWithPassword(null);
+        // Called while linking, after the user was looked up by email
+        AtomicBoolean isChanged = new AtomicBoolean();
+        when(projectStore.getSearchEngineForProject(anyString())).thenAnswer(call -> {
+            if (isChanged.compareAndSet(false, true)) {
+                store.updateUser(projectId, user.getUserId(), UserUpdate.builder().email("changed@example.com").build());
+            }
+            return SearchEngine.READWRITE_MYSQL;
+        });
+        assertThrows(ApiException.class, () -> oauth("api.github.com", "attacker", EMAIL, true));
+        assertTrue(isChanged.get());
+        UserModel current = store.getUser(projectId, user.getUserId()).get();
+        assertEquals("changed@example.com", current.getEmail());
+        assertFalse(current.hasProvenEmail());
+        assertNull(current.getSsoGuid());
+    }
+
+    @Test(timeout = 20_000L)
+    public void verifiedEmailUpdateCountsAsProven() {
+        UserModel user = createUserWithPassword(null);
+        assertTrue(store.updateUser(projectId, user.getUserId(), UserUpdate.builder().email("a@example.com").build(), true).getUser().hasProvenEmail());
+        assertTrue(store.getUser(projectId, user.getUserId()).get().hasProvenEmail());
+        assertFalse(store.updateUser(projectId, user.getUserId(), UserUpdate.builder().email("b@example.com").build()).getUser().hasProvenEmail());
+        assertFalse(store.getUser(projectId, user.getUserId()).get().hasProvenEmail());
+        assertTrue(store.updateUser(projectId, user.getUserId(), UserUpdate.builder().email("c@example.com").build(), true).getUser().hasProvenEmail());
+        assertTrue(store.getUser(projectId, user.getUserId()).get().hasProvenEmail());
     }
 
     @Test(timeout = 20_000L)
@@ -282,14 +400,38 @@ public class UserEmailLinkTest extends AbstractTest {
         // Only one source, the email must have changed
         mockSources(false, 1);
         assertEquals(existing.getUserId(), oauth("api.github.com", "123", "changed@example.com", false).getUserId());
+        assertEquals(existing.getUserId(), oauth("api.github.com", "123", null, false).getUserId());
+    }
+
+    @Test(timeout = 20_000L)
+    public void withheldEmailDoesNotMatchUserOfAnotherSource() {
+        UserModel ssoUser = sso("123", EMAIL, null).get();
+        mockSources(true, 1);
+        assertNotEquals(ssoUser.getUserId(), oauth("graph.facebook.com", "123", null, false).getUserId());
+    }
+
+    @Test(timeout = 20_000L)
+    public void leftoverSsoKeyCountsAsSource() {
+        UserModel ssoUser = sso("123", EMAIL, null).get();
+        mockSources(false, 1, SECRET);
+        assertNotEquals(ssoUser.getUserId(), oauth("api.github.com", "123", "stranger@example.com", true).getUserId());
+    }
+
+    private void assertIdentityRevoked(String guid) {
+        assertEquals(Optional.empty(), store.getUserByIdentifier(projectId, IdentifierType.GUID, guid));
     }
 
     private void mockSources(boolean hasSso, int oauthCount) {
+        mockSources(hasSso, oauthCount, null);
+    }
+
+    private void mockSources(boolean hasSso, int oauthCount, String ssoSecretKey) {
         ProjectStore.Project project = mock(ProjectStore.Project.class, RETURNS_DEEP_STUBS);
         NotificationMethods methods = mock(NotificationMethods.class);
         when(methods.getSso()).thenReturn(hasSso ? mock(SsoSignup.class) : null);
         when(methods.getOauth()).thenReturn(Collections.nCopies(oauthCount, mock(NotificationMethodsOauth.class)));
         when(project.getVersionedConfigAdmin().getConfig().getUsers().getOnboarding().getNotificationMethods()).thenReturn(methods);
+        when(project.getVersionedConfigAdmin().getConfig().getSsoSecretKey()).thenReturn(ssoSecretKey);
         when(projectStore.getProject(projectId, true)).thenReturn(Optional.of(project));
     }
 

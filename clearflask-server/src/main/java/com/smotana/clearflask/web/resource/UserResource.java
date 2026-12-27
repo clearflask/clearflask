@@ -535,7 +535,8 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
                 log.info("Account login incorrect token for email {}", user.getEmail());
                 throw new ApiException(Response.Status.UNAUTHORIZED, "Email or password incorrect");
             }
-            user = userStore.confirmEmail(user);
+            user = userStore.confirmEmail(user, userLogin.getEmail())
+                    .orElseThrow(() -> new ApiException(Response.Status.UNAUTHORIZED, "Email or password incorrect"));
             log.debug("Successful user login for email {} via token", userLogin.getEmail());
         } else {
             log.warn("Account login attempt without email or token for email {}", user.getEmail());
@@ -622,6 +623,11 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             }
         }
 
+        boolean emailVerified = false;
+        if (userUpdate.getEmail() != null && !userUpdate.getEmail().equals(Strings.nullToEmpty(user.getEmail()))) {
+            emailVerified = verifyEmailUpdate(projectId, user, userUpdate);
+        }
+
         if (!Strings.isNullOrEmpty(userUpdate.getEmail())) {
             if (!Strings.isNullOrEmpty(user.getEmail())
                     && (user.getEmailLastUpdated() == null || user.getEmailLastUpdated().plus(config.sendOnEmailChangedEmailIfLastChangeGreaterThan()).isBefore(Instant.now()))) {
@@ -632,11 +638,47 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             }
         }
 
-        user = userStore.updateUser(projectId, userId, userUpdate).getUser();
+        user = userStore.updateUser(projectId, userId, userUpdate, emailVerified).getUser();
 
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         return user.toUserMe(project.getIntercomEmailToIdentityFun());
+    }
+
+    /**
+     * If signing up needs a verified email, so does changing it. Otherwise the previous email could be used to sign up
+     * again while the user keeps its votes and credits.
+     *
+     * @return Whether the new email was verified
+     */
+    private boolean verifyEmailUpdate(String projectId, UserModel user, UserUpdate userUpdate) {
+        Project project = projectStore.getProject(projectId, true)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
+        EmailSignup emailSignup = getEmailSignup(project);
+        if (emailSignup == null
+                || (emailSignup.getVerification() != EmailSignup.VerificationEnum.REQUIRED && emailSignup.getAllowedDomains() == null)) {
+            return false;
+        }
+        String email = userUpdate.getEmail();
+        if (email.isEmpty()) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Email cannot be removed");
+        }
+        if (user.getIsMod() != Boolean.TRUE && !isEmailDomainAllowed(emailSignup, email)) {
+            throw new ApiException(Response.Status.BAD_REQUEST,
+                    "Allowed domains are " + String.join(", ", emailSignup.getAllowedDomains()));
+        }
+        if (Strings.isNullOrEmpty(userUpdate.getEmailVerification())) {
+            // Shares the limit with other emails anybody can request for an address they do not own
+            if (tokenVerifyStore.tryAcquireRecoveryEmail(email)) {
+                TokenVerifyStore.Token token = tokenVerifyStore.createToken("userUpdateEmailVerify", projectId, user.getUserId(), email);
+                notificationService.onEmailVerify(project.getVersionedConfigAdmin().getConfig(), email, token.getToken());
+            }
+            throw new ApiException(Response.Status.PRECONDITION_REQUIRED, "Enter the code we sent to your new email");
+        }
+        if (!tokenVerifyStore.useToken(userUpdate.getEmailVerification(), "userUpdateEmailVerify", projectId, user.getUserId(), email)) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Invalid code");
+        }
+        return true;
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE, Role.PROJECT_MODERATOR_ACTIVE})

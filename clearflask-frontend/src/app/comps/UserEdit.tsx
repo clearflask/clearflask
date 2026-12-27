@@ -138,6 +138,7 @@ interface State {
   deleteDialogOpen?: boolean;
   displayName?: string;
   email?: string;
+  emailVerification?: string;
   password?: string;
   revealPassword?: boolean;
   signoutWarnNoEmail?: boolean;
@@ -341,9 +342,18 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
                     <TextField
                       id='email'
                       value={(this.state.email === undefined ? user.email : this.state.email) || ''}
-                      onChange={e => this.setState({ email: e.target.value })}
+                      onChange={e => this.setState({ email: e.target.value, emailVerification: undefined })}
                       autoFocus={!!this.state.createdUserId}
                     />
+                    {this.state.emailVerification !== undefined && (
+                      <TextField
+                        id='email-verification'
+                        label='Code'
+                        value={this.state.emailVerification}
+                        onChange={e => this.setState({ emailVerification: e.target.value })}
+                        autoFocus
+                      />
+                    )}
                     <Button aria-label={this.props.t('save')} color='primary' style={{
                       visibility:
                         !this.state.email
@@ -363,12 +373,22 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
                         });
                         this.setState({ email: undefined, userAdmin: newUserAdmin });
                       } else {
-                        await (await this.props.server.dispatch()).userUpdate({
-                          projectId: this.props.server.getProjectId(),
-                          userId: userId!,
-                          userUpdate: { email: this.state.email },
-                        });
-                        this.setState({ email: undefined });
+                        try {
+                          await (await this.props.server.dispatch()).userUpdate({
+                            projectId: this.props.server.getProjectId(),
+                            userId: userId!,
+                            userUpdate: {
+                              email: this.state.email,
+                              emailVerification: this.state.emailVerification?.trim() || undefined,
+                            },
+                          });
+                        } catch (response) {
+                          // A code was sent to the new email
+                          if ((response as Response | undefined)?.status !== 428) throw response;
+                          this.setState({ emailVerification: '' });
+                          return;
+                        }
+                        this.setState({ email: undefined, emailVerification: undefined });
                       }
                     }}>{this.props.t('save')}</Button>
                   </>

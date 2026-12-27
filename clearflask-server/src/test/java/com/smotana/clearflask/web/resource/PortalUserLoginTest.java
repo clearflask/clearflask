@@ -4,12 +4,14 @@ package com.smotana.clearflask.web.resource;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.util.concurrent.Futures;
 import com.smotana.clearflask.antispam.AntiSpam;
 import com.smotana.clearflask.api.model.EmailSignup;
 import com.smotana.clearflask.api.model.ForgotPassword;
 import com.smotana.clearflask.api.model.NotificationMethods;
 import com.smotana.clearflask.api.model.UserCreate;
 import com.smotana.clearflask.api.model.UserLogin;
+import com.smotana.clearflask.api.model.UserUpdate;
 import com.smotana.clearflask.core.push.NotificationService;
 import com.smotana.clearflask.store.IdeaStore;
 import com.smotana.clearflask.store.IdeaStore.IdeaModel;
@@ -44,6 +46,7 @@ import java.util.Optional;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -73,8 +76,9 @@ public class PortalUserLoginTest {
         when(passwordUtil.verify(any(), anyString(), anyString(), anyString())).thenReturn(true);
         UserResource.Config config = mock(UserResource.Config.class);
         when(config.sessionExpiry()).thenReturn(Duration.ofDays(1));
+        when(config.sendOnEmailChangedEmailIfLastChangeGreaterThan()).thenReturn(Duration.ofDays(1));
         when(userStore.createSession(any(), anyLong())).thenReturn(new UserSession("session", PROJECT_ID, "user", 1L, null));
-        when(userStore.confirmEmail(any())).thenAnswer(call -> call.getArgument(0));
+        when(userStore.confirmEmail(any(), eq(EMAIL))).thenAnswer(call -> Optional.of(call.getArgument(0)));
         when(tokenVerifyStore.createToken(any())).thenReturn(mock(TokenVerifyStore.Token.class));
         when(tokenVerifyStore.useToken("code", "loginViaEmail", PROJECT_ID, EMAIL)).thenReturn(true);
         when(tokenVerifyStore.tryAcquireRecoveryEmail(EMAIL)).thenReturn(true);
@@ -136,9 +140,63 @@ public class PortalUserLoginTest {
         UserModel unproven = user(false, false);
         assertLoginRefused("password", null);
         assertLoginAllowed(null, "code");
-        verify(userStore).confirmEmail(unproven);
+        verify(userStore).confirmEmail(unproven, EMAIL);
         user(false, true);
         assertLoginAllowed("password", null);
+    }
+
+    @Test
+    public void codeLoginIsRefusedIfEmailChangedMeanwhile() {
+        email(EmailSignup.ModeEnum.SIGNUPANDLOGIN, null);
+        user(false, false);
+        when(userStore.confirmEmail(any(), any())).thenReturn(Optional.empty());
+        assertLoginRefused(null, "code");
+    }
+
+    @Test
+    public void emailChangeNeedsCodeIfSignupDoes() {
+        login();
+        user(false, true);
+        email(EmailSignup.ModeEnum.SIGNUPANDLOGIN, ImmutableList.of("partner.com"));
+        String newEmail = "new@partner.com";
+
+        assertEquals(Response.Status.BAD_REQUEST, assertUpdateRefused("new@example.com", null));
+        assertEquals(Response.Status.BAD_REQUEST, assertUpdateRefused("", null));
+        verifyNoInteractions(notificationService);
+
+        when(tokenVerifyStore.tryAcquireRecoveryEmail(newEmail)).thenReturn(true, false);
+        assertEquals(Response.Status.PRECONDITION_REQUIRED, assertUpdateRefused(newEmail, null));
+        assertEquals(Response.Status.PRECONDITION_REQUIRED, assertUpdateRefused(newEmail, null));
+        verify(notificationService, times(1)).onEmailVerify(any(), eq(newEmail), any());
+
+        assertEquals(Response.Status.BAD_REQUEST, assertUpdateRefused(newEmail, "wrong"));
+        verify(userStore, never()).updateUser(any(), any(), any(), anyBoolean());
+
+        when(tokenVerifyStore.useToken("code", "userUpdateEmailVerify", PROJECT_ID, "user", newEmail)).thenReturn(true);
+        updateEmail(newEmail, "code");
+        verify(userStore).updateUser(eq(PROJECT_ID), eq("user"), any(), eq(true));
+    }
+
+    @Test
+    public void emailChangeNeedsNoCodeOtherwise() {
+        login();
+        user(false, false);
+        updateEmail("a@example.com", null);
+        email(EmailSignup.ModeEnum.SIGNUPANDLOGIN, null);
+        updateEmail("b@example.com", null);
+        // Same email is not a change
+        email(EmailSignup.ModeEnum.SIGNUPANDLOGIN, ImmutableList.of("company.com"));
+        updateEmail(EMAIL, null);
+        verify(userStore, times(3)).updateUser(eq(PROJECT_ID), eq("user"), any(), eq(false));
+        verify(notificationService, never()).onEmailVerify(any(), any(), any());
+    }
+
+    private Response.Status assertUpdateRefused(String email, String code) {
+        return assertThrows(ApiException.class, () -> updateEmail(email, code)).getStatus();
+    }
+
+    private void updateEmail(String email, String code) {
+        resource.userUpdate(PROJECT_ID, "user", UserUpdate.builder().email(email).emailVerification(code).build());
     }
 
     @Test
@@ -202,6 +260,8 @@ public class PortalUserLoginTest {
                 emailVerified ? true : null, null, "hash", null, true, 0, null, null, null, Instant.now(),
                 null, null, null, null, null, null, null, ImmutableSet.of());
         when(userStore.getUserByIdentifier(PROJECT_ID, IdentifierType.EMAIL, EMAIL)).thenReturn(Optional.of(user));
+        when(userStore.getUser(PROJECT_ID, "user")).thenReturn(Optional.of(user));
+        when(userStore.updateUser(any(), any(), any(), anyBoolean())).thenReturn(new UserStore.UserAndIndexingFuture(user, Futures.immediateFuture(null)));
         return user;
     }
 

@@ -25,7 +25,7 @@ public class EmailVerify {
         @DefaultValue("Verify your email")
         String subjectTemplate();
 
-        @DefaultValue("If you did not make a request to create an account on __project_name__, please disregard. Otherwise, copy the following One Time Password (OTP) to complete signing up your account:")
+        @DefaultValue("If you did not make a request to use this email on __project_name__, please disregard. Otherwise, copy the following One Time Password (OTP) to confirm your email:")
         String contentTemplate();
     }
 

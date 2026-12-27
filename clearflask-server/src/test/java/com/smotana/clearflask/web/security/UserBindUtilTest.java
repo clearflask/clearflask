@@ -47,17 +47,22 @@ public class UserBindUtilTest {
         when(user.getProjectId()).thenReturn("mine");
         when(user.getUserId()).thenReturn("user");
         when(userStore.verifyToken("token")).thenReturn(Optional.of(user));
-        when(userStore.getUser("mine", "user")).thenReturn(Optional.of(user));
+        UserModel userBefore = mock(UserModel.class);
+        when(userBefore.getUserId()).thenReturn("user");
+        when(userStore.getUser("mine", "user")).thenReturn(Optional.of(userBefore));
         when(userStore.createSession(any(), anyLong())).thenReturn(new UserSession("new", "mine", "user", 1L, null));
         UserSession current = new UserSession("current", "mine", "user", Long.MAX_VALUE, null);
         ExtendedSecurityContext.ExtendedPrincipal principal = mock(ExtendedSecurityContext.ExtendedPrincipal.class);
         when(principal.getAuthenticatedUserSessionOpt()).thenReturn(Optional.of(current));
 
-        when(userStore.getSession("current")).thenReturn(Optional.of(current));
-        assertEquals(Optional.of(user), bind("mine", Optional.of(principal)));
+        // Not a token that confirms the email
+        assertEquals(Optional.of(userBefore), bind("mine", Optional.of(principal)));
+        when(user.hasProvenEmail()).thenReturn(true);
+        when(userBefore.hasProvenEmail()).thenReturn(true);
+        bind("mine", Optional.of(principal));
         verify(userStore, never()).createSession(any(), anyLong());
 
-        when(userStore.getSession("current")).thenReturn(Optional.empty());
+        when(userBefore.hasProvenEmail()).thenReturn(false);
         assertEquals(Optional.of(user), bind("mine", Optional.of(principal)));
         verify(userStore).createSession(any(), anyLong());
     }
