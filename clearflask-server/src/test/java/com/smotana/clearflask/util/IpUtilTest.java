@@ -66,4 +66,17 @@ public class IpUtilTest {
                 () -> IpUtil.getRemoteIp(request("10.0.0.2", "evil, not-an-ip"), Environment.PRODUCTION_SELF_HOST, null));
         assertEquals(Optional.empty(), IpUtil.fromForwardedFor("1.2.3.4, ", 1));
     }
+
+    @Test
+    public void remoteIpValveMakesTheLeftoverHeaderUntrusted() {
+        // The valve already consumed the entry Connect appended and left what the client sent
+        HttpServletRequest spoofed = request("203.0.113.9", "1.2.3.4");
+        Mockito.when(spoofed.getAttribute("org.apache.tomcat.remoteAddr")).thenReturn("203.0.113.9");
+        assertEquals("203.0.113.9", IpUtil.getRemoteIp(spoofed, Environment.PRODUCTION_AWS, null));
+        assertEquals("203.0.113.9", IpUtil.getRemoteIp(spoofed, Environment.PRODUCTION_SELF_HOST, "2"));
+
+        HttpServletRequest plain = request("203.0.113.9", null);
+        Mockito.when(plain.getAttribute("org.apache.tomcat.remoteAddr")).thenReturn("203.0.113.9");
+        assertEquals("203.0.113.9", IpUtil.getRemoteIp(plain, Environment.PRODUCTION_AWS, null));
+    }
 }
