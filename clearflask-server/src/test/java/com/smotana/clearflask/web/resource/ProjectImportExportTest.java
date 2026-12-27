@@ -8,6 +8,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.Futures;
 import com.smotana.clearflask.api.model.Category;
 import com.smotana.clearflask.api.model.ImportResponse;
+import com.smotana.clearflask.store.ContentStore;
 import com.smotana.clearflask.store.IdeaStore;
 import com.smotana.clearflask.store.IdeaStore.IdeaModel;
 import com.smotana.clearflask.store.ProjectStore;
@@ -30,11 +31,13 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -105,6 +108,25 @@ public class ProjectImportExportTest {
         assertEquals("First", ideas.get(0).getTitle());
         assertEquals("=Second", ideas.get(1).getTitle());
         assertEquals("'Third'", ideas.get(2).getTitle());
+    }
+
+    @Test
+    public void importedImagesAreNotSigned() throws Exception {
+        String url = "https://upload/a.jpeg";
+        ContentStore contentStore = mock(ContentStore.class);
+        when(contentStore.parseContentUrl(url)).thenReturn(Optional.of(new ContentStore.ContentUrl(url, "key", "a.jpeg", null, PROJECT_ID, "user", ContentStore.ContentType.JPEG)));
+        Sanitizer.Config sanitizerConfig = mock(Sanitizer.Config.class);
+        when(sanitizerConfig.htmlSanitizerEnabled()).thenReturn(true);
+        for (Map.Entry<String, Object> entry : Map.of("contentStore", contentStore, "config", sanitizerConfig).entrySet()) {
+            Field field = Sanitizer.class.getDeclaredField(entry.getKey());
+            field.setAccessible(true);
+            field.set(resource.sanitizer, entry.getValue());
+        }
+        doAnswer(call -> call.<String>getArgument(0).replace(url, url + "?signature"))
+                .when(resource.sanitizer).richHtml(any(), any(), any(), any(), anyBoolean());
+
+        assertNull(importCsv("First,<img src='" + url + "'>\n").getIsError());
+        assertEquals("<img src='" + url + "'>", importedIdeas().get(0).getDescriptionAsUnsafeHtml());
     }
 
     @Test

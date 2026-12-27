@@ -276,6 +276,16 @@ public class SanitizerTest extends AbstractTest {
     }
 
     @Test(timeout = 10_000L)
+    public void testRichHtmlToStoreIsNotSigned() throws Exception {
+        Mockito.when(contentStoreMock.signUrl(Mockito.anyString(), Mockito.anyString()))
+                .thenAnswer(i -> Optional.of(i.<String>getArgument(1) + "?a=b&c=d"));
+        Mockito.when(contentStoreMock.parseContentUrl(Mockito.anyString())).thenAnswer(i -> Optional.of(contentUrl(i.getArgument(0))));
+        String html = "<div>a?b</div><img src=\"https://upload/a.jpeg\" />";
+        assertTrue(sanitizer.richHtml(html, "msg", "id", PROJECT_ID, false).contains("a.jpeg?a"));
+        assertEquals(html, sanitizer.richHtmlToStore(html + "<script>c</script>", "msg", "id", PROJECT_ID, true));
+    }
+
+    @Test(timeout = 10_000L)
     public void testContentImageSignaturesAreNotCountedNorStored() throws Exception {
         Mockito.when(contentStoreMock.parseContentUrl(Mockito.anyString())).thenAnswer(i -> {
             String url = i.getArgument(0);

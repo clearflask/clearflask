@@ -40,7 +40,15 @@ public interface ProjectStore {
 
     ImmutableSet<Project> getProjects(ImmutableSet<String> projectIds, boolean useCache);
 
-    void listAllProjects(Consumer<Project> consumer);
+    default void listAllProjects(Consumer<Project> consumer) {
+        listAllProjects(consumer, projectModel -> {
+        });
+    }
+
+    /**
+     * @param notLoadableConsumer Receives projects that had to be skipped as their config cannot be loaded
+     */
+    void listAllProjects(Consumer<Project> consumer, Consumer<ProjectModel> notLoadableConsumer);
 
     ListResponse listProjects(Optional<String> cursorOpt, int pageSize, boolean populateCache);
 
@@ -69,6 +77,12 @@ public interface ProjectStore {
      * @param callerAccountId account making the change if it may not be the project owner, i.e. a teammate
      */
     void updateConfig(String projectId, Optional<String> previousVersion, VersionedConfigAdmin versionedConfigAdmin, boolean isSuperAdmin, Optional<String> callerAccountId);
+
+    /**
+     * Throws if {@link #updateConfig} would currently refuse the change. Call before making changes elsewhere that depend
+     * on the config being saved.
+     */
+    void validateConfigUpdate(String projectId, Optional<String> previousVersion, ConfigAdmin configAdmin, boolean isSuperAdmin, Optional<String> callerAccountId);
 
     void addWebhookListener(String projectId, WebhookListener listener);
 

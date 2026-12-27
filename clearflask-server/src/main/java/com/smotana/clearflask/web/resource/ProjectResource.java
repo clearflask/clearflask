@@ -403,6 +403,11 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         validateOutboundUrls(Optional.of(project.getVersionedConfigAdmin().getConfig()), configAdmin);
         validateBrowserUrls(Optional.of(project.getVersionedConfigAdmin().getConfig()), configAdmin);
 
+        // Plan upgrades and webhooks of integrations are not undone if saving is refused
+        boolean isSuperAdmin = isSuperAdmin();
+        Optional<String> versionLastOpt = Optional.ofNullable(Strings.emptyToNull(versionLast));
+        projectStore.validateConfigUpdate(projectId, versionLastOpt, configAdmin, isSuperAdmin, Optional.of(accountId));
+
         try {
             planVerifyStore.verifyConfigMeetsPlanRestrictions(planId, accountId, configAdmin);
         } catch (RequiresUpgradeException ex) {
@@ -410,7 +415,6 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                 throw ex;
             }
         }
-        boolean isSuperAdmin = isSuperAdmin();
         planVerifyStore.verifyConfigChangeMeetsRestrictions(isSuperAdmin, Optional.of(project.getVersionedConfigAdmin().getConfig()), configAdmin);
         slackStore.validateConfig(Optional.of(project.getVersionedConfigAdmin().getConfig()), configAdmin);
 
@@ -430,7 +434,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         VersionedConfigAdmin versionedConfigAdmin = new VersionedConfigAdmin(configAdmin, projectStore.genConfigVersion());
         projectStore.updateConfig(
                 projectId,
-                Optional.ofNullable(Strings.emptyToNull(versionLast)),
+                versionLastOpt,
                 versionedConfigAdmin,
                 isSuperAdmin,
                 Optional.of(accountId));
@@ -1198,7 +1202,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                         createdOpt.orElseGet(Instant::now),
                         title,
                         descriptionOpt
-                                .map(desc -> sanitizer.richHtml(desc, "idea", "import", projectId, true))
+                                .map(desc -> sanitizer.richHtmlToStore(desc, "idea", "import", projectId, true))
                                 .orElse(null),
                         null,
                         null,

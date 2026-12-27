@@ -5,12 +5,17 @@ package com.smotana.clearflask.web.resource;
 import com.smotana.clearflask.api.model.ConfigAdmin;
 import com.smotana.clearflask.api.model.SubscriptionStatus;
 import com.smotana.clearflask.api.model.VersionedConfigAdmin;
+import com.smotana.clearflask.billing.Billing;
 import com.smotana.clearflask.billing.PlanVerifyStore;
 import com.smotana.clearflask.billing.RequiresUpgradeException;
 import com.smotana.clearflask.core.ServiceInjector.Environment;
 import com.smotana.clearflask.store.AccountStore;
+import com.smotana.clearflask.store.GitHubStore;
+import com.smotana.clearflask.store.GitLabStore;
+import com.smotana.clearflask.store.JiraStore;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.util.ModelUtil;
+import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext.ExtendedPrincipal;
 import com.smotana.clearflask.web.security.Sanitizer;
@@ -19,6 +24,7 @@ import org.junit.Test;
 
 import javax.inject.Inject;
 import javax.ws.rs.ForbiddenException;
+import javax.ws.rs.core.Response;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.util.Optional;
@@ -89,6 +95,25 @@ public class LapsedLicenseConfigTest {
         resource.configSetAdmin(PROJECT_ID, CONFIG, null);
         verify(planVerify).verifyConfigMeetsPlanRestrictions("selfhost-licensed", "owner", CONFIG);
         verify(projects).updateConfig(any(), any(), any(), anyBoolean(), any());
+    }
+
+    @Test
+    public void refusedSaveChangesNothingElsewhere() throws Exception {
+        inject("env", Environment.PRODUCTION_AWS);
+        when(owner.getStatus()).thenReturn(SubscriptionStatus.ACTIVE);
+        GitHubStore gitHub = mock(GitHubStore.class);
+        GitLabStore gitLab = mock(GitLabStore.class);
+        JiraStore jira = mock(JiraStore.class);
+        Billing billing = mock(Billing.class);
+        inject("gitHubStore", gitHub);
+        inject("gitLabStore", gitLab);
+        inject("jiraStore", jira);
+        inject("billing", billing);
+        doThrow(new RequiresUpgradeException("test")).when(planVerify).verifyConfigMeetsPlanRestrictions(any(), any(), any());
+        doThrow(new ApiException(Response.Status.CONFLICT)).when(projects).validateConfigUpdate(PROJECT_ID, Optional.of("last"), CONFIG, false, Optional.of("owner"));
+        assertThrows(ApiException.class, () -> resource.configSetAdmin(PROJECT_ID, CONFIG, "last"));
+        verifyNoInteractions(gitHub, gitLab, jira, billing);
+        verify(projects, never()).updateConfig(any(), any(), any(), anyBoolean(), any());
     }
 
     private static void injectMocks(Object target) throws Exception {

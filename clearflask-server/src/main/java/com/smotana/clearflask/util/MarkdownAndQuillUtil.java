@@ -64,7 +64,7 @@ public class MarkdownAndQuillUtil {
         if (truncated) {
             input = input.substring(0, Character.isHighSurrogate(input.charAt(maxLength - 1)) ? maxLength - 1 : maxLength);
         }
-        return sanitizer.richHtml(
+        return sanitizer.richHtmlToStore(
                 markdownToHtml(input) + (truncated ? TRUNCATED_NOTE : ""),
                 identifierType,
                 identifierId,

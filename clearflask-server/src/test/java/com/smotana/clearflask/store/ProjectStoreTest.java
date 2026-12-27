@@ -252,8 +252,10 @@ public class ProjectStoreTest extends AbstractTest {
         assertEquals(ImmutableSet.of("ok", "duplicate"), store.getProjects(ImmutableSet.of("ok", "duplicate", "broken"), false).stream()
                 .map(Project::getProjectId).collect(ImmutableSet.toImmutableSet()));
         Set<String> listed = new HashSet<>();
-        store.listAllProjects(project -> listed.add(project.getProjectId()));
+        Set<String> skipped = new HashSet<>();
+        store.listAllProjects(project -> listed.add(project.getProjectId()), projectModel -> skipped.add(projectModel.getProjectId()));
         assertEquals(ImmutableSet.of("ok", "duplicate"), listed);
+        assertEquals(ImmutableSet.of("broken"), skipped);
 
         store.updateConfig("duplicate", Optional.empty(), config, false);
         assertEquals(Optional.of(config), store.getProject("duplicate", false).map(Project::getVersionedConfigAdmin));
@@ -641,6 +643,23 @@ public class ProjectStoreTest extends AbstractTest {
         assertNull(getSlugRow("foo").getTtlInEpochSec());
         assertNull(getSlugRow("feedback.example.com").getTtlInEpochSec());
         assertNotNull(getSlugRow("bar").getTtlInEpochSec());
+    }
+
+    @Test(timeout = 10_000L)
+    public void refusedUpdateIsKnownBeforeSaving() throws Exception {
+        store.createProject("account", "project", config("project", "foo", null, "v1"));
+        store.createProject("other", "other", config("other", "bar", "feedback.example.com", "v1"));
+        assertConflict(() -> store.validateConfigUpdate("project", Optional.of("v0"), config("project", "foo", null, "v2").getConfig(), false, Optional.of("account")));
+        assertConflict(() -> store.validateConfigUpdate("project", Optional.of("v1"), config("project", "bar", null, "v2").getConfig(), false, Optional.of("account")));
+        assertConflict(() -> store.validateConfigUpdate("project", Optional.empty(), config("project", "foo", "feedback.example.com", "v2").getConfig(), false, Optional.empty()));
+
+        // Nothing is claimed yet
+        store.validateConfigUpdate("project", Optional.of("v1"), config("project", "baz", null, "v2").getConfig(), false, Optional.of("account"));
+        assertEquals("v1", store.getProject("project", false).get().getVersion());
+        assertResolves("project", "foo");
+        assertResolves(null, "baz");
+        store.updateConfig("project", Optional.of("v1"), config("project", "baz", null, "v2"), false);
+        assertResolves("project", "baz");
     }
 
     @Test(timeout = 10_000L)

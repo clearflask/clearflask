@@ -7,18 +7,22 @@ import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.util.Modules;
 import com.kik.config.ice.ConfigSystem;
+import com.smotana.clearflask.store.ContentStore;
 import com.smotana.clearflask.store.impl.S3ContentStore;
 import com.smotana.clearflask.testutil.AbstractTest;
 import com.smotana.clearflask.web.security.Sanitizer;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.Test;
 
+import java.net.URL;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.when;
 
 @Slf4j
 public class MarkdownAndQuillUtilTest extends AbstractTest {
@@ -863,6 +867,10 @@ public class MarkdownAndQuillUtilTest extends AbstractTest {
     private MarkdownAndQuillUtil markdownAndQuillUtil;
     @Inject
     private Sanitizer sanitizer;
+    @Inject
+    private S3ContentStore contentStore;
+    @Inject
+    private AmazonS3 s3;
 
     @Override
     protected void configure() {
@@ -891,6 +899,15 @@ public class MarkdownAndQuillUtilTest extends AbstractTest {
 
         assertEquals(html, sanitizer.richHtml(html, "test", "1", "project-1", false));
         assertEquals(MARKDOWN_SAMPLE_SANITIZED, markdown);
+    }
+
+    @Test(timeout = 10_000L)
+    public void testImagesAreNotSigned() throws Exception {
+        String url = contentStore.generateContentUrl("project-1", "user", ContentStore.ContentType.JPEG, "a.jpeg").getUrl();
+        when(s3.generatePresignedUrl(any(), any(), any(), any())).thenReturn(new URL(url + "?X-Amz-Signature=secret"));
+        assertTrue(sanitizer.richHtml("<img src=\"" + url + "\">", "test", "test", "project-1", false).contains("secret"));
+        String html = markdownAndQuillUtil.markdownToQuill("project-1", "test", "test", "![](" + url + ")");
+        assertTrue(html, html.contains("src=\"" + url + "\""));
     }
 
     @Test(timeout = 10_000L)

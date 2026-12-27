@@ -263,7 +263,7 @@ public class SlackStoreTest extends AbstractTest {
             Consumer<Project> consumer = invocation.getArgument(0);
             ImmutableList.of(b, a).forEach(consumer);
             return null;
-        }).when(projectStore).listAllProjects(any());
+        }).when(projectStore).listAllProjects(any(), any());
         AuthTestResponse authTest = new AuthTestResponse();
         authTest.setOk(true);
         authTest.setTeamId(TEAM);
@@ -328,19 +328,44 @@ public class SlackStoreTest extends AbstractTest {
             Consumer<Project> consumer = invocation.getArgument(0);
             ImmutableList.of(a, b, unrelated).forEach(consumer);
             return null;
-        }).when(projectStore).listAllProjects(any());
+        }).when(projectStore).listAllProjects(any(), any());
 
         assertProjects("a", "b");
         assertProjects("a", "b");
         assertTrue(schema.fromItem(schema.table().getItem(schema.primaryKey(Map.of("teamId", TEAM)))).getAllProjectsMapped());
-        verify(projectStore, times(1)).listAllProjects(any());
+        verify(projectStore, times(1)).listAllProjects(any(), any());
+    }
+
+    @Test(timeout = 20_000L)
+    public void projectsAreSearchedAgainIfOneOfThemCouldNotBeLoaded() throws Exception {
+        connect("a", TEAM);
+        Project a = existing(config("a", slack(TEAM)));
+        TableSchema<SlackTeamMapping> schema = schema("teamMappingSchema");
+        for (String skippedTeam : new String[]{TEAM, "TOTHER"}) {
+            schema.table().putItem(schema.toItem(SlackTeamMapping.builder()
+                    .teamId(TEAM).accountId("account").projectId("a").updatedEpochMs(1L).build()));
+            ProjectStore.ProjectModel skipped = new ProjectStore.ProjectModel("account", ImmutableSet.of(), "b", "version", 1L,
+                    ImmutableSet.of(), "{\"slack\":{\"teamId\":\"" + skippedTeam + "\"}}", 1L, null, null);
+            doAnswer(invocation -> {
+                invocation.<Consumer<Project>>getArgument(0).accept(a);
+                invocation.<Consumer<ProjectStore.ProjectModel>>getArgument(1).accept(skipped);
+                return null;
+            }).when(projectStore).listAllProjects(any(), any());
+            Field scanned = SlackStoreImpl.class.getDeclaredField("teamIdsScanned");
+            scanned.setAccessible(true);
+            ((com.google.common.cache.Cache<?, ?>) scanned.get(store)).invalidateAll();
+
+            assertProjects("a");
+            assertEquals(TEAM.equals(skippedTeam) ? null : Boolean.TRUE,
+                    schema.fromItem(schema.table().getItem(schema.primaryKey(Map.of("teamId", TEAM)))).getAllProjectsMapped());
+        }
     }
 
     @Test(timeout = 20_000L)
     public void projectsAreNotScannedForEveryUnknownEvent() throws Exception {
         assertProjects();
         assertProjects();
-        verify(projectStore, times(1)).listAllProjects(any());
+        verify(projectStore, times(1)).listAllProjects(any(), any());
     }
 
     @Test(timeout = 20_000L)

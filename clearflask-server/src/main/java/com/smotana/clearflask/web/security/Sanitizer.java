@@ -546,6 +546,14 @@ public class Sanitizer {
     }
 
     /**
+     * Same as {@link #richHtml}, for content that is about to be stored instead of displayed. Images are signed again
+     * when displayed, see {@link #content}.
+     */
+    public String richHtmlToStore(String html, String identifierType, String identifierId, String projectId, boolean silenceViolations) {
+        return removeImageSignatures(richHtml(html, identifierType, identifierId, projectId, silenceViolations));
+    }
+
+    /**
      * - Only allow images uploaded to our service
      * - Attach S3 presigned URL query params.
      */

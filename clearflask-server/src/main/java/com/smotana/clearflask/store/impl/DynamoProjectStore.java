@@ -42,6 +42,7 @@ import io.dataspray.singletable.SingleTable;
 import io.dataspray.singletable.TableSchema;
 import lombok.EqualsAndHashCode;
 import lombok.ToString;
+import lombok.Value;
 import lombok.extern.slf4j.Slf4j;
 import org.elasticsearch.ElasticsearchException;
 
@@ -496,7 +497,7 @@ public class DynamoProjectStore implements ProjectStore {
     }
 
     @Override
-    public void listAllProjects(Consumer<Project> consumer) {
+    public void listAllProjects(Consumer<Project> consumer, Consumer<ProjectModel> notLoadableConsumer) {
         Optional<String> cursorOpt = Optional.empty();
         do {
             ShardPageResult<ProjectModel> result = singleTable.fetchShardNextPage(
@@ -504,10 +505,8 @@ public class DynamoProjectStore implements ProjectStore {
                     cursorOpt,
                     DYNAMO_READ_BATCH_MAX_SIZE);
             cursorOpt = result.getCursorOpt();
-            result.getItems().stream()
-                    .map(this::getProjectIfLoadable)
-                    .flatMap(Optional::stream)
-                    .forEach(consumer);
+            result.getItems().forEach(projectModel -> getProjectIfLoadable(projectModel)
+                    .ifPresentOrElse(consumer, () -> notLoadableConsumer.accept(projectModel)));
         } while (cursorOpt.isPresent());
     }
 
@@ -659,11 +658,24 @@ public class DynamoProjectStore implements ProjectStore {
     }
 
     @Override
-    public void updateConfig(String projectId, Optional<String> previousVersionOpt, VersionedConfigAdmin versionedConfigAdmin, boolean isSuperAdmin, Optional<String> callerAccountIdOpt) {
-        validateConfig(versionedConfigAdmin.getConfig());
+    public void validateConfigUpdate(String projectId, Optional<String> previousVersionOpt, ConfigAdmin configAdmin, boolean isSuperAdmin, Optional<String> callerAccountIdOpt) {
+        validateConfig(configAdmin);
         Project project = getProject(projectId, false)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
+        prepareSlugChange(project, previousVersionOpt, configAdmin, isSuperAdmin, callerAccountIdOpt);
+    }
 
+    @Value
+    private static class SlugChange {
+        ImmutableSet<String> slugsToClaim;
+        ImmutableSet<String> slugsToRelease;
+        ImmutableList<TransactWriteItem> claims;
+    }
+
+    /**
+     * Throws if the project was modified since the previous version or is not entitled to its new slug or custom domain.
+     */
+    private SlugChange prepareSlugChange(Project project, Optional<String> previousVersionOpt, ConfigAdmin configAdmin, boolean isSuperAdmin, Optional<String> callerAccountIdOpt) {
         if (previousVersionOpt.isPresent() && !previousVersionOpt.get().equals(project.getVersion())) {
             throw new ApiException(Response.Status.CONFLICT, PROJECT_MODIFIED_MESSAGE);
         }
@@ -672,7 +684,7 @@ public class DynamoProjectStore implements ProjectStore {
         Set<String> slugsToRelease = new LinkedHashSet<>();
 
         Optional<String> domainPreviousOpt = Optional.ofNullable(Strings.emptyToNull(project.getVersionedConfigAdmin().getConfig().getDomain()));
-        Optional<String> domainOpt = Optional.ofNullable(Strings.emptyToNull(versionedConfigAdmin.getConfig().getDomain()));
+        Optional<String> domainOpt = Optional.ofNullable(Strings.emptyToNull(configAdmin.getDomain()));
         if (!domainOpt.equals(domainPreviousOpt)) {
             domainOpt.ifPresent(domain -> sanitizer.domain(domain, isSuperAdmin));
             domainOpt.ifPresent(slugsToClaim::add);
@@ -680,7 +692,7 @@ public class DynamoProjectStore implements ProjectStore {
         }
 
         String subdomainPrevious = project.getVersionedConfigAdmin().getConfig().getSlug();
-        String subdomain = versionedConfigAdmin.getConfig().getSlug();
+        String subdomain = configAdmin.getSlug();
         if (!subdomain.equals(subdomainPrevious)) {
             sanitizer.subdomain(subdomain, isSuperAdmin);
             slugsToClaim.add(subdomain);
@@ -691,8 +703,25 @@ public class DynamoProjectStore implements ProjectStore {
         domainOpt.ifPresent(slugsToRelease::remove);
         // Never write over a hostname that already belongs to another project
         slugsToRelease.removeIf(slug -> getSlugModel(slug, false)
-                .filter(slugModel -> !projectId.equals(slugModel.getProjectId()))
+                .filter(slugModel -> !project.getProjectId().equals(slugModel.getProjectId()))
                 .isPresent());
+
+        return new SlugChange(
+                ImmutableSet.copyOf(slugsToClaim),
+                ImmutableSet.copyOf(slugsToRelease),
+                claimSlugs(slugsToClaim, slugsToRelease, project.getProjectId(), project.getAccountId(),
+                        callerAccountIdOpt.orElseGet(project::getAccountId), isSuperAdmin, SLUG_TAKEN_MESSAGE));
+    }
+
+    @Override
+    public void updateConfig(String projectId, Optional<String> previousVersionOpt, VersionedConfigAdmin versionedConfigAdmin, boolean isSuperAdmin, Optional<String> callerAccountIdOpt) {
+        validateConfig(versionedConfigAdmin.getConfig());
+        Project project = getProject(projectId, false)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
+        SlugChange slugChange = prepareSlugChange(project, previousVersionOpt, versionedConfigAdmin.getConfig(), isSuperAdmin, callerAccountIdOpt);
+        ImmutableSet<String> slugsToClaim = slugChange.getSlugsToClaim();
+        ImmutableSet<String> slugsToRelease = slugChange.getSlugsToRelease();
+        ImmutableList<TransactWriteItem> claims = slugChange.getClaims();
 
         if ((!slugsToClaim.isEmpty() || !slugsToRelease.isEmpty()) && LogUtil.rateLimitAllowLog("projectStore-slugChange")) {
             log.info("Project {} changing slug from '{}' to '{}'", projectId, slugsToRelease, slugsToClaim);
@@ -700,8 +729,6 @@ public class DynamoProjectStore implements ProjectStore {
 
         ImmutableList.Builder<TransactWriteItem> transactionsBuilder = ImmutableList.builder();
         // Claims go first, cancellation reasons are matched by index below
-        ImmutableList<TransactWriteItem> claims = claimSlugs(slugsToClaim, slugsToRelease, projectId, project.getAccountId(),
-                callerAccountIdOpt.orElseGet(project::getAccountId), isSuperAdmin, SLUG_TAKEN_MESSAGE);
         transactionsBuilder.addAll(claims);
 
         HashMap<String, String> nameMap = Maps.newHashMap();

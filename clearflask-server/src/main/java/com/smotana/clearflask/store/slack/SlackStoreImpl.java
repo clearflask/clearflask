@@ -80,6 +80,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -523,7 +524,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
 
     /**
      * Projects connected before {@link SlackTeamProjectMapping} existed are not in it. Search for them once, or every so
-     * often as long as there are none.
+     * often as long as there are none or one of them cannot be loaded.
      */
     private void mapAllProjects(String teamId) {
         if (teamIdsScanned.asMap().putIfAbsent(teamId, Boolean.TRUE) != null) {
@@ -532,6 +533,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         log.info("Searching all projects for teamId {}", teamId);
         try {
             List<Project> projects = new ArrayList<>();
+            AtomicBoolean isAnySkipped = new AtomicBoolean();
             projectStore.listAllProjects(project -> {
                 com.smotana.clearflask.api.model.Slack slackConfig =
                         project.getVersionedConfigAdmin().getConfig().getSlack();
@@ -539,8 +541,12 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                     storeTeamMapping(project, teamId);
                     projects.add(project);
                 }
+            }, projectModel -> {
+                if (projectModel.getConfigJson().contains(teamId)) {
+                    isAnySkipped.set(true);
+                }
             });
-            if (!projects.isEmpty()) {
+            if (!projects.isEmpty() && !isAnySkipped.get()) {
                 getTeamMapping(teamId).ifPresent(mapping -> teamMappingSchema.table().putItem(teamMappingSchema.toItem(
                         mapping.toBuilder().allProjectsMapped(true).build())));
             }
