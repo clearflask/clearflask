@@ -592,7 +592,7 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                             user.getPicUrl(),
                             Instant.now(),
                             ghRelease.getRelease().getName(),
-                            markdownAndQuillUtil.markdownToQuill(project.getProjectId(), "gh-new-post", ideaId, ghRelease.getRelease().getBody()),
+                            markdownAndQuillUtil.markdownToQuill(project.getProjectId(), "gh-new-post", ideaId, ghRelease.getRelease().getBody(), MarkdownAndQuillUtil.RELEASE_MAX_LENGTH),
                             null,
                             null,
                             null,
@@ -643,7 +643,7 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                         updateBuilder.title(ghRelease.getRelease().getName());
                         updated = true;
                     }
-                    String bodyQuill = markdownAndQuillUtil.markdownToQuill(project.getProjectId(), "gh-new-post", ideaId, ghRelease.getRelease().getBody());
+                    String bodyQuill = markdownAndQuillUtil.markdownToQuill(project.getProjectId(), "gh-new-post", ideaId, ghRelease.getRelease().getBody(), MarkdownAndQuillUtil.RELEASE_MAX_LENGTH);
                     if (jsonPathExists(changesBodyJsonPath, payload)) {
                         updateBuilder.description(bodyQuill);
                         updated = true;

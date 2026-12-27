@@ -837,7 +837,7 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                         user.getPicUrl(),
                         Instant.now(),
                         releaseEvent.getName(),
-                        markdownAndQuillUtil.markdownToQuill(project.getProjectId(), "gl-new-release", ideaId, releaseEvent.getDescription()),
+                        markdownAndQuillUtil.markdownToQuill(project.getProjectId(), "gl-new-release", ideaId, releaseEvent.getDescription(), MarkdownAndQuillUtil.RELEASE_MAX_LENGTH),
                         null,
                         null,
                         null,
