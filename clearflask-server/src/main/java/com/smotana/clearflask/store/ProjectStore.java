@@ -61,6 +61,12 @@ public interface ProjectStore {
 
     void removeWebhookListener(String projectId, WebhookListener listener);
 
+    /**
+     * Takes the project offline for portal users while its content is being deleted. Admins keep access so that an
+     * interrupted deletion can be repeated. No-op if the project does not exist.
+     */
+    void markProjectDeleting(String projectId);
+
     void deleteProject(String projectId);
 
 
@@ -103,6 +109,11 @@ public interface ProjectStore {
         String getAccountId();
 
         boolean isAdmin(String accountId);
+
+        /**
+         * True once deletion has started, see {@link ProjectStore#markProjectDeleting}
+         */
+        boolean isDeleting();
 
         String getProjectId();
 
@@ -206,6 +217,11 @@ public interface ProjectStore {
          * then have to satisfy the current sign-in rules. Null if it has not happened since this is recorded.
          */
         Instant accessRestrictedAt;
+
+        /**
+         * Only set once project deletion has started
+         */
+        Boolean deleting;
     }
 
     @Value

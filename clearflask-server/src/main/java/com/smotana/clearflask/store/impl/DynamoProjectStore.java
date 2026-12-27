@@ -114,6 +114,13 @@ public class DynamoProjectStore implements ProjectStore {
 
         @DefaultValue("P1D")
         Duration invitationExpireAfterAccepted();
+
+        /**
+         * Maximum number of webhook listeners per project across all event types. Projects already above it keep
+         * their listeners but cannot add more.
+         */
+        @DefaultValue("100")
+        int webhookListenersMax();
     }
 
     @Inject
@@ -201,7 +208,8 @@ public class DynamoProjectStore implements ProjectStore {
         }
         return slugModelOpt
                 .filter(DynamoProjectStore::isResolving)
-                .flatMap(slugModel -> getProject(slugModel.getProjectId(), useCache));
+                .flatMap(slugModel -> getProject(slugModel.getProjectId(), useCache))
+                .filter(Predicate.not(Project::isDeleting));
     }
 
     /**
@@ -349,7 +357,8 @@ public class DynamoProjectStore implements ProjectStore {
                         .getItem(new GetItemSpec()
                                 .withConsistentRead(!useCache)
                                 .withPrimaryKey(projectSchema
-                                        .primaryKey(Map.of("projectId", projectId))))))
+                                        .primaryKey(Map.of("projectId", projectId)))
+                                .withConsistentRead(!useCache))))
                 .map(this::getProjectWithUpgrade);
         projectCache.put(projectId, projectOpt);
         return projectOpt;
@@ -431,6 +440,7 @@ public class DynamoProjectStore implements ProjectStore {
                 ImmutableSet.of(),
                 gson.toJson(versionedConfigAdmin.getConfig()),
                 PROJECT_VERSION_LATEST,
+                null,
                 null);
         String takenMessage = "Project name, slug or domain already taken, please choose another.";
         try {
@@ -592,7 +602,14 @@ public class DynamoProjectStore implements ProjectStore {
 
     @Override
     public void addWebhookListener(String projectId, WebhookListener listener) {
-        updateWebhookListener(projectId, listener, true);
+        try {
+            updateWebhookListener(projectId, listener, true);
+        } catch (ConditionalCheckFailedException ex) {
+            if (!getProject(projectId, false).isPresent()) {
+                throw new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner", ex);
+            }
+            throw new ApiException(Response.Status.BAD_REQUEST, "Maximum number of webhook listeners reached, please remove unused ones", ex);
+        }
     }
 
     @Override
@@ -601,15 +618,43 @@ public class DynamoProjectStore implements ProjectStore {
     }
 
     private void updateWebhookListener(String projectId, WebhookListener listener, boolean set) {
+        String packedListener = packWebhookListener(listener);
+        ValueMap valueMap = new ValueMap().withStringSet(":webhookListener", packedListener);
+        String conditionExpression = "attribute_exists(#partitionKey)";
+        if (set) {
+            // Subscribing an existing listener again must keep succeeding even when at the limit
+            conditionExpression += " AND (attribute_not_exists(#webhookListeners)"
+                    + " OR size(#webhookListeners) < :listenersMax"
+                    + " OR contains(#webhookListeners, :listener))";
+            valueMap.withInt(":listenersMax", config.webhookListenersMax())
+                    .withString(":listener", packedListener);
+        }
         projectSchema.table().updateItem(new UpdateItemSpec()
                 .withPrimaryKey(projectSchema.primaryKey(Map.of("projectId", projectId)))
-                .withConditionExpression("attribute_exists(#partitionKey)")
+                .withConditionExpression(conditionExpression)
                 .withUpdateExpression((set ? "ADD" : "DELETE") + " #webhookListeners :webhookListener")
                 .withNameMap(new NameMap()
                         .with("#webhookListeners", "webhookListeners")
                         .with("#partitionKey", projectSchema.partitionKeyName()))
-                .withValueMap(new ValueMap().withStringSet(":webhookListener", packWebhookListener(listener)))
+                .withValueMap(valueMap)
                 .withReturnValues(ReturnValue.ALL_NEW));
+        projectCache.invalidate(projectId);
+    }
+
+    @Override
+    public void markProjectDeleting(String projectId) {
+        try {
+            projectSchema.table().updateItem(new UpdateItemSpec()
+                    .withPrimaryKey(projectSchema.primaryKey(Map.of("projectId", projectId)))
+                    .withConditionExpression("attribute_exists(#partitionKey)")
+                    .withUpdateExpression("SET #deleting = :deleting")
+                    .withNameMap(new NameMap()
+                            .with("#deleting", "deleting")
+                            .with("#partitionKey", projectSchema.partitionKeyName()))
+                    .withValueMap(new ValueMap().withBoolean(":deleting", true)));
+        } catch (ConditionalCheckFailedException ex) {
+            log.info("Project {} already deleted", projectId);
+        }
         projectCache.invalidate(projectId);
     }
 
@@ -635,12 +680,6 @@ public class DynamoProjectStore implements ProjectStore {
                 .forEach(domain -> releasedDomainSchema.table().putItem(new PutItemSpec()
                         .withItem(releasedDomainSchema.toItem(new ReleasedDomainModel(domain, accountId))))));
 
-        // Delete project
-        projectSchema.table().deleteItem(new DeleteItemSpec()
-                .withPrimaryKey(projectSchema.primaryKey(ImmutableMap.of(
-                        "projectId", projectId))));
-        projectCache.invalidate(projectId);
-
         // Delete Slug
         Iterables.partition(slugs, DYNAMO_WRITE_BATCH_MAX_SIZE)
                 .forEach(slugsBatch -> {
@@ -652,6 +691,12 @@ public class DynamoProjectStore implements ProjectStore {
                     singleTable.retryUnprocessed(dynamoDoc.batchWriteItem(tableWriteItems));
                     slugsBatch.stream().map(SlugModel::getSlug).forEach(slugCache::invalidate);
                 });
+
+        // Delete project last, an interrupted deletion can only be repeated while the project still exists
+        projectSchema.table().deleteItem(new DeleteItemSpec()
+                .withPrimaryKey(projectSchema.primaryKey(ImmutableMap.of(
+                        "projectId", projectId))));
+        projectCache.invalidate(projectId);
     }
 
     @Override
@@ -958,6 +1003,11 @@ public class DynamoProjectStore implements ProjectStore {
         public boolean isAdmin(String accountId) {
             return model.getAccountId().equals(accountId)
                     || model.getAdminsAccountIds().contains(accountId);
+        }
+
+        @Override
+        public boolean isDeleting() {
+            return Boolean.TRUE.equals(model.getDeleting());
         }
 
         @Override

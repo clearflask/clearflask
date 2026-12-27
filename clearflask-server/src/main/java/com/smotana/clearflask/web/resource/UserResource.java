@@ -46,6 +46,7 @@ import com.smotana.clearflask.api.model.UserUpdateAdmin;
 import com.smotana.clearflask.billing.Billing;
 import com.smotana.clearflask.core.push.NotificationService;
 import com.smotana.clearflask.security.limiter.Limit;
+import com.smotana.clearflask.store.ContentStore;
 import com.smotana.clearflask.store.IdeaStore;
 import com.smotana.clearflask.store.IdeaStore.IdeaModel;
 import com.smotana.clearflask.store.ProjectStore;
@@ -119,6 +120,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
     private VoteStore voteStore;
     @Inject
     private IdeaStore ideaStore;
+    private ContentStore contentStore;
     @Inject
     private ProjectStore projectStore;
     @Inject
@@ -421,7 +423,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         assertUserIsSelf(userId);
         // User needs to exist for this, delete last
         withdrawIdeaSupport(projectId, userId);
-        userStore.deleteUsers(projectId, ImmutableList.of(userId));
+        deleteUsers(projectId, ImmutableList.of(userId));
     }
 
     /**
@@ -481,7 +483,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
     @Limit(requiredPermits = 1)
     @Override
     public void userDeleteAdmin(String projectId, String userId) {
-        userStore.deleteUsers(projectId, ImmutableList.of(userId));
+        deleteUsers(projectId, ImmutableList.of(userId));
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE})
@@ -505,7 +507,16 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             cursorOpt = searchResponse.getCursorOpt();
         } while (cursorOpt.isPresent() && hasProgress);
         Iterables.partition(userIds, DefaultDynamoDbProvider.DYNAMO_WRITE_BATCH_MAX_SIZE).forEach(userIdsBatch ->
-                userStore.deleteUsers(projectId, ImmutableList.copyOf(userIdsBatch)));
+                deleteUsers(projectId, ImmutableList.copyOf(userIdsBatch)));
+    }
+
+    private void deleteUsers(String projectId, ImmutableList<String> userIds) {
+        userStore.deleteUsers(projectId, userIds);
+        try {
+            contentStore.deleteProfilePics(projectId, userIds);
+        } catch (Exception ex) {
+            log.warn("Failed to delete profile pictures of deleted users in project {}", projectId, ex);
+        }
     }
 
     @PermitAll

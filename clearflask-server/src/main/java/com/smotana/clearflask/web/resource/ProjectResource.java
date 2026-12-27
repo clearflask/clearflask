@@ -45,8 +45,10 @@ import com.smotana.clearflask.store.impl.DynamoElasticCommentStore;
 import com.smotana.clearflask.store.impl.DynamoElasticIdeaStore;
 import com.smotana.clearflask.store.impl.DynamoElasticUserStore;
 import com.smotana.clearflask.store.mysql.DefaultMysqlProvider;
+import com.smotana.clearflask.util.CsvUtil;
 import com.smotana.clearflask.util.DateUtil;
 import com.smotana.clearflask.util.Extern;
+import com.smotana.clearflask.util.KeyedConcurrencyLimit;
 import com.smotana.clearflask.util.OutboundUrlGuard;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
@@ -115,6 +117,32 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         @DefaultValue("100")
         double importRateLimitPerSecond();
 
+        @DefaultValue("10485760")
+        long importMaxBytes();
+
+        /** If changed, also change in DataSettings.tsx */
+        @DefaultValue("10000")
+        int importMaxRows();
+
+        @DefaultValue("1000000")
+        long importMaxCells();
+
+        /** Imports hold a request thread for their entire duration. Each account is also limited to one at a time. */
+        @DefaultValue("3")
+        int importMaxConcurrent();
+
+        /** Total time to wait for the client to upload the file, keeps slow uploads from blocking imports of others. */
+        @DefaultValue("PT5M")
+        Duration importMaxClientWait();
+
+        /** Exports hold a request thread for their entire duration. Each account is also limited to one at a time. */
+        @DefaultValue("3")
+        int exportMaxConcurrent();
+
+        /** Total time to wait for the client to receive data, keeps slow downloads from blocking exports of others. */
+        @DefaultValue("PT10M")
+        Duration exportMaxClientWait();
+
         /** Lifetime of the signed link that takes an account holder from the dashboard to their portal as moderator. */
         @DefaultValue("PT5M")
         Duration portalLoginLinkExpiry();
@@ -170,6 +198,11 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
     private ElasticUtil elasticUtil;
     @Inject
     private SlackStore slackStore;
+    @Inject
+    private ContentStore contentStore;
+
+    private final KeyedConcurrencyLimit importLimit = new KeyedConcurrencyLimit();
+    private final KeyedConcurrencyLimit exportLimit = new KeyedConcurrencyLimit();
 
     @PermitAll
     @Limit(requiredPermits = 10)
@@ -620,20 +653,25 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
     @Limit(requiredPermits = 10, challengeAfter = 3)
     @Override
     public void projectDeleteAdmin(String projectId) {
-        Account account = getExtendedPrincipal()
-                .flatMap(ExtendedPrincipal::getAuthenticatedAccountIdOpt)
-                .flatMap(accountId -> accountStore.getAccount(accountId, true))
-                .get();
-        projectDeleteAdmin(account, projectId);
+        // Caller may be a teammate, the project needs to be removed from the owner's account
+        projectDeleteAdminExtern(projectId);
     }
 
     @Extern
     private void projectDeleteAdminExtern(String projectId) {
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
-        projectDeleteAdmin(accountStore.getAccount(project.getAccountId(), true).get(), projectId);
+        Account owner = accountStore.getAccount(project.getAccountId(), true)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project owner does not exist, please contact support"));
+        projectDeleteAdmin(owner, projectId);
     }
 
+    /**
+     * Can be repeated if interrupted: the project and the owner's reference to it are what a retry depends on, so they
+     * are removed last.
+     *
+     * @param account Project owner
+     */
     public void projectDeleteAdmin(Account account, String projectId) {
         // Capture the teammate admins before the project is deleted so we can scrub their
         // back-references afterwards (mirror of deleteAccount's admins scrub).
@@ -641,17 +679,23 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                 .map(project -> project.getModel().getAdminsAccountIds())
                 .orElse(ImmutableSet.of());
         try {
-            ListenableFuture<Void> projectFuture = accountStore.removeProject(account.getAccountId(), projectId).getIndexingFuture();
-            projectStore.deleteProject(projectId);
+            projectStore.markProjectDeleting(projectId);
             ListenableFuture<Void> userFuture = userStore.deleteAllForProject(projectId);
             ListenableFuture<Void> ideaFuture = ideaStore.deleteAllForProject(projectId);
-            billing.recordUsage(Billing.UsageType.POST_DELETED, account.getAccountId(), projectId);
             draftStore.deleteAllForProject(projectId);
             ListenableFuture<Void> commentFuture = commentStore.deleteAllForProject(projectId);
             voteStore.deleteAllForProject(projectId);
+            try {
+                contentStore.deleteAllForProject(projectId);
+            } catch (Exception ex) {
+                log.warn("Failed to delete uploaded content of project {}", projectId, ex);
+            }
+            projectStore.deleteProject(projectId);
+            ListenableFuture<Void> projectFuture = accountStore.removeProject(account.getAccountId(), projectId).getIndexingFuture();
+            billing.recordUsage(Billing.UsageType.POST_DELETED, account.getAccountId(), projectId);
         } catch (Throwable th) {
             log.warn("Failed to delete project {}, potentially partially deleted", projectId, th);
-            throw new ApiException(Response.Status.INTERNAL_SERVER_ERROR, "Failed to delete project, please contact support", th);
+            throw new ApiException(Response.Status.INTERNAL_SERVER_ERROR, "Failed to delete project, please try again or contact support", th);
         }
         // Best-effort: remove the now-deleted project from every teammate's external project list
         // so it doesn't leave a dangling externalProjectId. Non-fatal and tolerant of ids whose
@@ -674,12 +718,23 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
             @Nullable Boolean includePosts,
             @Nullable Boolean includeUsers,
             @Nullable Boolean includeComments) {
+        String ownerAccountId = projectStore.getProject(projectId, true)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"))
+                .getAccountId();
+        if (!exportLimit.isAvailable(ownerAccountId, config.exportMaxConcurrent())) {
+            throw exportBusyException();
+        }
+
         String fileName = getExportFileName(projectId, "data", "zip");
         response.setHeader("content-disposition", "attachment; filename=" + fileName);
 
         return (outputStream) -> {
+            // Acquired only once streaming starts, otherwise it would never be released if the response is not written
+            if (!exportLimit.tryAcquire(ownerAccountId, config.exportMaxConcurrent())) {
+                throw exportBusyException();
+            }
             RateLimiter limiter = RateLimiter.create(config.exportRateLimitPerSecond());
-            try (ZipOutputStream zos = new ZipOutputStream(outputStream)) {
+            try (ZipOutputStream zos = new ZipOutputStream(CsvUtil.limit(outputStream, config.exportMaxClientWait()))) {
                 CSVFormat format = CSVFormat.DEFAULT;
                 if (includePosts == Boolean.TRUE) {
                     zos.putNextEntry(new ZipEntry(getExportFileName(projectId, "posts", "csv")));
@@ -706,9 +761,9 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                                     idea.getIdeaId(),
                                     idea.getAuthorUserId(),
                                     idea.getCreated(),
-                                    idea.getTitle(),
-                                    idea.getDescriptionSanitized(sanitizer),
-                                    idea.getResponseSanitized(sanitizer),
+                                    CsvUtil.escapeFormula(idea.getTitle()),
+                                    CsvUtil.escapeFormula(idea.getDescriptionSanitized(sanitizer)),
+                                    CsvUtil.escapeFormula(idea.getResponseSanitized(sanitizer)),
                                     idea.getCategoryId(),
                                     idea.getStatusId(),
                                     String.join(",", idea.getTagIds()),
@@ -718,9 +773,9 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                                     idea.getVoteValue(),
                                     idea.getVotersCount(),
                                     idea.getExpressionsValue(),
-                                    idea.getExpressions() == null ? null : idea.getExpressions().entrySet().stream()
+                                    idea.getExpressions() == null ? null : CsvUtil.escapeFormula(idea.getExpressions().entrySet().stream()
                                             .map(entry -> entry.getKey() + "=" + entry.getValue())
-                                            .collect(Collectors.joining(",")));
+                                            .collect(Collectors.joining(","))));
                         } catch (IOException ex) {
                             throw new RuntimeException(ex);
                         }
@@ -745,10 +800,10 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                         try {
                             csvPrinter.printRecord(
                                     user.getUserId(),
-                                    user.getSsoGuid(),
+                                    CsvUtil.escapeFormula(user.getSsoGuid()),
                                     user.getIsMod(),
-                                    user.getName(),
-                                    user.getEmail(),
+                                    CsvUtil.escapeFormula(user.getName()),
+                                    CsvUtil.escapeFormula(user.getEmail()),
                                     user.getEmailVerified(),
                                     user.isEmailNotify(),
                                     user.getBalance(),
@@ -784,7 +839,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                                     comment.getAuthorUserId(),
                                     comment.getCreated(),
                                     comment.getEdited(),
-                                    comment.getContentSanitized(sanitizer),
+                                    CsvUtil.escapeFormula(comment.getContentSanitized(sanitizer)),
                                     comment.getUpvotes(),
                                     comment.getDownvotes());
                         } catch (IOException ex) {
@@ -795,11 +850,17 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                     csvPrinter.flush();
                     zos.closeEntry();
                 }
+            } finally {
+                exportLimit.release(ownerAccountId);
             }
         };
     }
 
-    @RolesAllowed({Role.PROJECT_ADMIN})
+    private static ApiException exportBusyException() {
+        return new ApiException(Response.Status.TOO_MANY_REQUESTS, "Another export is in progress, please try again later");
+    }
+
+    @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE})
     @Limit(requiredPermits = 100, challengeAfter = 10)
     @Override
     public ImportResponse projectImportPostAdmin(String projectId,
@@ -852,12 +913,27 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
 
         AtomicLong counter = new AtomicLong(0);
         AtomicReference<DateTimeFormatter> lastDateTimeFormatter = new AtomicReference<>();
-        try (CSVParser csvFileParser = CSVParser.parse(body, Charsets.UTF_8, format)) {
+        String ownerAccountId = projectOpt.get().getAccountId();
+        if (!importLimit.tryAcquire(ownerAccountId, config.importMaxConcurrent())) {
+            throw new ApiException(Response.Status.TOO_MANY_REQUESTS, "Another import is in progress, please try again later");
+        }
+        try (CSVParser csvFileParser = CSVParser.parse(CsvUtil.limit(body, config.importMaxBytes(), config.importMaxCells(), config.importMaxClientWait()), Charsets.UTF_8, format)) {
             ideaStore.createIdeas(projectId, StreamSupport.stream(csvFileParser.spliterator(), false).map(record -> {
                 limiter.acquire();
-                counter.incrementAndGet();
+                long row = counter.incrementAndGet();
+                if (row > config.importMaxRows()) {
+                    throw new ApiException(Response.Status.BAD_REQUEST, "File has too many rows, please split it into files of at most " + config.importMaxRows() + " rows");
+                }
 
-                String title = record.get(indexTitle.intValue());
+                String title = CsvUtil.unescapeFormula(record.get(indexTitle.intValue()));
+                Optional<String> descriptionOpt = Optional.ofNullable(indexDescription).map(Long::intValue).map(record::get)
+                        .map(CsvUtil::unescapeFormula);
+                try {
+                    sanitizer.postTitle(title);
+                    descriptionOpt.ifPresent(sanitizer::content);
+                } catch (ApiException ex) {
+                    throw new ApiException(ex.getStatus(), "Row " + row + ": " + ex.getUserFacingMessageOpt().orElse("Invalid"), ex);
+                }
 
                 Optional<String> statusIdOpt = Optional.ofNullable(indexStatusId).map(Long::intValue).map(record::get);
                 if (statusIdOpt.isPresent() && !allStatusIds.contains(statusIdOpt.get())) {
@@ -936,7 +1012,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                         authorOpt.get().getPicUrl(),
                         createdOpt.orElseGet(Instant::now),
                         title,
-                        Optional.ofNullable(indexDescription).map(Long::intValue).map(record::get)
+                        descriptionOpt
                                 .map(desc -> sanitizer.richHtml(desc, "idea", "import", projectId, true))
                                 .orElse(null),
                         null,
@@ -974,6 +1050,8 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         } catch (Exception ex) {
             log.warn("Failed to import CSV", ex);
             return new ImportResponse("Failed to import CSV", true);
+        } finally {
+            importLimit.release(ownerAccountId);
         }
 
         return new ImportResponse("Successfully imported " + counter.get() + " item(s)", null);

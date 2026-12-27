@@ -66,6 +66,8 @@ public class AuthenticationFilterTest {
         inject("superAdminPredicate", mock(SuperAdminPredicate.class));
         inject("adminEmailVerification", mock(AdminEmailVerification.class));
         headers.put("Host", "portal.example.com");
+        Project project = ProjectAccessTest.project(VisibilityEnum.PUBLIC, ProjectAccessTest.methods(null, false, null), null);
+        when(projectStore.getProject("project", true)).thenReturn(Optional.of(project));
     }
 
     @Test

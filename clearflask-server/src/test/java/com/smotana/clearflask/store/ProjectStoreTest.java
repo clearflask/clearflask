@@ -74,6 +74,7 @@ public class ProjectStoreTest extends AbstractTest {
                 install(ConfigSystem.overrideModule(DynamoProjectStore.Config.class, om -> {
                     om.override(om.id().enableConfigCacheRead()).withValue(true);
                     om.override(om.id().enableSlugCacheRead()).withValue(true);
+                    om.override(om.id().webhookListenersMax()).withValue(2);
                     // Collections have to be in the raw format as in a config file
                     om.<Object>override(om.id().allowedCustomDomainsUnderOwnDomain()).withValue("allowed-host.localhost:8080,another.localhost:8080");
                 }));
@@ -256,6 +257,61 @@ public class ProjectStoreTest extends AbstractTest {
         // Ensure we can create another project with same slug
         store.createProject(IdUtil.randomId(), projectId, configSlug1);
         store.updateConfig(projectId, Optional.empty(), configSlug2, false);
+    }
+
+    @Test(timeout = 10_000L)
+    public void testDeletingProjectIsOfflineUntilDeleted() throws Exception {
+        String projectId = "project-id";
+        String accountId = IdUtil.randomId();
+        VersionedConfigAdmin config = ModelUtil.createEmptyConfig(projectId);
+        String slug = config.getConfig().getSlug();
+        store.createProject(accountId, projectId, config);
+        assertFalse(store.getProject(projectId, true).get().isDeleting());
+
+        store.markProjectDeleting(projectId);
+        assertTrue(store.getProject(projectId, true).get().isDeleting());
+        assertTrue(store.getProject(projectId, true).get().isAdmin(accountId));
+        assertEquals(Optional.empty(), store.getProjectBySlug(slug, true));
+
+        store.deleteProject(projectId);
+        store.markProjectDeleting(projectId);
+        assertEquals(Optional.empty(), store.getProject(projectId, false));
+
+        // Slug is free to be used by another project
+        String newProjectId = "newProjectId";
+        store.createProject(accountId, newProjectId, config.toBuilder().config(config.getConfig().toBuilder()
+                .projectId(newProjectId).build()).build());
+        assertEquals(Optional.of(newProjectId), store.getProjectBySlug(slug, true).map(Project::getProjectId));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testWebhookListenersLimit() throws Exception {
+        String projectId = "projectId";
+        store.createProject(IdUtil.randomId(), projectId, ModelUtil.createEmptyConfig(projectId));
+        ProjectStore.WebhookListener listener1 = webhookListener("https://example.com/1");
+        ProjectStore.WebhookListener listener2 = webhookListener("https://example.com/2");
+        ProjectStore.WebhookListener listener3 = webhookListener("https://example.com/3");
+
+        store.addWebhookListener(projectId, listener1);
+        store.addWebhookListener(projectId, listener2);
+        assertWebhookListenerRejected(400, projectId, listener3);
+        store.addWebhookListener(projectId, listener2);
+        assertEquals(ImmutableSet.of(listener1, listener2), store.getProject(projectId, false).get().getAllWebhookListeners());
+
+        store.removeWebhookListener(projectId, listener1);
+        store.addWebhookListener(projectId, listener3);
+        assertEquals(ImmutableSet.of(listener2, listener3), store.getProject(projectId, false).get().getAllWebhookListeners());
+
+        assertWebhookListenerRejected(404, "missing", listener1);
+    }
+
+    private void assertWebhookListenerRejected(int expectedStatus, String projectId, ProjectStore.WebhookListener listener) {
+        ApiException ex = assertThrows(ApiException.class, () -> store.addWebhookListener(projectId, listener));
+        assertEquals(expectedStatus, ex.getStatus().getStatusCode());
+    }
+
+    private ProjectStore.WebhookListener webhookListener(String url) {
+        return new ProjectStore.WebhookListener(ProjectStore.WebhookListener.ResourceType.POST, "NEW", url);
     }
 
     @Test(timeout = 10_000L)

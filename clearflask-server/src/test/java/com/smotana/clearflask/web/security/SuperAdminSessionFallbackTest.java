@@ -7,6 +7,7 @@ import com.smotana.clearflask.core.ServiceInjector.Environment;
 import com.smotana.clearflask.store.AccountStore;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.UserStore;
+import com.smotana.clearflask.util.ModelUtil;
 import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.resource.AccountResource;
 import org.junit.Test;
@@ -171,6 +172,8 @@ public class SuperAdminSessionFallbackTest {
         f.userSession("mine");
         ProjectStore.Project mine = mock(ProjectStore.Project.class);
         when(mine.getProjectId()).thenReturn("mine");
+        when(mine.getVersionedConfigAdmin()).thenReturn(ModelUtil.createEmptyConfig("mine"));
+        when(f.projects.getProject("mine", true)).thenReturn(Optional.of(mine));
         ProjectStore.Project other = mock(ProjectStore.Project.class);
         when(other.getProjectId()).thenReturn("other");
         when(f.projects.getProjectBySlug(anyString(), anyBoolean())).thenReturn(Optional.empty());

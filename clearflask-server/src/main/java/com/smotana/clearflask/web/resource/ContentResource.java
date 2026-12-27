@@ -120,7 +120,7 @@ public class ContentResource extends AbstractResource implements ContentApi, Con
                 ContentStore.ContentType.MEDIA_TYPE_TO_CONTENT_TYPE.get(imageNormalized.getMediaType()));
 
         // Upload with deterministic filename for profile picture
-        String fileName = "profilepic." + contentType.getExtension();
+        String fileName = contentType.getProfilePicFileName();
         String signedUrl = contentStore.uploadAndSign(
                 projectId,
                 userId,

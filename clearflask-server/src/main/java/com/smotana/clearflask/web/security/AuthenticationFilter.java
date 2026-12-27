@@ -258,11 +258,15 @@ public class AuthenticationFilter implements ContainerRequestFilter {
     }
 
     private boolean isAdmitted(UserSession userSession, Supplier<Optional<UserModel>> userSupplier) {
-        Optional<Project> projectOpt = projectStore.getProject(userSession.getProjectId(), true);
-        return !projectOpt.isPresent()
-                || !ProjectAccess.isPrivate(projectOpt.get())
-                || userSupplier.get()
-                .filter(user -> ProjectAccess.isAdmitted(projectOpt.get(), user))
+        return projectStore.getProject(userSession.getProjectId(), true)
+                // The cache also remembers missing projects, this one may have just been created by another server
+                .or(() -> projectStore.getProject(userSession.getProjectId(), false))
+                // Sessions outlive their project
+                .filter(project -> !project.isDeleting())
+                .filter(project -> !ProjectAccess.isPrivate(project)
+                        || userSupplier.get()
+                        .filter(user -> ProjectAccess.isAdmitted(project, user))
+                        .isPresent())
                 .isPresent();
     }
 
@@ -444,6 +448,10 @@ public class AuthenticationFilter implements ContainerRequestFilter {
                     return false;
                 }
                 projectOpt = projectStore.getProject(pathParamProjectIdOpt.get(), true);
+                if (projectOpt.isPresent() && projectOpt.get().isDeleting()) {
+                    log.trace("Role {} missing project", role);
+                    return false;
+                }
                 if (projectOpt.isPresent() && Onboarding.VisibilityEnum.PUBLIC.equals(projectOpt.get()
                         .getVersionedConfigAdmin()
                         .getConfig()

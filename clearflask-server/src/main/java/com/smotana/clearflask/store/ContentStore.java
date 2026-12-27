@@ -9,6 +9,7 @@ import lombok.Value;
 import javax.ws.rs.WebApplicationException;
 import java.io.InputStream;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Optional;
 
 public interface ContentStore {
@@ -44,6 +45,11 @@ public interface ContentStore {
 
     void delete(String url);
 
+    /**
+     * Deletes only profile pictures, images uploaded by the users may still be shown in their posts and comments.
+     */
+    void deleteProfilePics(String projectId, Collection<String> userIds);
+
     void deleteAllForUser(String projectId, String userId);
 
     void deleteAllForProject(String projectId);
@@ -73,6 +79,10 @@ public interface ContentStore {
 
         public String getExtension() {
             return extension;
+        }
+
+        public String getProfilePicFileName() {
+            return "profilepic." + extension;
         }
 
         public static final ImmutableMap<String, ContentType> EXTENSION_TO_CONTENT_TYPE = Arrays.stream(ContentType.class.getEnumConstants())
