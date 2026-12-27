@@ -11,9 +11,18 @@ import javax.ws.rs.InternalServerErrorException;
 import java.util.Optional;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertThrows;
 
 public class IpUtilTest {
+
+    @Test
+    public void ipv6NetworkCountsAsOneSource() {
+        assertEquals(IpUtil.getSource("2001:db8:1:2::1"), IpUtil.getSource("2001:DB8:1:2:ffff:0:0:9"));
+        assertNotEquals(IpUtil.getSource("2001:db8:1:2::1"), IpUtil.getSource("2001:db8:1:3::1"));
+        assertEquals("192.0.2.1", IpUtil.getSource("192.0.2.1"));
+        assertNotEquals(IpUtil.getSource("192.0.2.1"), IpUtil.getSource("192.0.2.2"));
+    }
 
     private HttpServletRequest request(String remoteAddr, String xff) {
         HttpServletRequest request = Mockito.mock(HttpServletRequest.class);

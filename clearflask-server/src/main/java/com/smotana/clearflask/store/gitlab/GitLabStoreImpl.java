@@ -933,7 +933,7 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                 return Optional.empty();
             }
 
-            GitLabClientProvider.GitLabClient client = gitLabClientProvider.getClient(instanceUrl, authOpt.get().getAccessToken());
+            GitLabClientProvider.GitLabClient client = gitLabClientProvider.getClient(project.getProjectId(), instanceUrl, authOpt.get().getAccessToken());
             if (!client.getRateLimiter().tryAcquire()) {
                 return Optional.empty();
             }
@@ -1009,7 +1009,7 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                 return Optional.empty();
             }
 
-            GitLabClientProvider.GitLabClient client = gitLabClientProvider.getClient(instanceUrl, authOpt.get().getAccessToken());
+            GitLabClientProvider.GitLabClient client = gitLabClientProvider.getClient(project.getProjectId(), instanceUrl, authOpt.get().getAccessToken());
             if (!client.getRateLimiter().tryAcquire()) {
                 return Optional.empty();
             }

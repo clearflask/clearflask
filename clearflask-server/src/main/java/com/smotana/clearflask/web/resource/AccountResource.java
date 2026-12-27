@@ -10,8 +10,6 @@ import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.io.BaseEncoding;
-import com.google.common.net.InetAddresses;
 import com.google.common.primitives.Longs;
 import com.google.gson.Gson;
 import com.google.gson.reflect.TypeToken;
@@ -134,8 +132,6 @@ import javax.ws.rs.Path;
 import javax.ws.rs.core.Response;
 import javax.ws.rs.core.StreamingOutput;
 import java.io.PrintWriter;
-import java.net.Inet6Address;
-import java.net.InetAddress;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
@@ -1654,7 +1650,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
     @Override
     public void licenseCheck(String license) {
         String remoteIp = IpUtil.getRemoteIp(request, env);
-        String source = licenseCheckSource(remoteIp);
+        String source = IpUtil.getSource(remoteIp);
         AtomicInteger failures = licenseCheckFailures.getIfPresent(source);
         if (failures != null && failures.get() >= LICENSE_CHECK_MAX_FAILURES_PER_HOUR) {
             // Must not be a 401, instances treat that as a definite rejection of their license
@@ -1669,14 +1665,6 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
             throw new ApiException(Response.Status.UNAUTHORIZED);
         }
         // All good, return 2xx
-    }
-
-    /** A single IPv6 client typically controls a whole /64, so count it as one. */
-    private static String licenseCheckSource(String remoteIp) {
-        InetAddress address = InetAddresses.forString(remoteIp);
-        return address instanceof Inet6Address
-                ? BaseEncoding.base16().encode(address.getAddress(), 0, 8)
-                : address.getHostAddress();
     }
 
     private boolean canChangeToPlan(Account account, String newPlanid) {

@@ -59,11 +59,11 @@ public class GitLabClientProviderImpl implements GitLabClientProvider {
     }
 
     @Override
-    public GitLabClient getClient(String gitlabInstanceUrl, String accessToken) {
+    public GitLabClient getClient(String projectId, String gitlabInstanceUrl, String accessToken) {
         GitLabApi api = withTimeouts(new GitLabApi(gitlabInstanceUrl, accessToken));
         return new GitLabClient(
                 api,
-                () -> actionTryAcquire(gitlabInstanceUrl));
+                () -> actionTryAcquire(projectId, gitlabInstanceUrl));
     }
 
     /** There are none by default. */
@@ -71,12 +71,12 @@ public class GitLabClientProviderImpl implements GitLabClientProvider {
         return api.withRequestTimeout((int) CONNECT_TIMEOUT.toMillis(), (int) READ_TIMEOUT.toMillis());
     }
 
-    private boolean actionTryAcquire(String gitlabInstanceUrl) {
+    private boolean actionTryAcquire(String projectId, String gitlabInstanceUrl) {
         if (!config.perInstanceRateLimiterEnabled()) {
             return true;
         }
         boolean success = rateLimiter.tryAcquire(
-                "gitlab-instance-" + gitlabInstanceUrl.hashCode(),
+                "gitlab-instance-" + projectId + "-" + gitlabInstanceUrl,
                 1,
                 config.perInstanceRateLimiterPrechargedPeriod().getSeconds(),
                 config.perInstanceRateLimiterQpsBase(),
