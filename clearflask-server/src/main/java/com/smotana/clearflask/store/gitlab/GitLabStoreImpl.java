@@ -83,6 +83,7 @@ import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static com.smotana.clearflask.store.dynamo.DefaultDynamoDbProvider.DYNAMO_WRITE_BATCH_MAX_SIZE;
 
@@ -518,7 +519,7 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
         try {
             Optional<GitLabAuthorization> authOpt = getAccountAuthorizationForProjectByProjectId(projectId, gitlabInstanceUrl, gitlabProjectId);
             if (authOpt.isEmpty()) {
-                log.debug("No authorization found for webhook removal, projectId {} gitlabProjectId {}", projectId, gitlabProjectId);
+                log.info("No authorization found for webhook removal, projectId {} gitlabProjectId {}", projectId, gitlabProjectId);
                 return;
             }
 
@@ -644,9 +645,14 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
     }
 
     private Optional<GitLabAuthorization> getAccountAuthorizationForProjectByProjectId(String cfProjectId, String instanceUrl, long gitlabProjectId) {
-        return projectStore.getProject(cfProjectId, false)
-                .map(Project::getAccountId)
-                .flatMap(accountId -> getAccountAuthorizationForProject(accountId, instanceUrl, gitlabProjectId));
+        // Any admin of the project may have connected GitLab, not only its owner
+        return projectStore.getProject(cfProjectId, false).stream()
+                .flatMap(project -> Stream.concat(
+                        Stream.of(project.getAccountId()),
+                        project.getModel().getAdminsAccountIds().stream()))
+                .distinct()
+                .flatMap(accountId -> getAccountAuthorizationForProject(accountId, instanceUrl, gitlabProjectId).stream())
+                .findFirst();
     }
 
     @Override
