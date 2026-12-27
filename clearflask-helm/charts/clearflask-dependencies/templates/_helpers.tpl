@@ -116,3 +116,19 @@ ElasticSearch selector labels
 {{ include "clearflask-dependencies.selectorLabels" . }}
 app.kubernetes.io/component: elasticsearch
 {{- end }}
+
+{{/*
+Whether to create the NetworkPolicy. When not set explicitly, only releases installed with it have it, so that
+upgrading an older release does not cut off clients that need to be allowed first.
+The value is absent when upgrading an older release with --reuse-values.
+*/}}
+{{- define "clearflask-dependencies.networkPolicyEnabled" -}}
+{{- $enabled := (.Values.networkPolicy | default dict).enabled }}
+{{- if kindIs "bool" $enabled }}
+{{- ternary "true" "" $enabled }}
+{{- else if .Release.IsInstall }}
+{{- "true" }}
+{{- else if lookup "networking.k8s.io/v1" "NetworkPolicy" .Release.Namespace (include "clearflask-dependencies.fullname" .) }}
+{{- "true" }}
+{{- end }}
+{{- end }}
