@@ -809,4 +809,32 @@ public class IdeaStoreIT extends AbstractIT {
         Reference.reachabilityFence(adminSearch);
         Reference.reachabilityFence(publicSearch);
     }
+
+    @Test(timeout = 30_000L)
+    public void testSearchLimitedToProject() throws Exception {
+        String projectId = IdUtil.randomId();
+        String otherProjectId = IdUtil.randomId();
+        store.createIndex(projectId).get();
+        store.createIndex(otherProjectId).get();
+        IdeaModel template = MockModelUtil.getRandomIdea().toBuilder().title("Zanzibar acquisition").build();
+        store.createIdea(template.toBuilder().projectId(projectId).ideaId("own").categoryId("cat").tagIds(ImmutableSet.of("tag")).build()).get();
+        store.createIdea(template.toBuilder().projectId(otherProjectId).ideaId("other-public").categoryId("cat2").tagIds(ImmutableSet.of("tag")).build()).get();
+        store.createIdea(template.toBuilder().projectId(otherProjectId).ideaId("other-private").categoryId("cat2").tagIds(ImmutableSet.of("tag")).visibility(IdeaVisibility.PRIVATE).build()).get();
+
+        for (IdeaSearchAdmin search : ImmutableList.of(
+                IdeaSearchAdmin.builder().build(),
+                IdeaSearchAdmin.builder().searchText("Zanzibar").build(),
+                IdeaSearchAdmin.builder().filterTagIds(ImmutableList.of("tag")).build())) {
+            IdeaStore.SearchResponse response = store.searchIdeas(projectId, search, false, Optional.empty());
+            assertEquals(ImmutableList.of("own"), response.getIdeaIds());
+            assertEquals(1L, response.getTotalHits());
+        }
+        IdeaStore.SearchResponse response = store.searchIdeas(projectId, IdeaSearchAdmin.builder()
+                .searchText("Zanzibar")
+                .filterCategoryIds(ImmutableList.of("cat"))
+                .invertCategory(true)
+                .build(), false, Optional.empty());
+        assertEquals(ImmutableList.of(), response.getIdeaIds());
+        assertEquals(0L, response.getTotalHits());
+    }
 }

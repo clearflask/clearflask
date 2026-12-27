@@ -1006,6 +1006,8 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         List<Condition> conditionsRange = Lists.newArrayList();
         List<Join> joins = Lists.newArrayList();
 
+        // Table is shared by all projects
+        conditions.add(JooqIdea.IDEA.PROJECTID.eq(projectId));
 
         if (ideaSearchAdmin.getFundedByMeAndActive() == Boolean.TRUE) {
             checkArgument(requestorUserIdOpt.isPresent());
