@@ -263,15 +263,17 @@ public class WebhookServiceImpl extends ManagedService implements WebhookService
             return submit(() -> {
                 String payload = gson.toJson(payloadSupplier.get());
                 for (WebhookListener listener : listeners) {
+                    URI uri;
                     try {
-                        outboundUrlGuard.validate(listener.getUrl(), "Webhook listener URL");
+                        uri = outboundUrlGuard.validate(listener.getUrl(), "Webhook listener URL");
                     } catch (ApiException ex) {
                         log.warn("Skipping webhook listener with disallowed url {} for projectId {}: {}",
                                 describeUrl(listener.getUrl()), projectId, ex.getMessage());
                         continue;
                     }
                     log.info("Sending webhook event {} to url {} for projectId {}", eventType, describeUrl(listener.getUrl()), projectId);
-                    HttpPost req = new HttpPost(listener.getUrl());
+                    // Stored urls may have surrounding whitespace, only the validated one is known to parse
+                    HttpPost req = new HttpPost(uri);
                     req.setEntity(new StringEntity(payload, Charsets.UTF_8));
                     try (CloseableHttpResponse res = client.execute(req)) {
                         int statusCode = res.getStatusLine().getStatusCode();
@@ -304,7 +306,7 @@ public class WebhookServiceImpl extends ManagedService implements WebhookService
     static String describeUrl(String url) {
         String hash = Hashing.sha256().hashString(url, Charsets.UTF_8).toString().substring(0, 8);
         try {
-            URI uri = new URI(url);
+            URI uri = new URI(url.trim());
             return uri.getScheme() + "://" + uri.getHost() + "#" + hash;
         } catch (URISyntaxException ex) {
             return "invalid#" + hash;

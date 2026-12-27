@@ -23,10 +23,13 @@ import org.apache.http.client.methods.HttpPost;
 import org.apache.http.impl.client.CloseableHttpClient;
 import org.apache.http.message.BasicStatusLine;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
 import org.slf4j.LoggerFactory;
 
 import javax.ws.rs.core.Response;
 import java.lang.reflect.Field;
+import java.net.URI;
+import java.util.Arrays;
 import java.util.Optional;
 
 import static org.junit.Assert.assertEquals;
@@ -37,6 +40,8 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 public class WebhookServiceImplTest {
@@ -46,8 +51,9 @@ public class WebhookServiceImplTest {
     @Test
     public void testListenerUrlIsNotLogged() throws Exception {
         OutboundUrlGuard guard = mock(OutboundUrlGuard.class);
+        when(guard.validate(anyString(), anyString())).thenReturn(URI.create(URL));
         CloseableHttpClient client = mock(CloseableHttpClient.class);
-        WebhookServiceImpl service = service(guard, client);
+        WebhookServiceImpl service = service(guard, client, URL);
         Logger logger = (Logger) LoggerFactory.getLogger(WebhookServiceImpl.class);
         ListAppender<ILoggingEvent> appender = new ListAppender<>();
         appender.start();
@@ -75,16 +81,48 @@ public class WebhookServiceImplTest {
     }
 
     @Test
+    public void testListenerUrlWithSurroundingWhitespaceIsDelivered() throws Exception {
+        OutboundUrlGuard.Config guardConfig = mock(OutboundUrlGuard.Config.class);
+        OutboundUrlGuard guard = new OutboundUrlGuard();
+        inject(guard, "config", guardConfig);
+        CloseableHttpClient client = mock(CloseableHttpClient.class);
+        CloseableHttpResponse response = mock(CloseableHttpResponse.class);
+        when(response.getStatusLine()).thenReturn(new BasicStatusLine(HttpVersion.HTTP_1_1, 200, ""));
+        when(client.execute(any(HttpPost.class))).thenReturn(response);
+        WebhookServiceImpl service = service(guard, client, " " + URL + " ", "https://second.example/secret");
+        Logger logger = (Logger) LoggerFactory.getLogger(WebhookServiceImpl.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            service.eventPostNew(idea(), mock(UserModel.class)).get();
+        } finally {
+            logger.detachAppender(appender);
+        }
+        ArgumentCaptor<HttpPost> requests = ArgumentCaptor.forClass(HttpPost.class);
+        verify(client, times(2)).execute(requests.capture());
+        assertEquals(URI.create(URL), requests.getAllValues().get(0).getURI());
+        assertEquals(URI.create("https://second.example/secret"), requests.getAllValues().get(1).getURI());
+        assertEquals(4, appender.list.size());
+        for (ILoggingEvent event : appender.list) {
+            assertFalse(event.getFormattedMessage(), event.getFormattedMessage().contains("secret"));
+            assertNull(event.getThrowableProxy());
+        }
+    }
+
+    @Test
     public void testDescribeUrl() {
         assertNotEquals(WebhookServiceImpl.describeUrl("https://a.example/1"), WebhookServiceImpl.describeUrl("https://a.example/2"));
         assertTrue(WebhookServiceImpl.describeUrl("not a url").startsWith("invalid#"));
     }
 
-    private static WebhookServiceImpl service(OutboundUrlGuard guard, CloseableHttpClient client) throws Exception {
+    private static WebhookServiceImpl service(OutboundUrlGuard guard, CloseableHttpClient client, String... urls) throws Exception {
         WebhookServiceImpl.Config config = mock(WebhookServiceImpl.Config.class);
         when(config.enabled()).thenReturn(true);
         ProjectStore.Project project = mock(ProjectStore.Project.class);
-        when(project.getWebhookListenerUrls(any(), any())).thenReturn(ImmutableSet.of(new WebhookListener(ResourceType.POST, "NEW", URL)));
+        when(project.getWebhookListenerUrls(any(), any())).thenReturn(Arrays.stream(urls)
+                .map(url -> new WebhookListener(ResourceType.POST, "NEW", url))
+                .collect(ImmutableSet.toImmutableSet()));
         ProjectStore projectStore = mock(ProjectStore.class);
         when(projectStore.getProject("project", true)).thenReturn(Optional.of(project));
         WebhookServiceImpl service = new WebhookServiceImpl();
