@@ -1,170 +1,280 @@
+import crypto from 'crypto';
+import fs from 'fs';
 import http from 'http';
+import os from 'os';
+import path from 'path';
 import { PassThrough, Readable } from 'stream';
-import { getBanClient } from './banlist';
+import { getClientKey } from './banlist';
 
 const MB = 1024 * 1024;
 
 export interface RequestBodyLimits {
-  // Bodies up to this size are received in full before the API server is
-  // contacted. Covers everything but file uploads.
-  bufferBytes: number;
-  // Across all requests in this worker; above it, bodies are streamed instead.
-  totalBufferBytes: number;
+  // Largest body accepted, the API server has its own and lower limits.
+  maxBytes: number;
+  // Same, for file uploads and imports.
+  maxFileBytes: number;
+  // Bodies up to this size are kept in memory, larger ones in a temporary file.
+  memoryBytes: number;
+  // Across all requests in this worker; above it, all bodies go to files.
+  totalMemoryBytes: number;
+  totalDiskBytes: number;
+  diskBytesPerClient: number;
   // Time to receive the whole body.
   timeoutMs: number;
-  uploadTimeoutMs: number;
-  // Time a client may keep sending after it has been answered.
-  answeredTimeoutMs: number;
-  // Streamed bodies one client can have in progress at once in this worker.
-  maxStreamedPerClient: number;
+  fileTimeoutMs: number;
+  // Time a client may keep sending after it has been refused.
+  refusedTimeoutMs: number;
+  // Imports the API server works on at once for this worker.
+  maxImports: number;
+  tmpDir: string;
 }
 
 const DEFAULT_LIMITS: RequestBodyLimits = {
-  bufferBytes: 2 * MB,
-  totalBufferBytes: 32 * MB,
+  maxBytes: 5 * MB,
+  maxFileBytes: 50 * MB,
+  memoryBytes: 2 * MB,
+  totalMemoryBytes: 32 * MB,
+  totalDiskBytes: 512 * MB,
+  diskBytesPerClient: 128 * MB,
   timeoutMs: 60 * 1000,
-  uploadTimeoutMs: 10 * 60 * 1000,
-  answeredTimeoutMs: 5 * 1000,
-  maxStreamedPerClient: 10,
+  fileTimeoutMs: 10 * 60 * 1000,
+  refusedTimeoutMs: 5 * 1000,
+  maxImports: 2,
+  tmpDir: os.tmpdir(),
 };
+
+// Imports in progress across all workers. Each holds one of the API server's
+// threads, of which there may be as few as 20, for as long as it takes to
+// process the rows.
+const MAX_IMPORTS = 8;
+
+export function getRequestBodyLimits(workerCount: number, maxRequestBodyMb?: number): Partial<RequestBodyLimits> {
+  const limits: Partial<RequestBodyLimits> = {
+    maxImports: Math.max(1, Math.floor(MAX_IMPORTS / Math.max(1, workerCount))),
+  };
+  if (maxRequestBodyMb) {
+    const maxBytes = maxRequestBodyMb * MB;
+    limits.maxBytes = maxBytes;
+    limits.maxFileBytes = maxBytes;
+    limits.diskBytesPerClient = Math.max(DEFAULT_LIMITS.diskBytesPerClient, maxBytes);
+    limits.totalDiskBytes = Math.max(DEFAULT_LIMITS.totalDiskBytes, 2 * maxBytes);
+  }
+  return limits;
+}
 
 const UPLOAD_PATH = /^\/api\/v1\/project\/[^/;]+\/(content\/upload|profilepic\/upload|admin\/content\/uploadAs|admin\/profilepic\/uploadAs)\/?$/;
 const IMPORT_PATH = /^\/api\/v1\/project\/[^/;]+\/admin\/import\/post\/?$/;
 
+export interface ReceivedBody {
+  stream: Readable;
+  // Let the API server finish even if the client leaves. It would anyway, with
+  // what it has received so far, and it has to be known when it is done.
+  isDetached: boolean;
+  // To be called once the API server is done with the request.
+  release: () => void;
+}
+
 /**
  * The API server dedicates a thread to a request for as long as its body is
  * being received, so a handful of clients that send slowly can take all of
- * them. Receive the body here first, where waiting is cheap, and bound the
- * bodies that are too large for that.
+ * them. Receive every body here in full first, where waiting is cheap.
  *
  * The timers cannot be replaced by the server's requestTimeout: the servers
  * behind httpx only ever adopt sockets, and Node does not enforce it then.
  */
-export function createRequestBodyReceiver(limits: RequestBodyLimits = DEFAULT_LIMITS) {
-  let totalBuffered = 0;
-  const streamedByClient = new Map<string, number>();
+export function createRequestBodyReceiver(overrides: Partial<RequestBodyLimits> = {}) {
+  const limits: RequestBodyLimits = { ...DEFAULT_LIMITS, ...overrides };
+  let totalMemory = 0;
+  let totalDisk = 0;
+  let imports = 0;
+  const diskByClient = new Map<string, number>();
 
-  // Calls forward once, with the body to send if it was already taken off req.
-  return (req: http.IncomingMessage, res: http.ServerResponse, forward: (body?: Readable) => void) => {
+  // Files are deleted while open, so that none outlive this process.
+  const openFile = () => {
+    const file = path.join(limits.tmpDir, `connect-body-${crypto.randomBytes(16).toString('hex')}`);
+    const writeFd = fs.openSync(file, 'wx', 0o600);
+    try {
+      const readFd = fs.openSync(file, 'r');
+      return {
+        writer: fs.createWriteStream(file, { fd: writeFd }),
+        reader: fs.createReadStream(file, { fd: readFd }),
+      };
+    } catch (e) {
+      fs.closeSync(writeFd);
+      throw e;
+    } finally {
+      fs.unlinkSync(file);
+    }
+  };
+
+  // Calls forward at most once, with the body unless there is none.
+  return (req: http.IncomingMessage, res: http.ServerResponse, forward: (body?: ReceivedBody) => void) => {
     const contentLength = Number(req.headers['content-length'] || 0);
     if (!contentLength && req.headers['transfer-encoding'] === undefined) {
       forward();
       return;
     }
 
-    const path = ((req as any).originalUrl || req.url || '').split('?')[0];
-    const isImport = IMPORT_PATH.test(path);
-    const isUpload = UPLOAD_PATH.test(path);
+    const urlPath = ((req as any).originalUrl || req.url || '').split('?')[0];
+    const isImport = IMPORT_PATH.test(urlPath);
+    const isFile = isImport || UPLOAD_PATH.test(urlPath);
+    const maxBytes = isFile ? limits.maxFileBytes : limits.maxBytes;
 
     let chunks: Buffer[] = [];
-    let buffered = 0;
+    let memory = 0;
+    let disk = 0;
+    let file: ReturnType<typeof openFile> | undefined;
+    let isFileUnavailable = false;
+    let clientKey: string | undefined;
+    let received = 0;
+    let isImporting = false;
+    let isReceiving = true;
     let timer: NodeJS.Timeout | undefined;
-    let streamedClient: string | undefined;
 
-    const releaseBuffer = () => {
-      totalBuffered -= buffered;
-      buffered = 0;
+    const releaseMemory = () => {
+      totalMemory -= memory;
+      memory = 0;
       chunks = [];
     };
-    // The body has been received or never will be
-    const settle = () => {
+    const release = () => {
+      releaseMemory();
+      totalDisk -= disk;
+      if (clientKey !== undefined && disk) {
+        const left = (diskByClient.get(clientKey) || 0) - disk;
+        if (left > 0) diskByClient.set(clientKey, left);
+        else diskByClient.delete(clientKey);
+      }
+      disk = 0;
+      file?.writer.destroy();
+      file?.reader.destroy();
+      if (isImporting) imports--;
+      isImporting = false;
+    };
+    const stopReceiving = () => {
+      isReceiving = false;
       if (timer) clearTimeout(timer);
       timer = undefined;
-      if (streamedClient !== undefined) {
-        const count = (streamedByClient.get(streamedClient) || 1) - 1;
-        if (count > 0) streamedByClient.set(streamedClient, count);
-        else streamedByClient.delete(streamedClient);
-        streamedClient = undefined;
-      }
+      req.removeListener('data', onData);
+      req.removeListener('end', onEnd);
+      res.removeListener('close', onClose);
     };
-    const reject = (status: number, userFacingMessage: string) => {
+    const onClose = () => {
+      stopReceiving();
+      release();
+    };
+    const refuse = (status: number, userFacingMessage: string) => {
+      stopReceiving();
+      release();
+      // An answer does not end the request while its body is still arriving.
+      // Leave the client a moment to read the answer before hanging up.
+      if (!req.complete) {
+        const hangUp = setTimeout(() => !req.complete && req.destroy(), limits.refusedTimeoutMs);
+        req.once('close', () => clearTimeout(hangUp));
+      }
+      req.resume();
       res.writeHead(status, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ userFacingMessage }));
     };
-    // An answer does not end the request while its body is still arriving.
-    // Leave the client a moment to read the answer before hanging up.
-    const hangUpOnceAnswered = () => {
-      res.once('finish', () => {
-        if (req.complete) return;
-        setTimeout(() => !req.complete && req.destroy(), limits.answeredTimeoutMs).unref();
-      });
-    };
 
-    const stream = () => {
-      const client = getBanClient(req.socket.remoteAddress, req.headers['x-forwarded-for'] as string | undefined, process.env.CLEARFLASK_TRUSTED_PROXY_COUNT);
-      if (client) {
-        const key = `${client.ip} ${client.forwardedFor || ''}`;
-        const count = streamedByClient.get(key) || 0;
-        if (count >= limits.maxStreamedPerClient) {
-          releaseBuffer();
-          settle();
-          hangUpOnceAnswered();
-          req.resume();
-          reject(429, 'Too many uploads at once, please try again later');
-          return;
-        }
-        streamedByClient.set(key, count + 1);
-        streamedClient = key;
+    const writeToFile = (chunk: Buffer) => {
+      disk += chunk.length;
+      totalDisk += chunk.length;
+      if (clientKey !== undefined) {
+        diskByClient.set(clientKey, (diskByClient.get(clientKey) || 0) + chunk.length);
       }
-      // The API server answers before reading the body if access is denied, but
-      // then keeps discarding what still arrives.
-      hangUpOnceAnswered();
-      if (!chunks.length) {
-        forward();
+      if (!file!.writer.write(chunk)) {
+        req.pause();
+        file!.writer.once('drain', () => req.resume());
+      }
+    };
+    const switchToFile = () => {
+      try {
+        file = openFile();
+      } catch (e) {
+        console.error('Cannot create a temporary file for a request body, keeping it in memory', e);
+        isFileUnavailable = true;
         return;
       }
-      const body = new PassThrough();
-      chunks.forEach(chunk => body.write(chunk));
-      releaseBuffer();
-      req.pipe(body);
-      forward(body);
+      file.writer.on('error', e => {
+        if (!isReceiving) return;
+        console.error('Failed to write a request body to a temporary file', e);
+        refuse(503, 'Server is busy, please try again later');
+      });
+      file.reader.on('error', e => {
+        console.error('Failed to read a request body from a temporary file', e);
+        res.destroy();
+      });
+      clientKey = getClientKey(req.socket.remoteAddress, req.headers['x-forwarded-for'] as string | undefined, process.env.CLEARFLASK_TRUSTED_PROXY_COUNT);
+      const buffered = chunks;
+      releaseMemory();
+      buffered.forEach(writeToFile);
     };
 
     const onData = (chunk: Buffer) => {
-      chunks.push(chunk);
-      buffered += chunk.length;
-      totalBuffered += chunk.length;
-      if (buffered > limits.bufferBytes || totalBuffered > limits.totalBufferBytes) {
-        req.removeListener('data', onData);
-        req.removeListener('end', onEnd);
-        req.pause();
-        stream();
+      received += chunk.length;
+      if (received > maxBytes) {
+        refuse(413, 'Request is too large');
+        return;
       }
-    };
-    const onEnd = () => {
-      const body = new PassThrough();
-      chunks.forEach(chunk => body.write(chunk));
-      body.end();
-      releaseBuffer();
-      forward(body);
-    };
-
-    req.once('end', settle);
-    req.once('aborted', () => { releaseBuffer(); settle(); });
-    res.once('close', () => { releaseBuffer(); settle(); });
-
-    // The API server reads an import only as fast as it processes the rows
-    if (!isImport) {
-      timer = setTimeout(() => {
-        req.removeListener('data', onData);
-        req.removeListener('end', onEnd);
-        releaseBuffer();
-        settle();
-        if (res.headersSent) {
-          req.destroy();
+      if (file) {
+        writeToFile(chunk);
+      } else {
+        chunks.push(chunk);
+        memory += chunk.length;
+        totalMemory += chunk.length;
+        const isMemoryExceeded = totalMemory > limits.totalMemoryBytes;
+        if (!isFileUnavailable && (isMemoryExceeded || memory > limits.memoryBytes)) {
+          switchToFile();
+        }
+        if (isFileUnavailable && isMemoryExceeded) {
+          refuse(503, 'Server is busy, please try again later');
           return;
         }
-        // Also aborts the request to the API server, if there is one already
-        res.once('finish', () => req.destroy());
-        reject(408, 'Request took too long to send, please try again');
-      }, isUpload ? limits.uploadTimeoutMs : limits.timeoutMs);
-    }
+      }
+      if (clientKey !== undefined && (diskByClient.get(clientKey) || 0) > limits.diskBytesPerClient) {
+        refuse(429, 'Too many uploads at once, please try again later');
+      } else if (totalDisk > limits.totalDiskBytes) {
+        refuse(503, 'Server is busy, please try again later');
+      }
+    };
+    const onReceived = () => {
+      if (!isReceiving) return;
+      if (isImport) {
+        if (imports >= limits.maxImports) {
+          refuse(429, 'Another import is in progress, please try again later');
+          return;
+        }
+        imports++;
+        isImporting = true;
+      }
+      stopReceiving();
+      let stream: Readable;
+      if (file) {
+        stream = file.reader;
+      } else {
+        const body = new PassThrough();
+        chunks.forEach(chunk => body.write(chunk));
+        body.end();
+        stream = body;
+      }
+      forward({ stream, isDetached: isImport, release });
+    };
+    const onEnd = () => {
+      if (timer) clearTimeout(timer);
+      timer = undefined;
+      if (file) file.writer.end(onReceived);
+      else onReceived();
+    };
 
-    if (isImport || isUpload || contentLength > limits.bufferBytes) {
-      stream();
+    if (contentLength > maxBytes) {
+      refuse(413, 'Request is too large');
       return;
     }
-
+    timer = setTimeout(() => {
+      res.once('finish', () => req.destroy());
+      refuse(408, 'Request took too long to send, please try again');
+    }, isFile ? limits.fileTimeoutMs : limits.timeoutMs);
+    res.once('close', onClose);
     req.on('data', onData);
     req.once('end', onEnd);
   };

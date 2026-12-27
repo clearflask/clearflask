@@ -8,11 +8,9 @@ import cookieParser from 'cookie-parser';
 import express from 'express';
 import fs from 'fs';
 import http from 'http';
-import httpp from 'http-proxy';
 import https, {ServerOptions} from 'https';
 import i18nextMiddleware from 'i18next-http-middleware';
 import MapExpire from 'map-expire/MapExpire';
-import {Socket} from 'net';
 import path from 'path';
 import process from 'process';
 import serveStatic from 'serve-static';
@@ -24,7 +22,8 @@ import connectConfig from './config';
 import httpx from './httpx';
 import reactRenderer, {replaceParentDomain} from './renderer';
 import ServerConnect from './serverConnect';
-import {createRequestBodyReceiver} from './requestBody';
+import {connectTokenHeader, createApiProxy} from './apiProxy';
+import {getRequestBodyLimits} from './requestBody';
 import {getBanClient, isBanned, isHostNotFound, isProbePath, isStrikeable, recordHostNotFound, recordStrike} from './banlist';
 
 Sentry.init({
@@ -40,52 +39,10 @@ const urlsSkipCache = new Set([
   '/sw.js',
   '/asset-manifest.json',
 ]);
-const apiBasePathWs = connectConfig.apiBasePath.replace(/[a-z]+:\/\//i, 'ws://');
-const connectTokenHeader = 'x-cf-connect-token';
 
-function createApiProxy() {
-  const serverHttpp = httpp.createProxyServer({
-    xfwd: true,
-    preserveHeaderKeyCase: true,
-  });
-  const receiveBody = createRequestBodyReceiver();
-
-  serverHttpp.on('proxyReq', (proxyReq, req, res, options) => {
-    if (req.headers.accept === 'text/event-stream') {
-      res.setHeader('Cache-Control', 'no-cache');
-      res.setHeader('Connection', 'keep-alive');
-    }
-  });
-
-  serverHttpp.on('error', function (err, req, res: any) {
-    console.error(err);
-    // This also fires for WebSocket upgrades, where the third argument is a raw
-    // socket rather than a response, and for requests whose headers have already
-    // gone out — a client that resets mid-response reaches here. Writing a reply
-    // in either case throws, and an uncaught throw kills the worker, which by
-    // the cluster policy below takes the whole site down with it.
-    if (!res || typeof res.writeHead !== 'function' || res.headersSent) {
-      res?.destroy?.();
-      return;
-    }
-    res.writeHead(500, { 'Content-Type': 'text/javascript' });
-    res.end(JSON.stringify({
-      userFacingMessage: 'Oops, something went wrong',
-    }));
-  });
-
-  return {
-    web: (req: http.IncomingMessage, res: http.ServerResponse) => {
-      delete req.headers[connectTokenHeader];
-      receiveBody(req, res, buffer =>
-        serverHttpp.web(req, res, { target: connectConfig.apiBasePath, buffer }));
-    },
-    ws: (req: http.IncomingMessage, socket: Socket, head: Buffer) => {
-      delete req.headers[connectTokenHeader];
-      serverHttpp.ws(req, socket, head, { ws: true, target: apiBasePathWs });
-    },
-  };
-}
+const createConnectApiProxy = () => createApiProxy(
+  connectConfig.apiBasePath,
+  getRequestBodyLimits(connectConfig.workerCount, connectConfig.maxRequestBodyMb));
 
 const cacheReplaceAndSend = {};
 function replaceAndSend(res, filePath) {
@@ -486,7 +443,7 @@ if (!connectConfig.disableAutoFetchCertificate) {
   if (cluster.isWorker || process.env.ENV === 'test') {
 
     // API proxy
-    const serverApi = createApiProxy();
+    const serverApi = createConnectApiProxy();
 
     // App
     const serverApp = createApp(serverApi);
@@ -584,7 +541,7 @@ if (!connectConfig.disableAutoFetchCertificate) {
     console.log(`Worker started #${cluster.isWorker ? cluster.worker.id : 'test'}`);
   }
 } else {
-  createApp(createApiProxy()).listen(9080, "0.0.0.0", function () {
+  createApp(createConnectApiProxy()).listen(9080, "0.0.0.0", function () {
     console.info(`App on 9080 (${process.env.ENV})`);
   });
 }
