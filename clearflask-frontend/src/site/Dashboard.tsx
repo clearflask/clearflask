@@ -482,6 +482,7 @@ export class Dashboard extends Component<Props & ConnectProps & WithTranslation<
 
     if (activeProject && this.lastConfigVer !== activeProject.configVersion) {
       this.lastConfigVer = activeProject.configVersion;
+      ServerAdmin.get().signInIfPending(activeProject.projectId);
       const templater = Templater.get(activeProject.editor);
       const feedbackPromise = templater.feedbackGet();
       const roadmapPromise = templater.roadmapGet();

@@ -155,6 +155,7 @@ public class AdminEmailVerificationTest {
         assertTrue(AuthenticationFilter.allowsUnverifiedAccount("POST", "api/v1/admin/account/email/verification/resend"));
         assertTrue(AuthenticationFilter.allowsUnverifiedAccount("POST", "v1/admin/account/bind"));
         assertTrue(AuthenticationFilter.allowsUnverifiedAccount("POST", "v1/admin/account/logout"));
+        assertTrue(AuthenticationFilter.allowsUnverifiedAccount("POST", "v1/support/message"));
         assertTrue(AuthenticationFilter.allowsUnverifiedAccount("GET", "v1/admin/account/invitation"));
         assertFalse(AuthenticationFilter.allowsUnverifiedAccount("POST", "v1/admin/account/invitation"));
         assertFalse(AuthenticationFilter.allowsUnverifiedAccount("POST", "v1/admin/account/update"));

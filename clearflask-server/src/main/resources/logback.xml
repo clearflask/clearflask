@@ -46,6 +46,7 @@
         <filter class="ch.qos.logback.classic.filter.ThresholdFilter">
             <level>WARN</level>
         </filter>
+        <filter class="com.smotana.clearflask.util.RepeatedWarnFilter"/>
     </appender>
 
     <appender name="SENTRY" class="io.sentry.logback.SentryAppender">

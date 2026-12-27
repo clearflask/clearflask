@@ -13,6 +13,7 @@ import com.smotana.clearflask.api.model.EmailSignup;
 import com.smotana.clearflask.api.model.ForgotPassword;
 import com.smotana.clearflask.api.model.UserCreate;
 import com.smotana.clearflask.core.push.NotificationService;
+import com.smotana.clearflask.store.AccountStore;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.TokenVerifyStore;
 import com.smotana.clearflask.store.UserStore;
@@ -22,7 +23,9 @@ import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.resource.UserResource;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext.ExtendedPrincipal;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
 
+import javax.ws.rs.core.Response;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 import java.lang.reflect.Field;
@@ -31,9 +34,12 @@ import java.time.Instant;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.BiPredicate;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
@@ -41,6 +47,7 @@ public class UserBindUtilTest {
 
     private final UserStore userStore = mock(UserStore.class);
     private final ProjectStore projectStore = mock(ProjectStore.class);
+    private final AccountStore accountStore = mock(AccountStore.class);
     private final AuthCookie authCookie = mock(AuthCookie.class);
     private boolean secure = true;
     private final TokenVerifyStore tokenVerifyStore = mock(TokenVerifyStore.class);
@@ -317,6 +324,56 @@ public class UserBindUtilTest {
         verify(notificationService).onForgotPassword(any(), any());
     }
 
+    @Test
+    public void currentEmailOfTeammateIsRecognized() throws Exception {
+        setEmailSignup(emailSignup(EmailSignup.ModeEnum.SIGNUPANDLOGIN, null));
+        AccountStore.Account account = mock(AccountStore.Account.class);
+        when(account.getEmail()).thenReturn("Owner@example.com");
+        when(account.getEmailVerified()).thenReturn(null);
+        when(accountStore.getAccount("owner", true)).thenReturn(Optional.of(account));
+        when(userStore.ssoCreateOrGet(any(), any(), any(), any())).thenReturn(Optional.empty());
+        bind("mine", Optional.empty(), Optional.empty(), Optional.empty(), Optional.of("sso"));
+        ArgumentCaptor<BiPredicate<String, String>> isAccountEmail = ArgumentCaptor.forClass(BiPredicate.class);
+        verify(userStore).ssoCreateOrGet(eq("mine"), any(), eq("sso"), isAccountEmail.capture());
+
+        assertTrue(isAccountEmail.getValue().test("owner", "owner@example.com"));
+        assertFalse(isAccountEmail.getValue().test("owner", "other@example.com"));
+        when(account.getEmailVerified()).thenReturn(false);
+        assertFalse(isAccountEmail.getValue().test("owner", "owner@example.com"));
+    }
+
+    @Test
+    public void ssoTokenWinsOverSessionOfSomeoneElse() throws Exception {
+        setEmailSignup(emailSignup(EmailSignup.ModeEnum.SIGNUPANDLOGIN, null));
+        UserModel guest = mock(UserModel.class);
+        when(guest.getUserId()).thenReturn("user");
+        when(userStore.getUser("mine", "user")).thenReturn(Optional.of(guest));
+        UserModel ssoUser = mock(UserModel.class);
+        when(ssoUser.getUserId()).thenReturn("sso");
+        Optional<UserSession> session = Optional.of(new UserSession(UserStore.HOST_COOKIE_SESSION_ID_PREFIX + "session", "mine", "user", Instant.now().plus(Duration.ofDays(2)).getEpochSecond(), null));
+        when(userStore.createSession(any(), anyLong(), anyBoolean())).thenReturn(new UserSession("new", "mine", "sso", 1L, null));
+        when(userStore.ssoCreateOrGet(eq("mine"), any(), eq("sso"), any())).thenReturn(Optional.of(ssoUser));
+
+        assertEquals(Optional.of(ssoUser), bind("mine", session, Optional.empty(), Optional.empty(), Optional.of("sso")));
+        verify(userStore).createSession(eq(ssoUser), anyLong(), anyBoolean());
+
+        // Same user keeps the session unless it was just revoked
+        when(ssoUser.getUserId()).thenReturn("user");
+        assertEquals(Optional.of(guest), bind("mine", session, Optional.empty(), Optional.empty(), Optional.of("sso")));
+        verify(userStore, times(1)).createSession(any(), anyLong(), anyBoolean());
+        when(ssoUser.getAuthTokenValidityStart()).thenReturn(Instant.now());
+        assertEquals(Optional.of(ssoUser), bind("mine", session, Optional.empty(), Optional.empty(), Optional.of("sso")));
+        verify(userStore, times(2)).createSession(any(), anyLong(), anyBoolean());
+
+        // Outdated or refused token
+        when(userStore.ssoCreateOrGet(eq("mine"), any(), eq("sso"), any())).thenReturn(Optional.empty());
+        assertEquals(Optional.of(guest), bind("mine", session, Optional.empty(), Optional.empty(), Optional.of("sso")));
+        when(userStore.ssoCreateOrGet(eq("mine"), any(), eq("sso"), any())).thenThrow(new ApiException(Response.Status.FORBIDDEN, "refused"));
+        assertEquals(Optional.of(guest), bind("mine", session, Optional.empty(), Optional.empty(), Optional.of("sso")));
+        assertThrows(ApiException.class, () -> bind("mine", Optional.empty(), Optional.empty(), Optional.empty(), Optional.of("sso")));
+        verify(userStore, times(2)).createSession(any(), anyLong(), anyBoolean());
+    }
+
     private EmailSignup emailSignup(EmailSignup.ModeEnum mode, List<String> allowedDomains) {
         return EmailSignup.builder()
                 .mode(mode)
@@ -345,6 +402,10 @@ public class UserBindUtilTest {
     }
 
     private Optional<UserModel> bind(String projectId, Optional<UserSession> sessionOpt, Optional<String> authTokenOpt, Optional<String> browserPushTokenOpt) throws Exception {
+        return bind(projectId, sessionOpt, authTokenOpt, browserPushTokenOpt, Optional.empty());
+    }
+
+    private Optional<UserModel> bind(String projectId, Optional<UserSession> sessionOpt, Optional<String> authTokenOpt, Optional<String> browserPushTokenOpt, Optional<String> ssoTokenOpt) throws Exception {
         when(authCookie.wireName(any())).thenAnswer(call -> (secure ? "__Host-" : "") + call.getArgument(0));
         doCallRealMethod().when(authCookie).isHostCookie(any());
         UserBindUtil bind = new UserBindUtil();
@@ -354,12 +415,13 @@ public class UserBindUtilTest {
         inject(bind, "configUserResource", config);
         inject(bind, "userStore", userStore);
         inject(bind, "projectStore", projectStore);
+        inject(bind, "accountStore", accountStore);
         inject(bind, "authCookie", authCookie);
         inject(bind, "tokenVerifyStore", tokenVerifyStore);
         return bind.userBind(mock(HttpServletRequest.class), mock(HttpServletResponse.class), projectId,
                 sessionOpt.map(session -> new ExtendedPrincipal("user", "127.0.0.1", Optional.empty(), Optional.empty(),
                         Optional.of(session), Optional.empty(), Optional.empty())),
-                Optional.empty(), authTokenOpt, Optional.empty(), browserPushTokenOpt);
+                ssoTokenOpt, authTokenOpt, Optional.empty(), browserPushTokenOpt);
     }
 
     private static void inject(Object target, String name, Object value) throws Exception {

@@ -69,6 +69,9 @@ public interface CommentStore {
     /** Throws not found if the comment doesn't exist or is deleted. */
     CommentAndIndexingFuture<Void> updateComment(String projectId, String ideaId, String commentId, Instant updated, CommentUpdate commentUpdate);
 
+    /** Same as {@link IdeaStore#updateAuthor} for comments. */
+    void updateAuthor(String projectId, ImmutableMap<String, String> newUserIds, @Nullable String name, @Nullable String pic, @Nullable String picUrl);
+
     /** Returns empty if the comment doesn't exist or is deleted. */
     Optional<CommentAndIndexingFuture<Void>> updateCommentIfNotDeleted(String projectId, String ideaId, String commentId, Instant updated, CommentUpdate commentUpdate);
 
@@ -131,7 +134,7 @@ public interface CommentStore {
         String authorUserId;
 
         /**
-         * Author name of the comment. If null, comment is deleted.
+         * Author name of the comment. If null, the author has no name or either the author or the comment is deleted.
          */
         String authorName;
 

@@ -13,6 +13,7 @@ import com.amazonaws.services.dynamodbv2.document.spec.UpdateItemSpec;
 import com.amazonaws.services.dynamodbv2.model.ConditionalCheckFailedException;
 import com.amazonaws.services.dynamodbv2.model.ReturnValue;
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableCollection;
 import com.google.common.collect.*;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
@@ -79,6 +80,7 @@ import org.jooq.impl.SQLDataType;
 import org.jooq.util.mysql.MySQLDataType;
 import rx.Observable;
 
+import javax.annotation.Nullable;
 import javax.ws.rs.core.Response;
 import java.io.IOException;
 import java.time.Instant;
@@ -867,6 +869,97 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
     }
 
     @Override
+    public void updateAuthor(String projectId, ImmutableMap<String, String> newUserIds, @Nullable String name, @Nullable String pic, @Nullable String picUrl) {
+        if (newUserIds.isEmpty()) {
+            return;
+        }
+        SearchEngine searchEngine = projectStore.getSearchEngineForProject(projectId);
+        List<String> setUpdates = Lists.newArrayList("#authorUserId = :newAuthorUserId");
+        List<String> removeUpdates = Lists.newArrayList();
+        Map<String, String> nameMap = Maps.newHashMap(Map.of("#authorUserId", "authorUserId"));
+        Map<String, Object> valMap = Maps.newHashMap();
+        DynamoElasticIdeaStore.setOrRemove("authorName", name, setUpdates, removeUpdates, nameMap, valMap);
+        DynamoElasticIdeaStore.setOrRemove("authorPic", pic, setUpdates, removeUpdates, nameMap, valMap);
+        DynamoElasticIdeaStore.setOrRemove("authorPicUrl", picUrl, setUpdates, removeUpdates, nameMap, valMap);
+        String updateExpression = DynamoElasticIdeaStore.toUpdateExpression(setUpdates, removeUpdates);
+        getCommentIdsWrittenBy(projectId, newUserIds.keySet()).forEach((commentId, ideaId) -> {
+            // Deleting a comment removes the author
+            Optional<String> authorUserIdOpt = getComment(projectId, ideaId, commentId)
+                    .map(CommentModel::getAuthorUserId)
+                    .filter(newUserIds::containsKey);
+            if (authorUserIdOpt.isEmpty()) {
+                return;
+            }
+            Map<String, Object> commentValMap = Maps.newHashMap(valMap);
+            String newAuthorUserId = newUserIds.get(authorUserIdOpt.get());
+            commentValMap.put(":authorUserId", authorUserIdOpt.get());
+            commentValMap.put(":newAuthorUserId", newAuthorUserId);
+            try {
+                commentSchema.table().updateItem(new UpdateItemSpec()
+                        .withPrimaryKey(commentSchema.primaryKey(Map.of(
+                                "projectId", projectId,
+                                "ideaId", ideaId,
+                                "commentId", commentId)))
+                        .withConditionExpression("#authorUserId = :authorUserId")
+                        .withUpdateExpression(updateExpression)
+                        .withNameMap(nameMap)
+                        .withValueMap(commentValMap));
+            } catch (ConditionalCheckFailedException ex) {
+                return;
+            }
+            if (searchEngine.isWriteElastic()) {
+                elastic.get().updateAsync(new UpdateRequest(elasticUtil.getIndexName(COMMENT_INDEX, projectId), commentId)
+                                .doc(gson.toJson(Map.of(
+                                        "authorUserId", newAuthorUserId,
+                                        "authorName", orNull(name))), XContentType.JSON),
+                        RequestOptions.DEFAULT,
+                        ActionListeners.onFailureRetry(() -> indexComment(projectId, ideaId, commentId)));
+            }
+        });
+        if (searchEngine.isWriteMysql()) {
+            newUserIds.forEach((userId, newUserId) -> mysql.get().update(JooqComment.COMMENT)
+                    .set(JooqComment.COMMENT.AUTHORNAME, name)
+                    .set(JooqComment.COMMENT.AUTHORUSERID, newUserId)
+                    .where(JooqComment.COMMENT.PROJECTID.eq(projectId)
+                            .and(JooqComment.COMMENT.AUTHORUSERID.eq(userId)))
+                    .execute());
+        }
+    }
+
+    /** @return Comment ids along with the id of their post */
+    private Map<String, String> getCommentIdsWrittenBy(String projectId, ImmutableCollection<String> userIds) {
+        Map<String, String> commentIdToIdeaId = Maps.newLinkedHashMap();
+        if (!projectStore.getSearchEngineForProject(projectId).isReadElastic()) {
+            mysql.get().select(JooqComment.COMMENT.POSTID, JooqComment.COMMENT.COMMENTID)
+                    .from(JooqComment.COMMENT)
+                    .where(JooqComment.COMMENT.PROJECTID.eq(projectId)
+                            .and(JooqComment.COMMENT.AUTHORUSERID.in(userIds)))
+                    .forEach(hit -> commentIdToIdeaId.put(hit.component2(), hit.component1()));
+            return commentIdToIdeaId;
+        }
+        Optional<String> cursorOpt = Optional.empty();
+        boolean hasProgress;
+        do {
+            ElasticUtil.SearchResponseWithCursor response = elasticUtil.searchWithCursor(
+                    new SearchRequest(elasticUtil.getIndexName(COMMENT_INDEX, projectId)).source(new SearchSourceBuilder()
+                            .query(QueryBuilders.termsQuery("authorUserId", userIds))),
+                    cursorOpt, ImmutableList.of(), Optional.empty(), true, Optional.empty(), configSearch, ImmutableSet.of("ideaId"));
+            hasProgress = false;
+            for (SearchHit hit : response.getSearchResponse().getHits().getHits()) {
+                hasProgress |= commentIdToIdeaId.put(hit.getId(), (String) hit.getSourceAsMap().get("ideaId")) == null;
+            }
+            cursorOpt = response.getCursorOpt();
+        } while (cursorOpt.isPresent() && hasProgress);
+        return commentIdToIdeaId;
+    }
+
+    private void updateVoteBloom(CommentModel comment, String userId, VoteValue vote) {
+        if (vote != VoteValue.None && !userId.equals(comment.getAuthorUserId())) {
+            userStore.userCommentVoteUpdateBloom(comment.getProjectId(), userId, comment.getCommentId());
+        }
+    }
+
+    @Override
     public CommentAndIndexingFuture<Void> voteComment(String projectId, String ideaId, String commentId, String userId, VoteValue vote) {
         // Votes on posts, comments and categories share the same key space,
         // ensure this is a comment before changing the vote record.
@@ -878,6 +971,8 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
 
         VoteValue votePrev = voteStore.vote(projectId, userId, commentId, vote);
         if (vote == votePrev) {
+            // It may have failed the first time
+            updateVoteBloom(commentPrev, userId, vote);
             return new CommentAndIndexingFuture<>(commentPrev, Futures.immediateFuture(null));
         }
 
@@ -919,9 +1014,7 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
                 .withNameMap(expression.nameMap().orElse(null))
                 .withValueMap(expression.valMap().orElse(null)));
 
-        if (!userId.equals(comment.getAuthorUserId())) {
-            userStore.userCommentVoteUpdateBloom(projectId, userId, commentId);
-        }
+        updateVoteBloom(comment, userId, vote);
 
         SettableFuture<Void> indexingFuture = SettableFuture.create();
         SearchEngine searchEngine = projectStore.getSearchEngineForProject(projectId);

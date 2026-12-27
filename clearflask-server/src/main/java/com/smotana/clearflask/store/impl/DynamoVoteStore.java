@@ -48,6 +48,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.StreamSupport;
 
@@ -58,6 +59,7 @@ import static com.smotana.clearflask.store.dynamo.DefaultDynamoDbProvider.DYNAMO
 public class DynamoVoteStore implements VoteStore {
     private static final int MERGE_CONFLICT_ATTEMPTS_MAX = 20;
     private static final int REFUND_ATTEMPTS_MAX = 5;
+    private static final int BALANCE_ADJUST_ATTEMPTS_MAX = 10;
 
     private String apply(Map<String, AttributeValue> m) {
         return fundSchemaByTarget.serializeLastEvaluatedKey(m);
@@ -541,9 +543,8 @@ public class DynamoVoteStore implements VoteStore {
                         .map(serverSecretCursor::encryptString));
     }
 
-    @Override
-    public TransactionModel balanceAdjustTransaction(String projectId, String userId, long balanceDiff, String summary, Optional<String> idempotentKey) {
-        TransactionModel transaction = new TransactionModel(
+    private TransactionModel adjustmentTransaction(String projectId, String userId, long balanceDiff, String summary, Optional<String> idempotentKey) {
+        return new TransactionModel(
                 userId,
                 projectId,
                 idempotentKey.orElseGet(this::genTransactionId),
@@ -553,6 +554,68 @@ public class DynamoVoteStore implements VoteStore {
                 null,
                 summary,
                 Instant.now().plus(config.transactionExpiry()).getEpochSecond());
+    }
+
+    @Override
+    public TransactionModel balanceAdjust(String projectId, String userId, long balanceDiff, String summary, Optional<String> idempotentKey) {
+        if (balanceDiff == Long.MIN_VALUE) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Amount is too large");
+        }
+        TransactionModel transaction = adjustmentTransaction(projectId, userId, balanceDiff, summary, idempotentKey);
+        Map<String, Object> valMap = Maps.newHashMap(Map.of(
+                ":zero", 0L,
+                ":balanceDiff", balanceDiff));
+        if (balanceDiff < 0L) {
+            valMap.put(":balanceDiffAbs", -balanceDiff);
+        }
+        TransactWriteItemsRequest request = new TransactWriteItemsRequest().withTransactItems(
+                new TransactWriteItem().withPut(new Put()
+                        .withTableName(transactionSchema.tableName())
+                        .withItem(ItemUtils.toAttributeValues(transactionSchema.toItem(transaction)))
+                        .withConditionExpression("attribute_not_exists(#partitionKey)")
+                        .withExpressionAttributeNames(Map.of("#partitionKey", transactionSchema.partitionKeyName()))),
+                new TransactWriteItem().withUpdate(new Update()
+                        .withTableName(userSchema.tableName())
+                        .withKey(ItemUtils.toAttributeValueMap(userSchema.primaryKey(Map.of(
+                                "userId", userId,
+                                "projectId", projectId))))
+                        .withConditionExpression("attribute_exists(#partitionKey)"
+                                + (balanceDiff < 0L ? " AND #balance >= :balanceDiffAbs" : ""))
+                        .withUpdateExpression("SET #balance = if_not_exists(#balance, :zero) + :balanceDiff")
+                        .withExpressionAttributeNames(Map.of(
+                                "#partitionKey", userSchema.partitionKeyName(),
+                                "#balance", "balance"))
+                        .withExpressionAttributeValues(ItemUtils.fromSimpleMap(valMap))));
+        for (int attempt = 1; ; attempt++) {
+            try {
+                dynamo.transactWriteItems(request);
+                return transaction;
+            } catch (TransactionCanceledException ex) {
+                ImmutableList<Boolean> isConditionFailed = ex.getCancellationReasons().stream()
+                        .map(reason -> "ConditionalCheckFailed".equals(reason.getCode()))
+                        .collect(ImmutableList.toImmutableList());
+                if (isConditionFailed.get(0)) {
+                    throw new ApiException(Response.Status.CONFLICT, "Transaction already exists", ex);
+                }
+                if (isConditionFailed.get(1)) {
+                    throw balanceDiff < 0L
+                            ? new ApiException(Response.Status.BAD_REQUEST, "Not enough credits", ex)
+                            : new ApiException(Response.Status.NOT_FOUND, "User not found", ex);
+                }
+                if (ex.getCancellationReasons().stream().map(CancellationReason::getCode).noneMatch("TransactionConflict"::equals)) {
+                    throw ex;
+                }
+                if (attempt >= BALANCE_ADJUST_ATTEMPTS_MAX) {
+                    throw new ApiException(Response.Status.SERVICE_UNAVAILABLE, "User was changed at the same time, please try again.", ex);
+                }
+                Uninterruptibles.sleepUninterruptibly(Duration.ofMillis(ThreadLocalRandom.current().nextLong(20L * attempt)));
+            }
+        }
+    }
+
+    @Override
+    public TransactionModel balanceAdjustTransaction(String projectId, String userId, long balanceDiff, String summary, Optional<String> idempotentKey) {
+        TransactionModel transaction = adjustmentTransaction(projectId, userId, balanceDiff, summary, idempotentKey);
         try {
             transactionSchema.table().putItem(new PutItemSpec()
                     .withItem(transactionSchema.toItem(transaction))

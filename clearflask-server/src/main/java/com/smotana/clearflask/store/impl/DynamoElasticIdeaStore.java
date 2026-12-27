@@ -16,6 +16,7 @@ import com.google.common.base.Strings;
 import com.google.common.base.Suppliers;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
+import com.google.common.collect.ImmutableCollection;
 import com.google.common.collect.*;
 import com.google.common.collect.Sets.SetView;
 import com.google.common.util.concurrent.Futures;
@@ -2158,10 +2159,137 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
     }
 
     @Override
+    public void updateAuthor(String projectId, ImmutableMap<String, String> newUserIds, @Nullable String name, @Nullable String pic, @Nullable String picUrl) {
+        if (newUserIds.isEmpty()) {
+            return;
+        }
+        SearchEngine searchEngine = projectStore.getSearchEngineForProject(projectId);
+        getIdeaIdsWrittenBy(projectId, newUserIds.keySet()).forEach(ideaId -> {
+            Map<String, Object> indexUpdatesElastic = Maps.newHashMap();
+            getIdea(projectId, ideaId).ifPresent(idea -> {
+                if (newUserIds.containsKey(idea.getAuthorUserId())
+                        && updateAuthor(idea, "author", idea.getAuthorUserId(), newUserIds.get(idea.getAuthorUserId()), name, pic, picUrl)) {
+                    indexUpdatesElastic.put("authorUserId", newUserIds.get(idea.getAuthorUserId()));
+                    indexUpdatesElastic.put("authorName", orNull(name));
+                }
+                if (idea.getResponseAuthorUserId() != null && newUserIds.containsKey(idea.getResponseAuthorUserId())
+                        && updateAuthor(idea, "responseAuthor", idea.getResponseAuthorUserId(), newUserIds.get(idea.getResponseAuthorUserId()), name, pic, picUrl)) {
+                    indexUpdatesElastic.put("responseAuthorUserId", newUserIds.get(idea.getResponseAuthorUserId()));
+                    indexUpdatesElastic.put("responseAuthorName", orNull(name));
+                }
+            });
+            if (searchEngine.isWriteElastic() && !indexUpdatesElastic.isEmpty()) {
+                elastic.get().updateAsync(new UpdateRequest(elasticUtil.getIndexName(IDEA_INDEX, projectId), ideaId)
+                                .doc(gson.toJson(indexUpdatesElastic), XContentType.JSON),
+                        RequestOptions.DEFAULT,
+                        ActionListeners.onFailureRetry(() -> indexIdea(projectId, ideaId)));
+            }
+        });
+        if (searchEngine.isWriteMysql()) {
+            newUserIds.forEach((userId, newUserId) -> {
+                mysql.get().update(JooqIdea.IDEA)
+                        .set(JooqIdea.IDEA.AUTHORNAME, name)
+                        .set(JooqIdea.IDEA.AUTHORUSERID, newUserId)
+                        .where(JooqIdea.IDEA.PROJECTID.eq(projectId)
+                                .and(JooqIdea.IDEA.AUTHORUSERID.eq(userId)))
+                        .execute();
+                mysql.get().update(JooqIdea.IDEA)
+                        .set(JooqIdea.IDEA.RESPONSEAUTHORNAME, name)
+                        .set(JooqIdea.IDEA.RESPONSEAUTHORUSERID, newUserId)
+                        .where(JooqIdea.IDEA.PROJECTID.eq(projectId)
+                                .and(JooqIdea.IDEA.RESPONSEAUTHORUSERID.eq(userId)))
+                        .execute();
+            });
+        }
+    }
+
+    private Collection<String> getIdeaIdsWrittenBy(String projectId, ImmutableCollection<String> userIds) {
+        if (!projectStore.getSearchEngineForProject(projectId).isReadElastic()) {
+            return mysql.get().select(JooqIdea.IDEA.POSTID)
+                    .from(JooqIdea.IDEA)
+                    .where(JooqIdea.IDEA.PROJECTID.eq(projectId)
+                            .and(JooqIdea.IDEA.AUTHORUSERID.in(userIds)
+                                    .or(JooqIdea.IDEA.RESPONSEAUTHORUSERID.in(userIds))))
+                    .fetch(JooqIdea.IDEA.POSTID);
+        }
+        Set<String> ideaIds = Sets.newLinkedHashSet();
+        Optional<String> cursorOpt = Optional.empty();
+        boolean hasProgress;
+        do {
+            ElasticUtil.SearchResponseWithCursor response = elasticUtil.searchWithCursor(
+                    new SearchRequest(elasticUtil.getIndexName(IDEA_INDEX, projectId)).source(new SearchSourceBuilder()
+                            .query(QueryBuilders.boolQuery()
+                                    .should(QueryBuilders.termsQuery("authorUserId", userIds))
+                                    .should(QueryBuilders.termsQuery("responseAuthorUserId", userIds))
+                                    .minimumShouldMatch(1))),
+                    cursorOpt, ImmutableList.of(), Optional.empty(), true, Optional.empty(), configSearch, ImmutableSet.of());
+            hasProgress = false;
+            for (SearchHit hit : response.getSearchResponse().getHits().getHits()) {
+                hasProgress |= ideaIds.add(hit.getId());
+            }
+            cursorOpt = response.getCursorOpt();
+        } while (cursorOpt.isPresent() && hasProgress);
+        return ideaIds;
+    }
+
+    /** @return False if it was deleted or written by someone else meanwhile */
+    private boolean updateAuthor(IdeaModel idea, String attributePrefix, String userId, String newUserId, @Nullable String name, @Nullable String pic, @Nullable String picUrl) {
+        List<String> setUpdates = Lists.newArrayList("#userId = :newUserId");
+        List<String> removeUpdates = Lists.newArrayList();
+        Map<String, String> nameMap = Maps.newHashMap(Map.of("#userId", attributePrefix + "UserId"));
+        Map<String, Object> valMap = Maps.newHashMap(Map.of(":userId", userId, ":newUserId", newUserId));
+        setOrRemove(attributePrefix + "Name", name, setUpdates, removeUpdates, nameMap, valMap);
+        setOrRemove(attributePrefix + "Pic", pic, setUpdates, removeUpdates, nameMap, valMap);
+        setOrRemove(attributePrefix + "PicUrl", picUrl, setUpdates, removeUpdates, nameMap, valMap);
+        try {
+            ideaSchema.table().updateItem(new UpdateItemSpec()
+                    .withPrimaryKey(ideaSchema.primaryKey(idea))
+                    .withConditionExpression("#userId = :userId")
+                    .withUpdateExpression(toUpdateExpression(setUpdates, removeUpdates))
+                    .withNameMap(nameMap)
+                    .withValueMap(valMap));
+            return true;
+        } catch (ConditionalCheckFailedException ex) {
+            return false;
+        }
+    }
+
+    static void setOrRemove(String attribute, @Nullable String value, List<String> setUpdates, List<String> removeUpdates, Map<String, String> nameMap, Map<String, Object> valMap) {
+        nameMap.put("#" + attribute, attribute);
+        if (Strings.isNullOrEmpty(value)) {
+            removeUpdates.add("#" + attribute);
+        } else {
+            valMap.put(":" + attribute, value);
+            setUpdates.add("#" + attribute + " = :" + attribute);
+        }
+    }
+
+    static String toUpdateExpression(List<String> setUpdates, List<String> removeUpdates) {
+        return (setUpdates.isEmpty() ? "" : "SET " + String.join(", ", setUpdates))
+                + (removeUpdates.isEmpty() ? "" : " REMOVE " + String.join(", ", removeUpdates));
+    }
+
+    /** Not when a vote is taken back, by then the user may be deleted */
+    private void updateVoteBloom(IdeaModel idea, String userId, VoteValue vote) {
+        if (vote != VoteValue.None && !userId.equals(idea.getAuthorUserId())) {
+            userStore.userVoteUpdateBloom(idea.getProjectId(), userId, idea.getIdeaId());
+        }
+    }
+
+    private void updateExpressBloom(IdeaModel idea, String userId, ImmutableSet<String> expressions) {
+        if (!expressions.isEmpty() && !userId.equals(idea.getAuthorUserId())) {
+            userStore.userExpressUpdateBloom(idea.getProjectId(), userId, idea.getIdeaId());
+        }
+    }
+
+    @Override
     public IdeaAndIndexingFuture voteIdea(String projectId, String ideaId, String userId, VoteValue vote) {
         VoteValue votePrev = voteStore.vote(projectId, userId, ideaId, vote);
         if (vote == votePrev) {
-            return new IdeaAndIndexingFuture(getIdea(projectId, ideaId).orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Idea not found")), Futures.immediateFuture(null));
+            IdeaModel idea = getIdea(projectId, ideaId).orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Idea not found"));
+            // It may have failed the first time
+            updateVoteBloom(idea, userId, vote);
+            return new IdeaAndIndexingFuture(idea, Futures.immediateFuture(null));
         }
 
         HashMap<String, String> nameMap = Maps.newHashMap();
@@ -2189,9 +2317,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         IdeaModel idea = updateExistingIdea(projectId, ideaId, updateExpression, nameMap, valMap,
                 () -> voteStore.vote(projectId, userId, ideaId, VoteValue.None));
 
-        if (!userId.equals(idea.getAuthorUserId())) {
-            userStore.userVoteUpdateBloom(projectId, userId, ideaId);
-        }
+        updateVoteBloom(idea, userId, vote);
 
         boolean updateTrend = false;
         Map<String, Object> indexUpdatesElastic = Maps.newHashMap();
@@ -2254,7 +2380,9 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         ImmutableSet<String> expressions = expressionOpt.map(ImmutableSet::of).orElse(ImmutableSet.of());
 
         if (expressionsPrev.equals(expressions)) {
-            return new IdeaAndExpressionsAndIndexingFuture(expressions, getIdea(projectId, ideaId).orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Idea not found")), Futures.immediateFuture(null));
+            IdeaModel idea = getIdea(projectId, ideaId).orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Idea not found"));
+            updateExpressBloom(idea, userId, expressions);
+            return new IdeaAndExpressionsAndIndexingFuture(expressions, idea, Futures.immediateFuture(null));
         }
 
         SetView<String> expressionsAdded = Sets.difference(expressions, expressionsPrev);
@@ -2296,9 +2424,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         IdeaModel idea = removeUnusedExpressions(updateExistingIdea(projectId, ideaId, updateExpression, nameMap, valMap,
                 () -> voteStore.express(projectId, userId, ideaId, Optional.empty())), expressionsRemoved);
 
-        if (!userId.equals(idea.getAuthorUserId())) {
-            userStore.userExpressUpdateBloom(projectId, userId, ideaId);
-        }
+        updateExpressBloom(idea, userId, expressions);
 
         Map<String, Object> indexUpdatesElastic = Maps.newHashMap();
         Map<Object, Object> indexUpdatesMysql = Maps.newHashMap();
@@ -2347,7 +2473,9 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         ImmutableSet<String> expressionsPrev = voteStore.expressMultiAdd(projectId, userId, ideaId, ImmutableSet.of(expression));
 
         if (expressionsPrev.contains(expression)) {
-            return new IdeaAndExpressionsAndIndexingFuture(expressionsPrev, getIdea(projectId, ideaId).orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Idea not found")), Futures.immediateFuture(null));
+            IdeaModel idea = getIdea(projectId, ideaId).orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Idea not found"));
+            updateExpressBloom(idea, userId, expressionsPrev);
+            return new IdeaAndExpressionsAndIndexingFuture(expressionsPrev, idea, Futures.immediateFuture(null));
         }
 
         double expressionValueDiff = expressionToWeightMapper.apply(expression);
@@ -2357,9 +2485,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                 Map.of(":val", Math.abs(expressionValueDiff), ":one", 1, ":zero", 0),
                 () -> voteStore.express(projectId, userId, ideaId, Optional.empty()));
 
-        if (!userId.equals(idea.getAuthorUserId())) {
-            userStore.userExpressUpdateBloom(projectId, userId, ideaId);
-        }
+        updateExpressBloom(idea, userId, ImmutableSet.of(expression));
 
         SettableFuture<Void> indexingFuture = SettableFuture.create();
         SearchEngine searchEngine = projectStore.getSearchEngineForProject(projectId);
@@ -2413,10 +2539,6 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                 Map.of("#exprRem", expression),
                 Map.of(":val", Math.abs(expressionValueDiff), ":one", 1, ":zero", 0),
                 () -> voteStore.express(projectId, userId, ideaId, Optional.empty())), ImmutableSet.of(expression));
-
-        if (!userId.equals(idea.getAuthorUserId())) {
-            userStore.userExpressUpdateBloom(projectId, userId, ideaId);
-        }
 
         SettableFuture<Void> indexingFuture = SettableFuture.create();
         SearchEngine searchEngine = projectStore.getSearchEngineForProject(projectId);

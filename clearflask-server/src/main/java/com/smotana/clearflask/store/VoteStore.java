@@ -101,6 +101,15 @@ public interface VoteStore {
         return IdUtil.randomAscId();
     }
 
+    /**
+     * Changes the balance of the user and records the transaction, all or nothing. Follow up with
+     * {@link UserStore#indexUserBalance}.
+     */
+    TransactionModel balanceAdjust(String projectId, String userId, long balanceDiff, String summary, Optional<String> idempotentKey);
+
+    /**
+     * Records a balance change that was already made, such as the starting balance of a new user.
+     */
     TransactionModel balanceAdjustTransaction(String projectId, String userId, long balanceDiff, String summary, Optional<String> idempotentKey);
 
     FundTransfer fundTransferBetweenTargets(String projectId, String userId, String fromTargetId, String toTargetId);

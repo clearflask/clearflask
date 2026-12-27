@@ -8,6 +8,7 @@ import org.apache.commons.lang.StringUtils;
 
 import java.security.SecureRandom;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 /**
  * Used for intercepting registration of already registered beans. Handles it by re-registering instead of throwing.
@@ -20,9 +21,15 @@ public class IdUtil {
     private static final char[] CONTENT_SECRET_RANDOM_CHARS = "0123456789abcdefghijklmnopqrstuvwxyz".toCharArray();
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     public static final int UUID_DASHLESS_MAX_LENGTH = 32;
+    private static final Pattern RANDOM_ID_PATTERN = Pattern.compile("[0-9a-f]{" + UUID_DASHLESS_MAX_LENGTH + "}");
 
     public static String randomId() {
         return UUID.randomUUID().toString().replace("-", "");
+    }
+
+    /** Whether the id is made up of nothing but random characters, see {@link #randomId()}. */
+    public static boolean isRandomId(String id) {
+        return RANDOM_ID_PATTERN.matcher(id).matches();
     }
 
     public static String randomAscId() {

@@ -10,6 +10,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.Futures;
 import com.smotana.clearflask.api.model.*;
 import com.smotana.clearflask.billing.Billing;
+import com.smotana.clearflask.core.AuthorUpdater;
 import com.smotana.clearflask.core.push.NotificationService;
 import com.smotana.clearflask.store.CommentStore;
 import com.smotana.clearflask.store.CommentStore.CommentModel;
@@ -74,6 +75,7 @@ public class ContentIntegrityTest {
         ProjectStore projectStore = mockFor(ProjectStore.class);
         mockFor(Billing.class);
         mockFor(NotificationService.class);
+        mockFor(AuthorUpdater.class);
         securityContext = mock(ExtendedSecurityContext.class);
 
         ExtendedSecurityContext.ExtendedPrincipal principal = mock(ExtendedSecurityContext.ExtendedPrincipal.class);

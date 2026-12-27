@@ -30,6 +30,8 @@ import java.util.Optional;
 import java.util.stream.Collectors;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
@@ -181,6 +183,20 @@ public class AuthenticationFilterTest {
             assertEquals(isPublic, context.isUserInRole(Role.PROJECT_USER));
             assertEquals(isPublic, context.isUserInRole(Role.PROJECT_ANON));
         }
+    }
+
+    @Test
+    public void adminWithoutPortalUserCanReadPrivateProject() throws Exception {
+        Project project = ProjectAccessTest.project(VisibilityEnum.PRIVATE, ProjectAccessTest.methods(null, false, null), null);
+        when(projectStore.getProject("project", true)).thenReturn(Optional.of(project));
+        AccountStore.Account account = mock(AccountStore.Account.class, RETURNS_MOCKS);
+        when(account.getAccountId()).thenReturn("account");
+        when(accountStore.getAccountByApiKey("key")).thenReturn(Optional.of(account));
+        headers.put(AuthenticationFilter.EXTERNAL_API_AUTH_HEADER_NAME_TOKEN, "key");
+
+        assertFalse(authenticate("projectId", "project").isUserInRole(Role.PROJECT_ANON));
+        when(project.isAdmin("account")).thenReturn(true);
+        assertTrue(authenticate("projectId", "project").isUserInRole(Role.PROJECT_ANON));
     }
 
     @Test

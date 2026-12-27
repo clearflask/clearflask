@@ -15,6 +15,7 @@ import com.smotana.clearflask.store.TokenVerifyStore;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.store.UserStore.UserModel;
 import com.smotana.clearflask.store.UserStore.UserSession;
+import com.smotana.clearflask.util.EmailUtil;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.resource.UserResource;
 import lombok.extern.slf4j.Slf4j;
@@ -27,7 +28,9 @@ import java.net.MalformedURLException;
 import java.net.URL;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 import static com.smotana.clearflask.web.resource.UserResource.USER_AUTH_COOKIE_NAME_PREFIX;
 
@@ -123,18 +126,21 @@ public class UserBindUtil {
             }
         }
 
-        // Auto login using sso token
-        if (!userOpt.isPresent() && ssoTokenOpt.isPresent()) {
+        // Auto login using sso token. Also wins over an existing session, which may be of a guest or of someone else that
+        // uses the same browser.
+        if (!createSession && ssoTokenOpt.isPresent()) {
             Project project = projectStore.getProject(projectId, true)
                     .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
-            userOpt = userStore.ssoCreateOrGet(projectId, project.getVersionedConfigAdmin().getConfig().getSsoSecretKey(), ssoTokenOpt.get());
-            if (userOpt.isPresent()) {
+            Optional<UserModel> ssoUserOpt = keepSessionOnFailure(userOpt, () -> userStore.ssoCreateOrGet(
+                    projectId, project.getVersionedConfigAdmin().getConfig().getSsoSecretKey(), ssoTokenOpt.get(), this::isAccountEmail));
+            if (isSessionReplaced(project, userOpt, ssoUserOpt)) {
+                userOpt = ssoUserOpt;
                 createSession = true;
             }
         }
 
-        // Auto login using oauth token
-        if (!userOpt.isPresent() && oauthTokenOpt.isPresent()) {
+        // Auto login using oauth token, same as with sso token
+        if (!createSession && oauthTokenOpt.isPresent()) {
             Project project = projectStore.getProject(projectId, true)
                     .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
             Optional<NotificationMethodsOauth> oauthMethodOpt = project.getVersionedConfigAdmin().getConfig().getUsers().getOnboarding().getNotificationMethods().getOauth().stream()
@@ -164,13 +170,16 @@ public class UserBindUtil {
                 redirectHostname = project.getHostname();
             }
             if (clientSecretOpt.isPresent()) {
-                userOpt = userStore.oauthCreateOrGet(
+                Optional<UserModel> oauthUserOpt = keepSessionOnFailure(userOpt, () -> userStore.oauthCreateOrGet(
                         project.getProjectId(),
                         oauthMethodOpt.get(),
                         clientSecretOpt.get(),
                         "https://" + redirectHostname + "/oauth",
-                        oauthTokenOpt.get().getCode());
-                createSession = true;
+                        oauthTokenOpt.get().getCode()));
+                if (isSessionReplaced(project, userOpt, oauthUserOpt)) {
+                    userOpt = oauthUserOpt;
+                    createSession = true;
+                }
             } else {
                 log.trace("OAuth failed, oauth id {} with oauth provider present {} client secret present {}",
                         oauthTokenOpt.get().getId(), oauthMethodOpt.isPresent(), clientSecretOpt.isPresent());
@@ -223,6 +232,39 @@ public class UserBindUtil {
         }
 
         return userOpt;
+    }
+
+    /** A session that works must not be lost to a token that is outdated or refused */
+    private static Optional<UserModel> keepSessionOnFailure(Optional<UserModel> sessionUserOpt, Supplier<Optional<UserModel>> signIn) {
+        try {
+            return signIn.get();
+        } catch (ApiException ex) {
+            if (sessionUserOpt.isEmpty()) {
+                throw ex;
+            }
+            log.debug("Sign in failed, keeping existing session: {}", ex.getMessage());
+            return Optional.empty();
+        }
+    }
+
+    private static boolean isSessionReplaced(Project project, Optional<UserModel> sessionUserOpt, Optional<UserModel> signedInUserOpt) {
+        if (sessionUserOpt.isEmpty() || signedInUserOpt.isEmpty()) {
+            return signedInUserOpt.isPresent();
+        }
+        UserModel sessionUser = sessionUserOpt.get();
+        UserModel signedInUser = signedInUserOpt.get();
+        if (sessionUser.getUserId().equals(signedInUser.getUserId())) {
+            // Linking the user just now may have revoked existing sessions
+            return !Objects.equals(sessionUser.getAuthTokenValidityStart(), signedInUser.getAuthTokenValidityStart());
+        }
+        return ProjectAccess.isAdmitted(project, signedInUser);
+    }
+
+    private boolean isAccountEmail(String accountId, String email) {
+        return accountStore.getAccount(accountId, true)
+                .filter(account -> account.getEmailVerified() != Boolean.FALSE)
+                .filter(account -> EmailUtil.isSameAddress(account.getEmail(), email))
+                .isPresent();
     }
 
     private boolean isAdmitted(String projectId, UserModel user) {

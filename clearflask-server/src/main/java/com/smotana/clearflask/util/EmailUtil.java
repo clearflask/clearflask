@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.util;
 
+import com.google.common.base.Ascii;
 import com.google.common.base.CharMatcher;
+import com.google.common.base.Strings;
 
+import javax.annotation.Nullable;
 import javax.mail.internet.AddressException;
 import javax.mail.internet.InternetAddress;
 
@@ -34,6 +37,14 @@ public class EmailUtil {
         } catch (AddressException ex) {
             return false;
         }
+    }
+
+    /**
+     * Whether both are the same mailbox. Unlike {@link String#equalsIgnoreCase}, this tells a dotless i from an i, which
+     * are different domains.
+     */
+    public static boolean isSameAddress(@Nullable String a, @Nullable String b) {
+        return Ascii.equalsIgnoreCase(Strings.nullToEmpty(a), Strings.nullToEmpty(b));
     }
 
     /**

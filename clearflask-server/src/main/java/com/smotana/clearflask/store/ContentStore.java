@@ -57,6 +57,9 @@ public interface ContentStore {
      */
     void deleteProfilePics(String projectId, Collection<String> userIds);
 
+    /** Deletes a picture of another type that was replaced. */
+    void deleteProfilePicsExcept(String projectId, String userId, ContentType contentType);
+
     void deleteAllForUser(String projectId, String userId);
 
     void deleteAllForProject(String projectId);

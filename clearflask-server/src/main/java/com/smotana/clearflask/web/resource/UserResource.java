@@ -8,6 +8,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.google.inject.AbstractModule;
 import com.google.inject.Module;
@@ -44,6 +45,7 @@ import com.smotana.clearflask.api.model.UserSearchResponse;
 import com.smotana.clearflask.api.model.UserUpdate;
 import com.smotana.clearflask.api.model.UserUpdateAdmin;
 import com.smotana.clearflask.billing.Billing;
+import com.smotana.clearflask.core.AuthorUpdater;
 import com.smotana.clearflask.core.push.NotificationService;
 import com.smotana.clearflask.security.limiter.Limit;
 import com.smotana.clearflask.store.ContentStore;
@@ -63,6 +65,7 @@ import com.smotana.clearflask.store.VoteStore.TransactionModel;
 import com.smotana.clearflask.store.dynamo.DefaultDynamoDbProvider;
 import com.smotana.clearflask.util.OutboundUrlGuard;
 import com.smotana.clearflask.util.PasswordUtil;
+import com.smotana.clearflask.util.EmailUtil;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.util.WebhookService;
 import com.smotana.clearflask.web.Application;
@@ -73,6 +76,7 @@ import com.smotana.clearflask.web.security.Role;
 import com.smotana.clearflask.web.security.SignupEmailChallenge;
 import com.smotana.clearflask.web.security.UserBindUtil;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
 
 import javax.annotation.security.PermitAll;
 import javax.annotation.security.RolesAllowed;
@@ -129,6 +133,8 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
     private IdeaStore ideaStore;
     @Inject
     private ContentStore contentStore;
+    @Inject
+    private AuthorUpdater authorUpdater;
     @Inject
     private ProjectStore projectStore;
     @Inject
@@ -394,6 +400,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             }
         }
 
+        Instant created = sanitizeCreated(userCreateAdmin.getCreated());
         String userId = userStore.genUserId(Optional.ofNullable(Strings.emptyToNull(userCreateAdmin.getName())));
         Optional<String> passwordHashed = Optional.empty();
         if (!Strings.isNullOrEmpty(userCreateAdmin.getPassword())) {
@@ -418,7 +425,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
                 userCreateAdmin.getIosPushToken(),
                 userCreateAdmin.getAndroidPushToken(),
                 userCreateAdmin.getBrowserPushToken(),
-                Instant.now(),
+                created,
                 null,  // pic
                 null,  // picUrl
                 null,
@@ -427,6 +434,15 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
                 null,
                 null,  // isTracked
                 ImmutableSet.of());
+        if (userCreateAdmin.getCreated() != null) {
+            UserModel userCreatedNow = user.toBuilder().created(Instant.now()).build();
+            Project project = projectStore.getProject(projectId, true)
+                    .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
+            if (!ProjectAccess.isAdmitted(project, user) && ProjectAccess.isAdmitted(project, userCreatedNow)) {
+                // The date also tells whether someone was let in before the sign up rules were narrowed
+                user = userCreatedNow;
+            }
+        }
         userStore.createUser(user);
         if (user.getIsMod() == Boolean.TRUE) {
             ConfigAdmin configAdmin = projectStore.getProject(projectId, true)
@@ -435,6 +451,12 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             notificationService.onModInvite(configAdmin, user);
         }
         return user.toUserAdmin(sanitizer);
+    }
+
+    private Instant sanitizeCreated(Instant created) {
+        Instant now = Instant.now();
+        // Some clients always send a date, one that is not set is then the earliest they know of
+        return created == null || !created.isAfter(Instant.EPOCH) || created.isAfter(now) ? now : created;
     }
 
     /** The person already exists as an author of imported content, so there is no other way for an admin to add them. */
@@ -451,6 +473,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             user = userStore.updateUserBalance(projectId, userId, userCreateAdmin.getBalance(), Optional.empty()).getUser();
         }
         userStore.admitImportedUser(projectId, userId);
+        onProfileUpdated(importedUser, user);
 
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
@@ -465,9 +488,20 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
     @Override
     public void userDelete(String projectId, String userId) {
         assertUserIsSelf(userId);
-        // User needs to exist for this, delete last
+        // Otherwise the user could keep voting while votes are being withdrawn. The current session is needed to try again
+        // if this fails, a guest has no other way to sign in.
+        userStore.revokeSessions(projectId, userId, getExtendedPrincipal()
+                .flatMap(ExtendedPrincipal::getAuthenticatedUserSessionOpt)
+                .map(UserSession::getSessionId));
         withdrawIdeaSupport(projectId, userId);
         deleteUsers(projectId, ImmutableList.of(userId));
+        try {
+            // Again for requests that were in progress
+            withdrawIdeaSupport(projectId, userId);
+        } catch (Exception ex) {
+            log.warn("Failed to withdraw remaining support of deleted user {} in project {}", userId, projectId, ex);
+        }
+        authorUpdater.onUsersDeleted(projectId, ImmutableList.of(userId));
     }
 
     /**
@@ -531,6 +565,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             assertModeratorCanDelete(projectId, userId);
         }
         deleteUsers(projectId, ImmutableList.of(userId));
+        authorUpdater.onUsersDeleted(projectId, ImmutableList.of(userId));
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE})
@@ -554,8 +589,34 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             hasProgress = userIds.addAll(searchResponse.getUserIds());
             cursorOpt = searchResponse.getCursorOpt();
         } while (cursorOpt.isPresent() && hasProgress);
-        Iterables.partition(userIds, DefaultDynamoDbProvider.DYNAMO_WRITE_BATCH_MAX_SIZE).forEach(userIdsBatch ->
-                deleteUsers(projectId, ImmutableList.copyOf(userIdsBatch)));
+        boolean isFiltered = userSearchAdmin.getIsMod() != null || !Strings.isNullOrEmpty(userSearchAdmin.getSearchText());
+        List<ImmutableList<String>> deletedBatches = Lists.newArrayList();
+        try {
+            Iterables.partition(userIds, DefaultDynamoDbProvider.DYNAMO_WRITE_BATCH_MAX_SIZE).forEach(userIdsBatch -> {
+                ImmutableList<String> userIdsToDelete = isFiltered
+                        // The search index may be outdated or match loosely
+                        ? userStore.getUsers(projectId, ImmutableList.copyOf(userIdsBatch)).values().stream()
+                        .filter(user -> isMatching(user, userSearchAdmin))
+                        .map(UserModel::getUserId)
+                        .collect(ImmutableList.toImmutableList())
+                        : ImmutableList.copyOf(userIdsBatch);
+                if (!userIdsToDelete.isEmpty()) {
+                    deleteUsers(projectId, userIdsToDelete);
+                    deletedBatches.add(userIdsToDelete);
+                }
+            });
+        } finally {
+            // Takes a while if they wrote a lot
+            deletedBatches.forEach(userIdsBatch -> authorUpdater.onUsersDeleted(projectId, userIdsBatch));
+        }
+    }
+
+    private static boolean isMatching(UserModel user, UserSearchAdmin userSearchAdmin) {
+        return (userSearchAdmin.getIsMod() == null
+                || userSearchAdmin.getIsMod().equals(user.getIsMod() == Boolean.TRUE))
+                && (Strings.isNullOrEmpty(userSearchAdmin.getSearchText())
+                || StringUtils.containsIgnoreCase(user.getName(), userSearchAdmin.getSearchText())
+                || StringUtils.containsIgnoreCase(user.getEmail(), userSearchAdmin.getSearchText()));
     }
 
     private void deleteUsers(String projectId, ImmutableList<String> userIds) {
@@ -762,6 +823,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
                 userUpdate.toBuilder().password(hashPassword(userUpdate.getPassword(), userId)).build(),
                 newEmailVerified).getUser();
         onCredentialsUpdated(project, user, userUpdate.getEmail(), userUpdate.getPassword(), newEmailVerified);
+        onProfileUpdated(user, userUpdated);
 
         return userUpdated.toUserMe(project.getIntercomEmailToIdentityFun(), sanitizer);
     }
@@ -771,7 +833,8 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
     }
 
     private boolean isEmailChanged(UserModel user, String email) {
-        return email != null && !email.equals(Strings.nullToEmpty(user.getEmail()));
+        // Another spelling is the same mailbox
+        return email != null && !EmailUtil.isSameAddress(email, user.getEmail());
     }
 
     /**
@@ -847,6 +910,17 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         }
     }
 
+    private void onProfileUpdated(UserModel user, UserModel userUpdated) {
+        if (!Strings.isNullOrEmpty(user.getPicUrl()) && Strings.isNullOrEmpty(userUpdated.getPicUrl())) {
+            try {
+                contentStore.deleteProfilePics(user.getProjectId(), ImmutableList.of(user.getUserId()));
+            } catch (Exception ex) {
+                log.warn("Failed to delete removed profile picture of user {} in project {}", user.getUserId(), user.getProjectId(), ex);
+            }
+        }
+        authorUpdater.onUserUpdated(user, userUpdated);
+    }
+
     private boolean isWithinEmailChangeCooldown(Instant lastChange) {
         return lastChange != null
                 && !lastChange.plus(config.sendOnEmailChangedEmailIfLastChangeGreaterThan()).isBefore(Instant.now());
@@ -870,13 +944,14 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
 
         if (userUpdateAdmin.getTransactionCreate() != null) {
             assertCreditAmountInRange(userUpdateAdmin.getTransactionCreate().getAmount());
-            TransactionModel transaction = voteStore.balanceAdjustTransaction(
+            TransactionModel transaction = voteStore.balanceAdjust(
                     projectId,
                     userId,
                     userUpdateAdmin.getTransactionCreate().getAmount(),
                     Optional.ofNullable(Strings.emptyToNull(userUpdateAdmin.getTransactionCreate().getSummary())).orElse("Admin adjustment"),
                     Optional.empty());
-            UserModel userWithBalance = userStore.updateUserBalance(projectId, userId, userUpdateAdmin.getTransactionCreate().getAmount(), Optional.empty()).getUser();
+            userStore.indexUserBalance(projectId, userId);
+            UserModel userWithBalance = user.toBuilder().balance(user.getBalance() + transaction.getAmount()).build();
             notificationService.onCreditChanged(project.getVersionedConfigAdmin().getConfig(), userWithBalance, transaction);
         }
         boolean isAccessRevoked = false;
@@ -900,6 +975,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             userStore.admitImportedUser(projectId, userId);
         }
         onCredentialsUpdated(project, user, userUpdateAdmin.getEmail(), userUpdateAdmin.getPassword(), false);
+        onProfileUpdated(user, userUpdated);
         if (isAccessRevoked) {
             notificationService.onModInvite(project.getVersionedConfigAdmin().getConfig(), userUpdated);
         }

@@ -10,6 +10,8 @@ import org.mockito.Mockito;
 
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
 
@@ -31,9 +33,12 @@ public class AuthCookieImplTest {
                 .getInstance(AuthCookieImpl.class);
     }
 
-    private HttpServletRequest request() {
+    private HttpServletRequest request(String... cookieNames) {
         HttpServletRequest request = Mockito.mock(HttpServletRequest.class);
         Mockito.when(request.getServerName()).thenReturn(SERVER_NAME);
+        Mockito.when(request.getHeaders("Cookie")).thenAnswer(call -> Collections.enumeration(Arrays.stream(cookieNames)
+                .map(name -> name + "=value")
+                .collect(Collectors.toList())));
         return request;
     }
 
@@ -116,7 +121,7 @@ public class AuthCookieImplTest {
     public void legacyCleanUpPrecedesSessionCookieSoItCannotDeleteIt() {
         for (boolean secure : new boolean[]{false, true}) {
             HttpServletResponse response = Mockito.mock(HttpServletResponse.class);
-            create(secure).setAuthCookie(request(), response, "cf_usr_auth_proj", "sessord", 4102444800L);
+            create(secure).setAuthCookie(request("cf_usr_auth_proj"), response, "cf_usr_auth_proj", "sessord", 4102444800L);
 
             List<String> headers = setCookieHeaders(response);
             assertEquals(headers.toString(), secure ? 3 : 2, headers.size());
@@ -133,9 +138,17 @@ public class AuthCookieImplTest {
     }
 
     @Test
+    public void nothingIsExpiredWithoutLegacyCookie() {
+        HttpServletResponse response = Mockito.mock(HttpServletResponse.class);
+        create(true).setAuthCookie(request("other", "__Host-cf_usr_auth_proj"), response, "cf_usr_auth_proj", "sess123", 4102444800L);
+
+        assertEquals(1, setCookieHeaders(response).size());
+    }
+
+    @Test
     public void legacyDomainWideCookieIsExpiredOnSet() {
         HttpServletResponse response = Mockito.mock(HttpServletResponse.class);
-        create(true).setAuthCookie(request(), response, ACCOUNT_AUTH_COOKIE_NAME, "sess123", 4102444800L);
+        create(true).setAuthCookie(request("x", ACCOUNT_AUTH_COOKIE_NAME), response, ACCOUNT_AUTH_COOKIE_NAME, "sess123", 4102444800L);
 
         List<String> legacy = setCookieHeaders(response).stream()
                 .filter(h -> h.startsWith(ACCOUNT_AUTH_COOKIE_NAME + "=;"))
@@ -148,7 +161,7 @@ public class AuthCookieImplTest {
     @Test
     public void unsetExpiresBothHostOnlyAndLegacyCookies() {
         HttpServletResponse response = Mockito.mock(HttpServletResponse.class);
-        create(true).unsetAuthCookie(request(), response, ACCOUNT_AUTH_COOKIE_NAME);
+        create(true).unsetAuthCookie(request(ACCOUNT_AUTH_COOKIE_NAME), response, ACCOUNT_AUTH_COOKIE_NAME);
 
         List<String> headers = setCookieHeaders(response);
         assertEquals(2, headers.size());

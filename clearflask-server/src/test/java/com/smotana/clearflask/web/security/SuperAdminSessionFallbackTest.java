@@ -144,6 +144,19 @@ public class SuperAdminSessionFallbackTest {
         f.filter.filter(verifyRequest); verify(verifyRequest, never()).abortWith(any());
     }
 
+    @Test
+    public void superAdminLoggedInAsPendingAccountIsNotBlocked() throws Exception {
+        Fixture f = new Fixture();
+        f.session(AccountResource.SUPER_ADMIN_AUTH_COOKIE_NAME, SUPER_SESSION, "owner", SUPER_EMAIL);
+        f.session(AccountResource.ACCOUNT_AUTH_COOKIE_NAME, REGULAR_SESSION, "pending", "pending@example.com");
+        when(f.verification.requiresVerification(any())).thenReturn(true);
+        ContainerRequestContext request = f.request("v1/admin/account/superadmin/login-as");
+        f.filter.filter(request);
+        verify(request, never()).abortWith(any());
+        // Nobody has proven the address
+        verify(f.verification, never()).onAdmitted(any());
+    }
+
     @Test public void pendingApiKeyCannotBypassMandatoryGateOrGainSuperRole() throws Exception {
         Fixture f = new Fixture();
         AccountStore.Account account = mock(AccountStore.Account.class);

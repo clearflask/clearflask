@@ -1724,7 +1724,8 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         AccountAdmin result = account.toAccountAdmin(intercomUtil, chatwootUtil, planStore, cfSso, superAdminPredicate);
         AccountAdmin.AccountAdminBuilder builder = result.toBuilder()
                 .emailVerified(Boolean.TRUE.equals(account.getEmailVerified()))
-                .emailVerificationRequired(adminEmailVerification.requiresVerification(account))
+                // A super admin logged in as this account is let in regardless, see AuthenticationFilter
+                .emailVerificationRequired(!isSuperAdmin() && adminEmailVerification.requiresVerification(account))
                 .emailVerificationMode(AccountAdmin.EmailVerificationModeEnum.valueOf(adminEmailVerification.mode().name().toUpperCase(java.util.Locale.ROOT)));
         if (Boolean.FALSE.equals(account.getEmailVerified())) {
             // These all vouch for ownership of the email address

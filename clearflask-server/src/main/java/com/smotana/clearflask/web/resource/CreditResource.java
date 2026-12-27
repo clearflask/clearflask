@@ -63,17 +63,20 @@ public class CreditResource extends AbstractResource implements CreditApi, Credi
                         Optional.ofNullable(Strings.emptyToNull(creditIncome.getEmail())),
                         Optional.ofNullable(Strings.emptyToNull(creditIncome.getName())),
                         false));
-        TransactionModel transaction = voteStore.balanceAdjustTransaction(
+        TransactionModel transaction = voteStore.balanceAdjust(
                 projectId,
                 user.getUserId(),
                 creditIncome.getAmount(),
                 Optional.ofNullable(Strings.emptyToNull(creditIncome.getSummary())).orElse("Automatic income"),
                 Optional.of(creditIncome.getTransactionId()));
-        userStore.updateUserBalance(projectId, user.getUserId(), creditIncome.getAmount(), Optional.empty());
+        userStore.indexUserBalance(projectId, user.getUserId());
         ConfigAdmin configAdmin = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"))
                 .getVersionedConfigAdmin().getConfig();
-        notificationService.onCreditChanged(configAdmin, user, transaction);
+        notificationService.onCreditChanged(
+                configAdmin,
+                user.toBuilder().balance(user.getBalance() + creditIncome.getAmount()).build(),
+                transaction);
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE})

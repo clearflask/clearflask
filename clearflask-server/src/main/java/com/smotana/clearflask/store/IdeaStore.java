@@ -16,6 +16,7 @@ import com.smotana.clearflask.web.security.Sanitizer;
 import io.dataspray.singletable.DynamoTable;
 import lombok.*;
 
+import javax.annotation.Nullable;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
@@ -99,6 +100,14 @@ public interface IdeaStore {
     IdeaAndIndexingFuture updateIdea(String projectId, String ideaId, IdeaUpdate ideaUpdate);
 
     IdeaAndIndexingFuture updateIdea(String projectId, String ideaId, IdeaUpdateAdmin ideaUpdateAdmin, Optional<UserModel> responseAuthor);
+
+    /**
+     * Posts and responses keep a copy of the author's name and picture. Updates those written by the given users, null
+     * clears it. Returns once all are updated.
+     *
+     * @param newUserIds By the id of the user, the id to refer to the author by from now on. The same one to keep it.
+     */
+    void updateAuthor(String projectId, ImmutableMap<String, String> newUserIds, @Nullable String name, @Nullable String pic, @Nullable String picUrl);
 
     IdeaAndIndexingFuture voteIdea(String projectId, String ideaId, String userId, VoteValue vote);
 

@@ -1597,6 +1597,11 @@ components:
                         $ref: 'api-user.yaml#/components/schemas/UserMeWithBalance'
                       isExternal:
                         type: boolean
+                      isSignInPending:
+                        type: boolean
+                        description: |
+                          True if there are too many projects to sign in to all of them at once. Bind to the project to sign
+                          in before acting as the user.
 /project/admin:
   post:
     operationId: projectCreateAdmin

@@ -21,6 +21,30 @@ test.each([
   expect(convos()).toEqual({});
 });
 
+test('opening a project signs in to it only if it was left out', async () => {
+  ServerAdmin.instance = undefined;
+  const admin = ServerAdmin.get();
+  const config = { config: { slug: 'slug' } };
+  admin.getStore().dispatch({
+    type: Admin.configGetAllAndUserBindAllAdminActionStatus.Fulfilled,
+    meta: { request: {} },
+    payload: { byProjectId: { signedIn: { config }, pending: { config, isSignInPending: true } } },
+  } as any);
+  const userBindSlug = jest.fn().mockRejectedValueOnce(new Error('expected')).mockResolvedValue({});
+  const server = { dispatch: async () => ({ userBindSlug }) };
+  admin.projects['signedIn'] = { server } as any;
+  admin.projects['pending'] = { server } as any;
+
+  await admin.signInIfPending('signedIn');
+  await admin.signInIfPending('missing');
+  expect(userBindSlug).not.toHaveBeenCalled();
+  await admin.signInIfPending('pending');
+  await admin.signInIfPending('pending');
+  await admin.signInIfPending('pending');
+  expect(userBindSlug).toHaveBeenCalledTimes(2);
+  expect(userBindSlug).toHaveBeenLastCalledWith({ slug: 'slug', userBind: {} });
+});
+
 describe('account changes without an explicit sign out', () => {
   const admin = () => ServerAdmin.get();
   const dispatch = (type: string, payload: any) => admin().getStore().dispatch({ type, payload, meta: { request: { projectId: 'project', accountBindAdmin: {} } } } as any);

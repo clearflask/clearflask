@@ -14,6 +14,7 @@ import com.smotana.clearflask.api.model.ContentUploadResponse;
 import com.smotana.clearflask.core.image.ImageNormalization;
 import com.smotana.clearflask.core.image.ImageNormalization.Image;
 import com.smotana.clearflask.security.limiter.Limit;
+import com.smotana.clearflask.core.AuthorUpdater;
 import com.smotana.clearflask.store.ContentStore;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.web.ApiException;
@@ -58,6 +59,8 @@ public class ContentResource extends AbstractResource implements ContentApi, Con
     private ImageNormalization imageNormalization;
     @Inject
     private UserStore userStore;
+    @Inject
+    private AuthorUpdater authorUpdater;
 
     @Limit(requiredPermits = 1)
     @Override
@@ -131,10 +134,17 @@ public class ContentResource extends AbstractResource implements ContentApi, Con
                 fileName);
 
         // Update user profile with pic type and URL
-        userStore.updateUser(projectId, userId, com.smotana.clearflask.api.model.UserUpdate.builder()
+        UserStore.UserModel user = userStore.updateUser(projectId, userId, com.smotana.clearflask.api.model.UserUpdate.builder()
                 .pic("uploaded")
                 .picUrl(signedUrl)
-                .build());
+                .build()).getUser();
+        try {
+            // Posts and comments may still refer to a previous picture of another type
+            contentStore.deleteProfilePicsExcept(projectId, userId, contentType);
+        } catch (Exception ex) {
+            log.warn("Failed to delete previous profile picture of user {} in project {}", userId, projectId, ex);
+        }
+        authorUpdater.onUserUpdated(user);
 
         return signedUrl;
     }
