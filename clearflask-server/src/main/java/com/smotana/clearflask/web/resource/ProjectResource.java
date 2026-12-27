@@ -108,6 +108,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
@@ -127,6 +128,12 @@ import static com.smotana.clearflask.web.resource.UserResource.USER_AUTH_COOKIE_
 @Singleton
 @Path(Application.RESOURCE_VERSION)
 public class ProjectResource extends AbstractResource implements ProjectApi, ProjectAdminApi {
+
+    /** Headers of a response and of requests that follow are both limited to 8KB by default */
+    @VisibleForTesting
+    static final int NEW_SESSIONS_PER_RESPONSE_MAX = 30;
+    @VisibleForTesting
+    static final int USER_COOKIES_MAX = 60;
 
     public interface Config {
         @DefaultValue("100")
@@ -348,6 +355,8 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         }
 
         ImmutableMap<String, Cookie> cookies = CookieHeader.parse(headers.getRequestHeader(HttpHeaders.COOKIE));
+        AtomicInteger newSessionsLeft = new AtomicInteger(Math.min(NEW_SESSIONS_PER_RESPONSE_MAX,
+                USER_COOKIES_MAX - (int) cookies.keySet().stream().filter(name -> name.contains(USER_AUTH_COOKIE_NAME_PREFIX)).count()));
         ImmutableMap<String, ConfigAndBindAllResultByProjectId> byProjectId = projects.stream().collect(ImmutableMap.toImmutableMap(
                 Project::getProjectId,
                 project -> new ConfigAndBindAllResultByProjectId(
@@ -358,6 +367,9 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                                 .filter(user -> ProjectAccess.isAdmitted(project, user))
                                 .orElseGet(() -> {
                                     UserModel user = userStore.accountCreateOrGet(project.getProjectId(), account);
+                                    if (newSessionsLeft.getAndDecrement() <= 0) {
+                                        return user;
+                                    }
                                     UserStore.UserSession session = userStore.createSession(user,
                                             Instant.now().plus(configUserResource.sessionExpiry()).getEpochSecond(),
                                             authCookie.isHostCookie(USER_AUTH_COOKIE_NAME_PREFIX + project.getProjectId()));

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.web.security;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
@@ -18,6 +19,10 @@ import lombok.extern.slf4j.Slf4j;
 import javax.inject.Singleton;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
+import javax.ws.rs.core.HttpHeaders;
+import java.util.Collections;
+import java.util.Enumeration;
+import java.util.List;
 
 /**
  * Issues session cookies.
@@ -119,6 +124,10 @@ public class AuthCookieImpl implements AuthCookie {
      * TODO Remove a few releases after this shipped.
      */
     private void expireLegacyDomainCookie(HttpServletRequest request, HttpServletResponse response, String cookieName) {
+        // Signing in to many projects at once would otherwise exceed the limit on the size of response headers
+        if (!CookieHeader.parse(cookieHeaders(request)).containsKey(cookieName)) {
+            return;
+        }
         RealCookie.builder()
                 .name(cookieName)
                 .value("")
@@ -143,6 +152,11 @@ public class AuthCookieImpl implements AuthCookie {
                     .build()
                     .addToResponse(response);
         }
+    }
+
+    private static List<String> cookieHeaders(HttpServletRequest request) {
+        Enumeration<String> headers = request.getHeaders(HttpHeaders.COOKIE);
+        return headers == null ? ImmutableList.of() : Collections.list(headers);
     }
 
     public static Module module() {
