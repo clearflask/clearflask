@@ -94,6 +94,10 @@ export class Server {
       if (!isProd()) {
         console.trace('Dispatch error: ', msg, response);
       }
+      if (response && response.status === 403 && msg?.meta?.suppressForbiddenError) {
+        ServerAdmin.get().onForbidenAttemptRebind();
+        throw response;
+      }
       try {
         if (response && response.status === 429 && response.headers && response.headers.has && response.headers.has('x-cf-challenge')) {
           const challengeSubscriber = Object.values(challengeSubscribers)[0];
@@ -180,9 +184,8 @@ export class Server {
 
   isModOrAdminLoggedIn(): boolean {
     if (ServerAdmin.get().isAdminLoggedIn()) return true;
-    const state = this.store.getState();
-    return state.users.loggedIn.status === Status.FULFILLED
-      && !!state.users.loggedIn.user?.isMod;
+    // Regardless of status, binding again must not close what a moderator is editing
+    return !!this.store.getState().users.loggedIn.user?.isMod;
   }
 
   dispatch(props: DispatchProps = {}): Promise<Client.Dispatcher> {
@@ -193,6 +196,24 @@ export class Server {
   dispatchAdmin(props: DispatchProps = {}): Promise<Admin.Dispatcher> {
     this.clearDebounceIfUserChanged();
     return Server.__dispatch(props, this.dispatcherAdmin, this.dispatchDebounceCache);
+  }
+
+  /**
+   * Moderator endpoints are refused on a lapsed plan or after a demotion, where the same person can still do what any
+   * other user can. If userCall is set, it is then used instead.
+   */
+  async dispatchAdminOrUser<T>(
+    adminCall: (dispatcher: Admin.Dispatcher, metaExtra?: any) => Promise<T>,
+    userCall?: (dispatcher: Client.Dispatcher) => Promise<T>,
+  ): Promise<T> {
+    const dispatcherAdmin = await this.dispatchAdmin();
+    if (!userCall) return adminCall(dispatcherAdmin);
+    try {
+      return await adminCall(dispatcherAdmin, { suppressForbiddenError: true });
+    } catch (e) {
+      if ((e as any)?.status !== 403) throw e;
+    }
+    return userCall(await this.dispatch());
   }
 
   /** Another user may get a different response to the same call */

@@ -498,6 +498,34 @@ export const PostEditDescriptionInline = (props: {
   );
 }
 
+/** An upload ends before the debounced value with its image is passed on, only then it can be saved */
+const useUploadingUntilChanged = (props: {
+  onAboutToChange?: () => void;
+  onChange: (value: string) => void;
+  onUploadingChange?: (isUploading: boolean) => void;
+}) => {
+  const isChangePending = useRef<boolean>(false);
+  const isUploadEndPending = useRef<boolean>(false);
+  return {
+    onAboutToChange: () => {
+      isChangePending.current = true;
+      props.onAboutToChange?.();
+    },
+    onChange: (value: string) => {
+      isChangePending.current = false;
+      props.onChange(value);
+      if (isUploadEndPending.current) {
+        isUploadEndPending.current = false;
+        props.onUploadingChange?.(false);
+      }
+    },
+    onUploadingChange: (isUploading: boolean) => {
+      isUploadEndPending.current = !isUploading && isChangePending.current;
+      if (!isUploadEndPending.current) props.onUploadingChange?.(isUploading);
+    },
+  };
+}
+
 export const PostEditTitle = (props: {
   value?: string;
   onAboutToChange?: () => void;
@@ -550,16 +578,17 @@ export const PostEditDescription = (props: {
 }) => {
   const { t } = useTranslation('app');
   const imageUploadRef = useRef<RichEditorImageUpload>(null);
+  const { onAboutToChange, onChange, onUploadingChange } = useUploadingUntilChanged(props);
   const [value, setValue] = useDebounceProp<string | undefined>(
     props.value,
-    newValue => props.onChange(newValue === undefined ? '' : newValue),
-    () => props.onAboutToChange?.());
+    newValue => onChange(newValue === undefined ? '' : newValue),
+    onAboutToChange);
   return (
     <>
       <RichEditor
         autoFocusAndSelect
         uploadImage={(file) => imageUploadRef.current!.uploadImage(file)}
-        onUploadingChange={props.onUploadingChange}
+        onUploadingChange={onUploadingChange}
         projectId={props.server.getProjectId()}
         variant='outlined'
         size='small'
@@ -667,10 +696,11 @@ export const PostEditResponse = (props: {
 }) => {
   const { t } = useTranslation('app');
   const imageUploadRef = useRef<RichEditorImageUpload>(null);
+  const { onAboutToChange, onChange, onUploadingChange } = useUploadingUntilChanged(props);
   const [value, setValue] = useDebounceProp<string | undefined>(
     props.value,
-    newValue => props.onChange(newValue === undefined ? '' : newValue),
-    () => props.onAboutToChange?.());
+    newValue => onChange(newValue === undefined ? '' : newValue),
+    onAboutToChange);
 
   return (
     <>
@@ -678,7 +708,7 @@ export const PostEditResponse = (props: {
         component={!!props.bare ? BareTextField : undefined}
         autoFocusAndSelect={props.autoFocusAndSelect !== false}
         uploadImage={(file) => imageUploadRef.current!.uploadImage(file)}
-        onUploadingChange={props.onUploadingChange}
+        onUploadingChange={onUploadingChange}
         projectId={props.server.getProjectId()}
         variant='outlined'
         size='small'
@@ -846,7 +876,7 @@ export const CategoryTagsSelectable = (
   isModOrAdminLoggedIn?: boolean,
 ): boolean => !!category?.tagging.tagGroups?.some(g => g.userSettable || !!isModOrAdminLoggedIn)
 
-/** On a lapsed plan moderators can still edit their own post as any other user can, but only through the same endpoint */
+/** Whether any other user could make the same update to an own post */
 const isOwnPostTextUpdate = (server: Server, ideaId: string, update: Client.IdeaUpdate | Admin.IdeaUpdateAdmin): boolean => {
   if (ServerAdmin.get().isAdminLoggedIn()) return false;
   const state = server.getStore().getState();
@@ -863,17 +893,18 @@ export const postSave = (
   onSaved: () => void,
   onFailure: () => void,
 ) => {
-  (server.isModOrAdminLoggedIn() && !isOwnPostTextUpdate(server, ideaId, update)
-    ? server.dispatchAdmin().then(d => d.ideaUpdateAdmin({
+  const updateAsUser = (dispatcher: Client.Dispatcher) => dispatcher.ideaUpdate({
+    projectId: server.getProjectId(),
+    ideaId,
+    ideaUpdate: update as Client.IdeaUpdate,
+  });
+  (server.isModOrAdminLoggedIn()
+    ? server.dispatchAdminOrUser<Client.Idea | Admin.Idea>((dispatcher, metaExtra) => dispatcher.ideaUpdateAdmin({
       projectId: server.getProjectId(),
       ideaId,
       ideaUpdateAdmin: update,
-    }))
-    : server.dispatch().then(d => d.ideaUpdate({
-      projectId: server.getProjectId(),
-      ideaId,
-      ideaUpdate: update as Client.IdeaUpdate,
-    })))
+    }, metaExtra), isOwnPostTextUpdate(server, ideaId, update) ? updateAsUser : undefined)
+    : server.dispatch().then(updateAsUser))
     .then(idea => onSaved())
     .catch(e => onFailure())
 }

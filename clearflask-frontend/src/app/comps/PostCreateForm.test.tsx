@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Matus Faro <matus@matus.io>
 // SPDX-License-Identifier: Apache-2.0
 import * as Admin from '../../api/admin';
+import { Server } from '../../api/server';
 import { getCategoryOptions, PostCreateForm, PostLinksMax } from './PostCreateForm';
 
 const submit = async (draft: Partial<Admin.IdeaDraftAdmin>) => {
@@ -11,6 +12,7 @@ const submit = async (draft: Partial<Admin.IdeaDraftAdmin>) => {
       getProjectId: () => 'project',
       isModOrAdminLoggedIn: () => true,
       dispatchAdmin: async () => ({ ideaCreateAdmin }),
+      dispatchAdminOrUser: Server.prototype.dispatchAdminOrUser,
     },
   } as any);
   form.setState = jest.fn();
@@ -83,6 +85,7 @@ const createForm = (props: any = {}, isMod = true) => {
       isModOrAdminLoggedIn: () => isMod,
       dispatch: async () => ({ ideaCreate }),
       dispatchAdmin: async () => ({ ideaCreateAdmin }),
+      dispatchAdminOrUser: Server.prototype.dispatchAdminOrUser,
     },
     ...props,
   } as any);
@@ -164,20 +167,50 @@ test('tag error does not outlive its category', () => {
   expect(externalSubmit).toHaveBeenLastCalledWith(expect.any(Function));
 });
 
-test('moderator posts as any other user unless moderator fields are used', async () => {
-  const isAdminUsed = async (draftUpdate: any, props: any = {}) => {
+test('moderator posts through the moderator endpoint, tag rules of other users do not apply', async () => {
+  const internal = { userSettable: false, minRequired: 1, tagIds: ['a-modtag'] };
+  const categories = [{ ...category('a'), tagging: { ...category('a').tagging, tagGroups: [{ userSettable: true, tagIds: ['a-tag'] }, internal] } }];
+  const { form, draft, ideaCreate, ideaCreateAdmin } = createForm({ categories, adminControlsDefaultVisibility: 'hidden' });
+  await form.createSubmit({ ...draft(), title: 'Title', tagIds: ['a-tag'] });
+  expect(ideaCreateAdmin).toHaveBeenCalledTimes(1);
+  expect(ideaCreate).not.toHaveBeenCalled();
+});
+
+test('moderator refused by the moderator endpoint posts as any other user unless moderator fields are used', async () => {
+  const isPostedAsUser = async (draftUpdate: any, props: any = {}, status = 403) => {
     const { form, draft, ideaCreate, ideaCreateAdmin } = createForm(props);
-    await form.createSubmit({ ...draft(), title: 'Title', ...draftUpdate });
-    expect(ideaCreate.mock.calls.length + ideaCreateAdmin.mock.calls.length).toBe(1);
-    return !!ideaCreateAdmin.mock.calls.length;
+    ideaCreateAdmin.mockRejectedValue({ status });
+    const isPosted = await form.createSubmit({ ...draft(), title: 'Title', ...draftUpdate }).then(() => true, e => {
+      expect(e).toEqual({ status });
+      return false;
+    });
+    expect(ideaCreateAdmin).toHaveBeenCalledTimes(1);
+    expect(ideaCreate).toHaveBeenCalledTimes(isPosted ? 1 : 0);
+    return isPosted;
   };
-  expect(await isAdminUsed({})).toBe(false);
-  expect(await isAdminUsed({ statusId: 'open', tagIds: ['a-tag'] })).toBe(false);
-  expect(await isAdminUsed({ statusId: 'planned' })).toBe(true);
-  expect(await isAdminUsed({ tagIds: ['a-modtag'] })).toBe(true);
-  expect(await isAdminUsed({ authorUserId: 'customer' })).toBe(true);
-  expect(await isAdminUsed({ visibility: Admin.IdeaVisibility.Private })).toBe(true);
-  expect(await isAdminUsed({ notifySubscribers })).toBe(true);
-  expect(await isAdminUsed({ linkedFromPostIds: ['x'] })).toBe(true);
-  expect(await isAdminUsed({}, { categories: [{ ...category('a'), userCreatable: false }] })).toBe(true);
+  expect(await isPostedAsUser({})).toBe(true);
+  expect(await isPostedAsUser({}, {}, 400)).toBe(false);
+  expect(await isPostedAsUser({ statusId: 'open', tagIds: ['a-tag'] })).toBe(true);
+  expect(await isPostedAsUser({ statusId: 'planned' })).toBe(false);
+  expect(await isPostedAsUser({ tagIds: ['a-modtag'] })).toBe(false);
+  expect(await isPostedAsUser({ authorUserId: 'customer' })).toBe(false);
+  expect(await isPostedAsUser({ visibility: Admin.IdeaVisibility.Private })).toBe(false);
+  expect(await isPostedAsUser({ notifySubscribers })).toBe(false);
+  expect(await isPostedAsUser({ linkedFromPostIds: ['x'] })).toBe(false);
+  expect(await isPostedAsUser({}, { categories: [{ ...category('a'), userCreatable: false }] })).toBe(false);
+});
+
+test('saving a draft includes a change that is still being passed on', async () => {
+  const { form, draft } = createForm({ onDraftCreated: jest.fn(), defaultTitle: 'Title' });
+  form.draftSave = jest.fn();
+  form.setState({ draftFieldTitle: 'Edited' });
+  const description = () => (form.renderEditDescription(draft()) as any).props;
+  description().onAboutToChange();
+  const anchor = (form.renderButtonSaveDraft() as any).props.children;
+  const click = anchor.props.children(jest.fn(), false, undefined).props.onClick();
+  await Promise.resolve();
+  expect(form.draftSave).not.toHaveBeenCalled();
+  description().onChange('<img src="uploaded">');
+  await click;
+  expect(form.draftSave).toHaveBeenCalledWith(expect.objectContaining({ title: 'Edited', description: '<img src="uploaded">' }));
 });

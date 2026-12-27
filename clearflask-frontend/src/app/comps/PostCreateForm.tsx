@@ -319,7 +319,7 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
     const editNotifyTitle = this.renderEditNotifyTitle(draft, selectedCategory, { className: this.props.classes.createFormField });
     const editNotifyBody = this.renderEditNotifyBody(draft, selectedCategory, { className: this.props.classes.createFormField });
     const buttonDiscard = this.renderButtonDiscard();
-    const buttonDraftSave = this.renderButtonSaveDraft(draft);
+    const buttonDraftSave = this.renderButtonSaveDraft();
     const buttonSubmit = this.renderButtonSubmit(draft, enableSubmit);
 
     return (
@@ -497,7 +497,7 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
     const viewLinks = this.renderViewLinks(draft);
     const buttonLink = this.renderButtonLink();
     const buttonDiscard = this.renderButtonDiscard();
-    const buttonDraftSave = this.renderButtonSaveDraft(draft);
+    const buttonDraftSave = this.renderButtonSaveDraft();
     const buttonSubmit = this.renderButtonSubmit(draft, enableSubmit);
 
     return (
@@ -1000,7 +1000,6 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
   }
 
   renderButtonSaveDraft(
-    draft: Partial<Admin.IdeaDraftAdmin>,
     SubmitButtonProps?: Partial<React.ComponentProps<typeof SubmitButton>>,
   ): React.ReactNode | null {
     if (!this.props.onDraftCreated) return null;
@@ -1017,9 +1016,11 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
               variant='text'
               disabled={!hasAnyChanges || !!this.state.isUploading}
               isSubmitting={this.state.isSubmitting}
-              onClick={e => {
-                this.draftSave(draft);
+              onClick={async e => {
                 next();
+                await this.stateAwait.waitFor();
+                const combined = this.combineDraft();
+                if (combined) this.draftSave(combined[0]);
               }}
               {...SubmitButtonProps}
             >
@@ -1156,8 +1157,18 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
     this.setState({ isSubmitting: true });
     var idea: Client.Idea | Admin.Idea;
     try {
-      if (this.isAdminCreateNeeded(draft)) {
-        idea = await (await this.props.server.dispatchAdmin()).ideaCreateAdmin({
+      const createAsUser = (dispatcher: Client.Dispatcher) => dispatcher.ideaCreate({
+        projectId: this.props.server.getProjectId(),
+        ideaCreate: {
+          authorUserId: draft.authorUserId!,
+          title: draft.title!,
+          description: draft.description,
+          categoryId: draft.categoryId!,
+          tagIds: draft.tagIds || [],
+        },
+      });
+      if (this.props.server.isModOrAdminLoggedIn()) {
+        idea = await this.props.server.dispatchAdminOrUser<Client.Idea | Admin.Idea>((dispatcher, metaExtra) => dispatcher.ideaCreateAdmin({
           projectId: this.props.server.getProjectId(),
           deleteDraftId: this.props.draftId,
           ideaCreateAdmin: {
@@ -1172,18 +1183,9 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
             coverImg: draft.coverImg,
             visibility: draft.visibility,
           },
-        });
+        }, metaExtra), this.isModeratorDraft(draft) ? undefined : createAsUser);
       } else {
-        idea = await (await this.props.server.dispatch()).ideaCreate({
-          projectId: this.props.server.getProjectId(),
-          ideaCreate: {
-            authorUserId: draft.authorUserId!,
-            title: draft.title!,
-            description: draft.description,
-            categoryId: draft.categoryId!,
-            tagIds: draft.tagIds || [],
-          },
-        });
+        idea = await createAsUser(await this.props.server.dispatch());
       }
     } catch (e) {
       this.setState({
@@ -1200,9 +1202,8 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
     return idea.ideaId;
   }
 
-  /** On a lapsed plan moderators can still do what any other user can, but only through the same endpoint */
-  isAdminCreateNeeded(draft: Partial<Admin.IdeaDraftAdmin>): boolean {
-    if (!this.props.server.isModOrAdminLoggedIn()) return false;
+  /** Whether any other user could not submit the same post */
+  isModeratorDraft(draft: Partial<Admin.IdeaDraftAdmin>): boolean {
     const category = this.props.categories?.find(c => c.categoryId === draft.categoryId);
     return !category?.userCreatable
       || !!this.props.draftId

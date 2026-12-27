@@ -51,6 +51,37 @@ test('user is kept while binding again and removed if it is no longer signed in'
   expect(state().users.loggedIn).toEqual({ status: Status.FULFILLED });
 });
 
+test('moderator remains one while binding again', () => {
+  const { server, dispatch } = setup();
+  expect(server.isModOrAdminLoggedIn()).toBe(false);
+  dispatch(Client.userBindSlugActionStatus.Fulfilled, {}, { user: { userId: 'mod', isMod: true } });
+  for (const type of [Client.userBindSlugActionStatus.Pending, Client.userBindSlugActionStatus.Rejected, Client.userBindSlugActionStatus.Pending]) {
+    dispatch(type, {});
+    expect(server.isModOrAdminLoggedIn()).toBe(true);
+  }
+  dispatch(Client.userBindSlugActionStatus.Fulfilled, {}, { user: { userId: 'mod', isMod: false } });
+  expect(server.isModOrAdminLoggedIn()).toBe(false);
+});
+
+test('refused moderator call only shows an error if there is no other call to use', async () => {
+  const { server } = setup();
+  const onError = jest.fn();
+  const unsubscribe = Server._subscribeToErrors(onError);
+  const rebind = jest.spyOn(ServerAdmin.get(), 'onForbidenAttemptRebind').mockImplementation(() => { });
+  const trace = jest.spyOn(console, 'trace').mockImplementation(() => { });
+  server.dispatcherAdmin.apiDelegate.getIdeaAdminApi = () => ({ ideaCreateAdmin: () => Promise.reject({ status: 403 }) }) as any; // eslint-disable-line prefer-promise-reject-errors
+  const create = (userCall?: any) => server.dispatchAdminOrUser<any>((d, metaExtra) => d.ideaCreateAdmin({} as any, metaExtra), userCall);
+  expect(await create(async () => 'created')).toBe('created');
+  expect(onError).not.toHaveBeenCalled();
+  expect(rebind).toHaveBeenCalledTimes(1);
+  await expect(create()).rejects.toEqual({ status: 403 });
+  expect(onError).toHaveBeenCalledTimes(1);
+  expect(rebind).toHaveBeenCalledTimes(2);
+  unsubscribe?.();
+  rebind.mockRestore();
+  trace.mockRestore();
+});
+
 test('a debounced call is repeated for another user', async () => {
   const { server, dispatch } = setup();
   const ideaGet = jest.fn().mockImplementation(async () => ({}));
