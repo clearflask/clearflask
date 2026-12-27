@@ -85,6 +85,8 @@ public class UserBindUtil {
             Optional<UserModel> tokenUserOpt = (EmailChangeRecovery.isRecovery(authTokenOpt.get())
                     ? EmailChangeRecovery.use(tokenVerifyStore, projectId, authTokenOpt.get())
                     .flatMap(userId -> userStore.getUser(projectId, userId))
+                    // Since signed in through a provider, which is how the owner gets back in
+                    .filter(user -> Strings.isNullOrEmpty(user.getSsoGuid()))
                     : userStore.verifyToken(authTokenOpt.get()))
                     // All projects share the signing key, a token is only good for the project it was issued for
                     .filter(tokenUser -> projectId.equals(tokenUser.getProjectId()));

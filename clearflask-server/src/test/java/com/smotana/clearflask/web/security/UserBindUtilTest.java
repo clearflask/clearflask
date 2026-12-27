@@ -60,6 +60,19 @@ public class UserBindUtilTest {
         verify(userStore, never()).verifyToken(any());
     }
 
+    @Test
+    public void emailChangeRecoveryIsRefusedOnceLinkedToProvider() throws Exception {
+        UserModel user = mock(UserModel.class);
+        when(user.getProjectId()).thenReturn("mine");
+        when(user.getUserId()).thenReturn("user");
+        when(user.getSsoGuid()).thenReturn("guid");
+        when(userStore.getUser("mine", "user")).thenReturn(Optional.of(user));
+        when(tokenVerifyStore.useToken("token", "userEmailChangeRecovery/mine/user")).thenReturn(true);
+
+        assertEquals(Optional.empty(), bind("mine", "emailchange.user.token"));
+        verify(userStore, never()).createSession(any(), anyLong());
+    }
+
     private Optional<UserModel> bind(String projectId) throws Exception {
         return bind(projectId, "token");
     }

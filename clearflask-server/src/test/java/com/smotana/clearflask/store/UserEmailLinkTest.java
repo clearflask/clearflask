@@ -160,6 +160,79 @@ public class UserEmailLinkTest extends AbstractTest {
     }
 
     @Test(timeout = 20_000L)
+    public void linkingRemovesPreviousLoginOfUserWithUnprovenEmail() {
+        for (Boolean emailVerified : new Boolean[]{false, null}) {
+            String suffix = "-" + emailVerified;
+            String email = "victim" + suffix + "@example.com";
+            UserModel existing = createUser("victim", email, "previous" + suffix, emailVerified);
+            UserSession session = createSession(existing);
+            // Integrations must not hide the guid that has to be removed
+            assertEquals(existing, store.createOrGet(projectId, "github" + suffix, Optional.of(email), Optional.empty(), false));
+
+            assertEquals(existing.getUserId(), sso("guid" + suffix, email, null).get().getUserId());
+
+            assertEquals(Optional.empty(), store.getSession(session.getSessionId()));
+            assertEquals(Optional.empty(), store.getUserByIdentifier(projectId, IdentifierType.GUID, "previous" + suffix));
+            assertEquals(Optional.empty(), sso("previous" + suffix, email, false));
+            assertEquals(existing.getUserId(), sso("guid" + suffix, email, null).get().getUserId());
+            // Can still be linked again by a login that proves the email
+            assertEquals(existing.getUserId(), sso("previous" + suffix, email, true).get().getUserId());
+            assertEquals(existing.getUserId(), sso("guid" + suffix, email, null).get().getUserId());
+        }
+    }
+
+    @Test(timeout = 20_000L)
+    public void linkingKeepsPreviousLoginOfUserWithProvenEmail() {
+        UserModel existing = createUser("victim", EMAIL, "previous", true);
+        sso("guid", EMAIL, null);
+        assertEquals(existing.getUserId(), sso("previous", EMAIL, false).get().getUserId());
+    }
+
+    @Test(timeout = 20_000L)
+    public void linkingKeepsAccountOfProject() {
+        ProjectStore.Project project = mock(ProjectStore.Project.class);
+        when(project.isAdmin("account")).thenReturn(true);
+        when(projectStore.getProject(projectId, true)).thenReturn(Optional.of(project));
+        UserModel existing = createUser("teammate", EMAIL, "account", null);
+        sso("guid", EMAIL, true);
+        assertEquals(existing.getUserId(), store.getUserByIdentifier(projectId, IdentifierType.GUID, "account").get().getUserId());
+    }
+
+    @Test(timeout = 20_000L)
+    public void firstLoginResetsAccessWhenLinkedWithoutLogin() {
+        UserModel existing = createUser(false);
+        store.updateUser(projectId, existing.getUserId(), UserUpdate.builder().browserPushToken("push").password("hash").build());
+        UserSession session = createSession(existing);
+        store.createOrGet(projectId, "guid", Optional.of(EMAIL), Optional.empty(), false);
+        // Neither of these prove the email
+        sso("guid", EMAIL, false);
+        sso("guid", "other@example.com", true);
+        assertEquals(Optional.of(session), store.getSession(session.getSessionId()));
+
+        UserModel loggedIn = sso("guid", EMAIL, null).get();
+
+        assertEquals(existing.getUserId(), loggedIn.getUserId());
+        assertEquals(Boolean.TRUE, loggedIn.getEmailVerified());
+        assertNull(loggedIn.getPassword());
+        assertEquals(loggedIn, store.getUser(projectId, existing.getUserId()).get());
+        assertEquals(Optional.empty(), store.getSession(session.getSessionId()));
+        assertEquals(Optional.empty(), store.getUserByIdentifier(projectId, IdentifierType.BROWSER_PUSH, "push"));
+
+        // Only the first time
+        UserSession ownSession = createSession(loggedIn);
+        sso("guid", EMAIL, null);
+        assertEquals(Optional.of(ownSession), store.getSession(ownSession.getSessionId()));
+    }
+
+    @Test(timeout = 20_000L)
+    public void loginKeepsAccessOfUserFromBeforeEmailWasTracked() {
+        UserModel legacy = createUser("legacy", EMAIL, "guid", null);
+        UserSession session = createSession(legacy);
+        assertEquals(Boolean.TRUE, sso("guid", EMAIL, null).get().getEmailVerified());
+        assertEquals(Optional.of(session), store.getSession(session.getSessionId()));
+    }
+
+    @Test(timeout = 20_000L)
     public void ssoTokenThatLinkedRemainsUsable() {
         createUser(false);
         Date issuedAt = new Date(Instant.now().minusSeconds(60).toEpochMilli());

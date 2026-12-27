@@ -18,6 +18,8 @@ import com.smotana.clearflask.util.ProjectUtil;
 import com.smotana.clearflask.web.Application;
 import lombok.extern.slf4j.Slf4j;
 
+import java.util.Optional;
+
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.smotana.clearflask.core.push.NotificationServiceImpl.AUTH_TOKEN_PARAM_NAME;
 
@@ -44,7 +46,7 @@ public class OnEmailChanged {
     @Inject
     private ProjectUtil projectUtil;
 
-    public Email email(ConfigAdmin configAdmin, UserModel user, String oldEmail, String link, String authToken) {
+    public Email email(ConfigAdmin configAdmin, UserModel user, String oldEmail, String link, Optional<String> authTokenOpt) {
         checkArgument(!Strings.isNullOrEmpty(oldEmail));
 
         String subject = config.subjectTemplate();
@@ -65,11 +67,12 @@ public class OnEmailChanged {
         templateHtml = templateHtml.replace("__BUTTON_TEXT__", buttonText);
         templateText = templateText.replace("__BUTTON_TEXT__", buttonText);
 
-        link += "?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
+        String authParam = authTokenOpt.map(authToken -> "?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken).orElse("");
+        link += authParam;
         templateHtml = templateHtml.replace("__BUTTON_URL__", link);
         templateText = templateText.replace("__BUTTON_URL__", link);
 
-        String unsubscribeLink = "https://" + ProjectStore.Project.getHostname(configAdmin, configApp) + "/account?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
+        String unsubscribeLink = "https://" + ProjectStore.Project.getHostname(configAdmin, configApp) + "/account" + authParam;
         templateHtml = templateHtml.replace("__UNSUBSCRIBE_URL__", unsubscribeLink);
         templateText = templateText.replace("__UNSUBSCRIBE_URL__", unsubscribeLink);
 

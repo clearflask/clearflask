@@ -58,11 +58,13 @@ import static com.smotana.clearflask.testutil.HtmlUtil.textToSimpleHtml;
 import static nl.martijndwars.webpush.Utils.ALGORITHM;
 import static nl.martijndwars.webpush.Utils.CURVE;
 import static org.bouncycastle.jce.provider.BouncyCastleProvider.PROVIDER_NAME;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -403,7 +405,8 @@ public class NotificationServiceTest extends AbstractTest {
         service.onEmailChanged(
                 versionedConfigAdmin.getConfig(),
                 user,
-                "oldEmail@email.com");
+                "oldEmail@email.com",
+                true);
 
         Email email = mockEmailService.sent.take();
         log.info("email {}", email);
@@ -412,6 +415,15 @@ public class NotificationServiceTest extends AbstractTest {
         assertFalse(email.getContentHtml(), email.getContentHtml().contains("__"));
         assertFalse(email.getContentText(), email.getContentText().contains("__"));
         assertTrue(email.getContentText(), email.getContentText().contains("authToken=emailchange." + user.getUserId() + ".myRecoveryToken"));
+
+        service.onEmailChanged(versionedConfigAdmin.getConfig(), user, "oldEmail@email.com", false);
+
+        email = mockEmailService.sent.take();
+        assertEquals("oldEmail@email.com", email.getToAddress());
+        assertFalse(email.getContentHtml(), email.getContentHtml().contains("authToken"));
+        assertFalse(email.getContentText(), email.getContentText().contains("authToken"));
+        assertTrue(email.getContentText(), email.getContentText().contains("/account"));
+        verify(this.mockTokenVerifyStore, times(1)).createTokenWithExpiry(any(Duration.class), any());
     }
 
     @Test(timeout = 10_000L)

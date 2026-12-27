@@ -512,7 +512,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
     }
 
     @Override
-    public void onEmailChanged(ConfigAdmin configAdmin, UserModel user, String oldEmail) {
+    public void onEmailChanged(ConfigAdmin configAdmin, UserModel user, String oldEmail, boolean canRecover) {
         if (!config.enabled()) {
             log.debug("Not enabled, skipping");
             return;
@@ -526,10 +526,12 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             checkState(!Strings.isNullOrEmpty(user.getEmail()));
 
             // Tokens issued by the user store stop working once the email is changed, which is what this one recovers from
-            String authToken = EmailChangeRecovery.createAuthToken(tokenVerifyStore, user.getProjectId(), user.getUserId(), config.autoLoginExpiry());
+            Optional<String> authTokenOpt = canRecover
+                    ? Optional.of(EmailChangeRecovery.createAuthToken(tokenVerifyStore, user.getProjectId(), user.getUserId(), config.autoLoginExpiry()))
+                    : Optional.empty();
 
             try {
-                emailService.send(onEmailChanged.email(configAdmin, user, oldEmail, link, authToken));
+                emailService.send(onEmailChanged.email(configAdmin, user, oldEmail, link, authTokenOpt));
             } catch (Exception ex) {
                 log.warn("Failed to send email notification", ex);
             }

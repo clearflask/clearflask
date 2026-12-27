@@ -612,16 +612,18 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
      */
     private void onCredentialsUpdated(Project project, UserModel user, String email, String password) {
         boolean emailChanged = isEmailChanged(user, email);
+        Optional<UserSession> ownSessionOpt = getExtendedPrincipal()
+                .flatMap(ExtendedPrincipal::getAuthenticatedUserSessionOpt)
+                .filter(session -> user.getUserId().equals(session.getUserId()));
         if (emailChanged || password != null) {
-            userStore.revokeSessions(user.getProjectId(), user.getUserId(), getExtendedPrincipal()
-                    .flatMap(ExtendedPrincipal::getAuthenticatedUserSessionOpt)
-                    .filter(session -> user.getUserId().equals(session.getUserId()))
-                    .map(UserSession::getSessionId));
+            userStore.revokeSessions(user.getProjectId(), user.getUserId(), ownSessionOpt.map(UserSession::getSessionId));
         }
         if (emailChanged
                 && !Strings.isNullOrEmpty(user.getEmail())
                 && (user.getEmailLastUpdated() == null || user.getEmailLastUpdated().plus(config.sendOnEmailChangedEmailIfLastChangeGreaterThan()).isBefore(Instant.now()))) {
-            notificationService.onEmailChanged(project.getVersionedConfigAdmin().getConfig(), user, user.getEmail());
+            // An admin may be moving the user off a mailbox that is no longer theirs, don't let it back in
+            boolean canRecover = ownSessionOpt.isPresent() && Strings.isNullOrEmpty(user.getSsoGuid());
+            notificationService.onEmailChanged(project.getVersionedConfigAdmin().getConfig(), user, user.getEmail(), canRecover);
         }
     }
 

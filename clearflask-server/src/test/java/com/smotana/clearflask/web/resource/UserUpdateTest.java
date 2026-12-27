@@ -122,7 +122,7 @@ public class UserUpdateTest {
         resource.userUpdate(PROJECT_ID, "me", UserUpdate.builder().email("new@example.com").build());
         assertEquals("new@example.com", update("me").getEmail());
         verify(userStore).revokeSessions(PROJECT_ID, "me", Optional.of("session"));
-        verify(notificationService).onEmailChanged(any(), any(), eq(OWN_EMAIL));
+        verify(notificationService).onEmailChanged(any(), any(), eq(OWN_EMAIL), eq(true));
     }
 
     @Test
@@ -130,7 +130,7 @@ public class UserUpdateTest {
         loginAs(Role.PROJECT_ADMIN);
         resource.userUpdateAdmin(PROJECT_ID, "other", UserUpdateAdmin.builder().email("new@example.com").build());
         verify(userStore).revokeSessions(PROJECT_ID, "other", Optional.empty());
-        verify(notificationService).onEmailChanged(any(), any(), eq("other@example.com"));
+        verify(notificationService).onEmailChanged(any(), any(), eq("other@example.com"), eq(false));
     }
 
     @Test
@@ -192,6 +192,7 @@ public class UserUpdateTest {
         loginAs(Role.PROJECT_MODERATOR);
         resource.userUpdateAdmin(PROJECT_ID, "me", UserUpdateAdmin.builder().email("new@example.com").password("pw").build());
         verify(userStore).revokeSessions(PROJECT_ID, "me", Optional.of("session"));
+        verify(notificationService).onEmailChanged(any(), any(), eq(OWN_EMAIL), eq(true));
 
         user("me", "account", OWN_EMAIL);
         assertStatus(Response.Status.FORBIDDEN, () -> resource.userUpdateAdmin(PROJECT_ID, "me",
