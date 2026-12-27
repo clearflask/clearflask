@@ -146,7 +146,10 @@ public class UserBindUtil {
         }
 
         // Auto login using browser push token (if email nor password is set)
-        if (!userOpt.isPresent() && browserPushTokenOpt.isPresent()) {
+        if (!userOpt.isPresent() && browserPushTokenOpt.isPresent()
+                && projectStore.getProject(projectId, true)
+                .filter(project -> project.getVersionedConfigAdmin().getConfig().getUsers().getOnboarding().getNotificationMethods().getBrowserPush() == Boolean.TRUE)
+                .isPresent()) {
             userOpt = userStore.getUserByIdentifier(
                     projectId,
                     UserStore.IdentifierType.BROWSER_PUSH,

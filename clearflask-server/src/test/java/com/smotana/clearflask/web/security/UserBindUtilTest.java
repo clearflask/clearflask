@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.web.security;
 
+import com.smotana.clearflask.api.model.NotificationMethods;
+import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.store.UserStore.UserModel;
 import com.smotana.clearflask.store.UserStore.UserSession;
@@ -22,6 +24,7 @@ import static org.mockito.Mockito.*;
 public class UserBindUtilTest {
 
     private final UserStore userStore = mock(UserStore.class);
+    private final ProjectStore projectStore = mock(ProjectStore.class);
 
     @Test
     public void authTokenOnlySignsInToItsOwnProject() throws Exception {
@@ -59,20 +62,41 @@ public class UserBindUtilTest {
         verify(userStore).createSession(any(), anyLong());
     }
 
+    @Test
+    public void browserPushSignsInOnlyWhileEnabled() throws Exception {
+        UserModel user = mock(UserModel.class);
+        when(userStore.getUserByIdentifier("mine", UserStore.IdentifierType.BROWSER_PUSH, "push")).thenReturn(Optional.of(user));
+        when(userStore.createSession(any(), anyLong())).thenReturn(new UserSession("session", "mine", "user", 1L, null));
+        ProjectStore.Project project = mock(ProjectStore.Project.class, RETURNS_DEEP_STUBS);
+        when(projectStore.getProject("mine", true)).thenReturn(Optional.of(project));
+        NotificationMethods methods = mock(NotificationMethods.class);
+        when(project.getVersionedConfigAdmin().getConfig().getUsers().getOnboarding().getNotificationMethods()).thenReturn(methods);
+
+        when(methods.getBrowserPush()).thenReturn(false);
+        assertEquals(Optional.empty(), bind("mine", Optional.empty(), Optional.empty(), Optional.of("push")));
+        when(methods.getBrowserPush()).thenReturn(true);
+        assertEquals(Optional.of(user), bind("mine", Optional.empty(), Optional.empty(), Optional.of("push")));
+    }
+
     private Optional<UserModel> bind(String projectId) throws Exception {
         return bind(projectId, Optional.empty());
     }
 
     private Optional<UserModel> bind(String projectId, Optional<ExtendedSecurityContext.ExtendedPrincipal> principalOpt) throws Exception {
+        return bind(projectId, principalOpt, Optional.of("token"), Optional.empty());
+    }
+
+    private Optional<UserModel> bind(String projectId, Optional<ExtendedSecurityContext.ExtendedPrincipal> principalOpt, Optional<String> authTokenOpt, Optional<String> browserPushTokenOpt) throws Exception {
         UserBindUtil bind = new UserBindUtil();
         UserResource.Config config = mock(UserResource.Config.class);
         when(config.sessionExpiry()).thenReturn(Duration.ofDays(1));
         when(config.sessionRenewIfExpiringIn()).thenReturn(Duration.ofDays(1));
         inject(bind, "configUserResource", config);
         inject(bind, "userStore", userStore);
+        inject(bind, "projectStore", projectStore);
         inject(bind, "authCookie", mock(AuthCookie.class));
         return bind.userBind(mock(HttpServletRequest.class), mock(HttpServletResponse.class), projectId,
-                principalOpt, Optional.empty(), Optional.of("token"), Optional.empty(), Optional.empty());
+                principalOpt, Optional.empty(), authTokenOpt, Optional.empty(), browserPushTokenOpt);
     }
 
     private static void inject(Object target, String name, Object value) throws Exception {
