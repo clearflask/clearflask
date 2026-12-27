@@ -479,6 +479,7 @@ interface State {
     showEditingConnect?: boolean;
     isSubmittingStatusAndResponse?: boolean;
     editingResponse?: string;
+    isUploadingResponse?: boolean;
     editingStatusId?: string;
     commentExpanded?: boolean;
     iWantThisCommentExpanded?: boolean;
@@ -1850,6 +1851,7 @@ class Post extends Component<Props & ConnectProps & WithTranslation<'app'> & Wit
                 <PostSaveButton
                     open
                     isSubmitting={this.state.isSubmittingStatusAndResponse}
+                    isUploading={this.state.isUploadingResponse}
                     showNotify
                     onCancel={() => this.setState({
                         showEditingStatusAndResponse: false,
@@ -1935,6 +1937,7 @@ class Post extends Component<Props & ConnectProps & WithTranslation<'app'> & Wit
                         ? this.state.editingResponse
                         : this.props.idea.response}
                     onChange={response => this.setState({editingResponse: response})}
+                    onUploadingChange={isUploading => this.setState({isUploadingResponse: isUploading})}
                     isSubmitting={this.state.isSubmittingStatusAndResponse}
                     RichEditorProps={{
                         placeholder: this.props.t('add-a-response'),

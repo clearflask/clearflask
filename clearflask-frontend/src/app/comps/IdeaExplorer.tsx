@@ -24,7 +24,7 @@ import LogIn from './LogIn';
 import { Direction } from './Panel';
 import PanelPost from './PanelPost';
 import PanelSearch from './PanelSearch';
-import PostCreateForm from './PostCreateForm';
+import PostCreateForm, { getCategoryOptions } from './PostCreateForm';
 
 const styles = (theme: Theme) => createStyles({
   root: {
@@ -84,6 +84,8 @@ interface Props {
 interface ConnectProps {
   callOnMount?: () => void,
   settings: StateSettings;
+  categories?: Client.Category[];
+  isModOrAdminLoggedIn: boolean;
 }
 interface State {
   createOpen?: boolean;
@@ -136,6 +138,16 @@ class IdeaExplorer extends Component<Props & ConnectProps & WithTranslation<'app
 
   render() {
     const isLarge = !!this.props.isDashboard;
+    const { filterCategoryIds, invertCategory, filterTagIds, invertTag } = this.props.explorer.search;
+    const mandatoryCategoryIds = invertCategory ? undefined : filterCategoryIds;
+    const excludedCategoryIds = invertCategory ? filterCategoryIds : undefined;
+    const adminControlsDefaultVisibility = this.props.createFormAdminControlsDefaultVisibility || (this.props.isDashboard ? 'expanded' : 'hidden');
+    const allowCreate = !this.props.categories || !!getCategoryOptions(
+      this.props.categories,
+      this.props.isModOrAdminLoggedIn && adminControlsDefaultVisibility === 'expanded',
+      mandatoryCategoryIds,
+      excludedCategoryIds,
+    ).length ? this.props.explorer.allowCreate : undefined;
     const createShown = !!this.state.createOpen
       || (!this.props.settings.demoDisableExplorerExpanded
         && !this.props.isDashboard
@@ -217,7 +229,7 @@ class IdeaExplorer extends Component<Props & ConnectProps & WithTranslation<'app
       );
     }
 
-    const createVisible = !!this.props.explorer.allowCreate && (
+    const createVisible = !!allowCreate && (
       <div
         className={classNames(
           this.props.classes.createButton,
@@ -232,8 +244,8 @@ class IdeaExplorer extends Component<Props & ConnectProps & WithTranslation<'app
       >
         <Typography noWrap>
           {this.props.t(createShown
-            ? (this.props.explorer.allowCreate.actionTitleLong as any || this.props.explorer.allowCreate.actionTitle as any || 'add-new-post')
-            : (this.props.explorer.allowCreate.actionTitle as any || 'add'))}
+            ? (allowCreate.actionTitleLong as any || allowCreate.actionTitle as any || 'add-new-post')
+            : (allowCreate.actionTitle as any || 'add'))}
         </Typography>
         <AddIcon
           fontSize='small'
@@ -241,14 +253,15 @@ class IdeaExplorer extends Component<Props & ConnectProps & WithTranslation<'app
         />
       </div>
     );
-    const createCollapsible = !!this.props.explorer.allowCreate && (
+    const createCollapsible = !!allowCreate && (
       <>
         <PostCreateForm
           server={this.props.server}
           type={isLarge ? 'large' : 'regular'}
-          mandatoryTagIds={this.props.explorer.search.filterTagIds}
-          mandatoryCategoryIds={this.props.explorer.search.filterCategoryIds}
-          adminControlsDefaultVisibility={this.props.createFormAdminControlsDefaultVisibility || (this.props.isDashboard ? 'expanded' : 'hidden')}
+          mandatoryTagIds={invertTag ? undefined : filterTagIds}
+          mandatoryCategoryIds={mandatoryCategoryIds}
+          excludedCategoryIds={excludedCategoryIds}
+          adminControlsDefaultVisibility={adminControlsDefaultVisibility}
           titleInputRef={this.titleInputRef}
           searchSimilar={(text, categoryId) => this.setState({ searchSimilar: text })}
           logInAndGetUserId={() => new Promise<string>(resolve => this.setState({ onLoggedIn: resolve }))}
@@ -285,7 +298,7 @@ class IdeaExplorer extends Component<Props & ConnectProps & WithTranslation<'app
             this.props.classes.root,
             !this.props.isDashboard && this.props.classes.fitContent)}
           isDashboard={this.props.isDashboard}
-          createSize={this.props.explorer.allowCreate
+          createSize={allowCreate
             ? (createShown
               ? (isLarge
                 ? 468 : 260)
@@ -385,6 +398,8 @@ export default connect<ConnectProps, {}, Props, ReduxState>((state, ownProps) =>
   return {
     callOnMount: callOnMount,
     settings: state.settings,
+    categories: state.conf.conf?.content.categories,
+    isModOrAdminLoggedIn: ownProps.server.isModOrAdminLoggedIn(),
   }
 }, null, null, { forwardRef: true })(
   // withQueryParams(QueryState, 

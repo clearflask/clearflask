@@ -121,6 +121,7 @@ interface Props {
   isDashboard?: boolean;
   mandatoryTagIds?: Array<string>;
   mandatoryCategoryIds?: Array<string>;
+  excludedCategoryIds?: Array<string>;
   titleInputRef?: React.RefObject<HTMLInputElement>;
   searchSimilar?: (text?: string, chosenCategoryId?: string) => void; // For similar search
   logInAndGetUserId: () => Promise<string>;
@@ -163,13 +164,23 @@ interface State {
   draftFieldLinkedFromPostIds?: string[];
   draftFieldCoverImage?: string;
   draftFieldVisibility?: Admin.IdeaVisibility;
-  tagSelectHasError?: boolean;
+  tagSelectErrorCategoryId?: string;
+  isUploading?: boolean;
   isSubmitting?: boolean;
   adminControlsExpanded?: boolean;
   postDescriptionEditing?: boolean;
   discardDraftDialogOpen?: boolean;
   connectDialogOpen?: boolean;
 }
+export const getCategoryOptions = (
+  categories: Client.Category[] | undefined,
+  allowNonUserCreatable: boolean,
+  mandatoryCategoryIds?: string[],
+  excludedCategoryIds?: string[],
+): Client.Category[] => (categories || []).filter(c => (allowNonUserCreatable || c.userCreatable)
+  && (!mandatoryCategoryIds?.length || mandatoryCategoryIds.includes(c.categoryId))
+  && !excludedCategoryIds?.includes(c.categoryId));
+
 export class PostCreateForm extends Component<Props & ConnectProps & WithTranslation<'app'> & WithStyles<typeof styles, true> & RouteComponentProps & WithWidthProps & WithSnackbarProps, State> {
   readonly panelSearchRef: React.RefObject<any> = React.createRef();
   readonly searchSimilarDebounced?: (title?: string, categoryId?: string) => void;
@@ -201,7 +212,7 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
   }
 
   shouldComponentUpdate = customShouldComponentUpdate({
-    nested: new Set(['mandatoryTagIds', 'mandatoryCategoryIds']),
+    nested: new Set(['mandatoryTagIds', 'mandatoryCategoryIds', 'excludedCategoryIds']),
     presence: new Set(['externalSubmit', 'searchSimilar', 'logInAndGetUserId', 'onCreated', 'onDraftCreated', 'callOnMount']),
   });
 
@@ -223,10 +234,7 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
     };
 
     const showModOptions = this.showModOptions();
-    const categoryOptions = (this.props.mandatoryCategoryIds?.length
-      ? this.props.categories?.filter(c => (showModOptions || c.userCreatable) && this.props.mandatoryCategoryIds?.includes(c.categoryId))
-      : this.props.categories?.filter(c => showModOptions || c.userCreatable)
-    ) || [];
+    const categoryOptions = getCategoryOptions(this.props.categories, showModOptions, this.props.mandatoryCategoryIds, this.props.excludedCategoryIds);
 
     if (this.state.draftFieldChosenCategoryId !== undefined) draft.categoryId = this.state.draftFieldChosenCategoryId;
     var selectedCategory = categoryOptions.find(c => c.categoryId === draft.categoryId);
@@ -247,7 +255,8 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
     if (this.state.draftFieldChosenStatusId !== undefined) draft.statusId = this.state.draftFieldChosenStatusId;
     if (draft.statusId && !selectedCategory.workflow.statuses.some(s => s.statusId === draft.statusId)) draft.statusId = undefined;
     if (this.state.draftFieldVisibility !== undefined) draft.visibility = this.state.draftFieldVisibility;
-    if (this.state.draftFieldNotifySubscribers !== undefined) draft.notifySubscribers = !this.state.draftFieldNotifySubscribers ? undefined : {
+    const notifySubscribers = this.state.draftFieldNotifySubscribers !== undefined ? this.state.draftFieldNotifySubscribers : !!draft.notifySubscribers;
+    draft.notifySubscribers = !notifySubscribers ? undefined : {
       title: this.props.t('new-category',{category: selectedCategory.name}),
       body: this.props.t('check-out-my-new-post',{post: draft.title || selectedCategory.name}),
       ...draft.notifySubscribers,
@@ -277,7 +286,9 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
     // External control update
     this.props.externalControlRef?.current?.subscription.notify(draft);
 
-    const enableSubmit = !!draft.title && !!draft.categoryId && !this.state.tagSelectHasError;
+    const enableSubmit = !!draft.title && !!draft.categoryId 
+      && this.state.tagSelectErrorCategoryId !== draft.categoryId
+      && !this.state.isUploading;
     if (this.props.externalSubmit && this.externalSubmitEnabled !== enableSubmit) {
       this.externalSubmitEnabled = enableSubmit;
       this.props.externalSubmit(enableSubmit ? async () => {
@@ -427,7 +438,8 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
             RichEditorProps: {
               autoFocusAndSelect: true,
               className: this.props.classes.postDescriptionEdit,
-              onBlur: () => this.setState({ postDescriptionEditing: false })
+              // Closing the editor would lose an image that is still being uploaded
+              onBlur: () => !this.state.isUploading && this.setState({ postDescriptionEditing: false })
             },
           })}
       </ClickToEdit>
@@ -562,12 +574,14 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
         value={draft.description || ''}
         onAboutToChange={() => this.stateAwait.incrementStateChange()}
         onChange={value => {
-          if (draft.description === value
-            || (!draft.description && !value)) {
+          // Unchanged values must not mark the draft as modified
+          if ((draft.description || '') === value) {
+            this.stateAwait.decrementStateChange();
             return;
           }
           this.setState({ draftFieldDescription: value }, () => this.stateAwait.decrementStateChange());
         }}
+        onUploadingChange={isUploading => this.setState({ isUploading })}
         {...PostEditDescriptionProps}
         RichEditorProps={{
           size: this.props.type === 'large' ? 'medium' : 'small',
@@ -622,7 +636,8 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
         statusId={draft.statusId}
         onChange={(statusId) => {
           this.stateAwait.incrementStateChange();
-          this.setState({ draftFieldChosenStatusId: statusId }, () => this.stateAwait.decrementStateChange());
+          // The entry status is reported as undefined
+          this.setState({ draftFieldChosenStatusId: statusId || selectedCategory.workflow.entryStatus }, () => this.stateAwait.decrementStateChange());
         }}
         {...StatusSelectProps}
       />
@@ -674,7 +689,7 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
           this.stateAwait.incrementStateChange();
           this.setState({
             draftFieldChosenTagIds: tagIds,
-            tagSelectHasError: !!errorStr,
+            tagSelectErrorCategoryId: errorStr ? selectedCategory.categoryId : undefined,
           }, () => this.stateAwait.decrementStateChange());
         }}
         disabled={this.state.isSubmitting}
@@ -874,7 +889,7 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
             onDisconnect={() => {
               this.stateAwait.incrementStateChange();
               this.setState({
-                draftFieldLinkedFromPostIds: (this.state.draftFieldLinkedFromPostIds || [])
+                draftFieldLinkedFromPostIds: this.getLinkedFromPostIds()
                   .filter(id => id !== linkedFromPostId),
               }, () => this.stateAwait.decrementStateChange());
             }}
@@ -915,7 +930,7 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
           open={!!this.state.connectDialogOpen}
           onClose={() => this.setState({ connectDialogOpen: false })}
           onSubmit={(selectedPostId, action, directionReversed) => {
-            const linkedFromPostIds = [...(new Set([...(this.state.draftFieldLinkedFromPostIds || []), selectedPostId]))];
+            const linkedFromPostIds = [...(new Set([...this.getLinkedFromPostIds(), selectedPostId]))];
             if (!this.canLinkPosts(linkedFromPostIds)) return;
             this.stateAwait.incrementStateChange();
             this.setState({
@@ -998,7 +1013,7 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
             <SubmitButton
               buttonRef={anchorRef}
               variant='text'
-              disabled={!hasAnyChanges}
+              disabled={!hasAnyChanges || !!this.state.isUploading}
               isSubmitting={this.state.isSubmitting}
               onClick={e => {
                 this.draftSave(draft);
@@ -1139,7 +1154,7 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
     this.setState({ isSubmitting: true });
     var idea: Client.Idea | Admin.Idea;
     try {
-      if (this.props.server.isModOrAdminLoggedIn()) {
+      if (this.isAdminCreateNeeded(draft)) {
         idea = await (await this.props.server.dispatchAdmin()).ideaCreateAdmin({
           projectId: this.props.server.getProjectId(),
           deleteDraftId: this.props.draftId,
@@ -1183,11 +1198,31 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
     return idea.ideaId;
   }
 
+  /** On a lapsed plan moderators can still do what any other user can, but only through the same endpoint */
+  isAdminCreateNeeded(draft: Partial<Admin.IdeaDraftAdmin>): boolean {
+    if (!this.props.server.isModOrAdminLoggedIn()) return false;
+    const category = this.props.categories?.find(c => c.categoryId === draft.categoryId);
+    return !category?.userCreatable
+      || !!this.props.draftId
+      || draft.authorUserId !== this.props.loggedInUserId
+      || (!!draft.statusId && draft.statusId !== category.workflow.entryStatus)
+      || !!draft.notifySubscribers
+      || !!draft.linkedFromPostIds?.length
+      || !!draft.coverImg
+      || draft.visibility === Admin.IdeaVisibility.Private
+      || !!draft.tagIds?.some(tagId => !category.tagging.tagGroups.some(g => g.userSettable && g.tagIds.includes(tagId)))
+      || ServerAdmin.get().isAdminLoggedIn();
+  }
+
+  /** Links of a saved draft are only in the state once changed */
+  getLinkedFromPostIds(): string[] {
+    return this.state.draftFieldLinkedFromPostIds || this.props.draft?.linkedFromPostIds || [];
+  }
+
   canLinkPosts(postIds?: string[]): boolean {
     if (!postIds || postIds.length <= PostLinksMax) return true;
     // A draft saved with more has to allow removing them one by one
-    const previous = this.state.draftFieldLinkedFromPostIds || this.props.draft?.linkedFromPostIds;
-    if (postIds.length < (previous?.length || 0)) return true;
+    if (postIds.length < this.getLinkedFromPostIds().length) return true;
     this.props.enqueueSnackbar(`Cannot link more than ${PostLinksMax} posts`, { variant: 'warning', preventDuplicate: true });
     return false;
   }

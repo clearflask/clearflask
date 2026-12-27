@@ -10,6 +10,7 @@ import { shallowEqual, useSelector } from 'react-redux';
 import * as Admin from '../../api/admin';
 import * as Client from '../../api/client';
 import { ReduxState, Server } from '../../api/server';
+import ServerAdmin from '../../api/serverAdmin';
 import BareTextField from '../../common/BareTextField';
 import CreditView from '../../common/config/CreditView';
 import { useHoverArea } from '../../common/HoverArea';
@@ -77,6 +78,7 @@ interface Props {
   onClose: () => void;
 }
 interface State {
+  uploading?: { description?: boolean; response?: boolean };
   deleteDialogOpen?: boolean;
   isSubmitting?: boolean;
   title?: string;
@@ -99,6 +101,8 @@ class PostEdit extends Component<Props & WithMediaQuery & WithTranslation<'app'>
     const fundGoalHasError = !!this.state.fundGoal && (!parseInt(this.state.fundGoal) || !+this.state.fundGoal || +this.state.fundGoal <= 0 || parseInt(this.state.fundGoal) !== parseFloat(this.state.fundGoal));
     const canSubmit = (
       this.state.tagIdsHasError !== true
+      && !this.state.uploading?.description
+      && !this.state.uploading?.response
       && !fundGoalHasError
       && (this.state.title !== undefined
         || this.state.description !== undefined
@@ -154,6 +158,7 @@ class PostEdit extends Component<Props & WithMediaQuery & WithTranslation<'app'>
                   server={this.props.server}
                   value={(this.state.description === undefined ? this.props.idea.description : this.state.description) || ''}
                   onChange={description => this.setState({ description })}
+                  onUploadingChange={description => this.setState(state => ({ uploading: { ...state.uploading, description } }))}
                   postAuthorId={isModOrAdminLoggedIn ? this.props.idea.authorUserId : undefined}
                   isSubmitting={this.state.isSubmitting}
                 />
@@ -165,6 +170,7 @@ class PostEdit extends Component<Props & WithMediaQuery & WithTranslation<'app'>
                       server={this.props.server}
                       value={(this.state.response === undefined ? this.props.idea.response : this.state.response) || ''}
                       onChange={response => this.setState({ response })}
+                      onUploadingChange={response => this.setState(state => ({ uploading: { ...state.uploading, response } }))}
                       isSubmitting={this.state.isSubmitting}
                     />
                   </Grid>
@@ -446,6 +452,7 @@ export const PostEditDescriptionInline = (props: {
   RichEditorProps?: Partial<React.ComponentPropsWithoutRef<typeof RichEditor>>;
 }) => {
   const [description, setDescription] = useState<string | undefined>();
+  const [isUploading, setUploading] = useState<boolean>(false);
   const [isSubmitting, setSubmitting] = useState<boolean>(false);
   const [isEditing, setIsEditing] = useState<boolean>(false);
 
@@ -455,6 +462,7 @@ export const PostEditDescriptionInline = (props: {
     <PostSaveButton
       open={changed}
       isSubmitting={isSubmitting}
+      isUploading={isUploading}
       onCancel={() => { setDescription(undefined); setIsEditing(false); }}
       onSave={() => {
         setSubmitting(true);
@@ -470,6 +478,7 @@ export const PostEditDescriptionInline = (props: {
       <PostEditDescription
         value={(description === undefined ? props.post.description : description) || ''}
         onChange={description => setDescription(description)}
+        onUploadingChange={setUploading}
         isSubmitting={isSubmitting}
         server={props.server}
         postAuthorId={props.post.authorUserId}
@@ -481,7 +490,7 @@ export const PostEditDescriptionInline = (props: {
             ...props.RichEditorProps?.InputProps,
             onBlur: e => {
               props.RichEditorProps?.InputProps?.onBlur?.(e);
-              if (!changed && clickToEdit) {
+              if (!changed && !isUploading && clickToEdit) {
                 setIsEditing(false);
               }
             },
@@ -540,6 +549,7 @@ export const PostEditDescription = (props: {
   server: Server;
   onAboutToChange?: () => void;
   onChange: (value: string) => void;
+  onUploadingChange?: (isUploading: boolean) => void;
   isSubmitting?: boolean;
   bare?: boolean;
   forceOutline?: boolean;
@@ -556,6 +566,8 @@ export const PostEditDescription = (props: {
       <RichEditor
         autoFocusAndSelect
         uploadImage={(file) => imageUploadRef.current!.uploadImage(file)}
+        onUploadingChange={props.onUploadingChange}
+        projectId={props.server.getProjectId()}
         variant='outlined'
         size='small'
         disabled={props.isSubmitting}
@@ -594,6 +606,7 @@ export const PostEditStatusAndResponseInline = (props: {
 }) => {
   const [statusId, setStatusId] = useState<string | undefined>();
   const [response, setResponse] = useState<string | undefined>();
+  const [isUploading, setUploading] = useState<boolean>(false);
   const [isSubmitting, setSubmitting] = useState<boolean>(false);
   if (!props.post) return null;
   const changed = statusId !== undefined || response !== undefined;
@@ -601,6 +614,7 @@ export const PostEditStatusAndResponseInline = (props: {
     <PostSaveButton
       open={changed}
       isSubmitting={isSubmitting}
+      isUploading={isUploading}
       showNotify
       onCancel={() => { setStatusId(undefined); setResponse(undefined); }}
       onSave={(doNotify) => {
@@ -634,6 +648,7 @@ export const PostEditStatusAndResponseInline = (props: {
             ? response
             : (props.showResponseOnlyWithStatus ? undefined : props.post.response)}
           onChange={response => setResponse(response)}
+          onUploadingChange={setUploading}
           isSubmitting={isSubmitting}
           RichEditorProps={{
             placeholder: props.showResponseOnlyWithStatus ? 'Add a response' : undefined,
@@ -650,6 +665,7 @@ export const PostEditResponse = (props: {
   server: Server;
   onAboutToChange?: () => void;
   onChange: (value: string) => void;
+  onUploadingChange?: (isUploading: boolean) => void;
   isSubmitting?: boolean;
   autoFocusAndSelect?: boolean;
   bare?: boolean;
@@ -669,6 +685,8 @@ export const PostEditResponse = (props: {
         component={!!props.bare ? BareTextField : undefined}
         autoFocusAndSelect={props.autoFocusAndSelect !== false}
         uploadImage={(file) => imageUploadRef.current!.uploadImage(file)}
+        onUploadingChange={props.onUploadingChange}
+        projectId={props.server.getProjectId()}
         variant='outlined'
         size='small'
         disabled={props.isSubmitting}
@@ -835,6 +853,16 @@ export const CategoryTagsSelectable = (
   isModOrAdminLoggedIn?: boolean,
 ): boolean => !!category?.tagging.tagGroups?.some(g => g.userSettable || !!isModOrAdminLoggedIn)
 
+/** On a lapsed plan moderators can still edit their own post as any other user can, but only through the same endpoint */
+const isOwnPostTextUpdate = (server: Server, ideaId: string, update: Client.IdeaUpdate | Admin.IdeaUpdateAdmin): boolean => {
+  if (ServerAdmin.get().isAdminLoggedIn()) return false;
+  const state = server.getStore().getState();
+  const userId = state.users.loggedIn.user?.userId;
+  return !!userId
+    && state.ideas.byId[ideaId]?.idea?.authorUserId === userId
+    && Object.keys(update).every(key => update[key] === undefined || ['title', 'description'].includes(key));
+}
+
 export const postSave = (
   server: Server,
   ideaId: string,
@@ -842,7 +870,7 @@ export const postSave = (
   onSaved: () => void,
   onFailure: () => void,
 ) => {
-  (server.isModOrAdminLoggedIn()
+  (server.isModOrAdminLoggedIn() && !isOwnPostTextUpdate(server, ideaId, update)
     ? server.dispatchAdmin().then(d => d.ideaUpdateAdmin({
       projectId: server.getProjectId(),
       ideaId,
@@ -862,6 +890,7 @@ export const PostSaveButton = (props: {
   open?: boolean;
   showNotify?: boolean;
   isSubmitting?: boolean;
+  isUploading?: boolean;
   onSave: (doNotify: boolean) => void;
   onCancel?: () => void;
 }) => {
@@ -900,6 +929,7 @@ export const PostSaveButton = (props: {
             disableElevation
             className={classes.saveButtonAction}
             isSubmitting={props.isSubmitting}
+            disabled={props.isUploading}
             color='primary'
             onClick={() => props.onSave(doNotify)}
           >Save</SubmitButton>

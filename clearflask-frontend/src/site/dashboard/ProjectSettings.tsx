@@ -5738,11 +5738,13 @@ export const useDebounceProp = <T, >(initialValue: T | (() => T), setter: (val: 
   const inProgressCounter = useRef(new Bag<number>(0));
   const [val, setVal] = useState<T>(initialValue);
 
+  const setterRef = useRef(setter);
+  setterRef.current = setter;
   const setterDebouncedRef = useRef(setter);
   useEffect(() => {
     setterDebouncedRef.current = debounce(val => {
       inProgressCounter.current.set(0);
-      setter(val);
+      setterRef.current(val);
     }, DemoUpdateDelay);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
