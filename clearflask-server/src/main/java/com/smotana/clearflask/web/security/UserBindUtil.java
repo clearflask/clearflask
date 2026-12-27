@@ -177,7 +177,7 @@ public class UserBindUtil {
             }
         }
 
-        // Auto login using browser push token (if email nor password is set)
+        // Auto login using browser push token (if there is no other way to sign in)
         if (!userOpt.isPresent() && browserPushTokenOpt.isPresent()
                 && projectStore.getProject(projectId, true)
                 .filter(project -> project.getVersionedConfigAdmin().getConfig().getUsers().getOnboarding().getNotificationMethods().getBrowserPush() == Boolean.TRUE)
@@ -189,6 +189,7 @@ public class UserBindUtil {
             if (userOpt.isPresent()) {
                 if (!Strings.isNullOrEmpty(userOpt.get().getPassword())
                         || !Strings.isNullOrEmpty(userOpt.get().getEmail())
+                        || !Strings.isNullOrEmpty(userOpt.get().getSsoGuid())
                         || !isAdmitted(projectId, userOpt.get())) {
                     userOpt = Optional.empty();
                 } else {

@@ -170,6 +170,10 @@ public class UserBindUtilTest {
         assertEquals(Optional.empty(), bind("mine", Optional.empty(), Optional.empty(), Optional.of("push")));
         when(methods.getBrowserPush()).thenReturn(true);
         assertEquals(Optional.of(user), bind("mine", Optional.empty(), Optional.empty(), Optional.of("push")));
+
+        // Signed out on purpose, unlike guests they can sign in again
+        when(user.getSsoGuid()).thenReturn("guid");
+        assertEquals(Optional.empty(), bind("mine", Optional.empty(), Optional.empty(), Optional.of("push")));
     }
 
     @Test

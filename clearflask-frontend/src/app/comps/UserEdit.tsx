@@ -32,6 +32,9 @@ import { PanelTitle } from './Panel';
 /** Formats accepted by the server */
 const UPLOAD_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif'];
 
+/** Unsubscribing contacts the browser's push service, signing out should not depend on it */
+const UNSUBSCRIBE_TIMEOUT_MS = 3000;
+
 const styles = (theme: Theme) => createStyles({
   settings: {
     minWidth: 400,
@@ -599,9 +602,7 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
                       if (isPushOrAnon) {
                         this.setState({ signoutWarnNoEmail: true });
                       } else {
-                        this.props.server.dispatch().then(d => d.userLogout({
-                          projectId: this.props.server.getProjectId(),
-                        }));
+                        this.signOut(!!user?.browserPush);
                       }
                     }}
                   >{this.props.t('sign-out')}</Button>
@@ -731,6 +732,30 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
         )}
       />
     );
+  }
+
+  async signOut(browserPush: boolean) {
+    const projectId = this.props.server.getProjectId();
+    // Whoever uses this browser next should not see notifications of this user
+    try {
+      const webNotification = WebNotification.getInstance();
+      if (await webNotification.isSubscribed()) {
+        await Promise.race([
+          webNotification.unsubscribe().catch(e => console.log('Failed to unsubscribe browser', e)),
+          new Promise(resolve => setTimeout(resolve, UNSUBSCRIBE_TIMEOUT_MS)),
+        ]);
+        if (browserPush) {
+          await (await this.props.server.dispatch()).userUpdate({
+            projectId,
+            userId: this.props.loggedInUser!.userId,
+            userUpdate: { browserPushToken: '' },
+          });
+        }
+      }
+    } catch (e) {
+      console.log('Failed to unsubscribe from notifications', e);
+    }
+    await (await this.props.server.dispatch()).userLogout({ projectId });
   }
 
   renderBrowserPushControl(isMe: boolean, user: Client.UserMe | Admin.UserAdmin): React.ReactNode | null {
