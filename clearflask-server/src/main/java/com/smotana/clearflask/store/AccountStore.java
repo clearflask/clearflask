@@ -106,6 +106,9 @@ public interface AccountStore {
 
     Optional<Account> claimEmailVerificationSend(String accountId, String expectedEmail, long now, long next);
 
+    /** Lets the account keep its access without a verified email. The email remains unverified. */
+    void waiveEmailVerification(String accountId);
+
     void finishEmailVerificationSend(String accountId, long claim, boolean sent);
 
     Account clearPendingInvitation(String accountId);

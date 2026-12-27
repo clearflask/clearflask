@@ -47,15 +47,38 @@ public class AdminEmailVerification {
     @Inject private void validate() { mode(); }
 
     public Mode mode() {
-        Mode mode = Mode.valueOf(config.mode().toLowerCase(Locale.ROOT));
+        Mode mode = configuredMode();
         // One-click installs start without a mail server and only let their administrator sign up
         return mode == Mode.mandatory && env.isPlatform() && !emailService.isConfigured() ? Mode.optional : mode;
     }
 
+    private Mode configuredMode() { return Mode.valueOf(config.mode().toLowerCase(Locale.ROOT)); }
+
     public boolean requiresVerification(Account account) {
         // Only accounts created under mandatory policy are gated; config changes preserve existing access.
-        return mode() == Mode.mandatory && Boolean.TRUE.equals(account.getEmailVerificationRequiredAtSignup())
+        return mode() == Mode.mandatory && isGatedAtSignup(account);
+    }
+
+    private static boolean isGatedAtSignup(Account account) {
+        return Boolean.TRUE.equals(account.getEmailVerificationRequiredAtSignup())
                 && !Boolean.TRUE.equals(account.getEmailVerified());
+    }
+
+    /**
+     * Called when an account is let in. An account let in for the lack of a mail server keeps its access once there is
+     * one, its address may not even be able to receive mail.
+     */
+    public void onAdmitted(Account account) {
+        if (!isGatedAtSignup(account) || !isWaivedWithoutMailServer()) return;
+        try {
+            accounts.waiveEmailVerification(account.getAccountId());
+        } catch (Exception ex) {
+            log.warn("Unable to waive email verification for account {}", account.getAccountId(), ex);
+        }
+    }
+
+    private boolean isWaivedWithoutMailServer() {
+        return configuredMode() == Mode.mandatory && mode() != Mode.mandatory;
     }
 
     public Account send(Account account) {

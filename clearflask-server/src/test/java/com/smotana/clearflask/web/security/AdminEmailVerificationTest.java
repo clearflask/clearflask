@@ -57,6 +57,28 @@ public class AdminEmailVerificationTest {
         when(f.config.mode()).thenReturn("mandatory"); when(f.mail.isConfigured()).thenReturn(true);
         assertTrue(f.service.requiresVerification(f.account));
     }
+    @Test public void accountLetInWithoutMailServerKeepsAccessOnceThereIsOne() throws Exception {
+        Fixture f = new Fixture(); inject(f.service, "env", Environment.PRODUCTION_PLATFORM);
+        doAnswer(invocation -> when(f.account.getEmailVerificationRequiredAtSignup()).thenReturn(false))
+                .when(f.accounts).waiveEmailVerification("owner");
+        f.service.onAdmitted(f.account);
+        when(f.mail.isConfigured()).thenReturn(false); when(f.config.mode()).thenReturn("off");
+        f.service.onAdmitted(f.account);
+        verify(f.accounts, never()).waiveEmailVerification(any());
+
+        when(f.config.mode()).thenReturn("mandatory");
+        assertFalse(f.service.requiresVerification(f.account));
+        f.service.onAdmitted(f.account); f.service.onAdmitted(f.account);
+        verify(f.accounts, times(1)).waiveEmailVerification("owner");
+        when(f.mail.isConfigured()).thenReturn(true);
+        assertFalse(f.service.requiresVerification(f.account));
+    }
+    @Test public void failedWaiverDoesNotFailTheRequest() throws Exception {
+        Fixture f = new Fixture(); inject(f.service, "env", Environment.PRODUCTION_PLATFORM);
+        when(f.mail.isConfigured()).thenReturn(false);
+        doThrow(new IllegalStateException()).when(f.accounts).waiveEmailVerification(any());
+        f.service.onAdmitted(f.account);
+    }
     @Test public void failureNamesMissingMailServer() throws Exception {
         Fixture f = new Fixture(); doThrow(new IllegalStateException("SMTP unavailable")).when(f.mail).send(any());
         when(f.mail.isConfigured()).thenReturn(false);

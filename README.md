@@ -80,8 +80,9 @@ custom domain required, it works entirely on your generated domain:
 
 Sign up with the email address set in `CLEARFLASK_SUPER_ADMIN_EMAIL` (`admin@localhost` by default). Emails are not
 delivered until you set the `CLEARFLASK_SMTP_*` [environment variables](#configuration-via-environment-variables) on the
-server. Until then the administrator can continue without verifying their address, but project invitations and super
-admin privileges need a verified one.
+server. Until then the administrator can continue without verifying their address, and keeps access to the dashboard once
+emails are delivered. Project invitations and super admin privileges need a verified address, so choose one that can
+receive email.
 
 ## Quick start
 

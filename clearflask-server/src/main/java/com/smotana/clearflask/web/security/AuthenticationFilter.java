@@ -108,7 +108,9 @@ public class AuthenticationFilter implements ContainerRequestFilter {
                     .flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedAccountIdOpt);
             if (accountId.isPresent()) {
                 Optional<Account> account = accountStore.getAccount(accountId.get(), false);
-                if (account.isPresent() && adminEmailVerification.requiresVerification(account.get())
+                if (account.isPresent() && !adminEmailVerification.requiresVerification(account.get())) {
+                    adminEmailVerification.onAdmitted(account.get());
+                } else if (account.isPresent()
                         && !allowsUnverifiedAccount(requestContext.getMethod(), requestContext.getUriInfo().getPath())) {
                     requestContext.abortWith(javax.ws.rs.core.Response.status(403)
                             .type(javax.ws.rs.core.MediaType.APPLICATION_JSON)

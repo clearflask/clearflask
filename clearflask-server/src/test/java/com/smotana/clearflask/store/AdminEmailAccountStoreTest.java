@@ -64,6 +64,19 @@ public class AdminEmailAccountStoreTest extends AbstractTest {
         assertEquals(Boolean.TRUE, verified.getEmailVerified());
         assertEquals(Boolean.FALSE, verified.getEmailVerificationRequiredAtSignup());
     }
+    @Test public void waivedRequirementPersistsAndLeavesEmailUnverified() {
+        AccountStore.Account account = seed("owner", "owner@example.com", false).toBuilder()
+                .emailVerificationRequiredAtSignup(true).build();
+        var schema = singleTable.parseTableSchema(AccountStore.Account.class);
+        schema.table().putItem(schema.toItem(account));
+        assertEquals(Boolean.TRUE, store.getAccount("owner", true).orElseThrow().getEmailVerificationRequiredAtSignup());
+        store.waiveEmailVerification("owner");
+        AccountStore.Account waived = store.getAccount("owner", true).orElseThrow();
+        assertEquals(Boolean.FALSE, waived.getEmailVerificationRequiredAtSignup());
+        assertEquals(Boolean.FALSE, waived.getEmailVerified());
+        store.waiveEmailVerification("deleted");
+        assertFalse(store.getAccount("deleted", false).isPresent());
+    }
     @Test public void competingCanonicalIdentityCannotBeVerified() {
         seed("owner", "Owner@Example.com", false); seed("another", "owner@example.com", true);
         var schema = singleTable.parseTableSchema(AccountStore.AccountEmail.class);
