@@ -893,6 +893,10 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                     account.getAccountId(),
                     Optional.empty(),
                     configAdmin);
+            jiraStore.setupConfigJiraIntegration(
+                    account.getAccountId(),
+                    Optional.empty(),
+                    configAdmin);
             // Last, also checks the limit again in case more than one project is created at the same time
             accountStore.addProject(account.getAccountId(), projectId, isUpgraded
                     ? Optional.empty()

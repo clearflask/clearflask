@@ -4,7 +4,9 @@ package com.smotana.clearflask.web.resource;
 
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.gson.Gson;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.inject.AbstractModule;
 import com.google.inject.Module;
@@ -196,7 +198,7 @@ public class JiraResource {
                 eventBuilder.summary(fields.get("summary").getAsString());
             }
 
-            if (fields.has("description") && !fields.get("description").isJsonNull()) {
+            if (fields.has("description")) {
                 eventBuilder.description(gson.toJson(fields.get("description")));
             }
 
@@ -225,6 +227,19 @@ public class JiraResource {
                     eventBuilder.reporterEmail(reporter.get("emailAddress").getAsString());
                 }
             }
+        }
+
+        if (payload.has("changelog") && !payload.get("changelog").isJsonNull()
+                && payload.getAsJsonObject("changelog").has("items")) {
+            ImmutableSet.Builder<String> changedFieldsBuilder = ImmutableSet.builder();
+            for (JsonElement itemElement : payload.getAsJsonObject("changelog").getAsJsonArray("items")) {
+                JsonObject item = itemElement.getAsJsonObject();
+                JsonElement field = item.has("fieldId") ? item.get("fieldId") : item.get("field");
+                if (field != null && !field.isJsonNull()) {
+                    changedFieldsBuilder.add(field.getAsString());
+                }
+            }
+            eventBuilder.changedFields(changedFieldsBuilder.build());
         }
 
         // Construct issue URL

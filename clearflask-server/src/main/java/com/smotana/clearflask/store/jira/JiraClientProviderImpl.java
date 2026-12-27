@@ -183,7 +183,10 @@ public class JiraClientProviderImpl implements JiraClientProvider {
                 String responseBody = EntityUtils.toString(response.getEntity(), Charsets.UTF_8);
 
                 if (statusCode < 200 || statusCode >= 300) {
-                    log.error("Jira OAuth token refresh failed: HTTP {} - {}", statusCode, responseBody);
+                    log.warn("Jira OAuth token refresh failed: HTTP {} - {}", statusCode, responseBody);
+                    if (responseBody.contains("invalid_grant")) {
+                        throw new JiraUnauthorizedException("Jira refresh token rejected: HTTP " + statusCode);
+                    }
                     throw new IOException("Failed to refresh access token: HTTP " + statusCode + " - " + responseBody);
                 }
 
@@ -298,9 +301,18 @@ public class JiraClientProviderImpl implements JiraClientProvider {
 
         private IOException createRequestException(int statusCode) {
             String message = "Jira API request failed: " + statusCode;
-            return statusCode == 401 || statusCode == 403
-                    ? new JiraUnauthorizedException(message)
-                    : new IOException(message);
+            switch (statusCode) {
+                case 401:
+                    return new JiraUnauthorizedException(message);
+                case 403:
+                    return new JiraForbiddenException(message);
+                case 408:
+                case 429:
+                    return new IOException(message);
+                default:
+                    return statusCode >= 400 && statusCode < 500
+                            ? new JiraRejectedException(message) : new IOException(message);
+            }
         }
 
         private <T> T executeRequest(HttpRequestBase request, Class<T> responseClass) throws IOException {
@@ -388,12 +400,14 @@ public class JiraClientProviderImpl implements JiraClientProvider {
 
         @Override
         public JiraItemInfo getIssueInfo(String issueKey) throws IOException {
-            HttpGet request = new HttpGet(baseUrl + "/rest/api/3/issue/" + issueKey + "?fields=security&properties=" + ORIGIN_PROPERTY_KEY);
+            HttpGet request = new HttpGet(baseUrl + "/rest/api/3/issue/" + issueKey + "?fields=security,description&properties=" + ORIGIN_PROPERTY_KEY);
             JsonObject json = executeRequest(request, JsonObject.class);
             JsonObject properties = json.has("properties") ? json.getAsJsonObject("properties") : new JsonObject();
+            JsonObject fields = json.has("fields") ? json.getAsJsonObject("fields") : new JsonObject();
             return new JiraItemInfo(
-                    json.has("fields") && JiraClientProvider.isIssueRestricted(json.getAsJsonObject("fields")),
-                    parseOrigin(properties.get(ORIGIN_PROPERTY_KEY)));
+                    JiraClientProvider.isIssueRestricted(fields),
+                    parseOrigin(properties.get(ORIGIN_PROPERTY_KEY)),
+                    parseDocument(fields.get("description")));
         }
 
         @Override
@@ -409,7 +423,11 @@ public class JiraClientProviderImpl implements JiraClientProvider {
                     }
                 }
             }
-            return new JiraItemInfo(JiraClientProvider.isCommentRestricted(json), originProjectId);
+            return new JiraItemInfo(JiraClientProvider.isCommentRestricted(json), originProjectId, parseDocument(json.get("body")));
+        }
+
+        private String parseDocument(JsonElement value) {
+            return value != null && value.isJsonObject() ? gson.toJson(value) : null;
         }
 
         private JsonArray createOriginProperties(String originProjectId) {
@@ -467,8 +485,19 @@ public class JiraClientProviderImpl implements JiraClientProvider {
             request.setEntity(new StringEntity(gson.toJson(body), Charsets.UTF_8));
 
             JsonObject response = executeRequest(request, JsonObject.class);
-            // The create response only returns id, key, self - fetch full issue
-            return getIssue(response.get("key").getAsString());
+            String issueKey = response.get("key").getAsString();
+            try {
+                // The create response only returns id, key, self - fetch full issue
+                return getIssue(issueKey);
+            } catch (IOException ex) {
+                // Must not look like a failure to create it, otherwise the caller may try again
+                log.warn("Failed to fetch created Jira issue {}", issueKey, ex);
+                return JiraIssue.builder()
+                        .id(response.get("id").getAsString())
+                        .key(issueKey)
+                        .self(response.has("self") ? response.get("self").getAsString() : "")
+                        .build();
+            }
         }
 
         @Override
@@ -622,6 +651,9 @@ public class JiraClientProviderImpl implements JiraClientProvider {
                 }
                 if (webhookIdElement == null) {
                     log.error("Webhook response missing both 'createdWebhookId' and 'id' fields. Response: {}", gson.toJson(webhook));
+                    if (webhook.has("errors")) {
+                        throw new JiraRejectedException("Webhook rejected: " + gson.toJson(webhook.get("errors")));
+                    }
                     throw new IOException("Webhook response missing webhook ID field");
                 }
 
@@ -660,17 +692,28 @@ public class JiraClientProviderImpl implements JiraClientProvider {
             return webhooks;
         }
 
-        @Override
-        public void deleteWebhook(String webhookId) throws IOException {
+        private StringEntity createWebhookIdsEntity(String webhookId) {
             JsonObject body = new JsonObject();
             JsonArray webhookIds = new JsonArray();
             webhookIds.add(Long.parseLong(webhookId));
             body.add("webhookIds", webhookIds);
+            return new StringEntity(gson.toJson(body), Charsets.UTF_8);
+        }
 
+        @Override
+        public void refreshWebhook(String webhookId) throws IOException {
+            HttpPut request = new HttpPut(baseUrl + "/rest/api/3/webhook/refresh");
+            request.setHeader("Content-Type", "application/json");
+            request.setEntity(createWebhookIdsEntity(webhookId));
+            executeRequest(request, Void.class);
+        }
+
+        @Override
+        public void deleteWebhook(String webhookId) throws IOException {
             // Webhooks registered by an OAuth app can only be deleted by id in the request body
             HttpDeleteWithBody request = new HttpDeleteWithBody(baseUrl + "/rest/api/3/webhook");
             request.setHeader("Content-Type", "application/json");
-            request.setEntity(new StringEntity(gson.toJson(body), Charsets.UTF_8));
+            request.setEntity(createWebhookIdsEntity(webhookId));
             executeRequest(request, Void.class);
         }
 

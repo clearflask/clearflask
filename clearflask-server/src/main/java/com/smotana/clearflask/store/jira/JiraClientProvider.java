@@ -4,11 +4,13 @@ package com.smotana.clearflask.store.jira;
 
 import com.google.common.collect.ImmutableList;
 import com.google.gson.JsonObject;
+import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.NonNull;
 import lombok.Value;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 
@@ -28,10 +30,11 @@ public interface JiraClientProvider {
     OAuthTokens exchangeAuthorizationCode(String code, String redirectUri) throws IOException;
 
     /**
-     * Refresh an expired access token using the refresh token.
+     * Refresh an expired access token using the refresh token. The refresh token is replaced and cannot be used again.
      *
      * @param refreshToken The refresh token
      * @return New OAuth tokens
+     * @throws JiraUnauthorizedException If the refresh token is no longer valid and the user has to authorize again
      */
     OAuthTokens refreshAccessToken(String refreshToken) throws IOException;
 
@@ -84,6 +87,9 @@ public interface JiraClientProvider {
 
     /** Entity property set on every issue and comment created by us, so that their webhook events are recognized. */
     String ORIGIN_PROPERTY_KEY = "clearflask-origin";
+
+    /** Jira drops webhooks registered by an OAuth app after this time unless they are extended. */
+    Duration WEBHOOK_LIFETIME = Duration.ofDays(30);
 
     /** Whether a comment, as found in API responses and webhook payloads, is hidden from some viewers of its issue. */
     static boolean isCommentRestricted(JsonObject comment) {
@@ -143,6 +149,9 @@ public interface JiraClientProvider {
 
         void deleteWebhook(String webhookId) throws IOException;
 
+        /** Webhooks expire after {@link #WEBHOOK_LIFETIME}, this makes one last for that long from now. */
+        void refreshWebhook(String webhookId) throws IOException;
+
         ImmutableList<JiraWebhookRegistration> getWebhooks() throws IOException;
 
         // Issue types
@@ -182,19 +191,40 @@ public interface JiraClientProvider {
         String updated;
     }
 
+    /** Jira refused to do this without having changed anything. */
+    class JiraRejectedException extends IOException {
+        public JiraRejectedException(String message) {
+            super(message);
+        }
+    }
+
     /** The authorization is expired, revoked or lacks access, so that retrying does not help. */
-    class JiraUnauthorizedException extends IOException {
+    class JiraUnauthorizedException extends JiraRejectedException {
         public JiraUnauthorizedException(String message) {
+            super(message);
+        }
+    }
+
+    /** The authorization is valid, but its user is not allowed to do this. */
+    class JiraForbiddenException extends JiraUnauthorizedException {
+        public JiraForbiddenException(String message) {
             super(message);
         }
     }
 
     /** Who may see an issue or a comment and where it came from. */
     @Value
+    @AllArgsConstructor
     class JiraItemInfo {
         boolean restricted;
         /** ClearFlask project it was mirrored from, null if it was created in Jira. */
         String originProjectId;
+        /** Description of the issue or body of the comment in ADF format JSON, null if there is none. */
+        String content;
+
+        public JiraItemInfo(boolean restricted, String originProjectId) {
+            this(restricted, originProjectId, null);
+        }
     }
 
     @Value

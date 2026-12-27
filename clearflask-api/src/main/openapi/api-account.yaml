@@ -1276,6 +1276,11 @@ components:
         required: true
         schema:
           type: string
+      - name: projectId
+        description: ClearFlask project whose existing link shall use this authorization from now on
+        in: query
+        schema:
+          type: string
     responses:
       '200':
         content:

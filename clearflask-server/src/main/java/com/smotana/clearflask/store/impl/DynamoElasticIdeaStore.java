@@ -518,7 +518,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         JooqIdeaRecord ideaRecord = JooqIdea.IDEA.newRecord();
         ideaRecord.setProjectid(idea.getProjectId());
         ideaRecord.setPostid(idea.getIdeaId());
-        ideaRecord.setAuthoruserid(idea.getAuthorUserId());
+        ideaRecord.setAuthoruserid(MysqlUtil.toAuthorUserId(idea.getAuthorUserId()));
         ideaRecord.setAuthorname(idea.getAuthorName());
         ideaRecord.setAuthorismod(idea.getAuthorIsMod());
         ideaRecord.setCreated(idea.getCreated());
@@ -818,6 +818,10 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                 CompletionStageUtil.toSettableFuture(indexingFuture, completionStages);
             } else {
                 CompletionStageUtil.logFailure(completionStages);
+            }
+            if (undo) {
+                // May be missing, posts used to be dropped from the index while merged
+                indexIdea(connectResponse.getIdea());
             }
             // Also re-index parent idea in MySQL to update votes, expressions, funding
             indexIdea(SettableFuture.create(), connectResponse.getParentIdea(), connectResponse.getFundersMoved());
@@ -1500,9 +1504,9 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
 
         if (!Strings.isNullOrEmpty(ideaSearchAdmin.getFilterAuthorId())) {
             if (ideaSearchAdmin.getInvertAuthorId() == Boolean.TRUE) {
-                conditions.add(JooqIdea.IDEA.AUTHORUSERID.ne(ideaSearchAdmin.getFilterAuthorId()));
+                conditions.add(JooqIdea.IDEA.AUTHORUSERID.ne(MysqlUtil.toAuthorUserId(ideaSearchAdmin.getFilterAuthorId())));
             } else {
-                conditions.add(JooqIdea.IDEA.AUTHORUSERID.eq(ideaSearchAdmin.getFilterAuthorId()));
+                conditions.add(JooqIdea.IDEA.AUTHORUSERID.eq(MysqlUtil.toAuthorUserId(ideaSearchAdmin.getFilterAuthorId())));
             }
         }
 

@@ -11,9 +11,11 @@ import com.smotana.clearflask.billing.RequiresUpgradeException;
 import com.smotana.clearflask.store.AccountStore;
 import com.smotana.clearflask.store.CommentStore;
 import com.smotana.clearflask.store.IdeaStore;
+import com.smotana.clearflask.store.JiraStore;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.util.ModelUtil;
+import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext.ExtendedPrincipal;
 import com.smotana.clearflask.web.security.Sanitizer;
@@ -21,6 +23,7 @@ import org.junit.Before;
 import org.junit.Test;
 
 import javax.inject.Inject;
+import javax.ws.rs.core.Response;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.time.Duration;
@@ -109,6 +112,17 @@ public class ProjectCreateTest {
         verify(projects).deleteProject("project");
         verify(ideas).deleteAllForProject("project");
         verify(users, never()).accountCreateOrGet(any(), any());
+    }
+
+    @Test(timeout = 30_000L)
+    public void linkedJiraRequiresAccess() throws Exception {
+        JiraStore jira = mock(JiraStore.class);
+        inject(resource, "jiraStore", jira);
+        doThrow(new ApiException(Response.Status.BAD_REQUEST)).when(jira).setupConfigJiraIntegration("owner", Optional.empty(), CONFIG);
+        assertThrows(ApiException.class, () -> resource.projectCreateAdmin(CONFIG));
+        verify(jira).setupConfigJiraIntegration("owner", Optional.empty(), CONFIG);
+        verify(accounts, never()).addProject(any(), any(), any());
+        verify(projects).deleteProject("project");
     }
 
     @Test(timeout = 30_000L)

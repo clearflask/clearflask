@@ -83,7 +83,8 @@ const JiraProvider: OAuthProvider = {
     : 'jira-client-id',
   authorizeUrl: 'https://auth.atlassian.com/authorize',
   // manage:jira-webhook is required to register webhooks via REST API
-  scope: 'read:jira-work write:jira-work manage:jira-webhook',
+  // offline_access is required to keep access for longer than an hour
+  scope: 'read:jira-work write:jira-work manage:jira-webhook offline_access',
 };
 
 // Slack OAuth provider

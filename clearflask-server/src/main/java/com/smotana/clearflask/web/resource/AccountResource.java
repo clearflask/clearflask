@@ -1079,12 +1079,18 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
     @RolesAllowed({Role.ADMINISTRATOR})
     @Limit(requiredPermits = 10, challengeAfter = 15)
     @Override
-    public AvailableJiraProjects jiraGetProjectsAdmin(String code) {
+    public AvailableJiraProjects jiraGetProjectsAdmin(String code, String projectId) {
         String accountId = getExtendedPrincipal()
                 .flatMap(ExtendedPrincipal::getAuthenticatedAccountIdOpt)
                 .get();
 
-        return jiraStore.getProjectsForUser(accountId, code);
+        AvailableJiraProjects projects = jiraStore.getProjectsForUser(accountId, code);
+        // May be authorizing again as projects that are already linked stopped synchronizing
+        accountStore.getAccount(accountId, true).ifPresent(account -> jiraStore.renewWebhooksAsync(
+                accountId,
+                Sets.union(account.getProjectIds(), account.getExternalProjectIds()).immutableCopy(),
+                Optional.ofNullable(Strings.emptyToNull(projectId))));
+        return projects;
     }
 
     @RolesAllowed({Role.ADMINISTRATOR})

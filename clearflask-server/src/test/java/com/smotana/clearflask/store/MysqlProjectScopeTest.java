@@ -20,6 +20,7 @@ import com.smotana.clearflask.store.elastic.ElasticUtil;
 import com.smotana.clearflask.store.impl.DynamoElasticCommentStore;
 import com.smotana.clearflask.store.impl.DynamoElasticIdeaStore;
 import com.smotana.clearflask.store.impl.DynamoVoteStore;
+import com.smotana.clearflask.store.mysql.DefaultMysqlProvider;
 import com.smotana.clearflask.store.mysql.MysqlUtil;
 import com.smotana.clearflask.store.mysql.model.tables.JooqComment;
 import com.smotana.clearflask.store.mysql.model.tables.JooqCommentParentId;
@@ -43,10 +44,12 @@ import org.junit.Before;
 import org.junit.Test;
 
 import javax.ws.rs.core.Response;
+import java.lang.reflect.Method;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.junit.Assert.assertEquals;
@@ -273,6 +276,30 @@ public class MysqlProjectScopeTest extends AbstractTest {
         assertVotes(comment, VoteValue.Upvote, 2, 0);
         assertVotes(comment, VoteValue.Downvote, 1, 1);
         assertVotes(comment, VoteValue.None, 1, 0);
+    }
+
+    @Test(timeout = 30_000L)
+    public void longAuthorIdFitsColumn() throws Exception {
+        String authorId = "jira-qm:" + UUID.randomUUID() + ":" + UUID.randomUUID();
+        String authorIdIndexed = MysqlUtil.toAuthorUserId(authorId);
+        assertEquals(DefaultMysqlProvider.ID_MAX_LENGTH, authorIdIndexed.length());
+        assertEquals(userId, MysqlUtil.toAuthorUserId(userId));
+
+        Method ideaToMysqlRecords = DynamoElasticIdeaStore.class.getDeclaredMethod("ideaToMysqlRecords", IdeaStore.IdeaModel.class, ImmutableSet.class);
+        ideaToMysqlRecords.setAccessible(true);
+        Method commentToMysqlQuery = DynamoElasticCommentStore.class.getDeclaredMethod("commentToMysqlQuery", CommentModel.class);
+        commentToMysqlQuery.setAccessible(true);
+        for (Object queries : new Object[]{
+                ideaToMysqlRecords.invoke(ideaStore, MockModelUtil.getRandomIdea().toBuilder().authorUserId(authorId).build(), ImmutableSet.of()),
+                commentToMysqlQuery.invoke(commentStore, MockModelUtil.getRandomComment().toBuilder().authorUserId(authorId).build())}) {
+            assertTrue(queries.toString(), queries.toString().contains("'" + authorIdIndexed + "'"));
+            assertFalse(queries.toString(), queries.toString().contains(authorId));
+        }
+
+        ideaStore.searchIdeas(projectId, IdeaSearchAdmin.builder().filterAuthorId(authorId).build(), false, Optional.empty());
+        commentStore.searchComments(projectId, CommentSearchAdmin.builder().filterAuthorId(authorId).build(), false, Optional.empty());
+        assertEquals(2, selects.size());
+        selects.forEach(sql -> assertTrue(sql, sql.contains("`authorUserId` = '" + authorIdIndexed + "'")));
     }
 
     private void assertVotes(CommentModel comment, VoteValue vote, int upvotes, int downvotes) {

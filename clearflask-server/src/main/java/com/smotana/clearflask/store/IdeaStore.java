@@ -12,6 +12,7 @@ import com.smotana.clearflask.store.UserStore.UserModel;
 import com.smotana.clearflask.store.VoteStore.TransactionModel;
 import com.smotana.clearflask.store.VoteStore.VoteValue;
 import com.smotana.clearflask.util.IdUtil;
+import com.smotana.clearflask.util.QuillDeltaUtil;
 import com.smotana.clearflask.web.security.Sanitizer;
 import io.dataspray.singletable.DynamoTable;
 import lombok.*;
@@ -293,7 +294,6 @@ public interface IdeaStore {
         /**
          * WARNING: Unsanitized HTML.
          */
-        @Getter(AccessLevel.PRIVATE)
         String description;
 
         /**
@@ -386,6 +386,10 @@ public interface IdeaStore {
          * Link to an external issue tracker.
          */
         String externalUrl;
+
+        private String getDescription() {
+            return QuillDeltaUtil.toHtml(description);
+        }
 
         public String getAuthorName() {
             return Sanitizer.limitStoredName(authorName);

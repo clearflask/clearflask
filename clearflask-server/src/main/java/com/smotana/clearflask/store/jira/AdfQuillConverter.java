@@ -3,18 +3,36 @@
 package com.smotana.clearflask.store.jira;
 
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.html.HtmlEscapers;
 import com.google.gson.Gson;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParseException;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.Module;
 import com.google.inject.Singleton;
-import lombok.extern.slf4j.Slf4j;
+import com.smotana.clearflask.util.QuillDeltaUtil;
+import com.smotana.clearflask.web.security.Sanitizer;
+import org.jsoup.Jsoup;
+import org.jsoup.nodes.Element;
+import org.jsoup.nodes.Node;
+import org.jsoup.nodes.TextNode;
+
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.Optional;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * Converts between Atlassian Document Format (ADF) used by Jira and Quill Delta format used by ClearFlask.
+ * Converts between Atlassian Document Format (ADF) used by Jira and HTML of the Quill editor used by ClearFlask.
  *
  * ADF Structure:
  * {
@@ -30,658 +48,499 @@ import lombok.extern.slf4j.Slf4j;
  *     }
  *   ]
  * }
- *
- * Quill Delta Structure:
- * {
- *   "ops": [
- *     { "insert": "Hello" },
- *     { "insert": " World", "attributes": { "bold": true } },
- *     { "insert": "\n" }
- *   ]
- * }
  */
-@Slf4j
 @Singleton
 public class AdfQuillConverter {
 
+    private static final int MAX_DEPTH = 50;
+    private static final String MEDIA_PLACEHOLDER = "[Media]";
+    private static final ImmutableSet<String> INLINE_TYPES = ImmutableSet.of(
+            "text", "hardBreak", "mention", "emoji", "inlineCard", "date", "status", "mediaInline", "placeholder", "inlineExtension");
+    private static final ImmutableSet<String> HTML_BLOCKS = ImmutableSet.of(
+            "div", "p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "blockquote", "pre");
+    private static final ImmutableMap<String, String> HTML_TAG_TO_ADF_MARK = ImmutableMap.of(
+            "strong", "strong", "em", "em", "u", "underline", "s", "strike");
+    private static final Pattern INDENT_CLASS_PATTERN = Pattern.compile("ql-indent-([0-9])");
+
     @Inject
     private Gson gson;
+    @Inject
+    private Sanitizer sanitizer;
+
+    // ==================== Jira → ClearFlask ====================
 
     /**
-     * Convert ADF JSON to Quill Delta JSON.
+     * Convert a description or a comment of Jira.
      *
-     * @param adfJson The ADF document as JSON string
-     * @return Quill Delta as JSON string
+     * @param json Value from a payload in JSON, either an ADF document or a string. Webhooks contain the latter.
+     * @return Sanitized HTML, empty if there is no content
      */
-    public String adfToQuill(String adfJson) {
-        if (Strings.isNullOrEmpty(adfJson)) {
-            return createEmptyQuill();
-        }
-
-        try {
-            JsonObject adf = gson.fromJson(adfJson, JsonObject.class);
-            JsonArray ops = new JsonArray();
-
-            if (adf.has("content")) {
-                JsonArray content = adf.getAsJsonArray("content");
-                for (JsonElement blockElement : content) {
-                    JsonObject block = blockElement.getAsJsonObject();
-                    convertAdfBlockToQuill(block, ops);
-                }
-            }
-
-            // Ensure we end with a newline
-            if (ops.size() == 0 || !endsWithNewline(ops)) {
-                JsonObject newlineOp = new JsonObject();
-                newlineOp.addProperty("insert", "\n");
-                ops.add(newlineOp);
-            }
-
-            JsonObject delta = new JsonObject();
-            delta.add("ops", ops);
-            return gson.toJson(delta);
-        } catch (Exception e) {
-            log.warn("Failed to convert ADF to Quill, returning plain text fallback", e);
-            return plainTextToQuill(adfJson);
-        }
-    }
-
-    private void convertAdfBlockToQuill(JsonObject block, JsonArray ops) {
-        String type = block.has("type") ? block.get("type").getAsString() : "";
-
-        switch (type) {
-            case "paragraph":
-                convertParagraphToQuill(block, ops);
-                break;
-            case "heading":
-                convertHeadingToQuill(block, ops);
-                break;
-            case "bulletList":
-                convertListToQuill(block, ops, "bullet");
-                break;
-            case "orderedList":
-                convertListToQuill(block, ops, "ordered");
-                break;
-            case "codeBlock":
-                convertCodeBlockToQuill(block, ops);
-                break;
-            case "blockquote":
-                convertBlockquoteToQuill(block, ops);
-                break;
-            case "rule":
-                // Horizontal rule - insert as plain text
-                JsonObject hrOp = new JsonObject();
-                hrOp.addProperty("insert", "---\n");
-                ops.add(hrOp);
-                break;
-            case "mediaSingle":
-            case "mediaGroup":
-                // Media elements - add placeholder
-                JsonObject mediaOp = new JsonObject();
-                mediaOp.addProperty("insert", "[Media]\n");
-                ops.add(mediaOp);
-                break;
-            default:
-                // Try to extract text content from unknown block types
-                if (block.has("content")) {
-                    convertInlineContentToQuill(block.getAsJsonArray("content"), ops, null);
-                    addNewline(ops, null);
-                }
-                break;
-        }
-    }
-
-    private void convertParagraphToQuill(JsonObject paragraph, JsonArray ops) {
-        if (paragraph.has("content")) {
-            convertInlineContentToQuill(paragraph.getAsJsonArray("content"), ops, null);
-        }
-        addNewline(ops, null);
-    }
-
-    private void convertHeadingToQuill(JsonObject heading, JsonArray ops) {
-        if (heading.has("content")) {
-            convertInlineContentToQuill(heading.getAsJsonArray("content"), ops, null);
-        }
-
-        int level = heading.has("attrs") && heading.getAsJsonObject("attrs").has("level")
-                ? heading.getAsJsonObject("attrs").get("level").getAsInt()
-                : 1;
-
-        JsonObject attrs = new JsonObject();
-        attrs.addProperty("header", level);
-        addNewline(ops, attrs);
-    }
-
-    private void convertListToQuill(JsonObject list, JsonArray ops, String listType) {
-        if (!list.has("content")) return;
-
-        for (JsonElement itemElement : list.getAsJsonArray("content")) {
-            JsonObject item = itemElement.getAsJsonObject();
-            if ("listItem".equals(item.get("type").getAsString()) && item.has("content")) {
-                for (JsonElement contentElement : item.getAsJsonArray("content")) {
-                    JsonObject content = contentElement.getAsJsonObject();
-                    if ("paragraph".equals(content.get("type").getAsString())) {
-                        if (content.has("content")) {
-                            convertInlineContentToQuill(content.getAsJsonArray("content"), ops, null);
-                        }
-                        JsonObject attrs = new JsonObject();
-                        attrs.addProperty("list", listType);
-                        addNewline(ops, attrs);
-                    } else if ("bulletList".equals(content.get("type").getAsString())
-                            || "orderedList".equals(content.get("type").getAsString())) {
-                        // Nested list
-                        convertListToQuill(content, ops,
-                                "bulletList".equals(content.get("type").getAsString()) ? "bullet" : "ordered");
-                    }
-                }
-            }
-        }
-    }
-
-    private void convertCodeBlockToQuill(JsonObject codeBlock, JsonArray ops) {
-        StringBuilder code = new StringBuilder();
-        if (codeBlock.has("content")) {
-            for (JsonElement contentElement : codeBlock.getAsJsonArray("content")) {
-                JsonObject content = contentElement.getAsJsonObject();
-                if ("text".equals(content.get("type").getAsString())) {
-                    code.append(content.get("text").getAsString());
-                }
-            }
-        }
-
-        JsonObject codeOp = new JsonObject();
-        codeOp.addProperty("insert", code.toString());
-        JsonObject attrs = new JsonObject();
-        attrs.addProperty("code-block", true);
-        codeOp.add("attributes", attrs);
-        ops.add(codeOp);
-
-        addNewline(ops, null);
-    }
-
-    private void convertBlockquoteToQuill(JsonObject blockquote, JsonArray ops) {
-        if (blockquote.has("content")) {
-            for (JsonElement contentElement : blockquote.getAsJsonArray("content")) {
-                JsonObject content = contentElement.getAsJsonObject();
-                if ("paragraph".equals(content.get("type").getAsString())) {
-                    if (content.has("content")) {
-                        convertInlineContentToQuill(content.getAsJsonArray("content"), ops, null);
-                    }
-                    JsonObject attrs = new JsonObject();
-                    attrs.addProperty("blockquote", true);
-                    addNewline(ops, attrs);
-                }
-            }
-        }
-    }
-
-    private void convertInlineContentToQuill(JsonArray content, JsonArray ops, JsonObject baseAttrs) {
-        for (JsonElement element : content) {
-            JsonObject node = element.getAsJsonObject();
-            String type = node.has("type") ? node.get("type").getAsString() : "";
-
-            switch (type) {
-                case "text":
-                    String text = node.has("text") ? node.get("text").getAsString() : "";
-                    JsonObject textOp = new JsonObject();
-                    textOp.addProperty("insert", text);
-
-                    JsonObject attrs = convertMarksToQuillAttrs(node, baseAttrs);
-                    if (attrs != null && attrs.size() > 0) {
-                        textOp.add("attributes", attrs);
-                    }
-
-                    ops.add(textOp);
-                    break;
-                case "hardBreak":
-                    JsonObject brOp = new JsonObject();
-                    brOp.addProperty("insert", "\n");
-                    ops.add(brOp);
-                    break;
-                case "mention":
-                    String mentionText = node.has("attrs") && node.getAsJsonObject("attrs").has("text")
-                            ? node.getAsJsonObject("attrs").get("text").getAsString()
-                            : "@mention";
-                    JsonObject mentionOp = new JsonObject();
-                    mentionOp.addProperty("insert", mentionText);
-                    ops.add(mentionOp);
-                    break;
-                case "emoji":
-                    String emoji = node.has("attrs") && node.getAsJsonObject("attrs").has("shortName")
-                            ? node.getAsJsonObject("attrs").get("shortName").getAsString()
-                            : "";
-                    JsonObject emojiOp = new JsonObject();
-                    emojiOp.addProperty("insert", emoji);
-                    ops.add(emojiOp);
-                    break;
-                case "inlineCard":
-                    String url = node.has("attrs") && node.getAsJsonObject("attrs").has("url")
-                            ? node.getAsJsonObject("attrs").get("url").getAsString()
-                            : "";
-                    JsonObject linkOp = new JsonObject();
-                    linkOp.addProperty("insert", url);
-                    JsonObject linkAttrs = new JsonObject();
-                    linkAttrs.addProperty("link", url);
-                    linkOp.add("attributes", linkAttrs);
-                    ops.add(linkOp);
-                    break;
-                default:
-                    // Unknown inline type - try to extract text
-                    if (node.has("text")) {
-                        JsonObject unknownOp = new JsonObject();
-                        unknownOp.addProperty("insert", node.get("text").getAsString());
-                        ops.add(unknownOp);
-                    }
-                    break;
-            }
-        }
-    }
-
-    private JsonObject convertMarksToQuillAttrs(JsonObject textNode, JsonObject baseAttrs) {
-        JsonObject attrs = baseAttrs != null ? baseAttrs.deepCopy() : new JsonObject();
-
-        if (!textNode.has("marks")) {
-            return attrs.size() > 0 ? attrs : null;
-        }
-
-        for (JsonElement markElement : textNode.getAsJsonArray("marks")) {
-            JsonObject mark = markElement.getAsJsonObject();
-            String markType = mark.has("type") ? mark.get("type").getAsString() : "";
-
-            switch (markType) {
-                case "strong":
-                    attrs.addProperty("bold", true);
-                    break;
-                case "em":
-                    attrs.addProperty("italic", true);
-                    break;
-                case "underline":
-                    attrs.addProperty("underline", true);
-                    break;
-                case "strike":
-                    attrs.addProperty("strike", true);
-                    break;
-                case "code":
-                    attrs.addProperty("code", true);
-                    break;
-                case "link":
-                    if (mark.has("attrs") && mark.getAsJsonObject("attrs").has("href")) {
-                        attrs.addProperty("link", mark.getAsJsonObject("attrs").get("href").getAsString());
-                    }
-                    break;
-                case "textColor":
-                    if (mark.has("attrs") && mark.getAsJsonObject("attrs").has("color")) {
-                        attrs.addProperty("color", mark.getAsJsonObject("attrs").get("color").getAsString());
-                    }
-                    break;
-                case "subsup":
-                    if (mark.has("attrs") && mark.getAsJsonObject("attrs").has("type")) {
-                        String subSupType = mark.getAsJsonObject("attrs").get("type").getAsString();
-                        if ("sub".equals(subSupType)) {
-                            attrs.addProperty("script", "sub");
-                        } else if ("sup".equals(subSupType)) {
-                            attrs.addProperty("script", "super");
-                        }
-                    }
-                    break;
-            }
-        }
-
-        return attrs.size() > 0 ? attrs : null;
-    }
-
-    private void addNewline(JsonArray ops, JsonObject attrs) {
-        JsonObject newlineOp = new JsonObject();
-        newlineOp.addProperty("insert", "\n");
-        if (attrs != null && attrs.size() > 0) {
-            newlineOp.add("attributes", attrs);
-        }
-        ops.add(newlineOp);
-    }
-
-    private boolean endsWithNewline(JsonArray ops) {
-        if (ops.size() == 0) return false;
-        JsonObject lastOp = ops.get(ops.size() - 1).getAsJsonObject();
-        if (!lastOp.has("insert")) return false;
-        JsonElement insert = lastOp.get("insert");
-        if (!insert.isJsonPrimitive()) return false;
-        String insertStr = insert.getAsString();
-        return insertStr.endsWith("\n");
-    }
-
-    /**
-     * Convert Quill Delta JSON to ADF JSON.
-     *
-     * @param quillJson The Quill Delta as JSON string
-     * @return ADF document as JSON string
-     */
-    public String quillToAdf(String quillJson) {
-        if (Strings.isNullOrEmpty(quillJson)) {
-            return createEmptyAdf();
-        }
-
-        try {
-            JsonObject delta = gson.fromJson(quillJson, JsonObject.class);
-            JsonArray content = new JsonArray();
-            JsonArray currentParagraphContent = new JsonArray();
-            JsonObject currentBlockAttrs = null;
-
-            if (delta.has("ops")) {
-                for (JsonElement opElement : delta.getAsJsonArray("ops")) {
-                    JsonObject op = opElement.getAsJsonObject();
-
-                    if (!op.has("insert")) continue;
-                    JsonElement insertElement = op.get("insert");
-                    JsonObject attrs = op.has("attributes") ? op.getAsJsonObject("attributes") : null;
-
-                    if (insertElement.isJsonPrimitive()) {
-                        String insertText = insertElement.getAsString();
-
-                        // Check for block-level attributes (header, list, etc.)
-                        if (insertText.contains("\n") && attrs != null) {
-                            if (attrs.has("header") || attrs.has("list") || attrs.has("blockquote") || attrs.has("code-block")) {
-                                currentBlockAttrs = attrs;
-                            }
-                        }
-
-                        // Split text by newlines
-                        String[] lines = insertText.split("\n", -1);
-                        for (int i = 0; i < lines.length; i++) {
-                            if (!lines[i].isEmpty()) {
-                                JsonObject textNode = createAdfTextNode(lines[i], attrs);
-                                currentParagraphContent.add(textNode);
-                            }
-
-                            // End of line - create block
-                            if (i < lines.length - 1 || insertText.endsWith("\n")) {
-                                JsonObject block = createAdfBlock(currentParagraphContent, currentBlockAttrs);
-                                if (block != null) {
-                                    content.add(block);
-                                }
-                                currentParagraphContent = new JsonArray();
-                                currentBlockAttrs = null;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Handle remaining content
-            if (currentParagraphContent.size() > 0) {
-                JsonObject block = createAdfBlock(currentParagraphContent, currentBlockAttrs);
-                if (block != null) {
-                    content.add(block);
-                }
-            }
-
-            // Ensure we have at least one paragraph
-            if (content.size() == 0) {
-                JsonObject emptyPara = new JsonObject();
-                emptyPara.addProperty("type", "paragraph");
-                emptyPara.add("content", new JsonArray());
-                content.add(emptyPara);
-            }
-
-            JsonObject adf = new JsonObject();
-            adf.addProperty("version", 1);
-            adf.addProperty("type", "doc");
-            adf.add("content", content);
-
-            return gson.toJson(adf);
-        } catch (Exception e) {
-            log.warn("Failed to convert Quill to ADF, returning plain text", e);
-            return plainTextToAdf(quillToPlainText(quillJson));
-        }
-    }
-
-    private JsonObject createAdfTextNode(String text, JsonObject quillAttrs) {
-        JsonObject textNode = new JsonObject();
-        textNode.addProperty("type", "text");
-        textNode.addProperty("text", text);
-
-        if (quillAttrs != null) {
-            JsonArray marks = new JsonArray();
-
-            if (quillAttrs.has("bold") && quillAttrs.get("bold").getAsBoolean()) {
-                JsonObject mark = new JsonObject();
-                mark.addProperty("type", "strong");
-                marks.add(mark);
-            }
-            if (quillAttrs.has("italic") && quillAttrs.get("italic").getAsBoolean()) {
-                JsonObject mark = new JsonObject();
-                mark.addProperty("type", "em");
-                marks.add(mark);
-            }
-            if (quillAttrs.has("underline") && quillAttrs.get("underline").getAsBoolean()) {
-                JsonObject mark = new JsonObject();
-                mark.addProperty("type", "underline");
-                marks.add(mark);
-            }
-            if (quillAttrs.has("strike") && quillAttrs.get("strike").getAsBoolean()) {
-                JsonObject mark = new JsonObject();
-                mark.addProperty("type", "strike");
-                marks.add(mark);
-            }
-            if (quillAttrs.has("code") && quillAttrs.get("code").getAsBoolean()) {
-                JsonObject mark = new JsonObject();
-                mark.addProperty("type", "code");
-                marks.add(mark);
-            }
-            if (quillAttrs.has("link")) {
-                JsonObject mark = new JsonObject();
-                mark.addProperty("type", "link");
-                JsonObject linkAttrs = new JsonObject();
-                linkAttrs.addProperty("href", quillAttrs.get("link").getAsString());
-                mark.add("attrs", linkAttrs);
-                marks.add(mark);
-            }
-
-            if (marks.size() > 0) {
-                textNode.add("marks", marks);
-            }
-        }
-
-        return textNode;
-    }
-
-    private JsonObject createAdfBlock(JsonArray content, JsonObject blockAttrs) {
-        if (content.size() == 0 && blockAttrs == null) {
-            // Empty paragraph
-            JsonObject para = new JsonObject();
-            para.addProperty("type", "paragraph");
-            para.add("content", new JsonArray());
-            return para;
-        }
-
-        if (blockAttrs != null && blockAttrs.has("header")) {
-            int level = blockAttrs.get("header").getAsInt();
-            JsonObject heading = new JsonObject();
-            heading.addProperty("type", "heading");
-            JsonObject attrs = new JsonObject();
-            attrs.addProperty("level", level);
-            heading.add("attrs", attrs);
-            heading.add("content", content);
-            return heading;
-        }
-
-        if (blockAttrs != null && blockAttrs.has("list")) {
-            String listType = blockAttrs.get("list").getAsString();
-            JsonObject list = new JsonObject();
-            list.addProperty("type", "bullet".equals(listType) ? "bulletList" : "orderedList");
-
-            JsonObject listItem = new JsonObject();
-            listItem.addProperty("type", "listItem");
-
-            JsonObject para = new JsonObject();
-            para.addProperty("type", "paragraph");
-            para.add("content", content);
-
-            JsonArray listItemContent = new JsonArray();
-            listItemContent.add(para);
-            listItem.add("content", listItemContent);
-
-            JsonArray listContent = new JsonArray();
-            listContent.add(listItem);
-            list.add("content", listContent);
-
-            return list;
-        }
-
-        if (blockAttrs != null && blockAttrs.has("blockquote") && blockAttrs.get("blockquote").getAsBoolean()) {
-            JsonObject blockquote = new JsonObject();
-            blockquote.addProperty("type", "blockquote");
-
-            JsonObject para = new JsonObject();
-            para.addProperty("type", "paragraph");
-            para.add("content", content);
-
-            JsonArray bqContent = new JsonArray();
-            bqContent.add(para);
-            blockquote.add("content", bqContent);
-
-            return blockquote;
-        }
-
-        if (blockAttrs != null && blockAttrs.has("code-block")) {
-            JsonObject codeBlock = new JsonObject();
-            codeBlock.addProperty("type", "codeBlock");
-            codeBlock.add("content", content);
-            return codeBlock;
-        }
-
-        // Default: paragraph
-        JsonObject para = new JsonObject();
-        para.addProperty("type", "paragraph");
-        para.add("content", content);
-        return para;
-    }
-
-    /**
-     * Convert Quill Delta to plain text.
-     *
-     * @param quillJson Quill Delta JSON string
-     * @return Plain text content
-     */
-    public String quillToPlainText(String quillJson) {
-        if (Strings.isNullOrEmpty(quillJson)) {
+    public String adfToQuill(String projectId, String ideaId, String json) {
+        if (Strings.isNullOrEmpty(json)) {
             return "";
         }
 
+        JsonElement element;
         try {
-            JsonObject delta = gson.fromJson(quillJson, JsonObject.class);
-            StringBuilder text = new StringBuilder();
+            element = gson.fromJson(json, JsonElement.class);
+        } catch (JsonParseException ex) {
+            return plainTextToQuill(projectId, ideaId, json);
+        }
+        if (element == null || element.isJsonNull()) {
+            return "";
+        }
+        if (!element.isJsonObject()) {
+            return plainTextToQuill(projectId, ideaId, element.isJsonPrimitive() ? element.getAsString() : json);
+        }
 
-            if (delta.has("ops")) {
-                for (JsonElement opElement : delta.getAsJsonArray("ops")) {
-                    JsonObject op = opElement.getAsJsonObject();
-                    if (op.has("insert") && op.get("insert").isJsonPrimitive()) {
-                        text.append(op.get("insert").getAsString());
-                    }
+        StringBuilder html = new StringBuilder();
+        appendBlocksHtml(html, element.getAsJsonObject(), 0);
+        return sanitize(projectId, ideaId, html.toString());
+    }
+
+    public String plainTextToQuill(String projectId, String ideaId, String text) {
+        StringBuilder html = new StringBuilder();
+        for (String paragraph : Strings.nullToEmpty(text).trim().split("(?:\r\n?|\n)(?:[ \t]*(?:\r\n?|\n))+")) {
+            if (!paragraph.isEmpty()) {
+                html.append("<div>").append(escape(paragraph).replaceAll("\r\n?|\n", "<br>")).append("</div>");
+            }
+        }
+        return sanitize(projectId, ideaId, html.toString());
+    }
+
+    private String sanitize(String projectId, String ideaId, String html) {
+        return html.isEmpty() ? "" : sanitizer.richHtmlToStore(html, "jira", ideaId, projectId, true);
+    }
+
+    private void appendBlocksHtml(StringBuilder html, JsonObject parent, int depth) {
+        if (depth > MAX_DEPTH) {
+            return;
+        }
+        StringBuilder inlineHtml = new StringBuilder();
+        for (JsonElement childElement : getContent(parent)) {
+            JsonObject child = childElement.getAsJsonObject();
+            if (INLINE_TYPES.contains(getType(child))) {
+                inlineHtml.append(toInlineHtml(child));
+                continue;
+            }
+            appendElement(html, "div", inlineHtml.toString());
+            inlineHtml.setLength(0);
+            appendBlockHtml(html, child, depth);
+        }
+        appendElement(html, "div", inlineHtml.toString());
+    }
+
+    private void appendBlockHtml(StringBuilder html, JsonObject block, int depth) {
+        switch (getType(block)) {
+            case "paragraph":
+                String paragraphHtml = toInlineHtml(getContent(block));
+                appendElement(html, "div", paragraphHtml.isEmpty() ? "<br>" : paragraphHtml);
+                break;
+            case "heading":
+                int level = getAttr(block, "level").map(JsonElement::getAsInt).orElse(1);
+                appendElement(html, "h" + Math.max(2, Math.min(4, level)), toInlineHtml(getContent(block)));
+                break;
+            case "bulletList":
+            case "taskList":
+            case "decisionList":
+                appendListHtml(html, block, "ul", depth);
+                break;
+            case "orderedList":
+                appendListHtml(html, block, "ol", depth);
+                break;
+            case "codeBlock":
+                StringBuilder code = new StringBuilder();
+                getContent(block).forEach(node -> code.append(getText(node.getAsJsonObject())));
+                appendElement(html, "pre", escape(code.toString()));
+                break;
+            case "blockquote":
+                StringBuilder quoteHtml = new StringBuilder();
+                appendBlocksHtml(quoteHtml, block, depth + 1);
+                appendElement(html, "blockquote", quoteHtml.toString());
+                break;
+            case "rule":
+                appendElement(html, "div", "---");
+                break;
+            case "media":
+            case "mediaSingle":
+            case "mediaGroup":
+                appendElement(html, "div", MEDIA_PLACEHOLDER);
+                break;
+            case "blockCard":
+            case "embedCard":
+                appendElement(html, "div", getAttr(block, "url")
+                        .map(url -> QuillDeltaUtil.toLinkHtml(url.getAsString(), escape(url.getAsString())))
+                        .orElse(""));
+                break;
+            case "expand":
+            case "nestedExpand":
+                appendElement(html, "div", getAttr(block, "title").map(title -> escape(title.getAsString())).orElse(""));
+                appendBlocksHtml(html, block, depth + 1);
+                break;
+            default:
+                // Panels, tables, columns and others only group blocks
+                appendBlocksHtml(html, block, depth + 1);
+                break;
+        }
+    }
+
+    private void appendListHtml(StringBuilder html, JsonObject list, String tag, int depth) {
+        if (depth > MAX_DEPTH) {
+            return;
+        }
+        StringBuilder itemsHtml = new StringBuilder();
+        for (JsonElement itemElement : getContent(list)) {
+            JsonObject item = itemElement.getAsJsonObject();
+            StringBuilder itemHtml = new StringBuilder();
+            if ("taskItem".equals(getType(item))) {
+                itemHtml.append(getAttr(item, "state").filter(state -> "DONE".equals(state.getAsString())).isPresent() ? "[x] " : "[ ] ");
+            }
+            boolean isTextLast = false;
+            for (JsonElement childElement : getContent(item)) {
+                JsonObject child = childElement.getAsJsonObject();
+                if (INLINE_TYPES.contains(getType(child))) {
+                    itemHtml.append(toInlineHtml(child));
+                } else if ("paragraph".equals(getType(child))) {
+                    itemHtml.append(isTextLast ? "<br>" : "").append(toInlineHtml(getContent(child)));
+                    isTextLast = true;
+                } else {
+                    appendBlockHtml(itemHtml, child, depth + 1);
+                    isTextLast = false;
                 }
             }
+            appendElement(itemsHtml, "li", itemHtml.toString());
+        }
+        appendElement(html, tag, itemsHtml.toString());
+    }
 
-            return text.toString();
-        } catch (Exception e) {
-            log.warn("Failed to convert Quill to plain text", e);
-            return quillJson;
+    private String toInlineHtml(JsonArray nodes) {
+        StringBuilder html = new StringBuilder();
+        nodes.forEach(node -> html.append(toInlineHtml(node.getAsJsonObject())));
+        return html.toString();
+    }
+
+    private String toInlineHtml(JsonObject node) {
+        switch (getType(node)) {
+            case "hardBreak":
+                return "<br>";
+            case "mention":
+                return escape(getAttr(node, "text").map(JsonElement::getAsString).orElse("@mention"));
+            case "emoji":
+                return escape(getAttr(node, "text").or(() -> getAttr(node, "shortName")).map(JsonElement::getAsString).orElse(""));
+            case "status":
+                return escape(getAttr(node, "text").map(JsonElement::getAsString).orElse(""));
+            case "date":
+                return getAttr(node, "timestamp")
+                        .map(timestamp -> LocalDate.ofInstant(Instant.ofEpochMilli(timestamp.getAsLong()), ZoneOffset.UTC).toString())
+                        .orElse("");
+            case "inlineCard":
+                return getAttr(node, "url")
+                        .map(url -> QuillDeltaUtil.toLinkHtml(url.getAsString(), escape(url.getAsString())))
+                        .orElse("");
+            case "mediaInline":
+                return MEDIA_PLACEHOLDER;
+            default:
+                return addMarks(node, escape(getText(node)));
         }
     }
 
-    /**
-     * Convert plain text to Quill Delta format.
-     *
-     * @param text Plain text
-     * @return Quill Delta JSON string
-     */
-    public String plainTextToQuill(String text) {
-        JsonArray ops = new JsonArray();
-
-        if (!Strings.isNullOrEmpty(text)) {
-            JsonObject insertOp = new JsonObject();
-            insertOp.addProperty("insert", text);
-            ops.add(insertOp);
+    private String addMarks(JsonObject textNode, String html) {
+        if (html.isEmpty() || !textNode.has("marks")) {
+            return html;
         }
-
-        // Ensure we end with newline
-        if (Strings.isNullOrEmpty(text) || !text.endsWith("\n")) {
-            JsonObject newlineOp = new JsonObject();
-            newlineOp.addProperty("insert", "\n");
-            ops.add(newlineOp);
-        }
-
-        JsonObject delta = new JsonObject();
-        delta.add("ops", ops);
-        return gson.toJson(delta);
-    }
-
-    /**
-     * Convert plain text to ADF format.
-     *
-     * @param text Plain text
-     * @return ADF JSON string
-     */
-    public String plainTextToAdf(String text) {
-        JsonArray content = new JsonArray();
-
-        if (!Strings.isNullOrEmpty(text)) {
-            String[] paragraphs = text.split("\n\n");
-            for (String para : paragraphs) {
-                if (para.isEmpty()) continue;
-
-                JsonObject paragraph = new JsonObject();
-                paragraph.addProperty("type", "paragraph");
-
-                JsonArray paraContent = new JsonArray();
-                JsonObject textNode = new JsonObject();
-                textNode.addProperty("type", "text");
-                textNode.addProperty("text", para.replace("\n", " "));
-                paraContent.add(textNode);
-
-                paragraph.add("content", paraContent);
-                content.add(paragraph);
+        for (JsonElement markElement : textNode.getAsJsonArray("marks")) {
+            JsonObject mark = markElement.getAsJsonObject();
+            switch (getType(mark)) {
+                case "strong":
+                    html = "<strong>" + html + "</strong>";
+                    break;
+                case "em":
+                    html = "<em>" + html + "</em>";
+                    break;
+                case "underline":
+                    html = "<u>" + html + "</u>";
+                    break;
+                case "strike":
+                    html = "<s>" + html + "</s>";
+                    break;
+                case "link":
+                    Optional<JsonElement> hrefOpt = getAttr(mark, "href");
+                    if (hrefOpt.isPresent()) {
+                        html = QuillDeltaUtil.toLinkHtml(hrefOpt.get().getAsString(), html);
+                    }
+                    break;
+                default:
+                    // No equivalent in the editor
+                    break;
             }
         }
+        return html;
+    }
 
-        // Ensure at least one paragraph
+    private static void appendElement(StringBuilder html, String tag, String contentHtml) {
+        if (!contentHtml.isEmpty()) {
+            html.append("<").append(tag).append(">").append(contentHtml).append("</").append(tag).append(">");
+        }
+    }
+
+    private static String getType(JsonObject node) {
+        return node.has("type") ? node.get("type").getAsString() : "";
+    }
+
+    private static String getText(JsonObject node) {
+        return node.has("text") ? node.get("text").getAsString() : "";
+    }
+
+    private static JsonArray getContent(JsonObject node) {
+        return node.has("content") && node.get("content").isJsonArray() ? node.getAsJsonArray("content") : new JsonArray();
+    }
+
+    private static Optional<JsonElement> getAttr(JsonObject node, String name) {
+        return Optional.ofNullable(node.get("attrs"))
+                .filter(JsonElement::isJsonObject)
+                .map(attrs -> attrs.getAsJsonObject().get(name))
+                .filter(attr -> !attr.isJsonNull());
+    }
+
+    private static String escape(String text) {
+        return HtmlEscapers.htmlEscaper().escape(text);
+    }
+
+    // ==================== ClearFlask → Jira ====================
+
+    /**
+     * Convert stored content.
+     *
+     * @param introOpt Text to add as the first paragraph
+     * @param html Unsanitized HTML
+     * @return ADF document as JSON string
+     */
+    public String quillToAdf(String projectId, String ideaId, Optional<String> introOpt, String html) {
+        JsonArray content = new JsonArray();
+        introOpt.ifPresent(intro -> content.add(createAdfBlock("paragraph", createAdfText(intro, new JsonArray()))));
+        if (!Strings.isNullOrEmpty(html)) {
+            convertHtmlToAdf(Jsoup.parseBodyFragment(sanitize(projectId, ideaId, html)).body(), content, false);
+        }
         if (content.size() == 0) {
-            JsonObject emptyPara = new JsonObject();
-            emptyPara.addProperty("type", "paragraph");
-            emptyPara.add("content", new JsonArray());
-            content.add(emptyPara);
+            content.add(createAdfBlock("paragraph"));
         }
 
         JsonObject adf = new JsonObject();
         adf.addProperty("version", 1);
         adf.addProperty("type", "doc");
         adf.add("content", content);
-
         return gson.toJson(adf);
     }
 
-    private String createEmptyQuill() {
-        JsonArray ops = new JsonArray();
-        JsonObject newlineOp = new JsonObject();
-        newlineOp.addProperty("insert", "\n");
-        ops.add(newlineOp);
+    /**
+     * @param isNested Whether within a list or a quote, where ADF does not allow headings and quotes
+     */
+    private void convertHtmlToAdf(Element parent, JsonArray blocks, boolean isNested) {
+        JsonArray inlines = new JsonArray();
+        for (Node child : parent.childNodes()) {
+            if (!(child instanceof Element) || !HTML_BLOCKS.contains(((Element) child).tagName())) {
+                convertInlineToAdf(child, new JsonArray(), inlines);
+                continue;
+            }
+            inlines = flushParagraph(inlines, blocks);
 
-        JsonObject delta = new JsonObject();
-        delta.add("ops", ops);
-        return gson.toJson(delta);
+            Element element = (Element) child;
+            switch (element.tagName()) {
+                case "ul":
+                case "ol":
+                    convertListToAdf(element, blocks);
+                    break;
+                case "pre":
+                    String code = getWholeText(element).replaceAll("\n+$", "");
+                    if (!code.isEmpty()) {
+                        blocks.add(createAdfBlock("codeBlock", createAdfText(code, new JsonArray())));
+                    }
+                    break;
+                case "blockquote":
+                    JsonArray quoted = new JsonArray();
+                    convertHtmlToAdf(element, quoted, true);
+                    if (isNested) {
+                        blocks.addAll(quoted);
+                    } else if (quoted.size() > 0) {
+                        JsonObject blockquote = createAdfBlock("blockquote");
+                        blockquote.add("content", quoted);
+                        blocks.add(blockquote);
+                    }
+                    break;
+                case "h1":
+                case "h2":
+                case "h3":
+                case "h4":
+                case "h5":
+                case "h6":
+                    JsonArray headingInlines = new JsonArray();
+                    element.childNodes().forEach(node -> convertInlineToAdf(node, new JsonArray(), headingInlines));
+                    int sizePrevious = blocks.size();
+                    flushParagraph(headingInlines, blocks);
+                    if (!isNested && blocks.size() > sizePrevious) {
+                        JsonObject heading = blocks.get(blocks.size() - 1).getAsJsonObject();
+                        JsonObject attrs = new JsonObject();
+                        attrs.addProperty("level", element.tagName().charAt(1) - '0');
+                        heading.addProperty("type", "heading");
+                        heading.add("attrs", attrs);
+                    }
+                    break;
+                default:
+                    convertHtmlToAdf(element, blocks, isNested);
+                    break;
+            }
+        }
+        flushParagraph(inlines, blocks);
     }
 
-    private String createEmptyAdf() {
-        JsonArray content = new JsonArray();
-        JsonObject emptyPara = new JsonObject();
-        emptyPara.addProperty("type", "paragraph");
-        emptyPara.add("content", new JsonArray());
-        content.add(emptyPara);
+    /** The editor has flat lists where nested items are only marked as indented */
+    private void convertListToAdf(Element listElement, JsonArray blocks) {
+        String listType = "ol".equals(listElement.tagName()) ? "orderedList" : "bulletList";
+        String prefix = !listElement.hasAttr("data-checked") ? ""
+                : ("true".equals(listElement.attr("data-checked")) ? "[x] " : "[ ] ");
+        Deque<JsonArray> lists = new ArrayDeque<>();
+        for (Element itemElement : listElement.children()) {
+            JsonArray itemBlocks = new JsonArray();
+            if ("li".equals(itemElement.tagName())) {
+                if (!prefix.isEmpty()) {
+                    itemElement.prependText(prefix);
+                }
+                convertHtmlToAdf(itemElement, itemBlocks, true);
+            } else {
+                Element wrapper = new Element("li");
+                wrapper.appendChild(itemElement.clone());
+                convertHtmlToAdf(wrapper, itemBlocks, true);
+            }
+            // Items have to start with a paragraph
+            JsonArray itemContent = new JsonArray();
+            if (itemBlocks.size() == 0 || !"paragraph".equals(getType(itemBlocks.get(0).getAsJsonObject()))) {
+                itemContent.add(createAdfBlock("paragraph"));
+            }
+            itemContent.addAll(itemBlocks);
+            JsonObject item = createAdfBlock("listItem");
+            item.add("content", itemContent);
 
-        JsonObject adf = new JsonObject();
-        adf.addProperty("version", 1);
-        adf.addProperty("type", "doc");
-        adf.add("content", content);
+            Matcher indentMatcher = INDENT_CLASS_PATTERN.matcher(itemElement.className());
+            int depth = indentMatcher.find() ? Integer.parseInt(indentMatcher.group(1)) : 0;
+            while (lists.size() > depth + 1) {
+                lists.pop();
+            }
+            if (lists.isEmpty()) {
+                lists.push(addAdfList(listType, blocks));
+            }
+            // Levels may be skipped in the editor, but not in ADF
+            if (lists.size() <= depth && lists.peek().size() > 0) {
+                JsonObject parentItem = lists.peek().get(lists.peek().size() - 1).getAsJsonObject();
+                lists.push(addAdfList(listType, parentItem.getAsJsonArray("content")));
+            }
+            lists.peek().add(item);
+        }
+    }
 
-        return gson.toJson(adf);
+    private JsonArray addAdfList(String listType, JsonArray blocks) {
+        JsonObject list = createAdfBlock(listType);
+        blocks.add(list);
+        return list.getAsJsonArray("content");
+    }
+
+    private void convertInlineToAdf(Node node, JsonArray marks, JsonArray inlines) {
+        if (node instanceof TextNode) {
+            String text = ((TextNode) node).getWholeText().replaceAll("[\r\n]+", " ");
+            if (!text.isEmpty()) {
+                inlines.add(createAdfText(text, marks));
+            }
+            return;
+        }
+        if (!(node instanceof Element)) {
+            return;
+        }
+
+        Element element = (Element) node;
+        if ("br".equals(element.tagName())) {
+            inlines.add(createHardBreak());
+            return;
+        }
+        if ("img".equals(element.tagName())) {
+            inlines.add(createAdfText("[Image]", marks));
+            return;
+        }
+        JsonObject mark = null;
+        if ("a".equals(element.tagName()) && element.hasAttr("href")) {
+            mark = new JsonObject();
+            mark.addProperty("type", "link");
+            JsonObject attrs = new JsonObject();
+            attrs.addProperty("href", element.attr("href"));
+            mark.add("attrs", attrs);
+        } else if (HTML_TAG_TO_ADF_MARK.containsKey(element.tagName())) {
+            mark = new JsonObject();
+            mark.addProperty("type", HTML_TAG_TO_ADF_MARK.get(element.tagName()));
+        }
+        JsonArray childMarks = marks;
+        if (mark != null && !marks.contains(mark)) {
+            childMarks = marks.deepCopy();
+            childMarks.add(mark);
+        }
+        for (Node child : element.childNodes()) {
+            convertInlineToAdf(child, childMarks, inlines);
+        }
+    }
+
+    private JsonArray flushParagraph(JsonArray inlines, JsonArray blocks) {
+        while (inlines.size() > 0 && isBlank(inlines.get(inlines.size() - 1).getAsJsonObject())) {
+            inlines.remove(inlines.size() - 1);
+        }
+        while (inlines.size() > 0 && isBlank(inlines.get(0).getAsJsonObject())) {
+            inlines.remove(0);
+        }
+        if (inlines.size() > 0) {
+            JsonObject paragraph = createAdfBlock("paragraph");
+            paragraph.add("content", inlines);
+            blocks.add(paragraph);
+        }
+        return new JsonArray();
+    }
+
+    private static boolean isBlank(JsonObject inline) {
+        return "hardBreak".equals(getType(inline)) || getText(inline).isBlank();
+    }
+
+    private static String getWholeText(Node node) {
+        if (node instanceof TextNode) {
+            return ((TextNode) node).getWholeText();
+        }
+        if (node instanceof Element && "br".equals(((Element) node).tagName())) {
+            return "\n";
+        }
+        StringBuilder text = new StringBuilder();
+        node.childNodes().forEach(child -> text.append(getWholeText(child)));
+        return text.toString();
+    }
+
+    private static JsonObject createAdfBlock(String type, JsonObject... content) {
+        JsonObject block = new JsonObject();
+        block.addProperty("type", type);
+        JsonArray contentArray = new JsonArray();
+        for (JsonObject node : content) {
+            contentArray.add(node);
+        }
+        block.add("content", contentArray);
+        return block;
+    }
+
+    private static JsonObject createHardBreak() {
+        JsonObject hardBreak = new JsonObject();
+        hardBreak.addProperty("type", "hardBreak");
+        return hardBreak;
+    }
+
+    private static JsonObject createAdfText(String text, JsonArray marks) {
+        JsonObject textNode = new JsonObject();
+        textNode.addProperty("type", "text");
+        textNode.addProperty("text", text);
+        if (marks.size() > 0) {
+            textNode.add("marks", marks.deepCopy());
+        }
+        return textNode;
     }
 
     public static Module module() {
