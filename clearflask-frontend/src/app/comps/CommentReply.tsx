@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2019-2022 Matus Faro <matus@smotana.com>
 // SPDX-License-Identifier: Apache-2.0
-import { Button, Collapse } from '@material-ui/core';
+import { Collapse } from '@material-ui/core';
 import { Theme, WithStyles, createStyles, withStyles } from '@material-ui/core/styles';
 import classNames from 'classnames';
 import React, { Component } from 'react';
@@ -9,6 +9,7 @@ import { Server } from '../../api/server';
 import BareTextField from '../../common/BareTextField';
 import RichEditor from '../../common/RichEditor';
 import RichEditorImageUpload from '../../common/RichEditorImageUpload';
+import SubmitButton from '../../common/SubmitButton';
 import ScrollAnchor from '../../common/util/ScrollAnchor';
 import UserSelection from '../../site/dashboard/UserSelection';
 
@@ -55,13 +56,17 @@ interface Props {
 interface State {
   newCommentInput?: string;
   selectedAuthorId?: string;
+  authorSelectionKey?: number;
+  isSubmitting?: boolean;
+  isUploading?: boolean;
 }
 
-class Post extends Component<Props & WithTranslation<'app'> & WithStyles<typeof styles, true>, State> {
+export class CommentReply extends Component<Props & WithTranslation<'app'> & WithStyles<typeof styles, true>, State> {
   state: State = {};
   readonly richEditorImageUploadRef = React.createRef<RichEditorImageUpload>();
   readonly inputRef: React.RefObject<HTMLInputElement> = React.createRef();
   readonly formRef: React.RefObject<HTMLDivElement> = React.createRef();
+  submitInProgress: boolean = false;
 
   componentDidMount() {
     if (this.props.focusOnIn && this.props.collapseIn === true) {
@@ -82,6 +87,51 @@ class Post extends Component<Props & WithTranslation<'app'> & WithStyles<typeof 
     setTimeout(() => this.inputRef.current?.focus(), 200);
   }
 
+  async submit() {
+    await this.props.logIn();
+    // The log in may never finish, only the request itself has to hold off another click
+    if (this.submitInProgress || !this.state.newCommentInput) return;
+    this.submitInProgress = true;
+    this.setState({ isSubmitting: true });
+    try {
+      const commentData = {
+        content: this.state.newCommentInput,
+        parentCommentId: this.props.mergedPostId === this.props.parentCommentId ? undefined : this.props.parentCommentId,
+        mergedPostId: this.props.mergedPostId,
+      };
+      if (this.state.selectedAuthorId) {
+        await (await this.props.server.dispatchAdmin()).commentCreateAdmin({
+          projectId: this.props.server.getProjectId(),
+          ideaId: this.props.ideaId,
+          commentCreateAdmin: {
+            ...commentData,
+            authorUserId: this.state.selectedAuthorId,
+          },
+        });
+      } else {
+        await (await this.props.server.dispatch()).commentCreate({
+          projectId: this.props.server.getProjectId(),
+          ideaId: this.props.ideaId,
+          commentCreate: commentData,
+        });
+      }
+      this.setState({
+        newCommentInput: undefined,
+        selectedAuthorId: undefined,
+        // Remount as the selection keeps showing the previous author
+        authorSelectionKey: (this.state.authorSelectionKey || 0) + 1,
+      });
+      this.props.onSubmitted?.();
+    } catch (err) {
+      // Error will be displayed by the server's error handling
+      // Keep the form state so user can retry or fix the issue
+      console.error('Failed to create comment:', err);
+    } finally {
+      this.submitInProgress = false;
+      this.setState({ isSubmitting: false });
+    }
+  }
+
   render() {
     const isMod = this.props.server.isModOrAdminLoggedIn();
     const loggedInUserId = this.props.server.getStore().getState().users.loggedIn.user?.userId;
@@ -94,6 +144,7 @@ class Post extends Component<Props & WithTranslation<'app'> & WithStyles<typeof 
         <div className={this.props.classes.addCommentForm} ref={this.formRef}>
           {isMod && (
             <UserSelection
+              key={this.state.authorSelectionKey || 0}
               className={this.props.classes.userSelection}
               variant='outlined'
               size='small'
@@ -115,6 +166,8 @@ class Post extends Component<Props & WithTranslation<'app'> & WithStyles<typeof 
           )}
           <RichEditor
             uploadImage={(file) => this.richEditorImageUploadRef.current!.uploadImage(file)}
+            onUploadingChange={isUploading => this.setState({ isUploading })}
+            projectId={this.props.server.getProjectId()}
             variant='outlined'
             size='small'
             id='createComment'
@@ -132,7 +185,7 @@ class Post extends Component<Props & WithTranslation<'app'> & WithStyles<typeof 
               onBlur: (e) => setTimeout(() => {
                 // Check if focus moved to an element within our form
                 const focusMovedWithinForm = this.formRef.current?.contains(document.activeElement);
-                if (!this.state.newCommentInput && !focusMovedWithinForm && this.props.onBlurAndEmpty) {
+                if (!this.state.newCommentInput && !this.state.isUploading && !focusMovedWithinForm && this.props.onBlurAndEmpty) {
                   this.props.onBlurAndEmpty();
                 }
               }, 200),
@@ -143,47 +196,17 @@ class Post extends Component<Props & WithTranslation<'app'> & WithStyles<typeof 
             server={this.props.server}
           />
           <Collapse in={!!this.state.newCommentInput}>
-            <Button
+            <SubmitButton
               color='primary'
               variant='contained'
               disableElevation
               className={this.props.classes.addCommentSubmitButton}
-              disabled={!this.state.newCommentInput}
-              onClick={e => {
-                this.props.logIn().then(() => {
-                  const commentData = {
-                    content: this.state.newCommentInput!,
-                    parentCommentId: this.props.mergedPostId === this.props.parentCommentId ? undefined : this.props.parentCommentId,
-                    mergedPostId: this.props.mergedPostId,
-                  };
-                  if (this.state.selectedAuthorId) {
-                    return this.props.server.dispatchAdmin().then(d => d.commentCreateAdmin({
-                      projectId: this.props.server.getProjectId(),
-                      ideaId: this.props.ideaId,
-                      commentCreateAdmin: {
-                        ...commentData,
-                        authorUserId: this.state.selectedAuthorId!,
-                      },
-                    }));
-                  } else {
-                    return this.props.server.dispatch().then(d => d.commentCreate({
-                      projectId: this.props.server.getProjectId(),
-                      ideaId: this.props.ideaId,
-                      commentCreate: commentData,
-                    }));
-                  }
-                }).then(comment => {
-                  this.setState({ newCommentInput: undefined, selectedAuthorId: undefined })
-                  this.props.onSubmitted && this.props.onSubmitted();
-                }).catch(err => {
-                  // Error will be displayed by the server's error handling
-                  // Keep the form state so user can retry or fix the issue
-                  console.error('Failed to create comment:', err);
-                });
-              }}
+              isSubmitting={this.state.isSubmitting}
+              disabled={!this.state.newCommentInput || !!this.state.isUploading}
+              onClick={() => this.submit()}
             >
               {this.props.t('submit')}
-            </Button>
+            </SubmitButton>
           </Collapse>
           {!!this.props.focusOnIn && (
             <ScrollAnchor scrollNow={this.props.collapseIn} />
@@ -194,4 +217,4 @@ class Post extends Component<Props & WithTranslation<'app'> & WithStyles<typeof 
   }
 }
 
-export default withStyles(styles, { withTheme: true })(withTranslation('app', { withRef: true })(Post));
+export default withStyles(styles, { withTheme: true })(withTranslation('app', { withRef: true })(CommentReply));
