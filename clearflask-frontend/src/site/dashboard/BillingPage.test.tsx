@@ -179,3 +179,16 @@ test('balance is only overdue if there is a payment issue', () => {
   render(Admin.SubscriptionStatus.ActivePaymentRetry, { accountReceivable: 16 });
   expect(container.textContent).toContain('Overdue:$16');
 });
+
+test.each([
+  ['cloud-free', false, true],
+  ['lifetime-lifetime', true, true],
+  ['flat-yearly', false, true],
+  ['flat-yearly', true, false],
+  ['cloud-monthly2', true, false],
+])('%s with Stripe customer %s is free: %s', (basePlanId, isStripeBilled, isFree) => {
+  render(Admin.SubscriptionStatus.Active, { plan: { basePlanId, title: 'Plan', perks: [] }, isStripeBilled });
+  expect(container.textContent!.includes('No payment required')).toBe(isFree);
+  expect(container.textContent!.includes('Automatic renewal is active')).toBe(!isFree);
+  expect(!button('Cancel payments')).toBe(isFree);
+});

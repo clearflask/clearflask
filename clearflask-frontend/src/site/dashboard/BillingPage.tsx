@@ -53,7 +53,7 @@ import StripeCreditCard from '../../common/StripeCreditCard';
 import SubmitButton from '../../common/SubmitButton';
 import { TourAnchor, TourDefinitionGuideState } from '../../common/tour';
 import { initialWidth } from '../../common/util/screenUtil';
-import { isStripeBilledPlan } from '../../common/util/stripePlanIds';
+import { isFreePlan, isStripeBilledPlan } from '../../common/util/stripePlanIds';
 import { trackingBlock } from '../../common/util/trackingDelay';
 import windowIso from '../../common/windowIso';
 import PricingPlan from '../PricingPlan';
@@ -348,6 +348,7 @@ class BillingPage extends Component<Props & ConnectProps & WithStyles<typeof sty
       cardExpiry = (<span className={this.props.classes.blurry}>06 / 32</span>);
     }
     const isSelfhost = isSelfHostLike();
+    const isFree = isFreePlan(this.props.accountBilling.plan.basePlanId, !!this.props.accountBilling.isStripeBilled);
     // Applying the current license again checks it anew, e.g. after it was renewed
     const license = this.state.license !== undefined ? this.state.license : this.props.accountBilling?.appliedLicenseKey;
     var hasAvailablePlansToSwitch: boolean = (this.props.accountBilling?.availablePlans || [])
@@ -391,16 +392,24 @@ class BillingPage extends Component<Props & ConnectProps & WithStyles<typeof sty
             showPlanChange = true;
           }
         } else {
-          paymentTitle = 'Automatic renewal is active';
-          paymentDesc = 'You will be automatically billed at the next cycle and your plan will be renewed.';
-          cardState = 'active';
-          showSetPayment = true;
-          setPaymentTitle = 'Update payment method';
-          showCancelSubscription = true;
+          if (isFree) {
+            paymentTitle = 'No payment required';
+            paymentDesc = 'You are not billed for your current plan.';
+            cardState = 'active';
+            showSetPayment = false;
+            showCancelSubscription = false;
+          } else {
+            paymentTitle = 'Automatic renewal is active';
+            paymentDesc = 'You will be automatically billed at the next cycle and your plan will be renewed.';
+            cardState = 'active';
+            showSetPayment = true;
+            setPaymentTitle = 'Update payment method';
+            showCancelSubscription = true;
+          }
           planTitle = 'Your plan is active';
           planDesc = `You have full access to your ${this.props.accountBilling.plan.title} plan.`;
           if (hasAvailablePlansToSwitch) {
-            planDesc += ' If you upgrade your plan, changes will reflect immediately. If you downgrade your plan, changes will take effect at the end of the term.';
+            if (!isFree) planDesc += ' If you upgrade your plan, changes will reflect immediately. If you downgrade your plan, changes will take effect at the end of the term.';
             showPlanChange = true;
           }
         }
@@ -493,16 +502,24 @@ class BillingPage extends Component<Props & ConnectProps & WithStyles<typeof sty
             showPlanChange = true;
           }
         } else {
-          paymentTitle = 'Automatic renewal is active';
-          paymentDesc = 'You will be automatically billed at the next cycle and your plan will be renewed.';
-          cardState = 'active';
-          showSetPayment = true;
-          setPaymentTitle = 'Update payment method';
-          showCancelSubscription = true;
+          if (isFree) {
+            paymentTitle = 'No payment required';
+            paymentDesc = 'You are not billed for your current plan.';
+            cardState = 'active';
+            showSetPayment = false;
+            showCancelSubscription = false;
+          } else {
+            paymentTitle = 'Automatic renewal is active';
+            paymentDesc = 'You will be automatically billed at the next cycle and your plan will be renewed.';
+            cardState = 'active';
+            showSetPayment = true;
+            setPaymentTitle = 'Update payment method';
+            showCancelSubscription = true;
+          }
           planTitle = 'Your plan is limited';
           planDesc = `You have limited access to your ${this.props.accountBilling.plan.title} plan due to going over your plan limits. Please resolve all issues to continue using our service.`;
           if (hasAvailablePlansToSwitch) {
-            planDesc += ' If you upgrade your plan, changes will reflect immediately. If you downgrade your plan, changes will take effect at the end of the term.';
+            if (!isFree) planDesc += ' If you upgrade your plan, changes will reflect immediately. If you downgrade your plan, changes will take effect at the end of the term.';
             showPlanChange = true;
           }
         }
