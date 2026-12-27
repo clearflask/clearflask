@@ -228,8 +228,9 @@
                     <pnpmVersion>${pnpm.version}</pnpmVersion>
                     <environmentVariables>
                         <ADBLOCK>1</ADBLOCK>
-                        <!-- react-scripts 4 / webpack 4 needs the legacy OpenSSL provider on Node 17+ -->
-                        <NODE_OPTIONS>--openssl-legacy-provider</NODE_OPTIONS>
+                        <!-- react-scripts 4 / webpack 4 needs the legacy OpenSSL provider on Node 17+.
+                             Node sizes its heap from the machine's memory; the production build needs more than 2 GB. -->
+                        <NODE_OPTIONS>--openssl-legacy-provider --max-old-space-size=4096</NODE_OPTIONS>
                     </environmentVariables>
                 </configuration>
             </plugin>
