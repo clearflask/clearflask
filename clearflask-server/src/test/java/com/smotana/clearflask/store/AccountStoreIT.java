@@ -171,10 +171,13 @@ public class AccountStoreIT extends AbstractIT {
         Optional<Account> accountExpected = Optional.of(account);
         assertEquals(accountExpected, store.getAccountByOauthGuid(oauthGuid));
 
+        Account unlinked = store.updateOauthGuid(account.getAccountId(), Optional.empty());
+        assertNotNull(unlinked.getPasswordResetGeneration());
         account = account.toBuilder()
                 .oauthGuid(null)
+                .passwordResetGeneration(unlinked.getPasswordResetGeneration())
                 .build();
-        assertEquals(account, store.updateOauthGuid(account.getAccountId(), Optional.empty()));
+        assertEquals(account, unlinked);
         assertEquals(Optional.of(account), store.getAccountByEmail(account.getEmail()));
         assertEquals(Optional.empty(), store.getAccountByOauthGuid(oauthGuid));
 

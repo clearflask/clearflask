@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.store;
 
+import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -80,6 +81,7 @@ public interface AccountStore {
 
     Account removeExternalProject(String accountId, String projectId);
 
+    /** If empty, removes the link and keeps it from being linked again by a matching email. */
     Account updateOauthGuid(String accountId, Optional<String> oauthGuidOpt);
 
     Account setStripeCustomerId(String accountId, Optional<String> stripeCustomerIdOpt);
@@ -265,7 +267,10 @@ public interface AccountStore {
          */
         Instant statusChangedAt;
 
-        /** Changes on password reset. Absent for accounts using the initial reset-token scope. */
+        /**
+         * Changes on password reset and when an OAuth sign-in is unlinked. Absent for accounts using the initial
+         * reset-token scope. If present, an OAuth sign-in is no longer linked just because its email matches.
+         */
         String passwordResetGeneration;
 
         /** Null identifies a legacy account; only true represents proved mailbox ownership. */
@@ -340,7 +345,8 @@ public interface AccountStore {
                     superAdminPredicate.isEmailSuperAdmin(getEmail()),
                     getAttrs(),
                     getAddons(),
-                    getDigestOptOutForProjectIds().asList());
+                    getDigestOptOutForProjectIds().asList(),
+                    !Strings.isNullOrEmpty(getOauthGuid()));
         }
 
         public ProjectAdmin toProjectAdmin(ProjectAdmin.RoleEnum role) {

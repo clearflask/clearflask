@@ -20,6 +20,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Optional;
 import static org.junit.Assert.*;
 import static org.mockito.Mockito.*;
 
@@ -138,6 +139,26 @@ public class AdminEmailAccountStoreTest extends AbstractTest {
             assertTrue(store.resetPassword(account, "new-hash").isPresent());
             assertTrue(store.getAccountByApiKey("key-id-" + verified).isPresent());
         }
+    }
+    @Test public void passwordResetDropsLinkedOauth() {
+        for (Boolean verified : new Boolean[]{true, false}) {
+            String guid = "guid-" + verified;
+            seedWithKey("linked-" + verified, verified);
+            AccountStore.Account account = store.updateOauthGuid("linked-" + verified, Optional.of(guid));
+            assertNull(account.getPasswordResetGeneration());
+            assertTrue(store.getAccountByOauthGuid(guid).isPresent());
+            assertNull(store.resetPassword(account, "new-hash").orElseThrow().getOauthGuid());
+            assertFalse(store.getAccountByOauthGuid(guid).isPresent());
+        }
+    }
+    @Test public void unlinkedOauthIsMarked() {
+        seedWithKey("owner", true);
+        store.updateOauthGuid("owner", Optional.of("guid"));
+        AccountStore.Account account = store.updateOauthGuid("owner", Optional.empty());
+        assertNull(account.getOauthGuid());
+        assertNotNull(account.getPasswordResetGeneration());
+        assertFalse(store.getAccountByOauthGuid("guid").isPresent());
+        assertTrue(store.getAccountByApiKey("key-owner").isPresent());
     }
     @Test public void staleResetKeepsKey() {
         AccountStore.Account account = seedWithKey("owner", false);

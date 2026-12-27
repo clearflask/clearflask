@@ -31,3 +31,11 @@ test('resend cooldown is respected and delivery errors permit retry', async () =
   send.mockRejectedValue(new Error('Unavailable')); act(() => { Simulate.click(sendButton()); Simulate.click(sendButton()); }); await flush();
   expect(send).toHaveBeenCalledTimes(1); expect(container.querySelector('[role="alert"]')!.textContent).toContain('We could not send'); expect(sendButton().disabled).toBe(false);
 });
+test('linked sign-in is shown and can be unlinked', async () => {
+  const update = jest.fn().mockResolvedValue({});
+  (ServerAdmin.get as jest.Mock).mockReturnValue({ dispatchAdmin: async () => ({ accountUpdateAdmin: update }) });
+  const unlinkButton = () => Array.from(container.querySelectorAll('button')).find(b => b.textContent === 'Unlink');
+  render(); expect(unlinkButton()).toBeUndefined();
+  account = { ...account, oauthLinked: true }; render(); act(() => { Simulate.click(unlinkButton()!); }); await flush();
+  expect(update).toHaveBeenCalledWith({ accountUpdateAdmin: { unlinkOauth: true } });
+});

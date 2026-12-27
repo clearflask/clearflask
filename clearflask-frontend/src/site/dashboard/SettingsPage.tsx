@@ -38,6 +38,7 @@ interface ConnectProps {
 interface State {
   name?: string;
   isSubmitting?: boolean;
+  isUnlinking?: boolean;
   showDeleteDialog?: boolean;
   verificationSubmitting?: boolean;
   verificationNotice?: string;
@@ -120,6 +121,30 @@ export class SettingsPage extends Component<Props & ConnectProps & WithStyles<ty
                   }))}
                 /></Grid>
               </Grid>
+              {!!this.props.account.oauthLinked && (
+                <Grid container alignItems="baseline" className={this.props.classes.item}>
+                  <Grid item xs={12} sm={4}><Typography>Google or GitHub</Typography></Grid>
+                  <Grid item xs={12} sm={8}>
+                    <Typography>Linked</Typography>
+                    <Typography variant="body2" color="textSecondary" style={{ marginTop: 12 }}>
+                      Whoever has access to the linked Google or GitHub account can sign in to this account. Once unlinked, only your email and password work and other devices are signed out.
+                    </Typography>
+                    <SubmitButton
+                      color="primary"
+                      variant="outlined"
+                      style={{ marginTop: 12 }}
+                      isSubmitting={this.state.isUnlinking}
+                      onClick={async () => {
+                        this.setState({ isUnlinking: true });
+                        try {
+                          await (await ServerAdmin.get().dispatchAdmin()).accountUpdateAdmin({ accountUpdateAdmin: { unlinkOauth: true } });
+                        } catch (_) { /* The error is shown by the error notifier. */ }
+                        finally { this.setState({ isUnlinking: false }); }
+                      }}
+                    >Unlink</SubmitButton>
+                  </Grid>
+                </Grid>
+              )}
               <Grid container alignItems="baseline" className={this.props.classes.item}>
                 <Grid item xs={12} sm={4}><Typography>Account deletion</Typography></Grid>
                 <Grid item xs={12} sm={8}>

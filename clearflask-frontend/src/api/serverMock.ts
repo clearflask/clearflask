@@ -575,6 +575,7 @@ class ServerMock implements Client.ApiInterface, Admin.ApiInterface {
     if (!this.account) return this.throwLater(403, 'Not logged in');
     if (request.accountUpdateAdmin.name) this.account.name = request.accountUpdateAdmin.name;
     if (request.accountUpdateAdmin.email) this.account.email = request.accountUpdateAdmin.email;
+    if (request.accountUpdateAdmin.unlinkOauth) this.account.oauthLinked = false;
     if (request.accountUpdateAdmin.password) this.accountPass = request.accountUpdateAdmin.password;
     if (request.accountUpdateAdmin.paymentToken) this.account.subscriptionStatus = Admin.SubscriptionStatus.Active;
     if (!!request.accountUpdateAdmin.cancelEndOfTerm) this.account.subscriptionStatus = Admin.SubscriptionStatus.ActiveNoRenewal;

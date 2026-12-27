@@ -366,6 +366,11 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                         if (accountOpt.isPresent() && !Boolean.TRUE.equals(accountOpt.get().getEmailVerified())) {
                             throw new ApiException(Response.Status.CONFLICT, "Sign in with your password and verify your email before linking another sign-in method.");
                         }
+                        if (accountOpt.isPresent() && accountOpt.get().getPasswordResetGeneration() != null) {
+                            // The provider may still list a mailbox that has since been handed over to someone else
+                            throw new ApiException(Response.Status.CONFLICT, "Sign in with your email and password. Signing in through "
+                                    + providerName + " was removed from this account or its password has been reset.");
+                        }
                         if (accountOpt.isPresent()) {
                             log.debug("Associating OAuth login with verified email {} with an existing account {}",
                                     email, accountOpt.get().getAccountId());
@@ -759,6 +764,18 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
             account = accountStore.updatePassword(account.getAccountId(), passwordHashed, getExtendedPrincipal()
                     .flatMap(ExtendedPrincipal::getAccountSessionOpt)
                     .map(AccountSession::getSessionId));
+        }
+        if (accountUpdateAdmin.getUnlinkOauth() == Boolean.TRUE && !Strings.isNullOrEmpty(account.getOauthGuid())) {
+            if (Strings.isNullOrEmpty(account.getPassword())) {
+                throw new ApiException(Response.Status.BAD_REQUEST, "Set a password first, otherwise you could no longer sign in");
+            }
+            account = accountStore.updateOauthGuid(account.getAccountId(), Optional.empty());
+            String accountId = account.getAccountId();
+            getExtendedPrincipal()
+                    .flatMap(ExtendedPrincipal::getAccountSessionOpt)
+                    .ifPresentOrElse(
+                            session -> accountStore.revokeSessions(accountId, session.getSessionId()),
+                            () -> accountStore.revokeSessions(accountId));
         }
         if (!Strings.isNullOrEmpty(accountUpdateAdmin.getEmail())) {
             throw new ApiException(Response.Status.BAD_REQUEST, "Email cannot be changed, please contact support");
