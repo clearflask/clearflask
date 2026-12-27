@@ -94,7 +94,8 @@ public class Sanitizer {
      */
     private static final String SUBDOMAIN_REGEX = "^[a-z0-9](?:[a-z0-9\\-]*[a-z0-9])?$";
     private static final long SEARCH_TEXT_MAX_LENGTH = 200;
-    private static final Pattern IMG_SRC_PATTERN = Pattern.compile("(<img\\s(?:[^<>]*\\s)?src=\")([^\"]+)");
+    /** Ends at characters and entities that delimit a URL within HTML, CSS, JS or Liquid */
+    private static final Pattern EMBEDDED_URL_PATTERN = Pattern.compile("https?://(?:(?!&(?:quot|apos|#39|lt|gt);)[^\\s\"'`<>(){}|\\\\^])++");
     private static final Pattern IS_NUMERIC_PATTERN = Pattern.compile("^[0-9]+$");
 
     private Predicate<String> subdomainPredicate;
@@ -352,8 +353,8 @@ public class Sanitizer {
     }
 
     /**
-     * Profile pictures are stored with the signature they were uploaded with, which expires.
-     * Pictures not hosted by us are left as is.
+     * Picture links, such as a profile picture or a logo, are stored with the signature they were uploaded with, which
+     * expires. Pictures not hosted by us are left as is.
      */
     public String signPicUrl(String projectId, String picUrl) {
         if (Strings.isNullOrEmpty(picUrl)) {
@@ -363,16 +364,20 @@ public class Sanitizer {
     }
 
     /**
-     * Signs uploaded images in otherwise untouched, unsanitized HTML.
+     * Signs links to uploaded images in otherwise untouched, unsanitized HTML or template, including inline CSS and JS.
      */
     public String signImages(String projectId, String html) {
         if (Strings.isNullOrEmpty(html)) {
             return html;
         }
-        return IMG_SRC_PATTERN.matcher(html).replaceAll(match -> Matcher.quoteReplacement(contentStore
-                .signUrl(projectId, match.group(2).replace("&amp;", "&"))
-                .map(signedUrl -> match.group(1) + signedUrl.replace("&", "&amp;"))
-                .orElseGet(match::group)));
+        return EMBEDDED_URL_PATTERN.matcher(html).replaceAll(match -> {
+            // Only escape if it was already, a script or a stylesheet needs the link as is
+            boolean isEscaped = match.group().contains("&amp;");
+            return Matcher.quoteReplacement(contentStore
+                    .signUrl(projectId, match.group().replace("&amp;", "&"))
+                    .map(signedUrl -> isEscaped ? signedUrl.replace("&", "&amp;") : signedUrl)
+                    .orElseGet(match::group));
+        });
     }
 
     public String richHtmlToPlaintext(String html) {

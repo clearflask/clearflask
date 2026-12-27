@@ -372,7 +372,9 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         com.smotana.clearflask.api.model.Config config = versionedConfig.getConfig();
         return versionedConfig.toBuilder()
                 .config(config.toBuilder()
+                        .logoUrl(sanitizer.signPicUrl(config.getProjectId(), config.getLogoUrl()))
                         .layout(signImages(config.getProjectId(), config.getLayout()))
+                        .style(signImages(config.getProjectId(), config.getStyle()))
                         .build())
                 .build();
     }
@@ -381,7 +383,9 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         ConfigAdmin configAdmin = versionedConfigAdmin.getConfig();
         return versionedConfigAdmin.toBuilder()
                 .config(configAdmin.toBuilder()
+                        .logoUrl(sanitizer.signPicUrl(configAdmin.getProjectId(), configAdmin.getLogoUrl()))
                         .layout(signImages(configAdmin.getProjectId(), configAdmin.getLayout()))
+                        .style(signImages(configAdmin.getProjectId(), configAdmin.getStyle()))
                         .build())
                 .build();
     }
@@ -393,6 +397,30 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                                 .description(sanitizer.signImages(projectId, page.getDescription()))
                                 .build())
                         .collect(ImmutableList.toImmutableList()))
+                .build();
+    }
+
+    private Style signImages(String projectId, Style style) {
+        Template templates = style.getTemplates();
+        if (templates == null) {
+            return style;
+        }
+        return style.toBuilder()
+                .templates(templates.toBuilder()
+                        .header(sanitizer.signImages(projectId, templates.getHeader()))
+                        .menu(sanitizer.signImages(projectId, templates.getMenu()))
+                        .footer(sanitizer.signImages(projectId, templates.getFooter()))
+                        .pages(templates.getPages().stream()
+                                .map(page -> page.toBuilder()
+                                        .template(sanitizer.signImages(projectId, page.getTemplate()))
+                                        .build())
+                                .collect(ImmutableList.toImmutableList()))
+                        .pageFooters(templates.getPageFooters().stream()
+                                .map(pageFooter -> pageFooter.toBuilder()
+                                        .template(sanitizer.signImages(projectId, pageFooter.getTemplate()))
+                                        .build())
+                                .collect(ImmutableList.toImmutableList()))
+                        .build())
                 .build();
     }
 

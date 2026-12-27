@@ -4,8 +4,12 @@ package com.smotana.clearflask.web.resource;
 
 import com.google.common.collect.ImmutableList;
 import com.google.gson.Gson;
+import com.smotana.clearflask.api.model.Config;
 import com.smotana.clearflask.api.model.ConfigAdmin;
 import com.smotana.clearflask.api.model.Page;
+import com.smotana.clearflask.api.model.Template;
+import com.smotana.clearflask.api.model.TemplatePageFooters;
+import com.smotana.clearflask.api.model.TemplatePages;
 import com.smotana.clearflask.api.model.VersionedConfig;
 import com.smotana.clearflask.api.model.VersionedConfigAdmin;
 import com.smotana.clearflask.store.ProjectStore;
@@ -25,21 +29,34 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * Uploaded images in page descriptions are stored with an expiring link, it has to be renewed whenever the config is read.
+ * Uploaded images in the config are stored with a link that is expired or not signed, it has to be renewed on every read.
  */
 public class ProjectConfigImagesTest {
 
+    private static final ConfigAdmin EMPTY = ModelUtil.createEmptyConfig("project").getConfig();
+    private static final String PROJECT_ID = EMPTY.getProjectId();
+
     @Test
-    public void pageDescriptionImagesAreSignedOnRead() throws Exception {
-        VersionedConfigAdmin empty = ModelUtil.createEmptyConfig("project");
-        ConfigAdmin configAdmin = empty.getConfig().toBuilder()
-                .layout(empty.getConfig().getLayout().toBuilder()
-                        .pages(ImmutableList.of(page("a", "stored"), page("b", null)))
-                        .build())
-                .build();
+    public void imagesAreSignedOnRead() throws Exception {
+        assertSignedOnRead(
+                config("https://upload/a.png", "stored", template("stored", "stored")),
+                config("https://upload/a.png?signed", "signed", template("signed", "signed")));
+    }
+
+    @Test
+    public void otherImagesAreUnchangedOnRead() throws Exception {
+        ConfigAdmin external = config("https://example.com/a.png", "external", template("external", null));
+        assertSignedOnRead(external, external);
+        ConfigAdmin unset = config(null, null, null);
+        assertSignedOnRead(unset, unset);
+        ConfigAdmin emptyTemplate = config("", "", Template.builder()
+                .pages(ImmutableList.of()).pageFooters(ImmutableList.of()).build());
+        assertSignedOnRead(emptyTemplate, emptyTemplate);
+    }
+
+    private void assertSignedOnRead(ConfigAdmin configAdmin, ConfigAdmin expected) throws Exception {
         Gson gson = new GsonProvider().get();
-        VersionedConfig versionedConfig = new VersionedConfig(
-                gson.fromJson(gson.toJson(configAdmin), com.smotana.clearflask.api.model.Config.class), "version");
+        VersionedConfig versionedConfig = new VersionedConfig(toConfig(gson, configAdmin), "version");
 
         ProjectStore.Project project = mock(ProjectStore.Project.class);
         when(project.getProjectId()).thenReturn(configAdmin.getProjectId());
@@ -49,19 +66,43 @@ public class ProjectConfigImagesTest {
         when(projectStore.getProject(any(), anyBoolean())).thenReturn(Optional.of(project));
         when(projectStore.getProjectBySlug(any(), anyBoolean())).thenReturn(Optional.of(project));
         Sanitizer sanitizer = mock(Sanitizer.class);
-        when(sanitizer.signImages(eq(configAdmin.getProjectId()), eq("stored"))).thenReturn("signed");
+        when(sanitizer.signImages(eq(PROJECT_ID), any())).thenAnswer(i ->
+                "stored".equals(i.getArgument(1)) ? "signed" : i.getArgument(1));
+        when(sanitizer.signPicUrl(eq(PROJECT_ID), any())).thenAnswer(i ->
+                "https://upload/a.png".equals(i.getArgument(1)) ? "https://upload/a.png?signed" : i.getArgument(1));
 
         ProjectResource resource = new ProjectResource();
         set(resource, ProjectResource.class, "projectStore", projectStore);
         set(resource, AbstractResource.class, "sanitizer", sanitizer);
 
-        ConfigAdmin expected = configAdmin.toBuilder()
-                .layout(configAdmin.getLayout().toBuilder()
-                        .pages(ImmutableList.of(page("a", "signed"), page("b", null)))
+        assertEquals(new VersionedConfigAdmin(expected, "version"), resource.configGetAdmin(PROJECT_ID));
+        assertEquals(toConfig(gson, expected), resource.configBindSlug("slug").getConfig().getConfig());
+    }
+
+    private static Config toConfig(Gson gson, ConfigAdmin configAdmin) {
+        return gson.fromJson(gson.toJson(configAdmin), Config.class);
+    }
+
+    private static ConfigAdmin config(String logoUrl, String description, Template templates) {
+        return EMPTY.toBuilder()
+                .logoUrl(logoUrl)
+                .layout(EMPTY.getLayout().toBuilder()
+                        .pages(ImmutableList.of(page("a", description), page("b", null)))
+                        .build())
+                .style(EMPTY.getStyle().toBuilder()
+                        .templates(templates)
                         .build())
                 .build();
-        assertEquals(new VersionedConfigAdmin(expected, "version"), resource.configGetAdmin(configAdmin.getProjectId()));
-        assertEquals(expected.getLayout(), resource.configBindSlug("slug").getConfig().getConfig().getLayout());
+    }
+
+    private static Template template(String html, String pageHtml) {
+        return Template.builder()
+                .header(html)
+                .menu(html)
+                .footer(html)
+                .pages(ImmutableList.of(new TemplatePages("a", pageHtml)))
+                .pageFooters(ImmutableList.of(new TemplatePageFooters("a", pageHtml)))
+                .build();
     }
 
     private static Page page(String id, String description) {

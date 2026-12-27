@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.web.security;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
@@ -141,6 +142,20 @@ public class SanitizerTest extends AbstractTest {
 
         assertEquals("<p class=\"x\">a</p><img width=\"3\" src=\"https://upload/a.jpeg?d=2&amp;sig=$1\"><img src=\"https://example.com/b.jpeg?a&amp;b$1\">",
                 sanitizer.signImages(PROJECT_ID, "<p class=\"x\">a</p><img width=\"3\" src=\"https://upload/a.jpeg?d=1&amp;sig=old\"><img src=\"https://example.com/b.jpeg?a&amp;b$1\">"));
+        Mockito.when(contentStoreMock.signUrl(PROJECT_ID, "https://upload/a.jpeg")).thenReturn(Optional.of("https://upload/a.jpeg?d=2&sig=new"));
+        for (String template : ImmutableList.of(
+                "{% if x %}<img src='%s' alt=\"{{ name }}\">{% endif %}",
+                "<img src=%s>",
+                "<img srcset=\"%s 1x, https://example.com/b.jpeg 2x\">",
+                "<style>body { background: url(%s) }</style>",
+                "<div style=\"background: url(&quot;%s&quot;)\"></div>",
+                "<script>const a = \"%s\" && `%s`;</script>",
+                "<a href=\"%s\">%s</a>")) {
+            assertEquals(template.replace("%s", "https://upload/a.jpeg?d=2&sig=new"),
+                    sanitizer.signImages(PROJECT_ID, template.replace("%s", "https://upload/a.jpeg")));
+        }
+        String longUrl = "https://example.com/" + "a".repeat(1_000_000);
+        assertEquals(longUrl, sanitizer.signImages(PROJECT_ID, longUrl));
         assertEquals("{{TEXT}} src=\"x\"", sanitizer.signImages(PROJECT_ID, "{{TEXT}} src=\"x\""));
         assertNull(sanitizer.signImages(PROJECT_ID, null));
     }
