@@ -291,6 +291,31 @@ public class GitHubStoreImplTest {
     }
 
     @Test
+    public void lateEventOfOurOwnChangeIsIgnored() throws Exception {
+        GitHubStatusSync statusSync = mock(GitHubStatusSync.class);
+        when(statusSync.getClosedStatuses()).thenReturn(ImmutableList.of("accepted", "closed"));
+        when(statusSync.getClosedStatus()).thenReturn("accepted");
+        when(statusSync.getOpenStatus()).thenReturn("new");
+        when(integration.getStatusSync()).thenReturn(statusSync);
+        when(project.getStatus(eq("category"), any())).thenReturn(Optional.of(mock(IdeaStatus.class)));
+        when(clientProvider.getAppUserLogin()).thenReturn("clearflask[bot]");
+
+        // Status was changed to closed and then to considering before the first event arrived
+        givenPost("category", "considering");
+        issueEvent("closed", ",\"sender\":{\"id\":5,\"login\":\"clearflask[bot]\"}");
+        givenPost("category", "accepted");
+        issueEvent("reopened", ",\"sender\":{\"id\":5,\"login\":\"clearflask[bot]\"}");
+        verify(ideaStore, never()).updateIdea(any(), any(), any(), any());
+
+        givenPost("category", "considering");
+        issueEvent("closed", ",\"sender\":{\"id\":6,\"login\":\"stale[bot]\"}");
+        issueEvent("closed", ",\"sender\":{\"id\":7,\"login\":\"clearflask\"}");
+        when(clientProvider.getAppUserLogin()).thenThrow(new IOException("unavailable"));
+        issueEvent("closed", ",\"sender\":{\"id\":5,\"login\":\"clearflask[bot]\"}");
+        verify(ideaStore, times(3)).updateIdea(eq(PROJECT_ID), eq(POST_ID), eq(IdeaUpdateAdmin.builder().statusId("accepted").build()), any());
+    }
+
+    @Test
     public void unlinkingSucceedsOnceAppIsUninstalled() throws Exception {
         for (Exception gone : new Exception[]{new FileNotFoundException("url"), new HttpException("gone", 404, "Not Found", "url"), new HttpException("gone", 410, "Gone", "url")}) {
             doThrow(gone).when(clientProvider).getInstallationClient(10L);

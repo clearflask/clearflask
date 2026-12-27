@@ -528,6 +528,10 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                         null))); // adminNotes
             case "reopened":
             case "closed":
+                // Follows a change of status on the portal, which may have changed again by now
+                if (isSentByOurApp(ghIssue)) {
+                    break;
+                }
                 Optional<String> switchToStatusOpt = Optional.ofNullable(integration.getStatusSync())
                         .map("reopened".equals(ghIssue.getAction())
                                 ? GitHubStatusSync::getOpenStatus
@@ -988,6 +992,19 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                 throw th;
             }
         }, executorByInstallationId.getUnchecked(installationId));
+    }
+
+    private boolean isSentByOurApp(GHEventPayload event) {
+        String login = event.getSender() == null ? null : event.getSender().getLogin();
+        if (login == null || !login.endsWith(GitHubClientProvider.BOT_LOGIN_SUFFIX)) {
+            return false;
+        }
+        try {
+            return login.equalsIgnoreCase(gitHubClientProvider.getAppUserLogin());
+        } catch (Exception ex) {
+            log.warn("Failed to look up our GitHub app, cannot tell whether event was sent by {}", login, ex);
+            return false;
+        }
     }
 
     private boolean isPostedByOurApp(String payload) {

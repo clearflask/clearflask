@@ -4,6 +4,8 @@ package com.smotana.clearflask.store.github;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
+import com.google.common.base.Supplier;
+import com.google.common.base.Suppliers;
 import com.google.common.base.Throwables;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
@@ -41,6 +43,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 @Slf4j
@@ -92,6 +95,8 @@ public class GitHubClientProviderImpl implements GitHubClientProvider {
 
     private Optional<JWTTokenProvider> jwtTokenProviderOpt = Optional.empty();
     private Optional<GitHub> clientOpt = Optional.empty();
+    /** App can be renamed. A failure is not kept. */
+    private final Supplier<String> appUserLoginSupplier = Suppliers.memoizeWithExpiration(this::loadAppUserLogin, 1L, TimeUnit.HOURS);
     @VisibleForTesting
     LoadingCache<Long, GitHubInstallation> installationCache;
 
@@ -190,6 +195,16 @@ public class GitHubClientProviderImpl implements GitHubClientProvider {
     @Override
     public String getAppId() {
         return config.appId();
+    }
+
+    @Override
+    public String getAppUserLogin() throws IOException {
+        return appUserLoginSupplier.get();
+    }
+
+    @SneakyThrows
+    private String loadAppUserLogin() {
+        return getAppClient().getApp().getSlug() + BOT_LOGIN_SUFFIX;
     }
 
     @SneakyThrows
