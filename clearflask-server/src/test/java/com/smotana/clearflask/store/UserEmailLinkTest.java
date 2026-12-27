@@ -37,6 +37,7 @@ import java.util.Optional;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertNull;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.*;
 
@@ -104,6 +105,26 @@ public class UserEmailLinkTest extends AbstractTest {
     public void ssoStillCreatesNewUsers() {
         UserModel existing = createUser(true);
         assertNotEquals(existing.getUserId(), sso("guid", "new@example.com", null).get().getUserId());
+    }
+
+    @Test(timeout = 20_000L)
+    public void integrationUserNeverTakesOverEmail() {
+        UserModel existing = createUser(false);
+
+        UserModel integrationUser = store.createIntegrationUser(existing.toBuilder()
+                .userId("jira-1").name("Engineer").build());
+        assertEquals("jira-1", integrationUser.getUserId());
+        assertNull(integrationUser.getEmail());
+        assertEquals(Optional.of(integrationUser), store.getUser(projectId, "jira-1"));
+        assertEquals(existing.getUserId(), store.getUserByIdentifier(projectId, UserStore.IdentifierType.EMAIL, EMAIL).get().getUserId());
+
+        // A concurrent event for the same user
+        assertEquals(integrationUser, store.createIntegrationUser(existing.toBuilder()
+                .userId("jira-1").name("Engineer").build()));
+
+        UserModel withEmail = store.createIntegrationUser(existing.toBuilder()
+                .userId("jira-2").email("other@example.com").build());
+        assertEquals("other@example.com", withEmail.getEmail());
     }
 
     private UserModel createUser(boolean isMod) {
