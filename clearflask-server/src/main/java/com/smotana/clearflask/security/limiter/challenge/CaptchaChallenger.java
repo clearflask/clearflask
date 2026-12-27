@@ -17,9 +17,15 @@ import lombok.Value;
 import lombok.extern.slf4j.Slf4j;
 import rx.Observable;
 
+import javax.ws.rs.ProcessingException;
+import javax.ws.rs.client.Client;
 import javax.ws.rs.client.ClientBuilder;
+import javax.ws.rs.client.Entity;
+import javax.ws.rs.core.Form;
 import javax.ws.rs.core.MediaType;
 import javax.ws.rs.core.Response;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 @Slf4j
 @Singleton
@@ -27,6 +33,11 @@ public class CaptchaChallenger implements Challenger {
     private enum Version {
         RECAPTCHA_V2
     }
+
+    /** Real tokens are URL-safe base64 of up to a few KB */
+    private static final Pattern SOLUTION_PATTERN = Pattern.compile("[A-Za-z0-9_-]{1,6000}");
+    private static final long PROVIDER_CONNECT_TIMEOUT_SECONDS = 5;
+    private static final long PROVIDER_READ_TIMEOUT_SECONDS = 10;
 
     public interface Config {
         @DefaultValue("true")
@@ -145,21 +156,39 @@ public class CaptchaChallenger implements Challenger {
             return false;
         }
 
-        Response response = ClientBuilder.newClient()
-                .target(config.recaptchaV2Api())
-                .queryParam("secret", config.secretKey())
-                .queryParam("response", solution.getSolution())
-                .queryParam("remoteip", remoteIp)
-                .request(MediaType.APPLICATION_JSON)
-                .accept("application/json")
-                .get();
-
-        if (response.getStatus() != 200) {
-            log.warn("Captcha service returned status {} response {}", response.getStatus(), response);
-            return allowOnUnavailable;
+        // Must be rejected here: an error caused by the client must not be mistaken for an unavailable provider
+        if (solution.getSolution() == null || !SOLUTION_PATTERN.matcher(solution.getSolution()).matches()) {
+            log.debug("Captcha solution malformed");
+            return false;
         }
 
-        String responseStr = response.readEntity(String.class);
+        int status;
+        String responseStr;
+        Client client = ClientBuilder.newBuilder()
+                .connectTimeout(PROVIDER_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .readTimeout(PROVIDER_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .build();
+        try (Response response = client.target(config.recaptchaV2Api())
+                .request(MediaType.APPLICATION_JSON)
+                .post(Entity.form(new Form()
+                        .param("secret", config.secretKey())
+                        .param("response", solution.getSolution())
+                        .param("remoteip", remoteIp)))) {
+            status = response.getStatus();
+            responseStr = status == 200 ? response.readEntity(String.class) : "";
+        } catch (ProcessingException ex) {
+            log.warn("Captcha service unreachable", ex);
+            return allowOnUnavailable;
+        } finally {
+            client.close();
+        }
+
+        if (status != 200) {
+            // Never log the request or response itself, they include the secret
+            log.warn("Captcha service returned status {}", status);
+            return allowOnUnavailable && (status >= 500 || status == 429);
+        }
+
         RecaptchaV2Response captchaResponse;
         try {
             captchaResponse = gson.fromJson(responseStr, RecaptchaV2Response.class);
@@ -170,10 +199,8 @@ public class CaptchaChallenger implements Challenger {
 
         if (captchaResponse.getErrorCodes() != null
                 && (captchaResponse.getErrorCodes().contains("missing-input-secret")
-                || captchaResponse.getErrorCodes().contains("invalid-input-secret")
-                || captchaResponse.getErrorCodes().contains("bad-request"))) {
-            log.warn("Captcha service error codes {} for solution {} ip {}",
-                    captchaResponse.getErrorCodes(), solution, remoteIp);
+                || captchaResponse.getErrorCodes().contains("invalid-input-secret"))) {
+            log.warn("Captcha service error codes {} for ip {}", captchaResponse.getErrorCodes(), remoteIp);
             return allowOnUnavailable;
         }
 

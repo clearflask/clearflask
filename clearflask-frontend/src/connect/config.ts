@@ -16,6 +16,9 @@ export interface ConnectConfig {
   // outgrows it aborts and is replaced, instead of dragging the host into swap.
   // Defaults to a fifth of system memory, between 384 and 1024.
   workerHeapMb: number,
+  // Largest request body in MB, replacing the defaults of 50 for file uploads
+  // and imports and 5 for the rest. The server has separate limits of its own.
+  maxRequestBodyMb?: number,
   apiBasePath: string,
   parentDomain: string,
   publicPath: string;
@@ -102,6 +105,7 @@ if (process.env.ENV === 'production'
     apiBasePath: envString('CLEARFLASK_API_BASE_PATH'),
     listenPort: envNumber('CLEARFLASK_LISTEN_PORT'),
     workerHeapMb: envNumber('CLEARFLASK_WORKER_HEAP_MB'),
+    maxRequestBodyMb: envNumber('CLEARFLASK_MAX_REQUEST_BODY_MB'),
     disableAutoFetchCertificate: envBoolean('CLEARFLASK_DISABLE_AUTO_FETCH_CERTIFICATE'),
     forceRedirectHttpToHttps: envBoolean('CLEARFLASK_FORCE_REDIRECT_HTTPS'),
   };

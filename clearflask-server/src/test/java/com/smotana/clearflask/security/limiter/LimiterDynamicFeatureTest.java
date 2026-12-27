@@ -59,16 +59,16 @@ public class LimiterDynamicFeatureTest {
         Limit limit = Resource.class.getMethod(methodName).getAnnotation(Limit.class);
         ((ContainerRequestFilter) filters.getAllValues().get(0)).filter(context);
         verify(limiter).rateLimit(context, limit, "127.0.0.1", "127.0.0.1");
-        verify(limiter, never()).challenge(any(), any(), anyString(), anyString());
+        verify(limiter, never()).challenge(any(), any(), any(), anyString(), anyString());
         ((ContainerRequestFilter) filters.getAllValues().get(1)).filter(context);
-        verify(limiter).challenge(context, limit, "127.0.0.1", "127.0.0.1");
+        verify(limiter).challenge(context, info, limit, "127.0.0.1", "127.0.0.1");
         if (count == 3) {
             assertEquals(Integer.valueOf(Priorities.AUTHENTICATION + 10), priorities.getAllValues().get(2));
             SecurityContext security = mock(SecurityContext.class);
             when(context.getSecurityContext()).thenReturn(security);
             when(security.getUserPrincipal()).thenReturn(() -> "account");
             ((ContainerRequestFilter) filters.getAllValues().get(2)).filter(context);
-            verify(limiter).filter(context, limit, "127.0.0.1", "account");
+            verify(limiter).filter(context, info, limit, "127.0.0.1", "account");
         }
     }
 

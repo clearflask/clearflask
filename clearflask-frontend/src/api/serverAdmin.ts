@@ -48,7 +48,11 @@ export default class ServerAdmin {
 
     const castleMiddleware = getCastleApiMiddleware()
     const apiConf: Admin.ConfigurationParameters = {
-      fetchApi: windowIso.fetch.bind(windowIso),
+      // On the server this instance outlives the request that created it, while
+      // fetch belongs to the request being rendered
+      fetchApi: windowIso.isSsr
+        ? (...args) => windowIso.fetch(...args)
+        : windowIso.fetch.bind(windowIso),
       basePath: Server.augmentApiBasePath(Admin.BASE_PATH),
       middleware: !!castleMiddleware ? [castleMiddleware] : [],
     };

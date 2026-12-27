@@ -26,6 +26,13 @@ public class IpUtil {
     /** Number of proxies that append to X-Forwarded-For; overrides the per-environment default. */
     public static final String ENV_TRUSTED_PROXY_COUNT = "CLEARFLASK_TRUSTED_PROXY_COUNT";
 
+    /**
+     * Set by Tomcat's RemoteIpValve on every request it handles. The valve moves the client address out of
+     * X-Forwarded-For into remoteAddr, so whatever is left in the header was made up by the client.
+     */
+    @VisibleForTesting
+    static final String REMOTE_IP_VALVE_ATTRIBUTE = "org.apache.tomcat.remoteAddr";
+
     private IpUtil() {
     }
 
@@ -40,7 +47,9 @@ public class IpUtil {
             case PRODUCTION_AWS:
             case PRODUCTION_SELF_HOST:
             case PRODUCTION_PLATFORM:
-                remoteIp = fromForwardedFor(
+                remoteIp = request.getAttribute(REMOTE_IP_VALVE_ATTRIBUTE) != null
+                        ? request.getRemoteAddr()
+                        : fromForwardedFor(
                         request.getHeader("x-forwarded-for"),
                         trustedProxyCount(env, trustedProxyCountOverride))
                         .orElseGet(request::getRemoteAddr);
@@ -66,6 +75,7 @@ public class IpUtil {
      * In every production environment Connect is the only proxy that appends an entry (http-proxy {@code xfwd});
      * the cloud host has no load balancer or CDN in front of it. Anything a client sent sits further left and is
      * ignored. Installs with a load balancer in front of Connect set {@link #ENV_TRUSTED_PROXY_COUNT}.
+     * Not used when Tomcat's RemoteIpValve is installed; there, proxies are configured on the valve.
      */
     @VisibleForTesting
     static int trustedProxyCount(ServiceInjector.Environment env, String override) {

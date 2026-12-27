@@ -21,6 +21,17 @@
         <url-pattern>/*</url-pattern>
     </filter-mapping>
 
+    <!-- Before anything that may read the request body -->
+    <filter>
+        <filter-name>RequestBodyLimitFilter</filter-name>
+        <filter-class>com.smotana.clearflask.web.filter.RequestBodyLimitFilter</filter-class>
+        <async-supported>true</async-supported>
+    </filter>
+    <filter-mapping>
+        <filter-name>RequestBodyLimitFilter</filter-name>
+        <url-pattern>/*</url-pattern>
+    </filter-mapping>
+
     <filter>
         <filter-name>UmbrellaFilter</filter-name>
         <filter-class>io.dataspray.umbrella.integration.tomcat.UmbrellaFilter</filter-class>

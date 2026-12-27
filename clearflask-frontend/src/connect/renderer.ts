@@ -14,6 +14,7 @@ import { htmlDataCreate } from '../common/util/htmlData';
 import { StoresState, StoresStateSerializable } from '../common/windowIso';
 import { renderIndexSsr } from '../index-ssr';
 import connectConfig from './config';
+import { createVisitorFetch } from './visitorFetch';
 
 export interface RenderResult {
   faviconUrl?: string;
@@ -103,6 +104,7 @@ export default function render(): Handler {
     try {
       const staticRouterContext: StaticRouterContext = {};
       const storesState: StoresState = {};
+      const visitorFetch = createVisitorFetch(req);
       const port = req.app.settings.port;
       const requestedUrl = `${req.protocol}://${req.hostname}${(!port || port == 80 || port == 443) ? '' : (':' + port)}${req.path}`;
       const awaitPromises: Array<Promise<any>> = [];
@@ -151,6 +153,7 @@ export default function render(): Handler {
               awaitPromises,
               renderResult: renderPassResult,
               requestedUrl: requestedUrl,
+              fetch: visitorFetch,
             });
 
             if (isFinished) return; // Request timed out
@@ -260,6 +263,7 @@ export default function render(): Handler {
         'Content-Type': 'text/html',
         ...(renderResult.maxAge !== undefined && { 'Cache-Control': 'public, max-age=' + renderResult.maxAge }),
         ...(staticRouterContext.url && { Location: staticRouterContext.url }),
+        ...(staticRouterContext.statusCode === 429 && { 'Retry-After': '10' }),
       });
       res.end(html);
     } catch (e) {

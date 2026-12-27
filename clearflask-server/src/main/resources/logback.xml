@@ -50,6 +50,8 @@
     <appender name="SENTRY" class="io.sentry.logback.SentryAppender">
         <options>
             <dsn>https://600460a790e34b3e884ebe25ed26944d@o934836.ingest.sentry.io/5884409</dsn>
+            <beforeSend class="com.smotana.clearflask.util.SentryRequestScrubber"/>
+            <beforeSendTransaction class="com.smotana.clearflask.util.SentryRequestScrubber"/>
         </options>
         <!-- Breadcrumbs are attached to every reported event and shipped to a third party; DEBUG/TRACE lines
              carry session ids, OAuth codes and emails, so only INFO and above are kept. -->

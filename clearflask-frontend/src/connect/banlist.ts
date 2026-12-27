@@ -136,6 +136,21 @@ function toClientKey(ip: string, forwardedFor?: string): string {
   return `${key} via ${hops.join(',')}`;
 }
 
+// One key per visitor, or undefined if visitors cannot be told apart. Unlike the
+// ban key, it leaves out the hops a client may have made up, since a different
+// key on every request would evade a limit.
+export function getClientKey(remoteAddress: string | undefined, forwardedFor: string | undefined, trustedProxyCount?: string): string | undefined {
+  const client = getBanClient(remoteAddress, forwardedFor, trustedProxyCount);
+  if (!client) return undefined;
+  let ip = client.ip;
+  if (client.forwardedFor) {
+    const hops = client.forwardedFor.split(',');
+    const proxiesInFront = Math.max(1, Math.floor(Number(trustedProxyCount) || 0) - 1);
+    ip = normalizeIp(hops[Math.max(0, hops.length - proxiesInFront)].trim()) || ip;
+  }
+  return ipv6Prefix64(ip) || ip.slice(0, 64);
+}
+
 // Only count a 404 against a visitor that went to the page themselves. A third
 // party site can load dead links in iframes or popups to get its visitors
 // banned; browsers label those requests and page scripts cannot change it.
