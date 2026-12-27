@@ -10,6 +10,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Sets;
+import com.google.common.hash.BloomFilter;
 import com.google.common.hash.Funnels;
 import com.google.common.primitives.Ints;
 import com.google.inject.AbstractModule;
@@ -692,7 +693,10 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     public void ideaDelete(String projectId, String ideaId) {
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
-        ideaStore.getIdea(projectId, ideaId).ifPresent(idea -> assertIdeaVisible(project, idea));
+        ideaStore.getIdea(projectId, ideaId).ifPresent(idea -> {
+            assertIdeaVisible(project, idea);
+            assertDeletableByAuthor(idea);
+        });
         ideaStore.markImportedIdeasDeleted(projectId, ImmutableSet.of(ideaId));
         ideaStore.deleteIdea(projectId, ideaId, false);
         commentStore.deleteCommentsForIdea(projectId, ideaId);
@@ -702,6 +706,21 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                 .map(UserSession::getUserId)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "User not found"));
         billing.recordUsage(Billing.UsageType.POST_DELETED, project.getAccountId(), project.getProjectId(), userId);
+    }
+
+    /**
+     * Merging combines content and support of several users, only moderators can take it apart.
+     */
+    private void assertDeletableByAuthor(IdeaModel idea) {
+        if (!Strings.isNullOrEmpty(idea.getMergedToPostId())) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Cannot delete a merged post");
+        }
+        for (List<String> mergedPostIds : Iterables.partition(idea.getMergedPostIds(), DefaultDynamoDbProvider.DYNAMO_READ_BATCH_MAX_SIZE)) {
+            if (ideaStore.getIdeas(idea.getProjectId(), ImmutableList.copyOf(mergedPostIds)).values().stream()
+                    .anyMatch(mergedPost -> idea.getIdeaId().equals(mergedPost.getMergedToPostId()))) {
+                throw new ApiException(Response.Status.BAD_REQUEST, "Other posts are merged into this post, please ask a moderator to delete it");
+            }
+        }
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN, Role.PROJECT_MODERATOR})
@@ -846,71 +865,36 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                 subscriptionListener.getListenerUrl()));
     }
 
-    private IdeaWithVote toIdeaWithVote(UserModel user, IdeaModel idea) {
-        boolean isAuthor = user.getUserId().equals(idea.getAuthorUserId());
-        Optional<VoteOption> voteOptionOpt = Optional.empty();
-        if (isAuthor
-                || user.getVoteBloom() != null
-                && BloomFilters.fromByteArray(user.getVoteBloom(), Funnels.stringFunnel(Charsets.UTF_8))
-                .mightContain(idea.getIdeaId())) {
-            voteOptionOpt = Optional.ofNullable(voteStore.voteSearch(user.getProjectId(), user.getUserId(), ImmutableSet.of(idea.getIdeaId()))
-                            .get(idea.getIdeaId()))
-                    .map(voteModel -> VoteValue.fromValue(voteModel.getVote()).toVoteOption());
-        }
-        Optional<List<String>> expressionOpt = Optional.empty();
-        if (isAuthor
-                || user.getExpressBloom() != null
-                && BloomFilters.fromByteArray(user.getExpressBloom(), Funnels.stringFunnel(Charsets.UTF_8))
-                .mightContain(idea.getIdeaId())) {
-            expressionOpt = Optional.ofNullable(voteStore.expressSearch(user.getProjectId(), user.getUserId(), ImmutableSet.of(idea.getIdeaId()))
-                            .get(idea.getIdeaId()))
-                    .map(expressModel -> expressModel.getExpressions().asList());
-        }
-        Optional<Long> fundAmountOpt = Optional.empty();
-        if (isAuthor
-                || user.getFundBloom() != null
-                && BloomFilters.fromByteArray(user.getFundBloom(), Funnels.stringFunnel(Charsets.UTF_8))
-                .mightContain(idea.getIdeaId())) {
-            fundAmountOpt = Optional.ofNullable(voteStore.fundSearch(user.getProjectId(), user.getUserId(), ImmutableSet.of(idea.getIdeaId()))
-                            .get(idea.getIdeaId()))
-                    .map(VoteStore.FundModel::getFundAmount);
-        }
+    /**
+     * Whether it is worth looking up what the user has given to a post. Posts merged in the past did not add the parent
+     * to the bloom filter.
+     */
+    private static Predicate<IdeaModel> mightHaveSupported(UserModel user, @Nullable byte[] bloom) {
+        Optional<BloomFilter<CharSequence>> bloomFilterOpt = Optional.ofNullable(bloom)
+                .map(bytes -> BloomFilters.fromByteArray(bytes, Funnels.stringFunnel(Charsets.UTF_8)));
+        return idea -> user.getUserId().equals(idea.getAuthorUserId())
+                || !idea.getMergedPostIds().isEmpty()
+                || bloomFilterOpt.isPresent() && bloomFilterOpt.get().mightContain(idea.getIdeaId());
+    }
 
-        return idea.toIdeaWithVote(
-                new IdeaVote(
-                        voteOptionOpt.orElse(null),
-                        expressionOpt.orElse(null),
-                        fundAmountOpt.orElse(null)),
-                sanitizer);
+    private static ImmutableSet<String> filterIdeaIds(ImmutableCollection<IdeaModel> ideas, Predicate<IdeaModel> filter) {
+        return ideas.stream()
+                .filter(filter)
+                .map(IdeaModel::getIdeaId)
+                .collect(ImmutableSet.toImmutableSet());
+    }
+
+    private IdeaWithVote toIdeaWithVote(UserModel user, IdeaModel idea) {
+        return toIdeasWithVotes(user, ImmutableList.of(idea)).get(0);
     }
 
     private ImmutableList<IdeaWithVote> toIdeasWithVotes(UserModel user, ImmutableCollection<IdeaModel> ideas) {
-        ImmutableMap<String, VoteStore.VoteModel> voteResults = Optional.ofNullable(user.getVoteBloom())
-                .map(bytes -> BloomFilters.fromByteArray(bytes, Funnels.stringFunnel(Charsets.UTF_8)))
-                .map(bloomFilter -> ideas.stream()
-                        .filter(idea -> user.getUserId().equals(idea.getAuthorUserId()) || bloomFilter.mightContain(idea.getIdeaId()))
-                        .map(IdeaModel::getIdeaId)
-                        .collect(ImmutableSet.toImmutableSet()))
-                .map(ideaIds -> voteStore.voteSearch(user.getProjectId(), user.getUserId(), ideaIds))
-                .orElse(ImmutableMap.of());
-
-        ImmutableMap<String, VoteStore.ExpressModel> expressResults = Optional.ofNullable(user.getExpressBloom())
-                .map(bytes -> BloomFilters.fromByteArray(bytes, Funnels.stringFunnel(Charsets.UTF_8)))
-                .map(bloomFilter -> ideas.stream()
-                        .filter(idea -> user.getUserId().equals(idea.getAuthorUserId()) || bloomFilter.mightContain(idea.getIdeaId()))
-                        .map(IdeaModel::getIdeaId)
-                        .collect(ImmutableSet.toImmutableSet()))
-                .map(ideaIds -> voteStore.expressSearch(user.getProjectId(), user.getUserId(), ideaIds))
-                .orElse(ImmutableMap.of());
-
-        ImmutableMap<String, VoteStore.FundModel> fundResults = Optional.ofNullable(user.getFundBloom())
-                .map(bytes -> BloomFilters.fromByteArray(bytes, Funnels.stringFunnel(Charsets.UTF_8)))
-                .map(bloomFilter -> ideas.stream()
-                        .filter(idea -> user.getUserId().equals(idea.getAuthorUserId()) || bloomFilter.mightContain(idea.getIdeaId()))
-                        .map(IdeaModel::getIdeaId)
-                        .collect(ImmutableSet.toImmutableSet()))
-                .map(ideaIds -> voteStore.fundSearch(user.getProjectId(), user.getUserId(), ideaIds))
-                .orElse(ImmutableMap.of());
+        ImmutableMap<String, VoteStore.VoteModel> voteResults = voteStore.voteSearch(user.getProjectId(), user.getUserId(),
+                filterIdeaIds(ideas, mightHaveSupported(user, user.getVoteBloom())));
+        ImmutableMap<String, VoteStore.ExpressModel> expressResults = voteStore.expressSearch(user.getProjectId(), user.getUserId(),
+                filterIdeaIds(ideas, mightHaveSupported(user, user.getExpressBloom())));
+        ImmutableMap<String, VoteStore.FundModel> fundResults = voteStore.fundSearch(user.getProjectId(), user.getUserId(),
+                filterIdeaIds(ideas, mightHaveSupported(user, user.getFundBloom())));
 
         return ideas.stream()
                 .map(idea -> {

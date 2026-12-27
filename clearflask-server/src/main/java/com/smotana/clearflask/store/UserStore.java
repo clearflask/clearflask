@@ -87,6 +87,11 @@ public interface UserStore {
 
     UserModel userExpressUpdateBloom(String projectId, String userId, String ideaId);
 
+    /**
+     * Only needed when a fund was moved between posts, otherwise updated together with the balance.
+     */
+    UserModel userFundUpdateBloom(String projectId, String userId, String ideaId);
+
     UserModel updateSubscription(String projectId, String userId, String categoryId, boolean subscribe);
 
     UserAndIndexingFuture updateUserBalance(String projectId, String userId, long balanceDiff, Optional<String> updateBloomWithIdeaIdOpt);

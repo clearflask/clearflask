@@ -1149,6 +1149,25 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
     }
 
     @Override
+    public UserModel userFundUpdateBloom(String projectId, String userId, String ideaId) {
+        UserModel user = getUser(projectId, userId).orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "User not found"));
+        BloomFilter<CharSequence> bloomFilter = Optional.ofNullable(user.getFundBloom())
+                .map(bytes -> BloomFilters.fromByteArray(bytes, Funnels.stringFunnel(Charsets.UTF_8)))
+                .orElseGet(() -> BloomFilter.create(Funnels.stringFunnel(Charsets.UTF_8), config.fundBloomFilterExpectedInsertions(), config.fundBloomFilterFalsePositiveProbability()));
+        boolean bloomFilterUpdated = bloomFilter.put(ideaId);
+        if (!bloomFilterUpdated) {
+            return user;
+        }
+        return userSchema.fromItem(userSchema.table().updateItem(new UpdateItemSpec()
+                        .withPrimaryKey(userSchema.primaryKey(Map.of(
+                                "projectId", projectId,
+                                "userId", userId)))
+                        .withAttributeUpdate(new AttributeUpdate("fundBloom").put(BloomFilters.toByteArray(bloomFilter)))
+                        .withReturnValues(ReturnValue.ALL_NEW))
+                .getItem());
+    }
+
+    @Override
     public UserModel updateSubscription(String projectId, String userId, String categoryId, boolean subscribe) {
         return userSchema.fromItem(userSchema.table().updateItem(new UpdateItemSpec()
                         .withPrimaryKey(userSchema.primaryKey(Map.of(

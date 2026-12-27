@@ -351,15 +351,7 @@ public class DynamoVoteStore implements VoteStore {
 
     @Override
     public long fundTransferBetweenTargets(String projectId, String userId, String fromTargetId, String toTargetId) {
-        long transferAmount = Optional.ofNullable(fundSchemaByUser.fromItem(fundSchemaByUser.table().deleteItem(new DeleteItemSpec()
-                                .withPrimaryKey(fundSchemaByUser.primaryKey(Map.of(
-                                        "userId", userId,
-                                        "projectId", projectId,
-                                        "targetId", fromTargetId)))
-                                .withReturnValues(ReturnValue.ALL_OLD))
-                        .getItem()))
-                .map(FundModel::getFundAmount)
-                .orElse(0L);
+        long transferAmount = deleteFund(projectId, userId, fromTargetId);
 
         // This is a critical time here where we have withdrawn funds from one target
         // but have not deposited to other one.
@@ -371,10 +363,40 @@ public class DynamoVoteStore implements VoteStore {
         return transferAmount;
     }
 
+    /**
+     * Returns amount that was in the deleted fund
+     */
+    private long deleteFund(String projectId, String userId, String targetId) {
+        return Optional.ofNullable(fundSchemaByUser.fromItem(fundSchemaByUser.table().deleteItem(new DeleteItemSpec()
+                                .withPrimaryKey(fundSchemaByUser.primaryKey(Map.of(
+                                        "userId", userId,
+                                        "projectId", projectId,
+                                        "targetId", targetId)))
+                                .withReturnValues(ReturnValue.ALL_OLD))
+                        .getItem()))
+                .map(FundModel::getFundAmount)
+                .orElse(0L);
+    }
+
+    @Override
+    public long fundWithdrawAll(String projectId, String userId, String targetId, String transactionType, String summary) {
+        long amount = deleteFund(projectId, userId, targetId);
+        if (amount != 0L) {
+            createFundTransaction(projectId, userId, targetId, -amount, transactionType, summary);
+        }
+        return amount;
+    }
+
     @Extern
     @Override
     public TransactionAndFundPrevious fund(String projectId, String userId, String targetId, long fundDiff, String transactionType, String summary) {
         long fundAmountPrevious = fund(projectId, userId, targetId, fundDiff);
+        return new TransactionAndFundPrevious(
+                createFundTransaction(projectId, userId, targetId, fundDiff, transactionType, summary),
+                fundAmountPrevious);
+    }
+
+    private TransactionModel createFundTransaction(String projectId, String userId, String targetId, long fundDiff, String transactionType, String summary) {
         TransactionModel transaction = new TransactionModel(
                 userId,
                 projectId,
@@ -393,7 +415,7 @@ public class DynamoVoteStore implements VoteStore {
         } catch (ConditionalCheckFailedException ex) {
             throw new ApiException(Response.Status.CONFLICT, "You found an UUID collision, it's better than winning the lottery.", ex);
         }
-        return new TransactionAndFundPrevious(transaction, fundAmountPrevious);
+        return transaction;
     }
 
     /**

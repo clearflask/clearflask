@@ -80,6 +80,11 @@ public interface VoteStore {
      */
     long fundTransferBetweenTargets(String projectId, String userId, String fromTargetId, String toTargetId);
 
+    /**
+     * Removes the entire fund, returns amount removed. If called concurrently, only one of the calls returns the amount.
+     */
+    long fundWithdrawAll(String projectId, String userId, String targetId, String transactionType, String summary);
+
     TransactionAndFundPrevious fund(String projectId, String userId, String targetId, long fundDiff, String transactionType, String summary);
 
     ImmutableMap<String, FundModel> fundSearch(String projectId, String userId, ImmutableSet<String> targetIds);
