@@ -1020,6 +1020,12 @@ export class Dashboard extends Component<Props & ConnectProps & WithTranslation<
     return versionedConfigAdmin;
   }
 
+  resetChanges(project: AdminProject, versionedConfigAdmin: AdminClient.VersionedConfigAdmin) {
+    // Template instances may have been created from the discarded changes even if the version stays the same
+    this.lastConfigVer = undefined;
+    project.resetUnsavedChanges(versionedConfigAdmin);
+  }
+
   renderPreview(preview: {
     project?: AdminProject
     stateKey: keyof State,

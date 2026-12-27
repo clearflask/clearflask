@@ -104,6 +104,25 @@ test('roadmap columns are loaded in the order set by dragging', async () => {
     getSearchKey({ filterCategoryIds: ['category'], filterStatusIds: [statusId], sortBy: Admin.IdeaSearchSortByEnum.DragAndDrop })));
 });
 
+test('statuses that are a column of the public roadmap are not repeated', async () => {
+  createDashboard({});
+  const statuses = ['backlog', 'closed', 'completed', 'other'].map(statusId => ({ statusId, name: statusId }));
+  const search = (statusId: string) => ({ filterCategoryIds: ['category'], filterStatusIds: [statusId], sortBy: Admin.IdeaSearchSortByEnum.DragAndDrop });
+  dashboard.state = {
+    roadmap: {
+      statusIdBacklog: 'backlog', statusIdClosed: 'closed', statusIdCompleted: 'completed',
+      categoryAndIndex: { category: { categoryId: 'category', workflow: { statuses } } },
+      pageAndIndex: { page: { slug: 'roadmap', board: { panels: [{ search: search('completed') }, { search: search('backlog') }] } } },
+    },
+  };
+  const context = { activeProject: project, sections: [] as any[] };
+  await dashboard.renderRoadmap(context);
+  const names = context.sections.map(section => section.name);
+  expect(names).toEqual(expect.arrayContaining(['roadmap', getSearchKey(search('closed')), getSearchKey(search('other'))]));
+  expect(names).not.toContain(getSearchKey(search('completed')));
+  expect(names).not.toContain(getSearchKey(search('backlog')));
+});
+
 describe('publishing settings', () => {
   const bar = async () => {
     const context = { activeProject: project, sections: [] as any[] };
@@ -112,7 +131,7 @@ describe('publishing settings', () => {
     return context.sections.find(section => section.name === 'main').barBottom;
   };
   const click = async (label: string) => await find(await bar(), text(label)).props.onClick();
-  const latest = { version: 'v2', config: { name: 'theirs' } };
+  const latest = { version: 'v2', config: { projectId: 'project', name: 'theirs' } };
   beforeEach(() => createDashboard({ match: { params: { path: 'settings', subPath: 'project/branding' } } }));
 
   test('config that was sent is remembered', async () => {
@@ -130,6 +149,15 @@ describe('publishing settings', () => {
     expect(project.resetUnsavedChanges).toHaveBeenCalledWith(latest);
     expect(dashboard.state.saveConflictConfig).toBeUndefined();
   });
+  test('conflict is not offered to another project', async () => {
+    dispatcher.configSetAdmin = jest.fn().mockRejectedValue({ status: 409 });
+    dispatcher.configGetAdmin = jest.fn().mockResolvedValue(latest);
+    await click('publish');
+    const conflictDialog = async () => find(await bar(), e => 'open' in e.props && !!find(e.props.children, text('Load the latest version')));
+    expect((await conflictDialog()).props.open).toBe(true);
+    project = { ...project, projectId: 'other' };
+    expect((await conflictDialog()).props.open).toBe(false);
+  });
   test('other conflicts keep the changes', async () => {
     dispatcher.configSetAdmin = jest.fn().mockRejectedValue({ status: 409 });
     dispatcher.configGetAdmin = jest.fn().mockResolvedValue({ ...latest, version: 'v1' });
@@ -142,6 +170,9 @@ describe('publishing settings', () => {
       const dialog = find(await bar(), element => 'saveDiscardDialogOpen' in dashboard.state && element.props.open === true);
       await find(dialog, text('discard')).props.onClick();
     };
+    // Templates have to be read again when the page is rendered by the reset
+    dashboard.lastConfigVer = 'v2';
+    project.resetUnsavedChanges.mockImplementation(() => expect(dashboard.lastConfigVer).toBeUndefined());
     dashboard.state = { saveDiscardDialogOpen: true };
     await discard();
     expect(project.resetUnsavedChanges).toHaveBeenLastCalledWith(latest);

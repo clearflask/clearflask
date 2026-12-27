@@ -393,8 +393,8 @@ export async function renderSettings(this: Dashboard, context: DashboardPageCont
                     .catch(() => undefined)
                     || ServerAdmin.get().getStore().getState().configs.configs.byProjectId?.[activeProject.projectId]?.config;
                   if (oldVersionedConfigAdmin) {
-                    activeProject.resetUnsavedChanges(oldVersionedConfigAdmin);
-                    this.setState({ saveDiscardDialogOpen: false });
+                    this.resetChanges(activeProject, oldVersionedConfigAdmin);
+                    this.setState({ saveDiscardDialogOpen: false, saveConflictConfig: undefined });
                   }
                 } finally {
                   this.setState({ saveIsSubmitting: false });
@@ -405,7 +405,7 @@ export async function renderSettings(this: Dashboard, context: DashboardPageCont
           </DialogActions>
         </Dialog>
         <Dialog
-          open={!!this.state.saveConflictConfig}
+          open={this.state.saveConflictConfig?.config.projectId === activeProject.projectId}
           onClose={() => this.setState({ saveConflictConfig: undefined })}
         >
           <DialogTitle>Someone else changed these settings</DialogTitle>
@@ -418,7 +418,7 @@ export async function renderSettings(this: Dashboard, context: DashboardPageCont
             <Button
               style={{ color: this.props.theme.palette.error.main }}
               onClick={() => {
-                this.state.saveConflictConfig && activeProject.resetUnsavedChanges(this.state.saveConflictConfig);
+                this.state.saveConflictConfig && this.resetChanges(activeProject, this.state.saveConflictConfig);
                 this.setState({ saveConflictConfig: undefined });
               }}
             >Load the latest version</Button>
