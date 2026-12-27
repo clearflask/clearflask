@@ -120,7 +120,7 @@ import { getProject, Project } from '../DemoApp';
 import Demo from '../landing/Demo';
 import OnboardingDemo from '../landing/OnboardingDemo';
 import PostSelection from './PostSelection';
-import { newSlackChannelLink, pickedSlackChannelLink } from './slackChannelLink';
+import { applySlackWorkspace, newSlackChannelLink } from './slackChannelLink';
 
 const propertyWidth = 250;
 
@@ -4675,26 +4675,10 @@ export const ProjectSettingsSlack = (props: {
         // Store workspace info in project config. The OAuth access token is
         // intentionally NOT received here — the backend persists it server-side
         // keyed by projectId so it never enters the browser context.
-        const slackPage = props.editor.getPage(['slack']);
-        slackPage.set(true);
-        (props.editor.getProperty(['slack', 'teamId']) as ConfigEditor.StringProperty)
-          .set(result.teamId);
-        (props.editor.getProperty(['slack', 'teamName']) as ConfigEditor.StringProperty)
-          .set(result.teamName);
-        (props.editor.getProperty(['slack', 'botUserId']) as ConfigEditor.StringProperty)
-          .set(result.botUserId);
+        applySlackWorkspace(props.editor, result);
 
-        const categories = props.editor.getConfig().content.categories;
-        const pickedLink = pickedSlackChannelLink(
-          result,
-          props.editor.getConfig().slack?.channelLinks || [],
-          categories.length > 0 ? categories[0].categoryId : '');
-        if (pickedLink) {
-          props.editor.getPageGroup(['slack', 'channelLinks']).insert().setRaw(Admin.SlackChannelLinkToJSON(pickedLink));
-        }
-
-        // Force re-render to show the workspace name
-        setSlack(props.editor.getConfig().slack);
+        // The editor changes the object in place. A copy re-renders the workspace name and loads the channels again
+        setSlack({ ...props.editor.getConfig().slack! });
       })
       .catch(err => {
         console.error('Failed to get Slack workspace info:', err);
