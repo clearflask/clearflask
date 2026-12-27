@@ -277,7 +277,8 @@ class AccountEnterPage extends Component<Props & WithTranslation<'site'> & Route
                 this.setState({isSubmitting: false});
                 throw e;
             }
-        } else if (this.props.type === 'coupon' || this.props.type === 'invitation') {
+        } else if (this.props.type !== 'forgot-password' && this.props.type !== 'reset-password') {
+            // Redirects or tells who is signed in already
             if (this.props.accountStatus === undefined && !this.props.account) {
                 ServerAdmin.get().dispatchAdmin().then(d => d.accountBindAdmin({accountBindAdmin: {}}));
             }
