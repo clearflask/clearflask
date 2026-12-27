@@ -5,9 +5,13 @@ package com.smotana.clearflask.web.resource;
 import com.amazonaws.services.dynamodbv2.model.ConditionalCheckFailedException;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.io.BaseEncoding;
+import com.google.common.net.InetAddresses;
 import com.google.common.primitives.Longs;
 import com.google.gson.Gson;
 import com.google.gson.reflect.TypeToken;
@@ -130,12 +134,15 @@ import javax.ws.rs.Path;
 import javax.ws.rs.core.Response;
 import javax.ws.rs.core.StreamingOutput;
 import java.io.PrintWriter;
+import java.net.Inet6Address;
+import java.net.InetAddress;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.google.common.base.Preconditions.checkState;
 
@@ -175,6 +182,13 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
 
     public static final String SUPER_ADMIN_AUTH_COOKIE_NAME = "cf_sup_auth";
     public static final String ACCOUNT_AUTH_COOKIE_NAME = "cf_act_auth";
+    @VisibleForTesting
+    static final int LICENSE_CHECK_MAX_FAILURES_PER_HOUR = 20;
+
+    private final Cache<String, AtomicInteger> licenseCheckFailures = CacheBuilder.newBuilder()
+            .expireAfterWrite(Duration.ofHours(1))
+            .maximumSize(100_000)
+            .build();
 
     @Inject
     private OutboundUrlGuard outboundUrlGuard;
@@ -1571,14 +1585,30 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
     @Limit(requiredPermits = 100)
     @Override
     public void licenseCheck(String license) {
+        String remoteIp = IpUtil.getRemoteIp(request, env);
+        String source = licenseCheckSource(remoteIp);
+        AtomicInteger failures = licenseCheckFailures.getIfPresent(source);
+        if (failures != null && failures.get() >= LICENSE_CHECK_MAX_FAILURES_PER_HOUR) {
+            // Must not be a 401, instances treat that as a definite rejection of their license
+            throw new ApiException(Response.Status.TOO_MANY_REQUESTS, "Too many failed license checks, please try again later");
+        }
 
         if (!localLicenseStore.validateLicenseLocally(
                 license,
-                IpUtil.getRemoteIp(request, env),
+                remoteIp,
                 Optional.empty())) {
+            licenseCheckFailures.asMap().computeIfAbsent(source, s -> new AtomicInteger()).incrementAndGet();
             throw new ApiException(Response.Status.UNAUTHORIZED);
         }
         // All good, return 2xx
+    }
+
+    /** A single IPv6 client typically controls a whole /64, so count it as one. */
+    private static String licenseCheckSource(String remoteIp) {
+        InetAddress address = InetAddresses.forString(remoteIp);
+        return address instanceof Inet6Address
+                ? BaseEncoding.base16().encode(address.getAddress(), 0, 8)
+                : address.getHostAddress();
     }
 
     private Account changePlan(Account account, String newPlanid, ImmutableMap<String, String> addons, Optional<Long> recurringPriceOpt) {

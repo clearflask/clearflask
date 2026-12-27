@@ -32,7 +32,8 @@ import static io.dataspray.singletable.TableType.Primary;
 public interface AccountStore {
 
     default String genAccountId(String name) {
-        return IdUtil.contentUnique(name);
+        // Doubles as the license key, so unlike other ids it must not be guessable from the name
+        return IdUtil.contentSecret(name);
     }
 
     AccountAndIndexingFuture createAccount(Account account);
