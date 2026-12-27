@@ -600,7 +600,10 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             List<String> userIds = mysql.get().select(JooqUser.USER.USERID)
                     .from(JooqUser.USER)
                     .where(conditions)
-                    .orderBy(sortFields)
+                    .orderBy(useAccurateCursor
+                            // Offset-based paging skips rows unless ordering is unambiguous
+                            ? ImmutableList.<SortField<?>>builder().addAll(sortFields).add(JooqUser.USER.USERID.asc()).build()
+                            : sortFields)
                     .offset(mysqlUtil.offset(cursorOpt))
                     .limit(mysqlUtil.pageSizeMax(configSearch, pageSizeOpt))
                     .fetch(JooqUser.USER.USERID);
@@ -1131,8 +1134,11 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
         }
 
         Optional<String> conditionExpressionOpt = Optional.empty();
+        if (balanceDiff == Long.MIN_VALUE) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Amount is too large");
+        }
         if (balanceDiff < 0L) {
-            valMap.put(":balanceDiffAbs", Math.abs(balanceDiff));
+            valMap.put(":balanceDiffAbs", Math.negateExact(balanceDiff));
             conditionExpressionOpt = Optional.of("#balance >= :balanceDiffAbs");
         }
 

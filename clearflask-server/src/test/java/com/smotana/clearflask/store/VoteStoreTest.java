@@ -21,9 +21,11 @@ import com.smotana.clearflask.testutil.RetryUtil;
 import com.smotana.clearflask.util.DefaultServerSecret;
 import com.smotana.clearflask.util.IdUtil;
 import com.smotana.clearflask.util.ServerSecretTest;
+import com.smotana.clearflask.web.ApiException;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.Test;
 
+import javax.ws.rs.core.Response;
 import java.util.*;
 
 import static com.smotana.clearflask.store.VoteStore.VoteValue.*;
@@ -120,6 +122,19 @@ public class VoteStoreTest extends AbstractTest {
         userIds = result.getItems().stream().map(VoteModel::getUserId).collect(ImmutableList.toImmutableList());
         assertTrue(userIds.isEmpty());
         assertFalse(result.getCursorOpt().isPresent());
+    }
+
+    @Test(timeout = 10_000L)
+    public void testFundMinValueRejected() throws Exception {
+        String projectId = IdUtil.randomId();
+        store.fund(projectId, "user", "idea", 1L, "vote", "summary");
+        try {
+            store.fund(projectId, "user", "idea", Long.MIN_VALUE, "vote", "summary");
+            fail();
+        } catch (ApiException ex) {
+            assertEquals(Response.Status.BAD_REQUEST, ex.getStatus());
+        }
+        assertEquals(1L, store.fundSearch(projectId, "user", ImmutableSet.of("idea")).get("idea").getFundAmount());
     }
 
     @Test(timeout = 10_000L)

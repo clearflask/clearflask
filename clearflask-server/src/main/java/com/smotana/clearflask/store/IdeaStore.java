@@ -49,6 +49,11 @@ public interface IdeaStore {
         return "gitlab-release-" + releaseId + "-" + projectId;
     }
 
+    /** Maximum number of different expressions in use on one post */
+    int EXPRESSIONS_PER_IDEA_MAX = 200;
+    /** Maximum number of different expressions of one user on one post */
+    int EXPRESSIONS_PER_USER_MAX = 20;
+
     Optional<GitHubIssueMetadata> extractGitHubIssueFromIdeaId(String ideaId);
 
     Optional<GitLabIssueMetadata> extractGitLabIssueFromIdeaId(String ideaId);

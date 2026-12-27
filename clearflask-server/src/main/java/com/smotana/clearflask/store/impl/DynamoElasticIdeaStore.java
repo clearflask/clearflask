@@ -5,8 +5,13 @@ package com.smotana.clearflask.store.impl;
 import com.amazonaws.services.dynamodbv2.AmazonDynamoDB;
 import com.amazonaws.services.dynamodbv2.document.*;
 import com.amazonaws.services.dynamodbv2.document.spec.*;
+import com.amazonaws.services.dynamodbv2.model.CancellationReason;
 import com.amazonaws.services.dynamodbv2.model.ConditionalCheckFailedException;
 import com.amazonaws.services.dynamodbv2.model.ReturnValue;
+import com.amazonaws.services.dynamodbv2.model.TransactWriteItem;
+import com.amazonaws.services.dynamodbv2.model.TransactWriteItemsRequest;
+import com.amazonaws.services.dynamodbv2.model.TransactionCanceledException;
+import com.amazonaws.services.dynamodbv2.model.Update;
 import com.google.common.base.Strings;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
@@ -496,21 +501,25 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         ideaRecord.setOrder(idea.getOrder());
         ideaRecord.setVisibility(idea.getVisibility() == null ? null : idea.getVisibility().name());
 
-        Stream<JooqIdeaTagsRecord> tagRecords = idea.getTagIds().stream().map(tagId -> JooqIdeaTags.IDEA_TAGS.newRecord().values(
-                idea.getProjectId(),
-                idea.getIdeaId(),
-                tagId));
+        List<Query> queries = Lists.newArrayList(mysql.get().insertInto(JooqIdea.IDEA, JooqIdea.IDEA.fields())
+                .values(ideaRecord)
+                .onDuplicateKeyUpdate()
+                .set(ideaRecord));
+        if (!idea.getTagIds().isEmpty()) {
+            queries.add(tagsToMysqlInsert(idea.getProjectId(), idea.getIdeaId(), idea.getTagIds()));
+        }
+        return mysql.get().queries(queries);
+    }
 
-        return mysql.get().queries(Stream.concat(Stream.of(mysql.get().insertInto(JooqIdea.IDEA, JooqIdea.IDEA.fields())
-                                .values(ideaRecord)
-                                .onDuplicateKeyUpdate()
-                                .set(ideaRecord)),
-                        tagRecords.map(tagRecord -> mysql.get().insertInto(JooqIdeaTags.IDEA_TAGS, JooqIdeaTags.IDEA_TAGS.fields())
-                                .values(tagRecord)
-                                .onDuplicateKeyUpdate()
-                                .set(tagRecord)))
-                .collect(Collectors.toList())
-        );
+    private Query tagsToMysqlInsert(String projectId, String ideaId, ImmutableSet<String> tagIds) {
+        InsertValuesStep3<JooqIdeaTagsRecord, String, String, String> tagsInsert = mysql.get().insertInto(JooqIdeaTags.IDEA_TAGS,
+                JooqIdeaTags.IDEA_TAGS.PROJECTID, JooqIdeaTags.IDEA_TAGS.POSTID, JooqIdeaTags.IDEA_TAGS.TAGID);
+        for (String tagId : tagIds) {
+            tagsInsert = tagsInsert.values(projectId, ideaId, tagId);
+        }
+        return tagsInsert
+                .onDuplicateKeyUpdate()
+                .set(JooqIdeaTags.IDEA_TAGS.TAGID, JooqIdeaTags.IDEA_TAGS.TAGID);
     }
 
     private IndexRequest ideaToEsIndexRequest(IdeaModel idea, boolean setRefreshPolicy) {
@@ -674,158 +683,12 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
             throw new ApiException(Response.Status.BAD_REQUEST, "Does not exist");
         }
 
-        // 1. Move over votes and expressions
-        long parentIdeaVoteDiff = 0L;
-        long parentIdeaVotersDiff = 0L;
-        double parentIdeaExpressionValueDiff = 0d;
-        Map<String, Long> parentIdeaExpressionDiff = Maps.newHashMap();
-        long parentIdeaFundDiff = 0L;
-        long parentIdeaFundersDiff = 0L;
-        if (merge) {
-            if (!undo) {
-                Optional<String> voteCursorOpt = Optional.empty();
-                do {
-                    VoteStore.ListResponse<VoteStore.VoteModel> voteModelListResponse = voteStore.voteListByTarget(projectId, ideaId, voteCursorOpt);
-                    voteCursorOpt = voteModelListResponse.getCursorOpt();
-                    for (VoteStore.VoteModel vote : voteModelListResponse.getItems()) {
-                        if (vote.getVote() == 0) {
-                            continue;
-                        }
-                        VoteValue prevVote = voteStore.vote(projectId, vote.getUserId(), parentIdeaId, VoteValue.fromValue(vote.getVote()));
-                        parentIdeaVoteDiff += vote.getVote() - prevVote.getValue();
-                        if (prevVote.getValue() == 0) {
-                            parentIdeaVotersDiff++;
-                        }
-                    }
-                } while (voteCursorOpt.isPresent());
-
-                Optional<String> expressionCursorOpt = Optional.empty();
-                do {
-                    VoteStore.ListResponse<VoteStore.ExpressModel> expressModelListResponse = voteStore.expressListByTarget(projectId, ideaId, expressionCursorOpt);
-                    expressionCursorOpt = expressModelListResponse.getCursorOpt();
-                    for (VoteStore.ExpressModel express : expressModelListResponse.getItems()) {
-                        if (express.getExpressions().size() == 0) {
-                            continue;
-                        }
-                        ImmutableSet<String> prevExpressions = voteStore.expressMultiAdd(projectId, express.getUserId(), parentIdeaId, express.getExpressions());
-                        for (String expression : express.getExpressions()) {
-                            if (prevExpressions.contains(expression)) {
-                                continue;
-                            }
-                            parentIdeaExpressionDiff.compute(expression, (e, oldValue) -> oldValue == null
-                                    ? 1L : (oldValue + 1L));
-                            parentIdeaExpressionValueDiff += categoryExpressionToWeightMapper.apply(parentIdea.getCategoryId(), expression);
-                        }
-                    }
-                } while (expressionCursorOpt.isPresent());
-
-                Optional<String> fundCursorOpt = Optional.empty();
-                do {
-                    // Future optimization: Instead of reading all then deleting all and upsert into parent idea,
-                    // Just skip the first reading and just delete all.
-                    VoteStore.ListResponse<VoteStore.FundModel> fundModelListResponse = voteStore.fundListByTarget(projectId, ideaId, fundCursorOpt);
-                    fundCursorOpt = fundModelListResponse.getCursorOpt();
-                    for (VoteStore.FundModel fund : fundModelListResponse.getItems()) {
-                        if (fund.getFundAmount() == 0L) {
-                            continue;
-                        }
-                        long fundAmountTransferred = voteStore.fundTransferBetweenTargets(projectId, fund.getUserId(), ideaId, parentIdeaId);
-                        parentIdeaFundersDiff += 1;
-                        parentIdeaFundDiff += fundAmountTransferred;
-                    }
-                } while (fundCursorOpt.isPresent());
-            } else {
-                // Since we (intentionally for simplification) lost information whether
-                // user has voted for parent idea prior to merge,
-                // we assume they did not and we will remove vote from parent.
-                Optional<String> voteCursorOpt = Optional.empty();
-                do {
-                    VoteStore.ListResponse<VoteStore.VoteModel> voteModelListResponse = voteStore.voteListByTarget(projectId, ideaId, voteCursorOpt);
-                    voteCursorOpt = voteModelListResponse.getCursorOpt();
-                    for (VoteStore.VoteModel vote : voteModelListResponse.getItems()) {
-                        if (vote.getVote() == 0) {
-                            continue;
-                        }
-                        VoteValue prevVote = voteStore.vote(projectId, vote.getUserId(), parentIdeaId, VoteValue.None);
-                        parentIdeaVoteDiff -= prevVote.getValue();
-                        if (prevVote.getValue() != 0) {
-                            parentIdeaVotersDiff--;
-                        }
-                    }
-                } while (voteCursorOpt.isPresent());
-
-                // Same as votes, we are also removing expressions from parent as described above.
-                Optional<String> expressionCursorOpt = Optional.empty();
-                do {
-                    VoteStore.ListResponse<VoteStore.ExpressModel> expressModelListResponse = voteStore.expressListByTarget(projectId, ideaId, expressionCursorOpt);
-                    expressionCursorOpt = expressModelListResponse.getCursorOpt();
-                    for (VoteStore.ExpressModel express : expressModelListResponse.getItems()) {
-                        if (express.getExpressions().size() == 0) {
-                            continue;
-                        }
-                        ImmutableSet<String> prevExpressions = voteStore.expressMultiRemove(projectId, express.getUserId(), parentIdeaId, express.getExpressions());
-                        for (String expression : express.getExpressions()) {
-                            if (!prevExpressions.contains(expression)) {
-                                continue;
-                            }
-                            parentIdeaExpressionDiff.compute(expression, (e, oldValue) -> oldValue == null
-                                    ? -1L : (oldValue - 1L));
-                            parentIdeaExpressionValueDiff -= categoryExpressionToWeightMapper.apply(parentIdea.getCategoryId(), expression);
-                        }
-                    }
-                } while (expressionCursorOpt.isPresent());
-
-                if (idea.getExpressionsValue() != null) {
-                    // For simplicity, since we don't know expression value mappings here, just copy it blindly here
-                    parentIdeaExpressionValueDiff -= idea.getExpressionsValue();
-                }
-
-                // Funding merge-back omitted, cannot merge back for now for simplicity
-            }
-        }
-
-        // 2. Update link/merge between projects AND add vote diff and expressions diff
+        // 1. Update link/merge between posts. This must succeed before moving anything as it ensures
+        // both posts are in a valid state and settles concurrent merges.
         ExpressionBuilder ideaExpressionBuilder = ideaSchema.expressionBuilder()
                 .conditionExists();
         ExpressionBuilder parentIdeaExpressionBuilder = ideaSchema.expressionBuilder()
                 .conditionExists();
-
-        if (parentIdeaVoteDiff != 0L) {
-            parentIdeaExpressionBuilder.setIncrement("voteValue", parentIdeaVoteDiff);
-        }
-        if (parentIdeaVotersDiff != 0L) {
-            parentIdeaExpressionBuilder.setIncrement("votersCount", parentIdeaVotersDiff);
-        }
-        if (parentIdeaExpressionValueDiff != 0d) {
-            parentIdeaExpressionBuilder.setIncrement("expressionsValue", parentIdeaExpressionValueDiff);
-        }
-        long expressionCounter = 0L;
-        if (parentIdeaExpressionDiff.size() > 0) {
-            String expressionsValueField = parentIdeaExpressionBuilder.fieldMapping("expressionsValue");
-            String zeroValue = parentIdeaExpressionBuilder.constantMapping("zero", 0L);
-            String oneValue = parentIdeaExpressionBuilder.constantMapping("one", 1L);
-
-            for (Map.Entry<String, Long> entry : parentIdeaExpressionDiff.entrySet()) {
-                String expression = entry.getKey();
-                Long value = entry.getValue();
-                if (value == null || value == 0L) {
-                    continue;
-                }
-                String valueSign = value > 0 ? "+" : "-";
-                String valueValue = parentIdeaExpressionBuilder.constantMapping("val" + expressionCounter, Math.abs(value));
-                String expressionField = parentIdeaExpressionBuilder.fieldMapping("expr" + expressionCounter, expression);
-                parentIdeaExpressionBuilder.setExpression(String.format(
-                        "expressions.%s = if_not_exists(expressions.%s, %s) + %s, expressionsValue = if_not_exists(%s, %s) %s %s",
-                        expressionField, expressionField, zeroValue, oneValue, expressionsValueField, zeroValue, valueSign, valueValue));
-            }
-        }
-        if (parentIdeaFundDiff != 0L) {
-            parentIdeaExpressionBuilder.setIncrement("funded", parentIdeaFundDiff);
-        }
-        if (parentIdeaFundersDiff != 0L) {
-            parentIdeaExpressionBuilder.setIncrement("fundersCount", parentIdeaFundersDiff);
-        }
-
         if (merge) {
             if (!undo) {
                 if (!Strings.isNullOrEmpty(idea.getMergedToPostId())) {
@@ -837,6 +700,11 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
 
                 if (!Strings.isNullOrEmpty(parentIdea.getMergedToPostId())) {
                     throw new ApiException(Response.Status.BAD_REQUEST, "Cannot merge into a post that's already merged");
+                }
+                Set<String> parentExpressions = getExpressionsInUse(parentIdea);
+                Set<String> mergedExpressions = Sets.union(parentExpressions, getExpressionsInUse(idea));
+                if (mergedExpressions.size() > EXPRESSIONS_PER_IDEA_MAX && mergedExpressions.size() > parentExpressions.size()) {
+                    throw new ApiException(Response.Status.BAD_REQUEST, "Too many different expressions");
                 }
                 parentIdeaExpressionBuilder.conditionFieldNotExists("mergedToPostId");
                 parentIdeaExpressionBuilder.add("mergedPostIds", ImmutableSet.of(idea.getIdeaId()));
@@ -872,32 +740,259 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
             }
         }
 
-        Expression ideaExpression = ideaExpressionBuilder.build();
-        log.trace("connect ideaExpression {}", ideaExpression);
-        idea = ideaSchema.fromItem(ideaSchema.table().updateItem(new UpdateItemSpec()
+        try {
+            dynamo.transactWriteItems(new TransactWriteItemsRequest().withTransactItems(
+                    toTransactUpdate(projectId, ideaId, ideaExpressionBuilder.build()),
+                    toTransactUpdate(projectId, parentIdeaId, parentIdeaExpressionBuilder.build())));
+        } catch (TransactionCanceledException ex) {
+            if (ex.getCancellationReasons().stream().map(CancellationReason::getCode)
+                    .anyMatch(code -> "ConditionalCheckFailed".equals(code) || "TransactionConflict".equals(code))) {
+                throw new ApiException(Response.Status.CONFLICT, "Post was changed at the same time, please try again", ex);
+            }
+            throw ex;
+        }
+
+        if (merge) {
+            try {
+                moveVotesAndFunds(projectId, idea, parentIdea, undo, categoryExpressionToWeightMapper);
+            } catch (RuntimeException ex) {
+                log.error("Failed to move votes and funds, may need to be corrected manually, projectId {} postId {} parentPostId {} undo {}",
+                        projectId, ideaId, parentIdeaId, undo, ex);
+                throw ex;
+            }
+        }
+
+        return new ConnectResponse(
+                getIdeaConsistent(projectId, ideaId),
+                getIdeaConsistent(projectId, parentIdeaId));
+    }
+
+    private TransactWriteItem toTransactUpdate(String projectId, String ideaId, Expression expression) {
+        return new TransactWriteItem().withUpdate(new Update()
+                .withTableName(ideaSchema.tableName())
+                .withKey(ItemUtils.toAttributeValueMap(ideaSchema.primaryKey(Map.of(
+                        "projectId", projectId,
+                        "ideaId", ideaId))))
+                .withUpdateExpression(expression.updateExpression().orElse(null))
+                .withConditionExpression(expression.conditionExpression().orElse(null))
+                .withExpressionAttributeNames(expression.nameMap().orElse(null))
+                .withExpressionAttributeValues(expression.valMap().map(ItemUtils::fromSimpleMap).orElse(null)));
+    }
+
+    private IdeaModel getIdeaConsistent(String projectId, String ideaId) {
+        return Optional.ofNullable(ideaSchema.fromItem(ideaSchema.table().getItem(new GetItemSpec()
+                        .withConsistentRead(true)
+                        .withPrimaryKey(ideaSchema.primaryKey(Map.of(
+                                "projectId", projectId,
+                                "ideaId", ideaId))))))
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Idea not found"));
+    }
+
+    private void moveVotesAndFunds(String projectId, IdeaModel idea, IdeaModel parentIdea, boolean undo, BiFunction<String, String, Double> categoryExpressionToWeightMapper) {
+        String ideaId = idea.getIdeaId();
+        String parentIdeaId = parentIdea.getIdeaId();
+        // 2. Move over votes, expressions and funds
+        long parentIdeaVoteDiff = 0L;
+        long parentIdeaVotersDiff = 0L;
+        double parentIdeaExpressionValueDiff = 0d;
+        Map<String, Long> parentIdeaExpressionDiff = Maps.newHashMap();
+        long parentIdeaFundDiff = 0L;
+        long parentIdeaFundersDiff = 0L;
+        if (!undo) {
+            Optional<String> voteCursorOpt = Optional.empty();
+            do {
+                VoteStore.ListResponse<VoteStore.VoteModel> voteModelListResponse = voteStore.voteListByTarget(projectId, ideaId, voteCursorOpt);
+                voteCursorOpt = voteModelListResponse.getCursorOpt();
+                for (VoteStore.VoteModel vote : voteModelListResponse.getItems()) {
+                    if (vote.getVote() == 0) {
+                        continue;
+                    }
+                    VoteValue prevVote = voteStore.vote(projectId, vote.getUserId(), parentIdeaId, VoteValue.fromValue(vote.getVote()));
+                    parentIdeaVoteDiff += vote.getVote() - prevVote.getValue();
+                    if (prevVote.getValue() == 0) {
+                        parentIdeaVotersDiff++;
+                    }
+                }
+            } while (voteCursorOpt.isPresent());
+
+            Optional<String> expressionCursorOpt = Optional.empty();
+            do {
+                VoteStore.ListResponse<VoteStore.ExpressModel> expressModelListResponse = voteStore.expressListByTarget(projectId, ideaId, expressionCursorOpt);
+                expressionCursorOpt = expressModelListResponse.getCursorOpt();
+                for (VoteStore.ExpressModel express : expressModelListResponse.getItems()) {
+                    if (express.getExpressions().size() == 0) {
+                        continue;
+                    }
+                    ImmutableSet<String> expressions = limitExpressionsToMove(projectId, express, parentIdeaId);
+                    if (expressions.isEmpty()) {
+                        continue;
+                    }
+                    ImmutableSet<String> prevExpressions = voteStore.expressMultiAdd(projectId, express.getUserId(), parentIdeaId, expressions);
+                    for (String expression : expressions) {
+                        if (prevExpressions.contains(expression)) {
+                            continue;
+                        }
+                        parentIdeaExpressionDiff.compute(expression, (e, oldValue) -> oldValue == null
+                                ? 1L : (oldValue + 1L));
+                        parentIdeaExpressionValueDiff += categoryExpressionToWeightMapper.apply(parentIdea.getCategoryId(), expression);
+                    }
+                }
+            } while (expressionCursorOpt.isPresent());
+
+            Optional<String> fundCursorOpt = Optional.empty();
+            do {
+                // Future optimization: Instead of reading all then deleting all and upsert into parent idea,
+                // Just skip the first reading and just delete all.
+                VoteStore.ListResponse<VoteStore.FundModel> fundModelListResponse = voteStore.fundListByTarget(projectId, ideaId, fundCursorOpt);
+                fundCursorOpt = fundModelListResponse.getCursorOpt();
+                for (VoteStore.FundModel fund : fundModelListResponse.getItems()) {
+                    if (fund.getFundAmount() == 0L) {
+                        continue;
+                    }
+                    long fundAmountTransferred = voteStore.fundTransferBetweenTargets(projectId, fund.getUserId(), ideaId, parentIdeaId);
+                    parentIdeaFundersDiff += 1;
+                    parentIdeaFundDiff += fundAmountTransferred;
+                }
+            } while (fundCursorOpt.isPresent());
+        } else {
+            // Since we (intentionally for simplification) lost information whether
+            // user has voted for parent idea prior to merge,
+            // we assume they did not and we will remove vote from parent.
+            Optional<String> voteCursorOpt = Optional.empty();
+            do {
+                VoteStore.ListResponse<VoteStore.VoteModel> voteModelListResponse = voteStore.voteListByTarget(projectId, ideaId, voteCursorOpt);
+                voteCursorOpt = voteModelListResponse.getCursorOpt();
+                for (VoteStore.VoteModel vote : voteModelListResponse.getItems()) {
+                    if (vote.getVote() == 0) {
+                        continue;
+                    }
+                    VoteValue prevVote = voteStore.vote(projectId, vote.getUserId(), parentIdeaId, VoteValue.None);
+                    parentIdeaVoteDiff -= prevVote.getValue();
+                    if (prevVote.getValue() != 0) {
+                        parentIdeaVotersDiff--;
+                    }
+                }
+            } while (voteCursorOpt.isPresent());
+
+            // Same as votes, we are also removing expressions from parent as described above.
+            Optional<String> expressionCursorOpt = Optional.empty();
+            do {
+                VoteStore.ListResponse<VoteStore.ExpressModel> expressModelListResponse = voteStore.expressListByTarget(projectId, ideaId, expressionCursorOpt);
+                expressionCursorOpt = expressModelListResponse.getCursorOpt();
+                for (VoteStore.ExpressModel express : expressModelListResponse.getItems()) {
+                    if (express.getExpressions().size() == 0) {
+                        continue;
+                    }
+                    ImmutableSet<String> prevExpressions = voteStore.expressMultiRemove(projectId, express.getUserId(), parentIdeaId, express.getExpressions());
+                    for (String expression : express.getExpressions()) {
+                        if (!prevExpressions.contains(expression)) {
+                            continue;
+                        }
+                        parentIdeaExpressionDiff.compute(expression, (e, oldValue) -> oldValue == null
+                                ? -1L : (oldValue - 1L));
+                        parentIdeaExpressionValueDiff -= categoryExpressionToWeightMapper.apply(parentIdea.getCategoryId(), expression);
+                    }
+                }
+            } while (expressionCursorOpt.isPresent());
+
+            // Funding merge-back omitted, cannot merge back for now for simplicity
+        }
+
+        // 3. Add vote, expression and fund diffs to parent
+        ExpressionBuilder countersBuilder = ideaSchema.expressionBuilder().conditionExists();
+        if (parentIdeaVoteDiff != 0L) {
+            countersBuilder.setIncrement("voteValue", parentIdeaVoteDiff);
+        }
+        if (parentIdeaVotersDiff != 0L) {
+            countersBuilder.setIncrement("votersCount", parentIdeaVotersDiff);
+        }
+        if (parentIdeaExpressionValueDiff != 0d) {
+            countersBuilder.setIncrement("expressionsValue", parentIdeaExpressionValueDiff);
+        }
+        if (parentIdeaFundDiff != 0L) {
+            countersBuilder.setIncrement("funded", parentIdeaFundDiff);
+        }
+        if (parentIdeaFundersDiff != 0L) {
+            countersBuilder.setIncrement("fundersCount", parentIdeaFundersDiff);
+        }
+
+        updateIdea(projectId, parentIdeaId, countersBuilder.build());
+        Map<Boolean, List<Map.Entry<String, Long>>> parentIdeaExpressionDiffByIsNew = parentIdeaExpressionDiff.entrySet().stream()
+                .collect(Collectors.partitioningBy(entry -> !undo
+                        && (parentIdea.getExpressions() == null || !parentIdea.getExpressions().containsKey(entry.getKey()))));
+        updateExpressionCounts(projectId, parentIdeaId, parentIdeaExpressionDiffByIsNew.get(false), false);
+        updateExpressionCounts(projectId, parentIdeaId, parentIdeaExpressionDiffByIsNew.get(true), true);
+    }
+
+    private static Set<String> getExpressionsInUse(IdeaModel idea) {
+        return idea.getExpressions() == null
+                ? ImmutableSet.of()
+                : Maps.filterValues(idea.getExpressions(), count -> count > 0L).keySet();
+    }
+
+    /**
+     * Merging several posts must not give a user more expressions on the parent than they could add directly.
+     */
+    private ImmutableSet<String> limitExpressionsToMove(String projectId, VoteStore.ExpressModel express, String parentIdeaId) {
+        ImmutableSet<String> parentExpressions = Optional.ofNullable(voteStore.expressSearch(projectId, express.getUserId(), ImmutableSet.of(parentIdeaId)).get(parentIdeaId))
+                .map(VoteStore.ExpressModel::getExpressions)
+                .orElse(ImmutableSet.of());
+        return Sets.difference(express.getExpressions(), parentExpressions).stream()
+                .limit(Math.max(0, EXPRESSIONS_PER_USER_MAX - parentExpressions.size()))
+                .collect(ImmutableSet.toImmutableSet());
+    }
+
+    /**
+     * @param isNew Whether expressions are not yet present on the post. Concurrent merges into the same post
+     *              each pass the initial limit check, here the size is limited again to keep the post within the
+     *              DynamoDB item limit.
+     */
+    private void updateExpressionCounts(String projectId, String ideaId, List<Map.Entry<String, Long>> expressionDiff, boolean isNew) {
+        // Batched to stay within the DynamoDB limit on expression length
+        Iterables.partition(expressionDiff, 25).forEach(expressionDiffBatch -> {
+            ExpressionBuilder expressionsBuilder = ideaSchema.expressionBuilder().conditionExists();
+            if (isNew) {
+                expressionsBuilder.condition("size(expressions) < " + expressionsBuilder.constantMapping("sizeMax", 2 * EXPRESSIONS_PER_IDEA_MAX));
+            }
+            String zeroValue = expressionsBuilder.constantMapping("zero", 0L);
+            int expressionCounter = 0;
+            for (Map.Entry<String, Long> entry : expressionDiffBatch) {
+                String expressionField = expressionsBuilder.fieldMapping("expr" + expressionCounter, entry.getKey());
+                String diffValue = expressionsBuilder.constantMapping("val" + expressionCounter, entry.getValue());
+                expressionsBuilder.setExpression(String.format(
+                        "expressions.%s = if_not_exists(expressions.%s, %s) + %s",
+                        expressionField, expressionField, zeroValue, diffValue));
+                expressionCounter++;
+            }
+            try {
+                updateIdea(projectId, ideaId, expressionsBuilder.build())
+                        .ifPresent(ideaUpdated -> removeUnusedExpressions(ideaUpdated,
+                                expressionDiffBatch.stream().map(Map.Entry::getKey).collect(ImmutableList.toImmutableList())));
+            } catch (ConditionalCheckFailedException ex) {
+                if (!isNew) {
+                    throw ex;
+                }
+                log.warn("Skipped merging {} expressions, post has too many, projectId {} postId {}",
+                        expressionDiffBatch.size(), projectId, ideaId);
+            }
+        });
+    }
+
+    private Optional<IdeaModel> updateIdea(String projectId, String ideaId, Expression expression) {
+        if (expression.updateExpression().isEmpty()) {
+            return Optional.empty();
+        }
+        log.trace("update idea expression {}", expression);
+        return Optional.of(ideaSchema.fromItem(ideaSchema.table().updateItem(new UpdateItemSpec()
                         .withPrimaryKey(ideaSchema.primaryKey(Map.of(
                                 "projectId", projectId,
                                 "ideaId", ideaId)))
-                        .withUpdateExpression(ideaExpression.updateExpression().orElse(null))
-                        .withConditionExpression(ideaExpression.conditionExpression().orElse(null))
-                        .withNameMap(ideaExpression.nameMap().orElse(null))
-                        .withValueMap(ideaExpression.valMap().orElse(null))
+                        .withUpdateExpression(expression.updateExpression().orElse(null))
+                        .withConditionExpression(expression.conditionExpression().orElse(null))
+                        .withNameMap(expression.nameMap().orElse(null))
+                        .withValueMap(expression.valMap().orElse(null))
                         .withReturnValues(ReturnValue.ALL_NEW))
-                .getItem());
-        Expression parentIdeaExpression = parentIdeaExpressionBuilder.build();
-        log.trace("connect parentIdeaExpression {}", parentIdeaExpression);
-        parentIdea = ideaSchema.fromItem(ideaSchema.table().updateItem(new UpdateItemSpec()
-                        .withPrimaryKey(ideaSchema.primaryKey(Map.of(
-                                "projectId", projectId,
-                                "ideaId", parentIdeaId)))
-                        .withUpdateExpression(parentIdeaExpression.updateExpression().orElse(null))
-                        .withConditionExpression(parentIdeaExpression.conditionExpression().orElse(null))
-                        .withNameMap(parentIdeaExpression.nameMap().orElse(null))
-                        .withValueMap(parentIdeaExpression.valMap().orElse(null))
-                        .withReturnValues(ReturnValue.ALL_NEW))
-                .getItem());
-
-        return new ConnectResponse(idea, parentIdea);
+                .getItem()));
     }
 
     @Value
@@ -1249,6 +1344,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
 
         boolean useCache = config.enableSearchCache()
                 && cursorOpt.isEmpty()
+                && !useAccurateCursor
                 && ideaSearchAdmin.getFundedByMeAndActive() != Boolean.TRUE
                 && ideaSearchAdmin.getSearchText() == null;
         IdeaSearchKey key = new IdeaSearchKey(
@@ -1369,7 +1465,10 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                     .where(mysqlUtil.and(
                             searchConditions.getConditions(),
                             searchConditions.getConditionsRange()))
-                    .orderBy(sortFields)
+                    .orderBy(useAccurateCursor
+                            // Offset-based paging skips rows unless ordering is unambiguous
+                            ? ImmutableList.<SortField<?>>builder().addAll(sortFields).add(JooqIdea.IDEA.POSTID.asc()).build()
+                            : sortFields)
                     .offset(mysqlUtil.offset(cursorOpt))
                     .limit(mysqlUtil.pageSizeMax(configSearch, Optional.ofNullable(ideaSearchAdmin.getLimit()).map(Long::intValue)))
                     .fetch(JooqIdea.IDEA.POSTID);
@@ -1592,26 +1691,25 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
             }
         }
         if (ideaUpdateAdmin.getTagIds() != null) {
-            if (ideaUpdateAdmin.getTagIds().isEmpty()) {
+            ImmutableSet<String> tagIds = ImmutableSet.copyOf(ideaUpdateAdmin.getTagIds());
+            if (tagIds.isEmpty()) {
                 updateItemSpec.addAttributeUpdate(new AttributeUpdate("tagIds")
                         .delete());
             } else {
                 updateItemSpec.addAttributeUpdate(new AttributeUpdate("tagIds")
-                        .put(ideaSchema.toDynamoValue("tagIds", ImmutableSet.copyOf(ideaUpdateAdmin.getTagIds()))));
+                        .put(ideaSchema.toDynamoValue("tagIds", tagIds)));
             }
             if (searchEngine.isWriteElastic()) {
-                indexUpdatesElastic.put("tagIds", ideaUpdateAdmin.getTagIds());
+                indexUpdatesElastic.put("tagIds", tagIds);
             }
             if (searchEngine.isWriteMysql()) {
                 indexQueriesMysql.add(mysql.get().deleteFrom(JooqIdeaTags.IDEA_TAGS)
                         .where(JooqIdeaTags.IDEA_TAGS.PROJECTID.eq(projectId)
                                 .and(JooqIdeaTags.IDEA_TAGS.POSTID.eq(ideaId))
-                                .and(JooqIdeaTags.IDEA_TAGS.TAGID.notIn(ideaUpdateAdmin.getTagIds()))));
-                indexQueriesMysql.addAll(ideaUpdateAdmin.getTagIds().stream()
-                        .map(tagId -> (Query) mysql.get().insertInto(JooqIdeaTags.IDEA_TAGS, JooqIdeaTags.IDEA_TAGS.fields())
-                                .values(projectId, ideaId, tagId)
-                                .onDuplicateKeyIgnore())
-                        .collect(Collectors.toList()));
+                                .and(JooqIdeaTags.IDEA_TAGS.TAGID.notIn(tagIds))));
+                if (!tagIds.isEmpty()) {
+                    indexQueriesMysql.add(tagsToMysqlInsert(projectId, ideaId, tagIds));
+                }
             }
         }
         if (ideaUpdateAdmin.getFundGoal() != null) {
@@ -1845,7 +1943,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         String updateExpression = "SET " + String.join(", ", setUpdates);
         log.trace("ExpressIdeaSet expression: {}", updateExpression);
 
-        IdeaModel idea = ideaSchema.fromItem(ideaSchema.table().updateItem(new UpdateItemSpec()
+        IdeaModel idea = removeUnusedExpressions(ideaSchema.fromItem(ideaSchema.table().updateItem(new UpdateItemSpec()
                         .withPrimaryKey(ideaSchema.primaryKey(Map.of(
                                 "projectId", projectId,
                                 "ideaId", ideaId)))
@@ -1853,7 +1951,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                         .withNameMap(nameMap)
                         .withValueMap(valMap)
                         .withUpdateExpression(updateExpression))
-                .getItem());
+                .getItem()), expressionsRemoved);
 
         if (!userId.equals(idea.getAuthorUserId())) {
             userStore.userExpressUpdateBloom(projectId, userId, ideaId);
@@ -1977,7 +2075,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         }
 
         double expressionValueDiff = -expressionToWeightMapper.apply(expression);
-        IdeaModel idea = ideaSchema.fromItem(ideaSchema.table().updateItem(new UpdateItemSpec()
+        IdeaModel idea = removeUnusedExpressions(ideaSchema.fromItem(ideaSchema.table().updateItem(new UpdateItemSpec()
                         .withPrimaryKey(ideaSchema.primaryKey(Map.of(
                                 "projectId", projectId,
                                 "ideaId", ideaId)))
@@ -1985,7 +2083,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                         .withNameMap(Map.of("#exprRem", expression))
                         .withValueMap(Map.of(":val", Math.abs(expressionValueDiff), ":one", 1, ":zero", 0))
                         .withUpdateExpression("SET expressions.#exprRem = if_not_exists(expressions.#exprRem, :zero) - :one, expressionsValue = if_not_exists(expressionsValue, :zero) " + (expressionValueDiff > 0 ? "+" : "-") + " :val"))
-                .getItem());
+                .getItem()), ImmutableSet.of(expression));
 
         if (!userId.equals(idea.getAuthorUserId())) {
             userStore.userExpressUpdateBloom(projectId, userId, ideaId);
@@ -2027,6 +2125,34 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         return new IdeaAndExpressionsAndIndexingFuture(
                 ImmutableSet.copyOf(Sets.difference(expressionsPrev, ImmutableSet.of(expression))),
                 idea, indexingFuture);
+    }
+
+    /**
+     * Expressions no longer used by anyone would otherwise stay in the post forever.
+     */
+    private IdeaModel removeUnusedExpressions(IdeaModel idea, Collection<String> expressions) {
+        IdeaModel ideaUpdated = idea;
+        for (String expression : expressions) {
+            Long count = ideaUpdated.getExpressions() == null ? null : ideaUpdated.getExpressions().get(expression);
+            if (count == null || count > 0L) {
+                continue;
+            }
+            try {
+                ideaUpdated = ideaSchema.fromItem(ideaSchema.table().updateItem(new UpdateItemSpec()
+                                .withPrimaryKey(ideaSchema.primaryKey(Map.of(
+                                        "projectId", idea.getProjectId(),
+                                        "ideaId", idea.getIdeaId())))
+                                .withReturnValues(ReturnValue.ALL_NEW)
+                                .withNameMap(Map.of("#expr", expression))
+                                .withValueMap(Map.of(":zero", 0))
+                                .withConditionExpression("expressions.#expr <= :zero")
+                                .withUpdateExpression("REMOVE expressions.#expr"))
+                        .getItem());
+            } catch (ConditionalCheckFailedException ex) {
+                // Someone else just used or removed this expression
+            }
+        }
+        return ideaUpdated;
     }
 
     @Override
@@ -2248,6 +2374,9 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
 
     @Override
     public ListenableFuture<Void> deleteIdeas(String projectId, ImmutableCollection<String> ideaIds) {
+        if (ideaIds.isEmpty()) {
+            return Futures.immediateFuture(null);
+        }
         singleTable.retryUnprocessed(dynamoDoc.batchWriteItem(new TableWriteItems(ideaSchema.tableName())
                 .withPrimaryKeysToDelete(ideaIds.stream()
                         .map(ideaId -> ideaSchema.primaryKey(Map.of(

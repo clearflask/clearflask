@@ -791,6 +791,7 @@ class Post extends Component<Props & ConnectProps & WithTranslation<'app'> & Wit
     }
 
     areCommentsAllowed() {
+        if (!this.props.category?.support.comment) return false;
         return !this.props.idea?.statusId
             || this.props.category?.workflow.statuses.find(s => s.statusId === this.props.idea!.statusId)?.disableComments !== true;
     }
@@ -2004,6 +2005,7 @@ class Post extends Component<Props & ConnectProps & WithTranslation<'app'> & Wit
         if (this.props.server.isModOrAdminLoggedIn()) return 'mod';
         if (this.props.loggedInUser
             && this.props.idea?.authorUserId === this.props.loggedInUser.userId
+            && this.props.category?.workflow.statuses.find(s => s.statusId === this.props.idea?.statusId)?.disableIdeaEdits !== true
         ) return 'author';
         return false;
     }

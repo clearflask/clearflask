@@ -334,7 +334,7 @@ public class BlackboxIT extends AbstractBlackboxIT {
                 .tagIds(ImmutableList.of())
                 .build());
         ideaResource.ideaUpdateAdmin(projectId, idea1.getIdeaId(), IdeaUpdateAdmin.builder()
-                .tagIds(ImmutableList.of("non-existent-tagid-but-its-ok-here"))
+                .tagIds(ImmutableList.of())
                 .build());
         IdeaVoteUpdateResponse idea1vote1 = voteResource.ideaVoteUpdate(projectId, idea1.getIdeaId(), IdeaVoteUpdate.builder()
                 .vote(VoteOption.DOWNVOTE)

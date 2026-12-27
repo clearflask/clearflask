@@ -54,6 +54,7 @@ public class CreditResource extends AbstractResource implements CreditApi, Credi
     @Override
     public void creditIncome(String projectId, @Valid CreditIncome creditIncome) {
         sanitizer.email(creditIncome.getEmail());
+        assertCreditAmountInRange(creditIncome.getAmount());
 
         UserModel user = userStore.getUserByIdentifier(projectId, UserStore.IdentifierType.GUID, creditIncome.getGuid())
                 .orElseGet(() -> userStore.createOrGet(

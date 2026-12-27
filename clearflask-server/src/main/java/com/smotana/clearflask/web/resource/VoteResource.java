@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.web.resource;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.CharMatcher;
 import com.google.common.base.Charsets;
 import com.google.common.base.Strings;
 import com.google.common.base.Suppliers;
@@ -38,6 +40,7 @@ import com.smotana.clearflask.web.util.WebhookService;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang.StringUtils;
 
+import javax.annotation.Nullable;
 import javax.annotation.security.RolesAllowed;
 import javax.inject.Inject;
 import javax.inject.Singleton;
@@ -53,6 +56,12 @@ import java.util.function.Supplier;
 @Singleton
 @Path(Application.RESOURCE_VERSION)
 public class VoteResource extends AbstractResource implements VoteApi, VoteAdminApi {
+
+    /** Longest emoji sequences have around 15 chars */
+    @VisibleForTesting
+    static final int EXPRESSION_LENGTH_MAX = 32;
+    /** The only emoji classified as a letter */
+    private static final int INFORMATION_EMOJI = 0x2139;
 
     @Inject
     private ProjectStore projectStore;
@@ -181,6 +190,12 @@ public class VoteResource extends AbstractResource implements VoteApi, VoteAdmin
             throw new ApiException(Response.Status.BAD_REQUEST, "Cannot change a merged post");
         }
 
+        // Validate before applying anything to avoid a partial update
+        if (voteUpdate.getFundDiff() != null) {
+            assertCreditAmountInRange(voteUpdate.getFundDiff());
+        }
+        assertExpressionAllowed(project, idea, userId, voteUpdate.getExpressions());
+
         Optional<VoteOption> voteOptionOpt = Optional.empty();
         if (voteUpdate.getVote() != null) {
             VoteValue voteValue = VoteValue.fromVoteOption(voteUpdate.getVote());
@@ -277,6 +292,54 @@ public class VoteResource extends AbstractResource implements VoteApi, VoteAdmin
                 idea.toIdea(sanitizer),
                 balanceOpt.orElse(null),
                 transactionOpt.orElse(null));
+    }
+
+    /**
+     * Without a configured set of allowed emoji, limits what can be added to a post. Removal is always allowed.
+     */
+    private void assertExpressionAllowed(Project project, IdeaModel idea, String userId, @Nullable IdeaVoteUpdateExpressions expressions) {
+        if (expressions == null
+                || (expressions.getAction() != IdeaVoteUpdateExpressions.ActionEnum.SET
+                && expressions.getAction() != IdeaVoteUpdateExpressions.ActionEnum.ADD)) {
+            return;
+        }
+        Optional<Expressing> expressingOpt = project.getCategory(idea.getCategoryId())
+                .map(Category::getSupport)
+                .map(Support::getExpress);
+        if (expressingOpt.map(Expressing::getLimitEmojiSet).isPresent()) {
+            return;
+        }
+        String expression = expressions.getExpression();
+        if (Strings.isNullOrEmpty(expression)
+                || expression.length() > EXPRESSION_LENGTH_MAX
+                || CharMatcher.ascii().matchesAllOf(expression)
+                || expression.codePoints().anyMatch(VoteResource::isText)) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Expression not allowed");
+        }
+        if (idea.getExpressions() != null
+                && idea.getExpressions().getOrDefault(expression, 0L) <= 0L
+                && idea.getExpressions().values().stream().filter(count -> count > 0L).count() >= IdeaStore.EXPRESSIONS_PER_IDEA_MAX) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Too many different expressions");
+        }
+        // Otherwise a single user could use up the limit of the entire post
+        boolean replacesPrevious = expressions.getAction() == IdeaVoteUpdateExpressions.ActionEnum.SET
+                || expressingOpt.map(Expressing::getLimitEmojiPerIdea).orElse(false);
+        if (!replacesPrevious) {
+            ImmutableSet<String> userExpressions = Optional.ofNullable(voteStore.expressSearch(idea.getProjectId(), userId, ImmutableSet.of(idea.getIdeaId())).get(idea.getIdeaId()))
+                    .map(VoteStore.ExpressModel::getExpressions)
+                    .orElse(ImmutableSet.of());
+            if (userExpressions.size() >= IdeaStore.EXPRESSIONS_PER_USER_MAX && !userExpressions.contains(expression)) {
+                throw new ApiException(Response.Status.BAD_REQUEST, "Too many different expressions");
+            }
+        }
+    }
+
+    private static boolean isText(int codePoint) {
+        return codePoint != INFORMATION_EMOJI
+                && (Character.isLetter(codePoint)
+                || Character.isWhitespace(codePoint)
+                || Character.isSpaceChar(codePoint)
+                || Character.isISOControl(codePoint));
     }
 
     @RolesAllowed({Role.PROJECT_MODERATOR_ACTIVE})
