@@ -57,11 +57,16 @@ public class MarkdownAndQuillUtil {
     /** Only addresses that are certain to be turned into a link, where mentions and references have no effect */
     private static final Pattern URL_OR_REFERENCE = Pattern.compile(
             "(?<![^\\s(*_~])(?<url>(?:https?://|www\\.)[a-z0-9-]{1,63}(?:\\.[a-z0-9-]{1,63}){1,10}(?::\\d{1,5})?(?=[/?#\\s]|\\z)[^\\s<>]*+)"
-                    + "|(?<!\\w)@(?=\\w|\\z)|@(?=[0-9a-f]{7,40}\\b)|[#!&](?=\\d|\\z)|\\bGH-(?=\\d|\\z)",
+                    + "|(?<scheme>https?://|(?<![a-z0-9./-])(?=www\\.))(?:www\\.)?github\\.com(?=/[^/\\s]+/[^/\\s]+/(?:issues|pull|discussions|commit)/)"
+                    // Underscore in front may turn into emphasis
+                    + "|(?<![a-z0-9])@(?=\\w|\\z)|@(?=[0-9a-f]{7,40}\\b)|[#!&](?=\\d|\\z)|(?<![a-z0-9])GH-(?=\\d|\\z)"
+                    // Command in GitLab, which would run with permissions of whoever connected GitLab
+                    + "|(?:\\A|(?<=\\n))[\\s\\u00a0&&[^\\n]]*+/(?=[a-z]|\\z)",
             Pattern.CASE_INSENSITIVE);
     /** Issues mentioned by address are notified too, except for this address meant for tools */
     private static final Pattern GITHUB_ADDRESS = Pattern.compile(
             "^(https?://)?(?:www\\.)?github\\.com(?=/[^/]+/[^/]+/(?:issues|pull|discussions|commit)/)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern BLANK = Pattern.compile("[\\s\\u00a0]*+");
     private static final CharMatcher MARKDOWN_SPECIAL = CharMatcher.anyOf("\\`*_{}[]<>()#+.!|~&:");
 
     @Inject
@@ -160,10 +165,19 @@ public class MarkdownAndQuillUtil {
         }
         org.jsoup.nodes.Document document = parseHtml(html);
         linkImages(document, url);
+        // Leaves no trace in Markdown but would split a mention or an address into parts that are not recognized
+        for (Element element : document.select("a, strong, b, em, i, u, ins, s, span")) {
+            if (element.is("s, span") || (BLANK.matcher(element.wholeText()).matches() && element.select("br").isEmpty())) {
+                element.unwrap();
+            }
+        }
+        document = parseHtml(document.body().html());
         for (Element link : document.select("a[href]")) {
             String href = link.attr("href")
                     // Must not end the link early
-                    .replace("(", "%28").replace(")", "%29");
+                    .replace("(", "%28").replace(")", "%29")
+                    // Would be unescaped in Markdown
+                    .replace("\\", "%5C").replaceAll("&(?=#?\\w+;)", "&amp;");
             link.attr("href", GITHUB_ADDRESS.matcher(href).replaceFirst("$1redirect.github.com"));
         }
         NodeTraversor.traverse((node, depth) -> {
@@ -171,8 +185,8 @@ public class MarkdownAndQuillUtil {
                 return;
             }
             Element code = ((Element) node.parent()).closest("pre, code");
-            // A backtick within may end the code early
-            if (code == null || code.wholeText().contains("`")) {
+            // A backtick within may end the code early and code block needs to start on its own line
+            if (code == null || code.wholeText().contains("`") || (code.is("pre") && code.closest("a, strong, b, em, i, u, ins") != null)) {
                 ((TextNode) node).text(withoutReferences(((TextNode) node).getWholeText()));
             }
         }, document.body());
@@ -188,8 +202,11 @@ public class MarkdownAndQuillUtil {
     private String withoutReferences(String text) {
         return URL_OR_REFERENCE.matcher(text).replaceAll(match -> {
             String url = match.group(1);
-            return Matcher.quoteReplacement(url != null
-                    ? GITHUB_ADDRESS.matcher(url.replace("@", "%40")).replaceFirst("$1redirect.github.com")
+            if (url != null) {
+                return Matcher.quoteReplacement(GITHUB_ADDRESS.matcher(url.replace("@", "%40")).replaceFirst("$1redirect.github.com"));
+            }
+            return Matcher.quoteReplacement(match.group(2) != null
+                    ? match.group(2) + "redirect.github.com"
                     : match.group() + WORD_JOINER);
         });
     }
