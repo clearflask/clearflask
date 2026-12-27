@@ -28,6 +28,13 @@ test('account loaded before the widget is identified once it is ready', () => {
   render({ userData });
   expect(chatwoot.setUser).toHaveBeenCalledTimes(1);
 });
+test('account is identified by the instance that is mounted once the widget is ready', () => {
+  render({ key: 'site', userData });
+  render({ key: 'dashboard', userData });
+  ready();
+  expect(chatwoot.setLocale).toHaveBeenCalledWith('fr');
+  expect(chatwoot.setUser).toHaveBeenCalledTimes(1);
+});
 test('widget disabled while loading is hidden once it is ready', () => {
   render({});
   render({ disabled: true });

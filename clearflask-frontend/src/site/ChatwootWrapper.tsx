@@ -9,13 +9,15 @@ var loadedToken: string | undefined;
 var currentLocale: string | undefined;
 var chatwoot: any | undefined;
 var identifiedIdentity: string | undefined;
+const mountedInstances: Set<Component> = new Set();
 
 // Docs: https://www.chatwoot.com/docs/product/channels/live-chat/sdk/setup
-const loadWidget = (websiteToken: string, callback: (() => void)) => {
+const loadWidget = (websiteToken: string) => {
   if (windowIso.isSsr) return;
   windowIso.addEventListener('chatwoot:ready', function () {
     chatwoot = windowIso['$chatwoot'];
-    callback();
+    // The instance that started loading may have been replaced since
+    mountedInstances.forEach(instance => instance.forceUpdate());
   });
   windowIso['chatwootSettings'] = {
     position: 'right',
@@ -74,8 +76,6 @@ export interface ChatwootWrapperConnectProps {
   };
 }
 class ChatwootWrapper extends Component<ChatwootWrapperConnectProps & WithTranslation<'site'>> {
-  private mounted = false;
-
   constructor(props) {
     super(props);
 
@@ -83,20 +83,16 @@ class ChatwootWrapper extends Component<ChatwootWrapperConnectProps & WithTransl
 
     if (!loadedToken && this.props.websiteToken) {
       loadedToken = this.props.websiteToken;
-      loadWidget(this.props.websiteToken, () => {
-        if (this.mounted) {
-          this.forceUpdate();
-        }
-      });
+      loadWidget(this.props.websiteToken);
     }
   }
 
   componentDidMount() {
-    this.mounted = true;
+    mountedInstances.add(this);
   }
 
   componentWillUnmount() {
-    this.mounted = false;
+    mountedInstances.delete(this);
   }
 
   render() {
@@ -116,11 +112,7 @@ class ChatwootWrapper extends Component<ChatwootWrapperConnectProps & WithTransl
       return null;
     }
     if (!loadedToken) {
-      loadWidget(this.props.websiteToken, () => {
-        if (this.mounted) {
-          this.forceUpdate();
-        }
-      });
+      loadWidget(this.props.websiteToken);
       loadedToken = this.props.websiteToken;
     }
 
