@@ -5,6 +5,7 @@ package com.smotana.clearflask.web.security;
 import com.google.common.base.Strings;
 import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.net.InetAddresses;
 import com.google.inject.AbstractModule;
 import com.google.inject.Module;
 import com.kik.config.ice.ConfigSystem;
@@ -39,6 +40,7 @@ import java.io.IOException;
 import java.net.MalformedURLException;
 import java.net.URL;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Supplier;
@@ -209,7 +211,8 @@ public class AuthenticationFilter implements ContainerRequestFilter {
                 .or(() -> getPathParameter(requestContext, "slug")
                         .flatMap(slug -> projectStore.getProjectBySlug(slug, true)
                                 .map(Project::getProjectId)))
-                .flatMap(projectId -> authenticateUserCookie(userStore, authCookie, getCookies(requestContext), projectId));
+                .flatMap(projectId -> authenticateUserCookie(userStore, authCookie, getCookies(requestContext), projectId)
+                        .filter(session -> !isForeignHost(projectId)));
 
         // Sessions can outlive their user, several roles are checked per request
         Supplier<Optional<UserModel>> userSupplier = Suppliers.memoize(() -> userSessionOpt
@@ -260,6 +263,25 @@ public class AuthenticationFilter implements ContainerRequestFilter {
                 || !ProjectAccess.isPrivate(projectOpt.get())
                 || userSupplier.get()
                 .filter(user -> ProjectAccess.isAdmitted(projectOpt.get(), user))
+                .isPresent();
+    }
+
+    /**
+     * A hostname can change hands while browsers still hold the previous project's sessions for it. A hostname leading
+     * nowhere is foreign too, a page of its last project may still be open. The exceptions are the dashboard and
+     * internal hosts, which never belong to a project. Self-host may serve several projects from any hostname.
+     */
+    private boolean isForeignHost(String projectId) {
+        if (env.isSelfHostLike() || Strings.isNullOrEmpty(request.getServerName())) {
+            return false;
+        }
+        String host = request.getServerName().toLowerCase(Locale.ROOT).replaceFirst("\\.$", "");
+        if (host.equals(configApp.domain()) || host.indexOf('.') == -1 || InetAddresses.isUriInetAddress(host)) {
+            return false;
+        }
+        return !projectStore.getProjectBySlug(host, true)
+                .map(Project::getProjectId)
+                .filter(projectId::equals)
                 .isPresent();
     }
 

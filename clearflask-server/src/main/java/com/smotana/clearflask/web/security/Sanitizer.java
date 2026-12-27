@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.web.security;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.CharMatcher;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
+import com.google.common.hash.Hashing;
 import com.google.common.net.InternetDomainName;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
@@ -27,6 +30,7 @@ import org.xbill.DNS.*;
 import javax.mail.internet.AddressException;
 import javax.mail.internet.InternetAddress;
 import javax.ws.rs.core.Response;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Locale;
 import java.util.Map;
@@ -44,7 +48,7 @@ public class Sanitizer {
     private static final PolicyFactory HtmlToPlaintextPolicyFactory = new HtmlPolicyBuilder().toFactory();
 
     public interface Config {
-        @DefaultValue(value = "www,admin,smotana,clearflask,veruv,mail,email,remote,blog,server,ns1,ns2,smtp,secure,vpn,m,shop,portal,support,dev,news,kaui,killbill,kibana,feedback,docs,documentation,release,api,domain,cname,sni,upload", innerType = String.class)
+        @DefaultValue(value = "www,admin,smotana,clearflask,veruv,mail,email,remote,blog,server,ns1,ns2,smtp,secure,vpn,m,shop,portal,support,dev,news,kaui,killbill,kibana,feedback,docs,documentation,release,api,domain,cname,sni,upload,product", innerType = String.class)
         Set<String> reservedSubdomains();
 
         @DefaultValue("false")
@@ -242,6 +246,9 @@ public class Sanitizer {
         if (!domain.equals(domain.trim().toLowerCase(Locale.ROOT)) || domain.endsWith(".")) {
             throw new ApiException(BAD_REQUEST, "Custom domain must be lowercase, without spaces or a trailing dot");
         }
+        if (!CharMatcher.ascii().matchesAllOf(domain)) {
+            throw new ApiException(BAD_REQUEST, "Custom domain with international characters must be in its punycode form starting with 'xn--'");
+        }
 
         if (isSuperAdmin) {
             log.debug("Skipping custom domain validation for {}, isSuperAdmin", domain);
@@ -302,6 +309,58 @@ public class Sanitizer {
         if (!isCanonical) {
             throw new ApiException(BAD_REQUEST, "Custom domain doesn't appear to have the correct DNS CNAME record in your DNS to " + config.sniDomain());
         }
+    }
+
+    /**
+     * Requires a DNS record tied to the account. The CNAME record is the same for every account, so it does not prove
+     * ownership of a domain that another account has used before.
+     */
+    public void domainOwnership(String domain, String accountId, boolean isSuperAdmin) {
+        if (isSuperAdmin
+                || env.isSelfHostLike()
+                || config.skipCheckForAllDomains()
+                || Optional.ofNullable(config.skipCheckForDomains()).orElse(ImmutableSet.of()).contains(domain)) {
+            log.debug("Skipping custom domain ownership validation for {}", domain);
+            return;
+        }
+
+        String recordName = "_clearflask." + domain;
+        String recordValue = domainOwnershipValue(domain, accountId);
+        if (!lookupTxtRecords(recordName).contains(recordValue)) {
+            throw new ApiException(BAD_REQUEST, "Custom domain was used before. To confirm you own it, add a TXT record in your DNS named "
+                    + recordName + " with value " + recordValue + " and try again");
+        }
+    }
+
+    @VisibleForTesting
+    public static String domainOwnershipValue(String domain, String accountId) {
+        return "clearflask-verify=" + Hashing.sha256()
+                .hashString(domain + "|" + accountId, StandardCharsets.UTF_8)
+                .toString().substring(0, 32);
+    }
+
+    @VisibleForTesting
+    protected ImmutableSet<String> lookupTxtRecords(String name) {
+        Lookup lookup;
+        try {
+            lookup = new Lookup(name, Type.TXT);
+        } catch (TextParseException ex) {
+            throw new ApiException(BAD_REQUEST, "Custom domain name appears to be invalid.", ex);
+        }
+        // Do not cache, otherwise a record added after a failed attempt would not be seen
+        Cache cache = new Cache();
+        cache.setMaxCache(0);
+        cache.setMaxNCache(0);
+        cache.setMaxEntries(0);
+        lookup.setCache(cache);
+        org.xbill.DNS.Record[] records = Optional.ofNullable(lookup.run()).orElse(new org.xbill.DNS.Record[]{});
+        if (lookup.getResult() == Lookup.TRY_AGAIN) {
+            throw new ApiException(INTERNAL_SERVER_ERROR, "Failed to validate Custom Domain DNS entry");
+        }
+        return Arrays.stream(records)
+                .filter(TXTRecord.class::isInstance)
+                .map(r -> String.join("", ((TXTRecord) r).getStrings()))
+                .collect(ImmutableSet.toImmutableSet());
     }
 
     public void subdomain(String subdomain, boolean isSuperAdmin) {

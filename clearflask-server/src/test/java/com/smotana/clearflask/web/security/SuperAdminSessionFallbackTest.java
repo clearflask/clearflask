@@ -7,6 +7,7 @@ import com.smotana.clearflask.core.ServiceInjector.Environment;
 import com.smotana.clearflask.store.AccountStore;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.UserStore;
+import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.resource.AccountResource;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
@@ -164,6 +165,32 @@ public class SuperAdminSessionFallbackTest {
         assertUnauthenticated(f.authenticate(null));
     }
 
+    @Test
+    public void userSessionIsOnlyAcceptedOnHostOfItsProject() throws Exception {
+        Fixture f = new Fixture();
+        f.userSession("mine");
+        ProjectStore.Project mine = mock(ProjectStore.Project.class);
+        when(mine.getProjectId()).thenReturn("mine");
+        ProjectStore.Project other = mock(ProjectStore.Project.class);
+        when(other.getProjectId()).thenReturn("other");
+        when(f.projects.getProjectBySlug(anyString(), anyBoolean())).thenReturn(Optional.empty());
+        when(f.projects.getProjectBySlug("mine.example.com", true)).thenReturn(Optional.of(mine));
+        when(f.projects.getProjectBySlug("other.example.com", true)).thenReturn(Optional.of(other));
+
+        assertTrue(f.hasUserSession("mine", null));
+        when(f.projects.getProjectBySlug("feedback.customer.com", true)).thenReturn(Optional.of(mine));
+        for (String host : new String[]{"example.com", "Example.com.", "localhost", "clearflask-server", "127.0.0.1", "[::1]",
+                "mine.example.com", "feedback.customer.com"}) {
+            assertTrue(host, f.hasUserSession("mine", host));
+        }
+        // Hosts that lead nowhere are not trusted either
+        for (String host : new String[]{"other.example.com", "released.example.com", "released.customer.com"}) {
+            assertFalse(host, f.hasUserSession("mine", host));
+        }
+        inject(f.filter, "env", Environment.PRODUCTION_SELF_HOST);
+        assertTrue(f.hasUserSession("mine", "other.example.com"));
+    }
+
     private static void assertIdentity(ExtendedSecurityContext context, String accountId, String superAccountId) {
         assertEquals(Optional.ofNullable(accountId), context.getUserPrincipal().getAuthenticatedAccountIdOpt());
         assertEquals(Optional.ofNullable(superAccountId), context.getUserPrincipal().getAuthenticatedSuperAccountIdOpt());
@@ -180,11 +207,12 @@ public class SuperAdminSessionFallbackTest {
         final AuthenticationFilter filter = new AuthenticationFilter();
         final AccountStore accounts = mock(AccountStore.class);
         final ProjectStore projects = mock(ProjectStore.class);
+        final UserStore users = mock(UserStore.class);
+        final HttpServletRequest request = mock(HttpServletRequest.class);
         final AdminEmailVerification verification = mock(AdminEmailVerification.class);
         final Map<String, String> cookies = new HashMap<>();
 
         Fixture() throws Exception {
-            HttpServletRequest request = mock(HttpServletRequest.class);
             when(request.getRemoteAddr()).thenReturn("127.0.0.1");
             AuthCookie authCookie = mock(AuthCookie.class);
             when(authCookie.wireName(anyString())).thenAnswer(call -> "__Host-" + call.getArgument(0));
@@ -193,9 +221,12 @@ public class SuperAdminSessionFallbackTest {
             when(accounts.getSession(anyString())).thenReturn(Optional.empty());
             inject(filter, "request", request);
             inject(filter, "env", Environment.TEST);
+            Application.Config configApp = mock(Application.Config.class);
+            when(configApp.domain()).thenReturn("example.com");
+            inject(filter, "configApp", configApp);
             inject(filter, "accountStore", accounts);
             inject(filter, "projectStore", projects);
-            inject(filter, "userStore", mock(UserStore.class));
+            inject(filter, "userStore", users);
             inject(filter, "authCookie", authCookie);
             inject(filter, "superAdminPredicate", superAdmin);
             inject(filter, "adminEmailVerification", verification);
@@ -216,6 +247,17 @@ public class SuperAdminSessionFallbackTest {
             when(account.getEmailVerified()).thenReturn(null); // Existing accounts retain their access.
             when(account.getStatus()).thenReturn(SubscriptionStatus.ACTIVE);
             when(accounts.getAccount(eq(accountId), anyBoolean())).thenReturn(Optional.of(account));
+        }
+
+        void userSession(String projectId) {
+            cookies.put("cf_usr_auth_" + projectId, REGULAR_SESSION);
+            when(users.getSession(REGULAR_SESSION)).thenReturn(Optional.of(new UserStore.UserSession(
+                    REGULAR_SESSION, projectId, "user", Instant.now().plusSeconds(3600).getEpochSecond(), null)));
+        }
+
+        boolean hasUserSession(String projectId, String host) throws Exception {
+            when(request.getServerName()).thenReturn(host);
+            return authenticate(projectId).getUserPrincipal().getAuthenticatedUserSessionOpt().isPresent();
         }
 
         void project(String projectId, String accountId) {

@@ -240,9 +240,36 @@ public interface ProjectStore {
         String projectId;
 
         /**
-         * Only set during migration to phase out an old slug
+         * Only set once released, end of the period during which other accounts cannot claim the slug
          */
         Long ttlInEpochSec;
+
+        /**
+         * Only set once released, after this the slug no longer leads to the project. If missing, ttlInEpochSec
+         * applies instead.
+         */
+        Long resolveUntilEpochSec;
+
+        /**
+         * When the slug was claimed. Missing if claimed before this was tracked.
+         */
+        Long claimedEpochSec;
+    }
+
+    /**
+     * Remembers who last used a custom domain. Customers often leave their DNS pointing at us, so once released, DNS
+     * alone does not prove that another account claiming it owns it.
+     */
+    @Value
+    @Builder(toBuilder = true)
+    @AllArgsConstructor
+    @DynamoTable(type = Primary, partitionKeys = "domain", rangePrefix = "releasedDomainByDomain")
+    class ReleasedDomainModel {
+        @NonNull
+        String domain;
+
+        @NonNull
+        String accountId;
     }
 
     @Value

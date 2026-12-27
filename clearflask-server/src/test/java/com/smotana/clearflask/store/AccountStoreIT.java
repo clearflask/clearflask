@@ -24,6 +24,7 @@ import com.smotana.clearflask.store.mysql.model.tables.JooqIdea;
 import com.smotana.clearflask.testutil.AbstractIT;
 import com.smotana.clearflask.util.*;
 import com.smotana.clearflask.web.security.Sanitizer;
+import com.smotana.clearflask.web.security.SuperAdminPredicate;
 import com.smotana.clearflask.web.util.WebhookServiceImpl;
 import io.dataspray.singletable.*;
 import lombok.AllArgsConstructor;
@@ -95,6 +96,7 @@ public class AccountStoreIT extends AbstractIT {
                 ChatwootUtil.module(),
                 ElasticUtil.module(),
                 Sanitizer.module(),
+                SuperAdminPredicate.module(),
                 DefaultServerSecret.module(Names.named("cursor")),
                 WebhookServiceImpl.module(),
                 DynamoElasticUserStore.module()
