@@ -171,7 +171,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
     }
 
     @PermitAll
-    @Limit(requiredPermits = 100)
+    @Limit(requiredPermits = 100, challengeAfter = 15)
     @Override
     public UserCreateResponse userCreate(String projectId, UserCreate userCreate) {
         antiSpam.onUserSignup(request, projectId, userCreate);
@@ -189,11 +189,14 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         if (!Strings.isNullOrEmpty(userCreate.getEmail())) {
             Optional<UserModel> existingUserOpt = userStore.getUserByIdentifier(projectId, UserStore.IdentifierType.EMAIL, userCreate.getEmail());
             if (existingUserOpt.isPresent()) {
-                TokenVerifyStore.Token token = tokenVerifyStore.createToken("loginViaEmail", projectId, userCreate.getEmail());
-                notificationService.onEmailLogin(
-                        project.getVersionedConfigAdmin().getConfig(),
-                        existingUserOpt.get(),
-                        token.getToken());
+                // Otherwise the email sent moments ago is still valid
+                if (tokenVerifyStore.tryAcquireVerificationEmail("loginViaEmail", projectId, userCreate.getEmail())) {
+                    TokenVerifyStore.Token token = tokenVerifyStore.createToken("loginViaEmail", projectId, userCreate.getEmail());
+                    notificationService.onEmailLogin(
+                            project.getVersionedConfigAdmin().getConfig(),
+                            existingUserOpt.get(),
+                            token.getToken());
+                }
                 return new UserCreateResponse(false, true, null);
             }
         }
@@ -244,11 +247,14 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
 
             if (emailVerificationRequired) {
                 if (Strings.isNullOrEmpty(userCreate.getEmailVerification())) {
-                    TokenVerifyStore.Token token = tokenVerifyStore.createToken("userCreateEmailVerify", projectId, userCreate.getEmail());
-                    notificationService.onEmailVerify(
-                            project.getVersionedConfigAdmin().getConfig(),
-                            userCreate.getEmail(),
-                            token.getToken());
+                    // Otherwise the email sent moments ago is still valid
+                    if (tokenVerifyStore.tryAcquireVerificationEmail("userCreateEmailVerify", projectId, userCreate.getEmail())) {
+                        TokenVerifyStore.Token token = tokenVerifyStore.createToken("userCreateEmailVerify", projectId, userCreate.getEmail());
+                        notificationService.onEmailVerify(
+                                project.getVersionedConfigAdmin().getConfig(),
+                                userCreate.getEmail(),
+                                token.getToken());
+                    }
                     return new UserCreateResponse(true, null, null);
                 } else {
                     emailVerified = tokenVerifyStore.useToken(userCreate.getEmailVerification(), "userCreateEmailVerify", projectId, userCreate.getEmail());

@@ -93,6 +93,16 @@ public class DynamoTokenVerifyStoreTest extends AbstractTest {
     }
 
     @Test(timeout = 10_000L)
+    public void testVerificationEmailCooldownIsPerPurposeAndProject() {
+        assertTrue(store.tryAcquireVerificationEmail("login", "projectA", "Member@example.com"));
+        assertFalse(store.tryAcquireVerificationEmail("login", "projectA", "member@EXAMPLE.COM"));
+        assertTrue(store.tryAcquireVerificationEmail("signup", "projectA", "member@example.com"));
+        assertTrue(store.tryAcquireVerificationEmail("login", "projectB", "member@example.com"));
+        assertTrue(store.tryAcquireVerificationEmail("login", "projectA", "other@example.com"));
+        assertTrue(store.tryAcquireRecoveryEmail("member@example.com"));
+    }
+
+    @Test(timeout = 10_000L)
     public void verificationPurposeAccountAndEmailCannotBeSubstituted() {
         Token token = store.createToken("adminEmailVerification", "owner", "owner@example.com");
         assertFalse(store.useToken(token.getToken(), "passwordReset", "owner", "owner@example.com"));
