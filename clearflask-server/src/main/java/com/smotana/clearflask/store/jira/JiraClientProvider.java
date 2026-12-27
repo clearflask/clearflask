@@ -182,6 +182,13 @@ public interface JiraClientProvider {
         String updated;
     }
 
+    /** The authorization is expired, revoked or lacks access, so that retrying does not help. */
+    class JiraUnauthorizedException extends IOException {
+        public JiraUnauthorizedException(String message) {
+            super(message);
+        }
+    }
+
     /** Who may see an issue or a comment and where it came from. */
     @Value
     class JiraItemInfo {

@@ -13,6 +13,7 @@ import com.google.inject.Inject;
 import com.smotana.clearflask.store.jira.JiraClientProvider.CreateIssueRequest;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraApiClient;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraItemInfo;
+import com.smotana.clearflask.store.jira.JiraClientProvider.JiraUnauthorizedException;
 import com.smotana.clearflask.store.jira.JiraClientProvider.RegisterWebhookRequest;
 import com.smotana.clearflask.testutil.AbstractTest;
 import com.smotana.clearflask.security.limiter.rate.RateLimiter;
@@ -29,6 +30,7 @@ import org.junit.Test;
 import org.mockito.ArgumentCaptor;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.lang.reflect.Field;
 
 import static org.junit.Assert.*;
@@ -107,10 +109,26 @@ public class JiraClientProviderTest extends AbstractTest {
         assertEquals(new JiraItemInfo(true, null), client.getIssueInfo("CF-1"));
     }
 
+    @Test(timeout = 20_000L)
+    public void unusableAuthorizationIsRecognized() throws Exception {
+        for (int status : new int[]{401, 403}) {
+            respond(status, "{}");
+            assertThrows(JiraUnauthorizedException.class, () -> client.getIssueInfo("CF-1"));
+        }
+        for (int status : new int[]{404, 429, 500}) {
+            respond(status, "{}");
+            assertFalse(assertThrows(IOException.class, () -> client.getIssueInfo("CF-1")) instanceof JiraUnauthorizedException);
+        }
+    }
+
     private void respond(String body) throws Exception {
+        respond(200, body);
+    }
+
+    private void respond(int status, String body) throws Exception {
         when(httpClient.execute(any(HttpUriRequest.class))).thenAnswer(invocation -> {
             CloseableHttpResponse response = mock(CloseableHttpResponse.class);
-            when(response.getStatusLine()).thenReturn(new BasicStatusLine(HttpVersion.HTTP_1_1, 200, "OK"));
+            when(response.getStatusLine()).thenReturn(new BasicStatusLine(HttpVersion.HTTP_1_1, status, "status"));
             when(response.getEntity()).thenReturn(new StringEntity(body));
             return response;
         });

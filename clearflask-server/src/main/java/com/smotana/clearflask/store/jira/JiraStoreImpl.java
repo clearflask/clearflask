@@ -55,6 +55,7 @@ import com.smotana.clearflask.store.jira.JiraClientProvider.JiraItemInfo;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraProject;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraCloudInstance;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraTransition;
+import com.smotana.clearflask.store.jira.JiraClientProvider.JiraUnauthorizedException;
 import com.smotana.clearflask.store.jira.JiraClientProvider.OAuthTokens;
 import com.smotana.clearflask.store.jira.JiraClientProvider.CreateIssueRequest;
 import com.smotana.clearflask.store.jira.JiraClientProvider.UpdateIssueRequest;
@@ -87,6 +88,8 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
     public static final String USER_GUID_JIRA_PREFIX = "jira-";
     private static final Pattern JIRA_IDEA_ID_PATTERN = Pattern.compile("^jira-([A-Z]+-\\d+)-(.+)$");
     private static final ImmutableSet<String> JIRA_PROJECT_TYPES_WITHOUT_INTERNAL_COMMENTS = ImmutableSet.of("software", "business");
+    private static final int ITEM_INFO_MAX_ATTEMPTS = 3;
+    private static final Duration ITEM_INFO_RETRY_DELAY = Duration.ofMillis(300L);
     private static final Pattern JIRA_COMMENT_ID_PATTERN = Pattern.compile("^jira-(\\d+)-(.+)$");
 
     public interface Config {
@@ -536,7 +539,7 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
         log.info("Processing Jira event {} for issue {} → CF idea {}", event.getWebhookEvent(), event.getIssueKey(), ideaId);
 
         if (event.isRestricted() && !"jira:issue_deleted".equals(event.getWebhookEvent())) {
-            return handleIssueRestricted(project, event, ideaId);
+            return handleIssueRestricted(project, event.getIssueKey(), ideaId);
         }
 
         switch (event.getWebhookEvent()) {
@@ -556,10 +559,10 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
      * Issues with a security level are not mirrored. If the level was added later, the post is hidden and kept as it was.
      * It is not published again if the level is removed.
      */
-    private Optional<IdeaAndIndexingFuture> handleIssueRestricted(Project project, JiraIssueEvent event, String ideaId) {
+    private Optional<IdeaAndIndexingFuture> handleIssueRestricted(Project project, String issueKey, String ideaId) {
         Optional<IdeaModel> ideaOpt = ideaStore.getIdea(project.getProjectId(), ideaId);
         if (ideaOpt.isEmpty() || IdeaVisibility.PRIVATE.equals(ideaOpt.get().getVisibility())) {
-            log.debug("Skipping sync of restricted Jira issue {}", event.getIssueKey());
+            log.debug("Skipping sync of restricted Jira issue {}", issueKey);
             return Optional.empty();
         }
         log.info("Hiding idea {} of a now restricted Jira issue", ideaId);
@@ -580,7 +583,18 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
             return Optional.empty();
         }
 
-        Optional<JiraItemInfo> issueInfoOpt = fetchItemInfo(project, jiraConfig, client -> client.getIssueInfo(event.getIssueKey()));
+        Optional<JiraItemInfo> issueInfoOpt;
+        try {
+            issueInfoOpt = fetchItemInfo(project, jiraConfig, client -> client.getIssueInfo(event.getIssueKey()));
+        } catch (IOException ex) {
+            log.warn("Skipping Jira issue {}, failed to look it up", event.getIssueKey(), ex);
+            return Optional.empty();
+        }
+        // Without a usable authorization a new issue cannot be ours, but one that was only updated may be
+        if (issueInfoOpt.isEmpty() && !"jira:issue_created".equals(event.getWebhookEvent())) {
+            log.warn("Skipping unknown Jira issue {}, Jira needs to be re-authorized to look it up", event.getIssueKey());
+            return Optional.empty();
+        }
         if (issueInfoOpt.isPresent()
                 && (issueInfoOpt.get().isRestricted() || project.getProjectId().equals(issueInfoOpt.get().getOriginProjectId()))) {
             log.debug("Skipping Jira issue {} that is restricted or was created from an existing post", event.getIssueKey());
@@ -789,15 +803,35 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
     }
 
     /**
-     * Whether a Jira comment may be mirrored into the given post. If the comment turns out to be restricted, a copy
-     * mirrored earlier is removed.
+     * Whether a Jira comment may be mirrored into the given post. If the comment or its issue turns out to be
+     * restricted, a copy mirrored earlier is removed and, for an issue, the post is hidden.
      */
     private boolean isCommentSyncable(Project project,
             com.smotana.clearflask.api.model.Jira jiraConfig,
             JiraCommentEvent event, IdeaModel idea, String commentId) {
-        boolean isRestricted = event.isRestricted();
-        if (!isRestricted) {
-            // Webhooks are not a reliable source for whether a comment is internal, so ask the API
+        if (Boolean.TRUE.equals(event.getIssueRestricted())) {
+            handleIssueRestricted(project, event.getIssueKey(), idea.getIdeaId());
+            removeRestrictedComment(project, idea.getIdeaId(), commentId);
+            return false;
+        }
+        if (event.isRestricted()) {
+            removeRestrictedComment(project, idea.getIdeaId(), commentId);
+            return false;
+        }
+
+        // Webhooks may omit the security level of the issue and are not a reliable source for whether a comment is
+        // internal, so ask the API
+        boolean isKnown = true;
+        try {
+            if (event.getIssueRestricted() == null) {
+                Optional<JiraItemInfo> issueInfoOpt = fetchItemInfo(project, jiraConfig, client -> client.getIssueInfo(event.getIssueKey()));
+                if (issueInfoOpt.isPresent() && issueInfoOpt.get().isRestricted()) {
+                    handleIssueRestricted(project, event.getIssueKey(), idea.getIdeaId());
+                    removeRestrictedComment(project, idea.getIdeaId(), commentId);
+                    return false;
+                }
+                isKnown = issueInfoOpt.isPresent();
+            }
             Optional<JiraItemInfo> commentInfoOpt = fetchItemInfo(project, jiraConfig, client ->
                     client.getCommentInfo(event.getIssueKey(), event.getCommentId()));
             if (commentInfoOpt.isPresent()) {
@@ -805,48 +839,76 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
                     log.debug("Skipping Jira comment {} that was mirrored from ClearFlask", event.getCommentId());
                     return false;
                 }
-                isRestricted = commentInfoOpt.get().isRestricted();
-            } else if (!JIRA_PROJECT_TYPES_WITHOUT_INTERNAL_COMMENTS.contains(Strings.nullToEmpty(event.getProjectTypeKey()))) {
-                log.warn("Skipping Jira comment on issue {}, could not determine whether it is internal", event.getIssueKey());
-                return false;
+                if (commentInfoOpt.get().isRestricted()) {
+                    removeRestrictedComment(project, idea.getIdeaId(), commentId);
+                    return false;
+                }
             }
-        }
-        if (isRestricted) {
-            if (commentStore.getComment(project.getProjectId(), idea.getIdeaId(), commentId).isPresent()) {
-                commentStore.deleteComment(project.getProjectId(), idea.getIdeaId(), commentId);
-                log.info("Removed comment {} of a now restricted Jira comment", commentId);
-            }
+            isKnown &= commentInfoOpt.isPresent();
+        } catch (IOException ex) {
+            log.warn("Skipping Jira comment {} on issue {}, failed to look it up", event.getCommentId(), event.getIssueKey(), ex);
             return false;
         }
-        // The post may have been hidden because of the security level of its issue
-        return !IdeaVisibility.PRIVATE.equals(idea.getVisibility())
-                || fetchItemInfo(project, jiraConfig, client -> client.getIssueInfo(event.getIssueKey()))
-                .filter(issueInfo -> !issueInfo.isRestricted())
-                .isPresent();
+        if (isKnown) {
+            return true;
+        }
+
+        // Without a usable authorization, only sync what is unlikely to be internal, to belong to a post hidden because
+        // of its issue, or to be a later edit of a comment that was mirrored from ClearFlask
+        boolean isSyncable = JIRA_PROJECT_TYPES_WITHOUT_INTERNAL_COMMENTS.contains(Strings.nullToEmpty(event.getProjectTypeKey()))
+                && !IdeaVisibility.PRIVATE.equals(idea.getVisibility())
+                && ("comment_created".equals(event.getWebhookEvent())
+                || commentStore.getComment(project.getProjectId(), idea.getIdeaId(), commentId).isPresent());
+        if (!isSyncable) {
+            log.warn("Skipping Jira comment {} on issue {}, Jira needs to be re-authorized to look it up", event.getCommentId(), event.getIssueKey());
+        }
+        return isSyncable;
+    }
+
+    private void removeRestrictedComment(Project project, String ideaId, String commentId) {
+        if (commentStore.getComment(project.getProjectId(), ideaId, commentId).isPresent()) {
+            commentStore.deleteComment(project.getProjectId(), ideaId, commentId);
+            log.info("Removed comment {} of a now restricted Jira comment", commentId);
+        }
     }
 
     private interface ItemInfoFetcher {
         JiraItemInfo fetch(JiraApiClient client) throws IOException;
     }
 
+    /**
+     * @return Empty if there is no usable authorization
+     * @throws IOException If it failed for another reason, even after retrying
+     */
     private Optional<JiraItemInfo> fetchItemInfo(Project project,
             com.smotana.clearflask.api.model.Jira jiraConfig,
-            ItemInfoFetcher fetcher) {
-        try {
-            Optional<JiraAuthorization> authOpt = getAuthorizationWithRefresh(project.getAccountId(), jiraConfig.getCloudId());
-            if (authOpt.isEmpty()) {
-                log.warn("No Jira authorization found for project {}", project.getProjectId());
+            ItemInfoFetcher fetcher) throws IOException {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                Optional<JiraAuthorization> authOpt = getAuthorizationWithRefresh(project.getAccountId(), jiraConfig.getCloudId());
+                if (authOpt.isEmpty()) {
+                    log.warn("No Jira authorization found for project {}", project.getProjectId());
+                    return Optional.empty();
+                }
+                JiraClient client = jiraClientProvider.getClient(jiraConfig.getCloudId(), authOpt.get().getAccessToken());
+                if (!client.getRateLimiter().tryAcquire()) {
+                    throw new IOException("Jira rate limit hit");
+                }
+                return Optional.of(fetcher.fetch(client.getApiClient()));
+            } catch (JiraUnauthorizedException ex) {
+                log.warn("Jira authorization is not usable for project {}", project.getProjectId(), ex);
                 return Optional.empty();
+            } catch (IOException | RuntimeException ex) {
+                if (attempt >= ITEM_INFO_MAX_ATTEMPTS) {
+                    throw new IOException("Failed to fetch details from Jira for project " + project.getProjectId(), ex);
+                }
+                try {
+                    Thread.sleep(ITEM_INFO_RETRY_DELAY.toMillis() * attempt);
+                } catch (InterruptedException interruptedEx) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted while fetching details from Jira", interruptedEx);
+                }
             }
-            JiraClient client = jiraClientProvider.getClient(jiraConfig.getCloudId(), authOpt.get().getAccessToken());
-            if (!client.getRateLimiter().tryAcquire()) {
-                log.warn("Jira rate limit hit for project {}", project.getProjectId());
-                return Optional.empty();
-            }
-            return Optional.of(fetcher.fetch(client.getApiClient()));
-        } catch (IOException | RuntimeException ex) {
-            log.warn("Failed to fetch details from Jira for project {}", project.getProjectId(), ex);
-            return Optional.empty();
         }
     }
 

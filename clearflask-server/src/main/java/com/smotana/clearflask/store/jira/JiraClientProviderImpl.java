@@ -277,6 +277,13 @@ public class JiraClientProviderImpl implements JiraClientProvider {
             return baseUrl;
         }
 
+        private IOException createRequestException(int statusCode) {
+            String message = "Jira API request failed: " + statusCode;
+            return statusCode == 401 || statusCode == 403
+                    ? new JiraUnauthorizedException(message)
+                    : new IOException(message);
+        }
+
         private <T> T executeRequest(HttpRequestBase request, Class<T> responseClass) throws IOException {
             request.setHeader("Authorization", "Bearer " + accessToken);
             request.setHeader("Accept", "application/json");
@@ -290,7 +297,7 @@ public class JiraClientProviderImpl implements JiraClientProvider {
                 if (statusCode < 200 || statusCode >= 300) {
                     log.warn("Jira API request failed, url {}, status {}: {}",
                             request.getURI(), statusCode, responseBody);
-                    throw new IOException("Jira API request failed: " + statusCode);
+                    throw createRequestException(statusCode);
                 }
 
                 if (responseClass == Void.class || Strings.isNullOrEmpty(responseBody)) {
@@ -314,7 +321,7 @@ public class JiraClientProviderImpl implements JiraClientProvider {
                 if (statusCode < 200 || statusCode >= 300) {
                     log.warn("Jira API request failed, url {}, status {}: {}",
                             request.getURI(), statusCode, responseBody);
-                    throw new IOException("Jira API request failed: " + statusCode);
+                    throw createRequestException(statusCode);
                 }
 
                 return gson.fromJson(responseBody, typeToken.getType());

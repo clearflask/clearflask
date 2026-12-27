@@ -34,6 +34,7 @@ import com.smotana.clearflask.store.jira.JiraClientProvider.JiraClient;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraCloudInstance;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraIssue;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraItemInfo;
+import com.smotana.clearflask.store.jira.JiraClientProvider.JiraUnauthorizedException;
 import com.smotana.clearflask.store.jira.JiraClientProvider.OAuthTokens;
 import com.smotana.clearflask.testutil.AbstractTest;
 import com.smotana.clearflask.util.ModelUtil;
@@ -195,14 +196,92 @@ public class JiraStoreTest extends AbstractTest {
     }
 
     @Test(timeout = 20_000L)
-    public void issueIsStillImportedWithoutAuthorization() {
+    public void onlyNewIssueIsImportedWithoutAuthorization() throws Exception {
+        issueEvent("jira:issue_updated", null);
+        authorize();
+        when(client.getIssueInfo("CF-1")).thenThrow(new JiraUnauthorizedException("revoked"));
+        issueEvent("jira:issue_updated", null);
+        verify(ideaStore, never()).createIdeaAndUpvote(any());
+
+        issueEvent("jira:issue_created", null);
+        verify(ideaStore).createIdeaAndUpvote(any());
+        verify(client, times(2)).getIssueInfo("CF-1");
+    }
+
+    @Test(timeout = 20_000L)
+    public void issueIsNotImportedIfLookupFails() throws Exception {
+        authorize();
+        when(client.getIssueInfo("CF-1")).thenThrow(new IOException("unavailable"));
+        issueEvent("jira:issue_updated", null);
+        issueEvent("jira:issue_created", null);
+        verify(ideaStore, never()).createIdeaAndUpvote(any());
+
+        // Recovers in time
+        doThrow(new IOException("unavailable")).doReturn(VISIBLE).when(client).getIssueInfo("CF-1");
         issueEvent("jira:issue_created", null);
         verify(ideaStore).createIdeaAndUpvote(any());
     }
 
     @Test(timeout = 20_000L)
+    public void commentOnRestrictedIssueHidesPost() throws Exception {
+        authorize();
+        post(null);
+        mirroredComment();
+        when(client.getCommentInfo("CF-1", "10")).thenReturn(VISIBLE);
+        when(client.getIssueInfo("CF-1")).thenReturn(RESTRICTED);
+        IdeaUpdateAdmin hide = IdeaUpdateAdmin.builder().visibility(IdeaVisibility.PRIVATE).build();
+
+        // Payload without the level
+        commentEvent("comment_created", "", SOFTWARE);
+        verify(ideaStore).updateIdea(eq(PROJECT_ID), eq(IDEA_ID), eq(hide), any());
+        verify(commentStore).deleteComment(PROJECT_ID, IDEA_ID, COMMENT_ID);
+        // Payload with the level
+        commentEvent("comment_updated", "", "\"fields\":{\"security\":{\"id\":\"3\"}}");
+        verify(ideaStore, times(2)).updateIdea(eq(PROJECT_ID), eq(IDEA_ID), eq(hide), any());
+        verify(commentStore, never()).createCommentAndUpvote(any());
+        verify(commentStore, never()).updateComment(anyString(), anyString(), anyString(), any(), any());
+
+        // Payload telling there is none needs no lookup
+        when(commentStore.getComment(PROJECT_ID, IDEA_ID, COMMENT_ID)).thenReturn(Optional.empty());
+        clearInvocations(client);
+        commentEvent("comment_created", "", "\"fields\":{\"security\":null}");
+        verify(commentStore).createCommentAndUpvote(any());
+        verify(client, never()).getIssueInfo(anyString());
+    }
+
+    @Test(timeout = 20_000L)
+    public void commentIsNotPublishedIfIssueLookupFails() throws Exception {
+        authorize();
+        post(null);
+        when(client.getCommentInfo("CF-1", "10")).thenReturn(VISIBLE);
+        when(client.getIssueInfo("CF-1")).thenThrow(new IOException("unavailable"));
+        commentEvent("comment_created", "", SOFTWARE);
+        verify(commentStore, never()).createCommentAndUpvote(any());
+        verify(client, times(3)).getIssueInfo("CF-1");
+    }
+
+    @Test(timeout = 20_000L)
+    public void commentSyncWithoutAuthorization() {
+        post(null);
+        commentEvent("comment_created", "", SERVICE_DESK);
+        // May have been mirrored from the portal
+        commentEvent("comment_updated", "", SOFTWARE);
+        post(IdeaVisibility.PRIVATE);
+        commentEvent("comment_created", "", SOFTWARE);
+        verify(commentStore, never()).createCommentAndUpvote(any());
+
+        post(null);
+        commentEvent("comment_created", "", SOFTWARE);
+        verify(commentStore).createCommentAndUpvote(any());
+        mirroredComment();
+        commentEvent("comment_updated", "", SOFTWARE);
+        verify(commentStore).updateComment(eq(PROJECT_ID), eq(IDEA_ID), eq(COMMENT_ID), any(), any(CommentUpdate.class));
+    }
+
+    @Test(timeout = 20_000L)
     public void restrictedCommentIsNotPublished() throws Exception {
         authorize();
+        when(client.getIssueInfo("CF-1")).thenReturn(VISIBLE);
         post(null);
         when(client.getCommentInfo("CF-1", "10")).thenReturn(VISIBLE);
         commentEvent("comment_created", ",\"visibility\":{\"type\":\"role\",\"value\":\"Administrators\"}", SOFTWARE);
@@ -214,6 +293,8 @@ public class JiraStoreTest extends AbstractTest {
         commentEvent("comment_created", ",\"jsdPublic\":true", SERVICE_DESK);
         // Unknown
         when(client.getCommentInfo("CF-1", "10")).thenThrow(new IOException());
+        commentEvent("comment_created", ",\"jsdPublic\":true", SOFTWARE);
+        doThrow(new JiraUnauthorizedException("revoked")).when(client).getCommentInfo("CF-1", "10");
         commentEvent("comment_created", ",\"jsdPublic\":true", SERVICE_DESK);
         commentEvent("comment_created", "", "\"fields\":{}");
         verify(commentStore, never()).createCommentAndUpvote(any());
@@ -226,6 +307,7 @@ public class JiraStoreTest extends AbstractTest {
     @Test(timeout = 20_000L)
     public void visibleCommentIsPublished() throws Exception {
         authorize();
+        when(client.getIssueInfo("CF-1")).thenReturn(VISIBLE);
         post(null);
         when(client.getCommentInfo("CF-1", "10")).thenReturn(VISIBLE);
         commentEvent("comment_created", ",\"jsdPublic\":true,\"visibility\":null", SERVICE_DESK);
@@ -248,6 +330,7 @@ public class JiraStoreTest extends AbstractTest {
     @Test(timeout = 20_000L)
     public void commentMirroredFromPortalIsNotImportedBack() throws Exception {
         authorize();
+        when(client.getIssueInfo("CF-1")).thenReturn(VISIBLE);
         post(null);
         when(client.getCommentInfo("CF-1", "10")).thenReturn(OURS);
         commentEvent("comment_created", "", SOFTWARE);

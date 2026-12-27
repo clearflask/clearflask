@@ -262,7 +262,10 @@ public class JiraResource {
         }
 
         JsonObject issueFields = issue.has("fields") && !issue.get("fields").isJsonNull() ? issue.getAsJsonObject("fields") : new JsonObject();
-        eventBuilder.restricted(JiraClientProvider.isCommentRestricted(comment) || JiraClientProvider.isIssueRestricted(issueFields));
+        eventBuilder.restricted(JiraClientProvider.isCommentRestricted(comment));
+        if (issueFields.has("security")) {
+            eventBuilder.issueRestricted(JiraClientProvider.isIssueRestricted(issueFields));
+        }
         if (issueFields.has("project") && !issueFields.get("project").isJsonNull()) {
             JsonObject jiraProject = issueFields.getAsJsonObject("project");
             eventBuilder.projectTypeKey(jiraProject.has("projectTypeKey") ? jiraProject.get("projectTypeKey").getAsString() : null);
