@@ -3,10 +3,12 @@
 package com.smotana.clearflask.web.util;
 
 import com.google.common.base.Charsets;
-import com.google.common.collect.ConcurrentHashMultiset;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Maps;
-import com.google.common.util.concurrent.*;
+import com.google.common.util.concurrent.Futures;
+import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.SettableFuture;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.gson.Gson;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
@@ -36,9 +38,14 @@ import org.apache.http.client.methods.HttpPost;
 import org.apache.http.entity.StringEntity;
 import org.apache.http.impl.client.CloseableHttpClient;
 
+import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.Map;
+import java.util.Queue;
+import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
@@ -61,6 +68,14 @@ public class WebhookServiceImpl extends ManagedService implements WebhookService
         /** Keeps a single project from occupying the entire queue. */
         @DefaultValue("1000")
         int maxPendingEventsPerProject();
+
+        /** Keeps a single project with slow listeners from occupying all threads. */
+        @DefaultValue("2")
+        int maxRunningEventsPerProject();
+
+        /** Total time to call all listeners of one event, remaining listeners are skipped. */
+        @DefaultValue("PT2M")
+        Duration maxEventDuration();
     }
 
     @Inject
@@ -74,25 +89,39 @@ public class WebhookServiceImpl extends ManagedService implements WebhookService
     @Inject
     private OutboundUrlGuard outboundUrlGuard;
 
-    private ListeningExecutorService executor;
+    private ThreadPoolExecutor executor;
+    private ScheduledThreadPoolExecutor abortExecutor;
     private CloseableHttpClient client;
-    private final ConcurrentHashMultiset<String> pendingEventsByProject = ConcurrentHashMultiset.create();
+    /** Also guards {@link #pendingEvents} */
+    private final Map<String, ProjectEvents> eventsByProject = Maps.newHashMap();
+    private int pendingEvents = 0;
+
+    private static class ProjectEvents {
+        private final Queue<Runnable> waiting = new ArrayDeque<>();
+        private int running = 0;
+    }
 
     @Override
     protected void serviceStart() throws Exception {
-        // Pool only grows past its core size once the queue is full, so the core size is the limit
-        ThreadPoolExecutor threadPoolExecutor = new ThreadPoolExecutor(
-                config.maxThreads(), config.maxThreads(), 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(config.queueSize()),
+        // Pool only grows past its core size once the queue is full, so the core size is the limit.
+        // The size of the queue is limited in submit, which also counts events not yet handed to the pool.
+        executor = new ThreadPoolExecutor(
+                config.maxThreads(), config.maxThreads(), 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(),
                 new ThreadFactoryBuilder().setNameFormat("WebhookServiceImpl-worker-%d").build());
-        threadPoolExecutor.allowCoreThreadTimeOut(true);
-        executor = MoreExecutors.listeningDecorator(threadPoolExecutor);
-        client = outboundUrlGuard.newClientBuilder().build();
+        executor.allowCoreThreadTimeOut(true);
+        abortExecutor = new ScheduledThreadPoolExecutor(1,
+                new ThreadFactoryBuilder().setNameFormat("WebhookServiceImpl-abort-%d").build());
+        abortExecutor.setRemoveOnCancelPolicy(true);
+        client = outboundUrlGuard.newClientBuilder()
+                .setMaxConnTotal(config.maxThreads())
+                .build();
     }
 
     @Override
     protected void serviceStop() throws Exception {
         executor.shutdownNow();
         executor.awaitTermination(30, TimeUnit.SECONDS);
+        abortExecutor.shutdownNow();
         client.close();
     }
 
@@ -275,7 +304,14 @@ public class WebhookServiceImpl extends ManagedService implements WebhookService
         } else {
             return submit(projectId, () -> {
                 String payload = gson.toJson(payloadSupplier.get());
+                long deadlineNanos = System.nanoTime() + config.maxEventDuration().toNanos();
                 for (WebhookListener listener : listeners) {
+                    long remainingNanos = deadlineNanos - System.nanoTime();
+                    if (remainingNanos <= 0) {
+                        log.warn("Webhook listeners are too slow, skipping remaining listeners. projectId {} event {}",
+                                projectId, eventType);
+                        break;
+                    }
                     try {
                         outboundUrlGuard.validate(listener.getUrl(), "Webhook listener URL");
                     } catch (ApiException ex) {
@@ -286,6 +322,8 @@ public class WebhookServiceImpl extends ManagedService implements WebhookService
                     log.info("Sending webhook event {} to url {} for projectId {}", eventType, listener.getUrl(), projectId);
                     HttpPost req = new HttpPost(listener.getUrl());
                     req.setEntity(new StringEntity(payload, Charsets.UTF_8));
+                    // Socket timeout alone does not bound a listener that keeps sending its response slowly
+                    Future<?> abortFuture = abortExecutor.schedule(req::abort, remainingNanos, TimeUnit.NANOSECONDS);
                     try (CloseableHttpResponse res = client.execute(req)) {
                         int statusCode = res.getStatusLine().getStatusCode();
                         if (statusCode == 410) {
@@ -302,6 +340,8 @@ public class WebhookServiceImpl extends ManagedService implements WebhookService
                     } catch (Exception ex) {
                         log.warn("Failed to send webhook. url {} projectId {} event {}",
                                 listener.getUrl(), projectId, eventType, ex);
+                    } finally {
+                        abortFuture.cancel(false);
                     }
                 }
             });
@@ -312,26 +352,58 @@ public class WebhookServiceImpl extends ManagedService implements WebhookService
      * Must not throw, a dropped event should not fail the user's request that caused it.
      */
     private ListenableFuture<Void> submit(String projectId, Runnable task) {
-        if (pendingEventsByProject.add(projectId, 1) >= config.maxPendingEventsPerProject()) {
-            pendingEventsByProject.remove(projectId);
-            return dropped(projectId);
-        }
-        try {
-            return executor.submit(() -> {
-                try {
-                    task.run();
-                } catch (Throwable th) {
-                    if (LogUtil.rateLimitAllowLog("webhookService-submit-failed")) {
-                        log.warn("Failed to complete task", th);
-                    }
-                } finally {
-                    pendingEventsByProject.remove(projectId);
+        SettableFuture<Void> future = SettableFuture.create();
+        Runnable event = () -> {
+            try {
+                task.run();
+            } catch (Throwable th) {
+                if (LogUtil.rateLimitAllowLog("webhookService-submit-failed")) {
+                    log.warn("Failed to complete task", th);
                 }
-                return null;
-            });
-        } catch (RejectedExecutionException ex) {
-            pendingEventsByProject.remove(projectId);
-            return dropped(projectId);
+            } finally {
+                eventFinished(projectId);
+                future.set(null);
+            }
+        };
+        synchronized (eventsByProject) {
+            ProjectEvents events = eventsByProject.getOrDefault(projectId, new ProjectEvents());
+            if (executor.isShutdown()
+                    || pendingEvents >= config.maxThreads() + config.queueSize()
+                    || events.running + events.waiting.size() >= config.maxPendingEventsPerProject()) {
+                return dropped(projectId);
+            }
+            eventsByProject.put(projectId, events);
+            pendingEvents++;
+            events.waiting.add(event);
+            startWaiting(events);
+        }
+        return future;
+    }
+
+    private void eventFinished(String projectId) {
+        synchronized (eventsByProject) {
+            ProjectEvents events = eventsByProject.get(projectId);
+            pendingEvents--;
+            events.running--;
+            startWaiting(events);
+            if (events.running == 0 && events.waiting.isEmpty()) {
+                eventsByProject.remove(projectId);
+            }
+        }
+    }
+
+    /**
+     * Events go to the back of the shared queue one by one, so that projects take turns.
+     */
+    private void startWaiting(ProjectEvents events) {
+        while (!events.waiting.isEmpty() && events.running < config.maxRunningEventsPerProject()) {
+            try {
+                executor.execute(events.waiting.peek());
+            } catch (RejectedExecutionException ex) {
+                return; // Shutting down
+            }
+            events.waiting.remove();
+            events.running++;
         }
     }
 
