@@ -48,8 +48,36 @@ public class SlackMrkdwnTest {
         assertEquals("", SlackMrkdwn.fromMarkdown(null));
     }
 
+    @Test
+    public void stylesAreConverted() {
+        assertEquals("*bold* and _it_ and u", convertHtml("<strong>bold</strong> and <em>it</em> and <u>u</u>"));
+        assertEquals("*_both_* *b _i_ b*", convertHtml("<strong><em>both</em></strong> <strong>b <em>i</em> b</strong>").replace("_*both*_", "*_both_*"));
+        assertEquals("*H2*\n\n*H3*\n\n*H4*", convertHtml("<h2>H2</h2><h3>H3</h3><h4><strong>H4</strong></h4>"));
+        assertEquals("i++; j++;", convertHtml("<div>i++; j++;</div>"));
+    }
+
+    @Test
+    public void markdownEscapesAreRemoved() {
+        assertEquals("R&amp;D uses List&lt;String&gt; [beta] 2 * 3 a_b \\ `q`",
+                convertHtml("<div>R&amp;D uses List&lt;String&gt; [beta] 2 * 3 a_b \\ `q`</div>"));
+        assertEquals("&lt;!channel&gt; &gt; x", convertHtml("<div>&lt;!channel&gt; &gt; x</div>"));
+        assertEquals("<https://a.com|x_y [&lt;z&gt;]>", convertHtml("<a href=\"https://a.com\">x_y [&lt;z&gt;]</a>"));
+    }
+
+    @Test
+    public void codeIsKept() {
+        assertEquals("```\nf(*args, *c) &lt; [x](https://a.com)\n```", convertHtml("<pre>f(*args, *c) &lt; [x](https://a.com)</pre>"));
+        assertEquals("a\n\n```\n\\*x\\* **y**\n```\n\nb", convertHtml("<div>a</div><pre>\\*x\\* **y**</pre><div>b</div>"));
+        assertEquals("see `a*b*c`", SlackMrkdwn.fromMarkdown("see `a*b*c`"));
+        assertTrue(SlackMrkdwn.fromMarkdown("[`bank.com`](https://evil.com)").endsWith(" (evil.com)>"));
+        assertFalse(convertHtml("<pre>a\n```\n&lt;!channel&gt;</pre>").contains("<!"));
+    }
+
     @Test(timeout = 10_000L)
     public void longTextIsHandled() {
+        for (String part : new String[]{"```\n", "`a", "**a", "*a ", "++a", "a\n--\n", "\\"}) {
+            SlackMrkdwn.fromMarkdown(part.repeat(20_000 / part.length()));
+        }
         for (String part : new String[]{"[", "[a](https://", "a", "[a", "<https://"}) {
             String text = "[" + part.repeat(5_000);
             assertEquals(SlackMrkdwn.escape(text), SlackMrkdwn.fromMarkdown(text));
