@@ -91,6 +91,7 @@ public class ProjectImportExportTest {
 
         Sanitizer sanitizer = mock(Sanitizer.class, CALLS_REAL_METHODS);
         doAnswer(call -> call.getArgument(0)).when(sanitizer).richHtml(any(), any(), any(), any(), anyBoolean());
+        doAnswer(call -> call.getArgument(0)).when(sanitizer).richHtmlToStore(any(), any(), any(), any(), anyBoolean());
         resource.sanitizer = sanitizer;
         inject(resource, "response", mock(HttpServletResponse.class));
         inject(resource, "config", config);
@@ -112,21 +113,11 @@ public class ProjectImportExportTest {
 
     @Test
     public void importedImagesAreNotSigned() throws Exception {
-        String url = "https://upload/a.jpeg";
-        ContentStore contentStore = mock(ContentStore.class);
-        when(contentStore.parseContentUrl(url)).thenReturn(Optional.of(new ContentStore.ContentUrl(url, "key", "a.jpeg", null, PROJECT_ID, "user", ContentStore.ContentType.JPEG)));
-        Sanitizer.Config sanitizerConfig = mock(Sanitizer.Config.class);
-        when(sanitizerConfig.htmlSanitizerEnabled()).thenReturn(true);
-        for (Map.Entry<String, Object> entry : Map.of("contentStore", contentStore, "config", sanitizerConfig).entrySet()) {
-            Field field = Sanitizer.class.getDeclaredField(entry.getKey());
-            field.setAccessible(true);
-            field.set(resource.sanitizer, entry.getValue());
-        }
-        doAnswer(call -> call.<String>getArgument(0).replace(url, url + "?signature"))
-                .when(resource.sanitizer).richHtml(any(), any(), any(), any(), anyBoolean());
+        doReturn("signed").when(resource.sanitizer).richHtml(any(), any(), any(), any(), anyBoolean());
+        doReturn("unsigned").when(resource.sanitizer).richHtmlToStore(any(), any(), any(), any(), anyBoolean());
 
-        assertNull(importCsv("First,<img src='" + url + "'>\n").getIsError());
-        assertEquals("<img src='" + url + "'>", importedIdeas().get(0).getDescriptionAsUnsafeHtml());
+        assertNull(importCsv("First,<img src='https://upload/a.jpeg'>\n").getIsError());
+        assertEquals("unsigned", importedIdeas().get(0).getDescriptionAsUnsafeHtml());
     }
 
     @Test

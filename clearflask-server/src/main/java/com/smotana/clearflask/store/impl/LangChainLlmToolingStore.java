@@ -1,6 +1,7 @@
 package com.smotana.clearflask.store.impl;
 
 import com.google.common.base.Charsets;
+import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableCollection;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -116,7 +117,10 @@ public class LangChainLlmToolingStore implements LlmToolingStore {
         IdeaModel post;
 
         String getDescriptionAsText() {
-            return post.getDescriptionAsText(sanitizer);
+            // Within quotes on a single line, so that it cannot be mistaken for the other fields
+            return Strings.nullToEmpty(post.getDescriptionAsText(sanitizer))
+                    .replaceAll("[\\r\\n]+", " ")
+                    .replace('"', '\'');
         }
     }
 

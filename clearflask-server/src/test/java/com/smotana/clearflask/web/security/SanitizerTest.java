@@ -207,7 +207,9 @@ public class SanitizerTest extends AbstractTest {
     }
 
     private String store(String html) {
-        return sanitizer.richHtmlToStore(html, "msg", "id", PROJECT_ID, true);
+        // The order of link relations is random
+        return sanitizer.richHtmlToStore(html, "msg", "id", PROJECT_ID, true)
+                .replaceAll("rel=\"(?=[^\"]*noreferrer)(?=[^\"]*noopener)(?=[^\"]*ugc)[^\"]*\"", "rel=\"noreferrer noopener ugc\"");
     }
 
     @Test(timeout = 10_000L)
