@@ -14,12 +14,14 @@ import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.Module;
+import com.google.inject.Provider;
 import com.google.inject.Singleton;
 import com.google.inject.multibindings.Multibinder;
 import com.kik.config.ice.ConfigSystem;
 import com.kik.config.ice.annotations.DefaultValue;
 import com.smotana.clearflask.api.model.ConfigAdmin;
 import com.smotana.clearflask.api.model.IdeaStatus;
+import com.smotana.clearflask.api.model.IdeaVisibility;
 import com.smotana.clearflask.api.model.NotifySubscribers;
 import com.smotana.clearflask.core.ManagedService;
 import com.smotana.clearflask.core.push.message.*;
@@ -60,6 +62,7 @@ import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -111,7 +114,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
     @Inject
     private UserStore userStore;
     @Inject
-    private ProjectStore projectStore;
+    private Provider<ProjectStore> projectStoreProvider;
     @Inject
     private OnCommentReply onCommentReply;
     @Inject
@@ -208,12 +211,17 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
 
             String link = "https://" + Project.getHostname(configAdmin, configApp) + "/post/" + idea.getIdeaId();
 
+            // Moving a post to a hidden status is not announced to anyone but staff
+            Predicate<UserModel> canReceive = getRecipientFilter(idea, !statusChanged);
             Set<String> userSeen = Sets.newHashSet();
             BiConsumer<SubscriptionAction, UserModel> sendToUser = (subscriptionAction, subscriber) -> {
+                if (!canReceive.test(subscriber)) {
+                    return;
+                }
                 if (!userSeen.add(subscriber.getUserId())) {
                     return;
                 }
-                Optional<UserModel> recipientOpt = getRecipient(projectStore.getProject(idea.getProjectId(), true), subscriber);
+                Optional<UserModel> recipientOpt = getRecipient(projectStoreProvider.get().getProject(idea.getProjectId(), true), subscriber);
                 if (!recipientOpt.isPresent()) {
                     return;
                 }
@@ -274,7 +282,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             return;
         }
         submit(() -> {
-            Optional<UserModel> recipientOpt = getRecipient(projectStore.getProject(recipient.getProjectId(), true), recipient);
+            Optional<UserModel> recipientOpt = getRecipient(projectStoreProvider.get().getProject(recipient.getProjectId(), true), recipient);
             if (!recipientOpt.isPresent()) {
                 return;
             }
@@ -344,7 +352,11 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                         userId, comment.getCommentId());
                 return;
             }
-            Optional<UserModel> recipientOpt = getRecipient(projectStore.getProject(idea.getProjectId(), true), userOpt.get());
+            if (!getRecipientFilter(idea, true).test(userOpt.get())) {
+                log.trace("Not sending notification, user cannot view the post");
+                return;
+            }
+            Optional<UserModel> recipientOpt = getRecipient(projectStoreProvider.get().getProject(idea.getProjectId(), true), userOpt.get());
             if (!recipientOpt.isPresent()) {
                 return;
             }
@@ -610,6 +622,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                     + "/post/"
                     + idea.getIdeaId();
 
+            Predicate<UserModel> canReceive = getRecipientFilter(idea, true);
             Optional<String> cursor = Optional.empty();
             do {
                 ListResponse<VoteStore.VoteModel> subscriptionsBatch = voteStore.voteListByTarget(projectId, idea.getCategoryId(), cursor);
@@ -621,8 +634,12 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                                 .map(VoteStore.VoteModel::getUserId)
                                 .collect(ImmutableList.toImmutableList()))
                         .values().stream()
+                        .filter(canReceive)
                         .flatMap(user -> getRecipient(Optional.of(project), user).stream())
                         .collect(ImmutableList.toImmutableList());
+                if (subscribersBatch.isEmpty()) {
+                    continue;
+                }
 
                 try {
                     notificationStore.notificationsCreate(subscribersBatch.stream()
@@ -675,6 +692,10 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             return;
         }
         submit(() -> {
+            if (!getRecipientFilter(idea, true).test(recipient)) {
+                log.trace("Not sending notification, author cannot view the post");
+                return;
+            }
             Optional<UserModel> recipientOpt = getRecipient(Optional.of(project), recipient);
             if (!recipientOpt.isPresent()) {
                 return;
@@ -806,6 +827,26 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                 log.debug("Not notifying user without access, projectId {} userId {}", user.getProjectId(), user.getUserId());
                 return Optional.empty();
         }
+    }
+
+    /**
+     * Posts that are private or in a status hidden from public view must only be announced to users who can open them.
+     *
+     * @param includeAuthor Whether to include the author of a post in a hidden status, who can still read it
+     */
+    private Predicate<UserModel> getRecipientFilter(IdeaModel idea, boolean includeAuthor) {
+        Optional<Project> projectOpt = projectStoreProvider.get().getProject(idea.getProjectId(), true);
+        boolean isPrivate = IdeaVisibility.PRIVATE.equals(idea.getVisibility());
+        boolean isStatusHidden = projectOpt
+                .filter(project -> project.isStatusHidden(idea.getCategoryId(), idea.getStatusId()))
+                .isPresent();
+        if (!isPrivate && !isStatusHidden) {
+            return user -> true;
+        }
+        return user -> user.getIsMod() == Boolean.TRUE
+                // Project admins may be linked to a user that was not created as a moderator
+                || projectOpt.filter(project -> !Strings.isNullOrEmpty(user.getSsoGuid()) && project.isAdmin(user.getSsoGuid())).isPresent()
+                || includeAuthor && !isPrivate && user.getUserId().equals(idea.getAuthorUserId());
     }
 
     private Subscribers getSubscribers(IdeaModel idea, Optional<UserModel> senderOpt) {

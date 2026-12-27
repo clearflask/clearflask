@@ -10,11 +10,16 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.ControllableSleepingStopwatch;
 import com.google.common.util.concurrent.GuavaRateLimiters;
+import com.google.common.util.concurrent.MoreExecutors;
 import com.google.inject.Inject;
 import com.smotana.clearflask.api.model.ConfigAdmin;
 import com.smotana.clearflask.api.model.EmailSignup;
 import com.smotana.clearflask.api.model.NotificationMethods;
 import com.smotana.clearflask.api.model.Onboarding;
+import com.smotana.clearflask.api.model.Category;
+import com.smotana.clearflask.api.model.IdeaVisibility;
+import com.smotana.clearflask.api.model.NotifySubscribers;
+import com.smotana.clearflask.api.model.Subscription;
 import com.smotana.clearflask.api.model.TransactionType;
 import com.smotana.clearflask.api.model.VersionedConfigAdmin;
 import com.smotana.clearflask.billing.PlanStore;
@@ -51,13 +56,17 @@ import org.bouncycastle.jce.interfaces.ECPublicKey;
 import org.bouncycastle.jce.spec.ECNamedCurveParameterSpec;
 import org.junit.Test;
 
+import java.lang.reflect.Field;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.Security;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ExecutorService;
 
 import static com.smotana.clearflask.testutil.HtmlUtil.textToSimpleHtml;
 import static nl.martijndwars.webpush.Utils.ALGORITHM;
@@ -786,6 +795,118 @@ public class NotificationServiceTest extends AbstractTest {
         NotificationModel inApp = mockNotificationStore.sent.take();
         assertNotNull(email);
         assertNotNull(inApp);
+    }
+
+    @Test(timeout = 10_000L)
+    public void testRecipientsOfPublicPost() throws Exception {
+        for (IdeaVisibility visibility : new IdeaVisibility[]{null, IdeaVisibility.PUBLIC}) {
+            assertRecipients(visibility, false, true, ImmutableSet.of("author", "user", "mod", "admin"));
+            assertRecipients(visibility, false, false, ImmutableSet.of("author", "user", "mod", "admin"));
+        }
+    }
+
+    @Test(timeout = 10_000L)
+    public void testRecipientsOfPrivatePost() throws Exception {
+        assertRecipients(IdeaVisibility.PRIVATE, false, true, ImmutableSet.of("mod", "admin"));
+        assertRecipients(IdeaVisibility.PRIVATE, false, false, ImmutableSet.of("mod", "admin"));
+        assertRecipients(IdeaVisibility.PRIVATE, true, false, ImmutableSet.of("mod", "admin"));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testRecipientsOfPostInHiddenStatus() throws Exception {
+        assertRecipients(null, true, true, ImmutableSet.of("mod", "admin"));
+        assertRecipients(null, true, false, ImmutableSet.of("author", "mod", "admin"));
+    }
+
+    private void assertRecipients(IdeaVisibility visibility, boolean isStatusHidden, boolean statusChanged, ImmutableSet<String> expected) throws Exception {
+        // Run synchronously to be able to tell that a notification was not sent
+        Field executorField = NotificationServiceImpl.class.getDeclaredField("executor");
+        executorField.setAccessible(true);
+        ExecutorService executorPrevious = (ExecutorService) executorField.get(service);
+        executorField.set(service, MoreExecutors.newDirectExecutorService());
+        executorPrevious.shutdown();
+
+        String projectId = "myProject";
+        VersionedConfigAdmin versionedConfigAdmin = ModelUtil.createEmptyConfig(projectId);
+        Category category = versionedConfigAdmin.getConfig().getContent().getCategories().get(0);
+        ImmutableMap<String, UserModel> users = ImmutableMap.of(
+                "author", recipient(projectId, "author", null, null),
+                "user", recipient(projectId, "user", null, "someone"),
+                "mod", recipient(projectId, "mod", true, null),
+                "admin", recipient(projectId, "admin", null, "adminAccountId"));
+        UserModel sender = recipient(projectId, "sender", true, null);
+        IdeaModel idea = MockModelUtil.getRandomIdea().toBuilder()
+                .projectId(projectId)
+                .authorUserId("author")
+                .categoryId(category.getCategoryId())
+                .statusId(category.getWorkflow().getStatuses().get(0).getStatusId())
+                .visibility(visibility)
+                .votersCount(4L).voteValue(4L)
+                .build();
+        ProjectStore.Project project = mock(ProjectStore.Project.class);
+        when(project.getProjectId()).thenReturn(projectId);
+        when(project.getVersionedConfigAdmin()).thenReturn(versionedConfigAdmin);
+        when(project.getCategory(any())).thenReturn(Optional.of(category.toBuilder().subscription(Subscription.builder().build()).build()));
+        when(project.isStatusHidden(idea.getCategoryId(), idea.getStatusId())).thenReturn(isStatusHidden);
+        when(project.isAdmin("adminAccountId")).thenReturn(true);
+        when(this.mockProjectStore.getProject(any(), anyBoolean())).thenReturn(Optional.of(project));
+        when(this.mockVoteStore.voteListByTarget(any(), any(), any())).thenReturn(new VoteStore.ListResponse<>(users.keySet().stream()
+                .map(userId -> VoteModel.builder()
+                        .userId(userId)
+                        .projectId(projectId)
+                        .targetId(idea.getIdeaId())
+                        .vote(1)
+                        .build())
+                .collect(ImmutableList.toImmutableList()), Optional.empty()));
+        when(this.mockUserStore.getUsers(any(), any())).thenReturn(users);
+        when(this.mockUserStore.getUser(any(), any())).thenAnswer(i -> Optional.ofNullable(users.get(i.<String>getArgument(1))));
+        when(this.mockUserStore.createToken(any(), any(), any())).thenReturn("myAuthToken");
+
+        service.onStatusOrResponseChanged(versionedConfigAdmin.getConfig(), idea, statusChanged, !statusChanged, Optional.empty());
+        assertSentTo(expected);
+
+        if (statusChanged) {
+            return;
+        }
+
+        service.onPostCreated(project, idea, new NotifySubscribers("title", "body"), sender);
+        assertSentTo(expected);
+
+        users.values().forEach(user -> service.onPostCreatedOnBehalfOf(project, idea.toBuilder()
+                .authorUserId(user.getUserId().equals("author") ? "author" : "other").build(), user));
+        assertSentTo(expected);
+
+        users.keySet().forEach(userId -> service.onCommentReply(
+                versionedConfigAdmin.getConfig(),
+                idea,
+                Optional.of(MockModelUtil.getRandomComment().toBuilder().authorUserId(userId).build()),
+                MockModelUtil.getRandomComment(),
+                sender));
+        assertSentTo(expected);
+    }
+
+    private void assertSentTo(ImmutableSet<String> expected) {
+        List<NotificationModel> inApps = new ArrayList<>();
+        mockNotificationStore.sent.drainTo(inApps);
+        assertEquals(expected, inApps.stream().map(NotificationModel::getUserId).collect(ImmutableSet.toImmutableSet()));
+        List<Email> emails = new ArrayList<>();
+        mockEmailService.sent.drainTo(emails);
+        assertEquals(expected.size(), emails.size());
+        List<BrowserPush> pushes = new ArrayList<>();
+        mockBrowserPushService.sent.drainTo(pushes);
+        assertEquals(expected.size(), pushes.size());
+    }
+
+    private UserModel recipient(String projectId, String userId, Boolean isMod, String ssoGuid) {
+        return MockModelUtil.getRandomUser().toBuilder()
+                .projectId(projectId)
+                .userId(userId)
+                .isMod(isMod)
+                .ssoGuid(ssoGuid)
+                .email(userId + "@email.com")
+                .emailNotify(true)
+                .browserPushToken("browserPushToken")
+                .build();
     }
 
     private KeyPair generateKeyPair() {

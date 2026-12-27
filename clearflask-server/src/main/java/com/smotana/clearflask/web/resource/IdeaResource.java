@@ -49,18 +49,30 @@ import javax.ws.rs.Path;
 import javax.ws.rs.core.Response;
 import java.time.Instant;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BiFunction;
+import java.util.function.Function;
+import java.util.function.Predicate;
+
+import static com.smotana.clearflask.store.dynamo.DefaultDynamoDbProvider.DYNAMO_READ_BATCH_MAX_SIZE;
 
 @Slf4j
 @Singleton
 @Path(Application.RESOURCE_VERSION)
 public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdminApi {
+
+    /**
+     * Bounds the work of a single search when most of the matching posts are not visible to the caller.
+     */
+    private static final int SEARCH_REFILL_MAX = 10;
 
     @Inject
     private OutboundUrlGuard outboundUrlGuard;
@@ -311,19 +323,15 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     @Limit(requiredPermits = 1)
     @Override
     public IdeaWithVote ideaGet(String projectId, String ideaId) {
+        Project project = projectStore.getProject(projectId, true)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         Optional<UserModel> userOpt = getExtendedPrincipal()
                 .flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedUserSessionOpt)
                 .map(UserSession::getUserId)
                 .flatMap(userId -> userStore.getUser(projectId, userId));
         return ideaStore.getIdea(projectId, ideaId)
-                .filter(ideaModel -> {
-                    // Filter out private posts for non-admin users
-                    if (IdeaVisibility.PRIVATE.equals(ideaModel.getVisibility())) {
-                        return securityContext.isUserInRole(Role.PROJECT_ADMIN)
-                                || securityContext.isUserInRole(Role.PROJECT_MODERATOR);
-                    }
-                    return true;
-                })
+                .filter(ideaModel -> isIdeaReadable(project, ideaModel))
+                .map(ideaModel -> withReadableReferences(project, ideaStore, ideaModel))
                 .map(ideaModel -> userOpt.map(user -> toIdeaWithVote(user, ideaModel))
                         .orElseGet(() -> ideaModel.toIdeaWithVote(
                                 IdeaVote.builder().build(),
@@ -335,18 +343,17 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     @Limit(requiredPermits = 1)
     @Override
     public IdeaGetAllResponse ideaGetAll(String projectId, IdeaGetAll ideaGetAll) {
+        Project project = projectStore.getProject(projectId, true)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         Optional<UserModel> userOpt = getExtendedPrincipal()
                 .flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedUserSessionOpt)
                 .map(UserSession::getUserId)
                 .flatMap(userId -> userStore.getUser(projectId, userId));
-        boolean isModOrAdmin = securityContext.isUserInRole(Role.PROJECT_ADMIN)
-                || securityContext.isUserInRole(Role.PROJECT_MODERATOR);
-        ImmutableCollection<IdeaModel> ideaModels = ideaStore.getIdeas(projectId, ideaGetAll.getPostIds().stream()
+        ImmutableCollection<IdeaModel> ideaModels = withReadableReferences(project, ideaStore, ideaStore.getIdeas(projectId, ideaGetAll.getPostIds().stream()
                 .filter(Objects::nonNull)
                 .collect(ImmutableList.toImmutableList())).values().stream()
-                // Filter out private posts for non-admin users
-                .filter(ideaModel -> isModOrAdmin || !IdeaVisibility.PRIVATE.equals(ideaModel.getVisibility()))
-                .collect(ImmutableList.toImmutableList());
+                .filter(ideaReadableFilter(project))
+                .collect(ImmutableList.toImmutableList()));
         return new IdeaGetAllResponse(userOpt.map(user -> toIdeasWithVotes(user, ideaModels))
                 .orElseGet(() -> ideaModels.stream()
                         .map(ideaModel -> ideaModel.toIdeaWithVote(
@@ -403,8 +410,11 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         if (idea == null || parentIdea == null) {
             throw new ApiException(Response.Status.BAD_REQUEST, "Does not exist");
         }
-        assertIdeaVisible(idea);
-        assertIdeaVisible(parentIdea);
+        assertIdeaVisible(project, idea);
+        assertIdeaVisible(project, parentIdea);
+        if (isMergedToUnreadable(project, ideaStore, idea) || isMergedToUnreadable(project, ideaStore, parentIdea)) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Merging not allowed");
+        }
         boolean isUserMergeable = project.getCategory(idea.getCategoryId())
                 .flatMap(c -> Optional.ofNullable(c.getUserMergeableCategoryIds()))
                 .stream()
@@ -414,7 +424,9 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
             throw new ApiException(Response.Status.BAD_REQUEST, "Cannot merge into this category");
         }
         IdeaStore.MergeResponse mergeResponse = ideaStore.mergeIdeas(projectId, ideaId, parentIdeaId, false, project::getCategoryExpressionWeight);
-        return new IdeaConnectResponse(mergeResponse.getIdea().toIdea(sanitizer), mergeResponse.getParentIdea().toIdea(sanitizer));
+        return new IdeaConnectResponse(
+                withReadableReferences(project, ideaStore, mergeResponse.getIdea()).toIdea(sanitizer),
+                withReadableReferences(project, ideaStore, mergeResponse.getParentIdea()).toIdea(sanitizer));
     }
 
     @RolesAllowed({Role.PROJECT_MODERATOR_ACTIVE})
@@ -443,42 +455,86 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     public IdeaWithVoteSearchResponse ideaSearch(String projectId, IdeaSearch ideaSearch, String cursor) {
         sanitizer.searchText(ideaSearch.getSearchText());
 
+        Project project = projectStore.getProject(projectId, true)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         Optional<UserModel> userOpt = getExtendedPrincipal()
                 .flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedUserSessionOpt)
                 .map(UserSession::getUserId)
                 .flatMap(userId -> userStore.getUser(projectId, userId));
-        SearchResponse searchResponse = ideaStore.searchIdeas(
-                projectId,
-                ideaSearch,
-                userOpt.map(UserModel::getUserId),
-                ImmutableSet.of(),
-                Optional.ofNullable(Strings.emptyToNull(cursor)));
-        if (searchResponse.getIdeaIds().isEmpty()) {
-            return new IdeaWithVoteSearchResponse(
-                    null,
-                    ImmutableList.of(),
-                    null);
+        IdeaWithVoteSearchResponse emptyResponse = new IdeaWithVoteSearchResponse(
+                null,
+                ImmutableList.of(),
+                null);
+
+        // Similar posts reveal the contents of the post they are compared with
+        if (!Strings.isNullOrEmpty(ideaSearch.getSimilarToIdeaId())
+                && !ideaStore.getIdea(projectId, ideaSearch.getSimilarToIdeaId())
+                .filter(idea -> isIdeaReadable(project, idea))
+                .isPresent()) {
+            return emptyResponse;
         }
 
-        ImmutableMap<String, IdeaModel> ideasById = ideaStore.getIdeas(projectId, searchResponse.getIdeaIds());
+        ImmutableSet<String> hiddenStatusIds = project.getHiddenStatusIds();
+        ImmutableSet<String> excludeStatusIds = hiddenStatusIds.isEmpty() || isProjectModOrAdmin() ? ImmutableSet.of() : hiddenStatusIds;
+        BiFunction<IdeaSearch, Optional<String>, SearchResponse> search = (query, cursorOpt) -> ideaStore.searchIdeas(
+                projectId,
+                query,
+                userOpt.map(UserModel::getUserId),
+                excludeStatusIds,
+                cursorOpt);
+        Predicate<IdeaModel> isVisible = ideaVisibleFilter(project);
+        Function<SearchResponse, ImmutableList<IdeaModel>> fetchVisible = response -> {
+            ImmutableMap<String, IdeaModel> ideasById = ideaStore.getIdeas(projectId, response.getIdeaIds());
+            return response.getIdeaIds().stream()
+                    .map(ideasById::get)
+                    .filter(Objects::nonNull)
+                    .filter(idea -> !IdeaVisibility.PRIVATE.equals(idea.getVisibility()))
+                    .filter(isVisible)
+                    .collect(ImmutableList.toImmutableList());
+        };
 
-        ImmutableList<IdeaModel> ideaModels = searchResponse.getIdeaIds().stream()
-                .map(ideasById::get)
-                .filter(Objects::nonNull)
-                .filter(idea -> !IdeaVisibility.PRIVATE.equals(idea.getVisibility()))
-                .collect(ImmutableList.toImmutableList());
+        Optional<String> requestCursorOpt = Optional.ofNullable(Strings.emptyToNull(cursor));
+        SearchResponse searchResponse = search.apply(ideaSearch, requestCursorOpt);
+        boolean isTotalHitsGte = searchResponse.isTotalHitsGte();
+        Optional<String> nextCursorOpt = searchResponse.getCursorOpt();
+        // A cursor is present only if the page is full
+        int pageSize = searchResponse.getIdeaIds().size();
+        Map<String, IdeaModel> visibleIdeas = new LinkedHashMap<>();
+        fetchVisible.apply(searchResponse).forEach(idea -> visibleIdeas.put(idea.getIdeaId(), idea));
 
+        // The search index may be missing visibility of a post. A gap in the page would reveal that a post which is not
+        // visible matched the search, so fill it with the results that follow.
+        for (int i = 0; i < SEARCH_REFILL_MAX && visibleIdeas.size() < pageSize && nextCursorOpt.isPresent(); i++) {
+            int missing = pageSize - visibleIdeas.size();
+            SearchResponse refill = search.apply(ideaSearch.toBuilder().limit((long) DYNAMO_READ_BATCH_MAX_SIZE).build(), nextCursorOpt);
+            ImmutableList<IdeaModel> refillIdeas = fetchVisible.apply(refill);
+            if (refillIdeas.size() >= missing) {
+                // Repeat only up to the last post that fits, so that the cursor is present and continues right after it
+                long limit = refill.getIdeaIds().indexOf(refillIdeas.get(missing - 1).getIdeaId()) + 1L;
+                refill = search.apply(ideaSearch.toBuilder().limit(limit).build(), nextCursorOpt);
+                refillIdeas = fetchVisible.apply(refill);
+            }
+            refillIdeas.stream().limit(missing).forEach(idea -> visibleIdeas.putIfAbsent(idea.getIdeaId(), idea));
+            nextCursorOpt = refill.getCursorOpt();
+        }
+
+        if (visibleIdeas.isEmpty() && nextCursorOpt.isEmpty()) {
+            return emptyResponse;
+        }
+
+        ImmutableList<IdeaModel> ideaModels = withReadableReferences(project, ideaStore, ImmutableList.copyOf(visibleIdeas.values()));
         return new IdeaWithVoteSearchResponse(
-                searchResponse.getCursorOpt().orElse(null),
+                nextCursorOpt.orElse(null),
                 userOpt.map(user -> toIdeasWithVotes(user, ideaModels))
                         .orElseGet(() -> ideaModels.stream()
                                 .map(ideaModel -> ideaModel.toIdeaWithVote(
                                         new IdeaVote(null, null, null),
                                         sanitizer))
                                 .collect(ImmutableList.toImmutableList())),
+                // The total of the search index may include posts that are not visible, only count what is returned
                 new Hits(
-                        searchResponse.getTotalHits(),
-                        searchResponse.isTotalHitsGte() ? true : null));
+                        (long) ideaModels.size(),
+                        isTotalHitsGte || requestCursorOpt.isPresent() || nextCursorOpt.isPresent() ? true : null));
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN, Role.PROJECT_MODERATOR})
@@ -514,11 +570,10 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         sanitizer.postTitle(ideaUpdate.getTitle());
         sanitizer.content(ideaUpdate.getDescription());
 
-        // Filter out private posts for non-admin users before allowing update
-        IdeaModel idea = assertIdeaVisible(ideaStore.getIdea(projectId, ideaId)
-                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Idea not found")));
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
+        IdeaModel idea = assertIdeaVisible(project, ideaStore.getIdea(projectId, ideaId)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Idea not found")));
         boolean isEditingDisabled = Optional.ofNullable(idea.getStatusId())
                 .flatMap(statusId -> project.getStatus(idea.getCategoryId(), statusId))
                 .map(IdeaStatus::getDisableIdeaEdits)
@@ -527,8 +582,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
             throw new ApiException(Response.Status.FORBIDDEN, "Editing is not allowed");
         }
 
-        return ideaStore.updateIdea(projectId, ideaId, ideaUpdate)
-                .getIdea()
+        return withReadableReferences(project, ideaStore, ideaStore.updateIdea(projectId, ideaId, ideaUpdate).getIdea())
                 .toIdea(sanitizer);
     }
 
@@ -633,7 +687,9 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     @Limit(requiredPermits = 1)
     @Override
     public void ideaDelete(String projectId, String ideaId) {
-        ideaStore.getIdea(projectId, ideaId).ifPresent(this::assertIdeaVisible);
+        Project project = projectStore.getProject(projectId, true)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
+        ideaStore.getIdea(projectId, ideaId).ifPresent(idea -> assertIdeaVisible(project, idea));
         ideaStore.deleteIdea(projectId, ideaId, false);
         commentStore.deleteCommentsForIdea(projectId, ideaId);
 
@@ -641,8 +697,6 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                 .flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedUserSessionOpt)
                 .map(UserSession::getUserId)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "User not found"));
-        Project project = projectStore.getProject(projectId, true)
-                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         billing.recordUsage(Billing.UsageType.POST_DELETED, project.getAccountId(), project.getProjectId(), userId);
     }
 

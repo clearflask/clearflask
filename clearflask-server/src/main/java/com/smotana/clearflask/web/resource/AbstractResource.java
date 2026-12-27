@@ -3,8 +3,16 @@
 package com.smotana.clearflask.web.resource;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Strings;
+import com.google.common.base.Suppliers;
+import com.google.common.collect.ImmutableCollection;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
 import com.smotana.clearflask.api.model.IdeaVisibility;
+import com.smotana.clearflask.store.IdeaStore;
 import com.smotana.clearflask.store.IdeaStore.IdeaModel;
+import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.UserStore.UserSession;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
@@ -22,6 +30,13 @@ import javax.ws.rs.core.Context;
 import javax.ws.rs.core.Response;
 import javax.ws.rs.core.SecurityContext;
 import java.util.Optional;
+import java.util.function.Function;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
+import java.util.stream.Stream;
+import java.util.stream.StreamSupport;
+
+import static com.smotana.clearflask.store.dynamo.DefaultDynamoDbProvider.DYNAMO_READ_BATCH_MAX_SIZE;
 
 @Slf4j
 @Singleton
@@ -90,14 +105,114 @@ public abstract class AbstractResource {
     }
 
     /**
-     * Private posts are visible only to project admins and moderators. Every user-facing endpoint that acts on a
-     * post by id must call this before touching or returning the post, so that private posts behave as if they
-     * do not exist for everyone else.
+     * Private posts and posts in a status hidden from public view are visible only to project admins and moderators.
      */
-    protected IdeaModel assertIdeaVisible(IdeaModel idea) {
-        if (IdeaVisibility.PRIVATE.equals(idea.getVisibility()) && !isProjectModOrAdmin()) {
+    protected boolean isIdeaVisible(Project project, IdeaModel idea) {
+        return ideaVisibleFilter(project).test(idea);
+    }
+
+    /**
+     * Same as {@link #isIdeaVisible} for checking many posts. A role check reads the user from the database, so it is
+     * done at most once and only if there is a restricted post.
+     */
+    protected Predicate<IdeaModel> ideaVisibleFilter(Project project) {
+        Supplier<Boolean> isProjectModOrAdmin = Suppliers.memoize(this::isProjectModOrAdmin);
+        return idea -> !IdeaVisibility.PRIVATE.equals(idea.getVisibility())
+                && !project.isStatusHidden(idea.getCategoryId(), idea.getStatusId())
+                || isProjectModOrAdmin.get();
+    }
+
+    /**
+     * Same as {@link #isIdeaVisible}, but authors can still read their own post while it is in a hidden status, for
+     * example right after submitting it to a category where posts await approval.
+     */
+    protected boolean isIdeaReadable(Project project, IdeaModel idea) {
+        return ideaReadableFilter(project).test(idea);
+    }
+
+    /**
+     * Same as {@link #isIdeaReadable} for checking many posts.
+     */
+    protected Predicate<IdeaModel> ideaReadableFilter(Project project) {
+        return ideaVisibleFilter(project).or(idea -> !IdeaVisibility.PRIVATE.equals(idea.getVisibility())
+                && getExtendedPrincipal()
+                .flatMap(ExtendedPrincipal::getAuthenticatedUserSessionOpt)
+                .map(UserSession::getUserId)
+                .filter(idea.getAuthorUserId()::equals)
+                .isPresent());
+    }
+
+    /**
+     * Every user-facing endpoint that acts on a post by id must call this before touching or returning the post, so
+     * that posts that are not visible behave as if they do not exist.
+     */
+    protected IdeaModel assertIdeaVisible(Project project, IdeaModel idea) {
+        if (!isIdeaVisible(project, idea)) {
             throw new ApiException(Response.Status.NOT_FOUND, "Post not found");
         }
         return idea;
+    }
+
+    /**
+     * Drops ids of posts that do not exist or that the caller cannot read.
+     */
+    protected ImmutableSet<String> filterReadableIdeaIds(Project project, IdeaStore ideaStore, ImmutableSet<String> ideaIds) {
+        if (ideaIds.isEmpty() || isProjectModOrAdmin()) {
+            return ideaIds;
+        }
+        return StreamSupport.stream(Iterables.partition(ideaIds, DYNAMO_READ_BATCH_MAX_SIZE).spliterator(), false)
+                .flatMap(batch -> ideaStore.getIdeas(project.getProjectId(), ImmutableList.copyOf(batch)).values().stream())
+                .filter(ideaReadableFilter(project))
+                .map(IdeaModel::getIdeaId)
+                .collect(ImmutableSet.toImmutableSet());
+    }
+
+    /**
+     * Post ids contain the post's title, so links and merges with posts that the caller cannot read must be removed
+     * before a post is returned from a user-facing endpoint.
+     */
+    protected ImmutableList<IdeaModel> withReadableReferences(Project project, IdeaStore ideaStore, ImmutableCollection<IdeaModel> ideas) {
+        ImmutableSet<String> referencedIds = ideas.stream()
+                .flatMap(idea -> Stream.of(
+                                idea.getLinkedToPostIds().stream(),
+                                idea.getLinkedFromPostIds().stream(),
+                                idea.getMergedPostIds().stream(),
+                                Stream.ofNullable(idea.getMergedToPostId()))
+                        .flatMap(Function.identity()))
+                .collect(ImmutableSet.toImmutableSet());
+        ImmutableSet<String> readableIds = filterReadableIdeaIds(project, ideaStore, referencedIds);
+        if (readableIds.equals(referencedIds)) {
+            return ideas.asList();
+        }
+        return ideas.stream()
+                .map(idea -> {
+                    boolean isMergedToReadable = idea.getMergedToPostId() != null && readableIds.contains(idea.getMergedToPostId());
+                    return idea.toBuilder()
+                            .linkedToPostIds(retain(idea.getLinkedToPostIds(), readableIds))
+                            .linkedFromPostIds(retain(idea.getLinkedFromPostIds(), readableIds))
+                            .mergedPostIds(retain(idea.getMergedPostIds(), readableIds))
+                            .mergedToPostId(isMergedToReadable ? idea.getMergedToPostId() : null)
+                            .mergedToPostTime(isMergedToReadable ? idea.getMergedToPostTime() : null)
+                            .build();
+                })
+                .collect(ImmutableList.toImmutableList());
+    }
+
+    protected IdeaModel withReadableReferences(Project project, IdeaStore ideaStore, IdeaModel idea) {
+        return withReadableReferences(project, ideaStore, ImmutableList.of(idea)).get(0);
+    }
+
+    /**
+     * Whether the post was merged into a post that the caller cannot read, which must not be revealed to the caller.
+     */
+    protected boolean isMergedToUnreadable(Project project, IdeaStore ideaStore, IdeaModel idea) {
+        return !Strings.isNullOrEmpty(idea.getMergedToPostId())
+                && filterReadableIdeaIds(project, ideaStore, ImmutableSet.of(idea.getMergedToPostId())).isEmpty();
+    }
+
+    private static ImmutableSet<String> retain(ImmutableSet<String> ids, ImmutableSet<String> retainIds) {
+        return ids.stream()
+                .filter(retainIds::contains)
+                .collect(ImmutableSet.toImmutableSet());
     }
 }

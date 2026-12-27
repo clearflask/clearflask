@@ -1,0 +1,165 @@
+// SPDX-FileCopyrightText: 2026 Matus Faro <matus@matus.io>
+// SPDX-License-Identifier: Apache-2.0
+package com.smotana.clearflask.store;
+
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
+import com.google.inject.AbstractModule;
+import com.google.inject.Inject;
+import com.google.inject.name.Names;
+import com.google.inject.util.Modules;
+import com.smotana.clearflask.api.model.IdeaSearch;
+import com.smotana.clearflask.api.model.IdeaSearchAdmin;
+import com.smotana.clearflask.store.CommentStore.CommentModel;
+import com.smotana.clearflask.store.ProjectStore.SearchEngine;
+import com.smotana.clearflask.store.VoteStore.VoteValue;
+import com.smotana.clearflask.store.dynamo.InMemoryDynamoDbProvider;
+import com.smotana.clearflask.store.dynamo.SingleTableProvider;
+import com.smotana.clearflask.store.elastic.ElasticUtil;
+import com.smotana.clearflask.store.impl.DynamoElasticCommentStore;
+import com.smotana.clearflask.store.impl.DynamoElasticIdeaStore;
+import com.smotana.clearflask.store.impl.DynamoVoteStore;
+import com.smotana.clearflask.store.mysql.MysqlUtil;
+import com.smotana.clearflask.testutil.AbstractTest;
+import com.smotana.clearflask.util.IdUtil;
+import com.smotana.clearflask.util.ServerSecret;
+import com.smotana.clearflask.web.ApiException;
+import com.smotana.clearflask.web.security.Sanitizer;
+import com.smotana.clearflask.web.util.WebhookService;
+import org.elasticsearch.client.RestHighLevelClient;
+import org.jooq.DSLContext;
+import org.jooq.SQLDialect;
+import org.jooq.impl.DSL;
+import org.jooq.tools.jdbc.MockConnection;
+import org.jooq.tools.jdbc.MockResult;
+import org.junit.Before;
+import org.junit.Test;
+
+import javax.ws.rs.core.Response;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+/**
+ * Posts and comments of all projects share the same MySQL tables and votes of all targets share the same key space.
+ */
+public class MysqlProjectScopeTest extends AbstractTest {
+
+    @Inject
+    private IdeaStore ideaStore;
+    @Inject
+    private CommentStore commentStore;
+    @Inject
+    private VoteStore voteStore;
+    @Inject
+    private ProjectStore projectStore;
+
+    private final String projectId = "project-" + IdUtil.randomId();
+    private final String userId = IdUtil.randomId();
+    private final List<String> selects = new CopyOnWriteArrayList<>();
+
+    @Override
+    protected void configure() {
+        super.configure();
+        bindMock(ProjectStore.class);
+        bindMock(ContentStore.class);
+        bindMock(UserStore.class);
+        bindMock(WebhookService.class);
+        bindMock(ElasticUtil.class);
+        bind(ServerSecret.class).annotatedWith(Names.named("cursor")).toInstance(mock(ServerSecret.class));
+        bind(RestHighLevelClient.class).toInstance(mock(RestHighLevelClient.class));
+        bind(DSLContext.class).toInstance(DSL.using(new MockConnection(ctx -> {
+            if (!ctx.sql().startsWith("select")) {
+                return new MockResult[]{new MockResult(1, null)};
+            }
+            selects.add(DSL.using(SQLDialect.MYSQL).query(ctx.sql(), ctx.bindings()).toString());
+            return new MockResult[]{new MockResult(0, DSL.using(SQLDialect.MYSQL).newResult())};
+        }), SQLDialect.MYSQL));
+        install(Modules.override(
+                InMemoryDynamoDbProvider.module(),
+                SingleTableProvider.module(),
+                MysqlUtil.module(),
+                Sanitizer.module(),
+                DynamoVoteStore.module(),
+                DynamoElasticIdeaStore.module(),
+                DynamoElasticCommentStore.module()
+        ).with(new AbstractModule() {
+            @Override
+            protected void configure() {
+            }
+        }));
+    }
+
+    @Before
+    public void setupMocks() {
+        when(projectStore.getSearchEngineForProject(anyString())).thenReturn(SearchEngine.READWRITE_MYSQL);
+        selects.clear();
+    }
+
+    @Test(timeout = 30_000L)
+    public void ideaSearchIsLimitedToProject() {
+        ideaStore.searchIdeas(projectId, IdeaSearchAdmin.builder()
+                .searchText("acquisition")
+                .filterCategoryIds(ImmutableList.of("category"))
+                .invertCategory(true)
+                .filterTagIds(ImmutableList.of("tag"))
+                .build(), false, Optional.empty());
+        ideaStore.searchIdeas(projectId, IdeaSearch.builder()
+                .fundedByMeAndActive(true)
+                .build(), Optional.of(userId), ImmutableSet.of("hidden"), Optional.empty());
+        assertSelectsLimitedToProject("idea", 2);
+        assertTrue(selects.get(1), selects.get(1).contains("'hidden'"));
+    }
+
+    @Test(timeout = 30_000L)
+    public void commentsForPostAreLimitedToProject() {
+        commentStore.getCommentsForPost(projectId, "post", ImmutableSet.of(), Optional.empty(), ImmutableSet.of());
+        commentStore.getCommentsForPost(projectId, "post", ImmutableSet.of("merged"), Optional.of("merged"), ImmutableSet.of());
+        commentStore.getCommentsForPost(projectId, "post", ImmutableSet.of("merged"), Optional.of("comment"), ImmutableSet.of());
+        assertSelectsLimitedToProject("comment", 3);
+        assertTrue(selects.get(2), selects.get(2).contains("`comment_parent_id`.`projectId` = `comment`.`projectId`"));
+    }
+
+    @Test(timeout = 30_000L)
+    public void voteOnMissingCommentIsNotRecorded() {
+        for (VoteValue vote : VoteValue.values()) {
+            ApiException ex = assertThrows(ApiException.class, () -> commentStore.voteComment(projectId, "public-post", "private-post", userId, vote));
+            assertEquals(Response.Status.NOT_FOUND, ex.getStatus());
+        }
+        assertTrue(voteStore.voteListByTarget(projectId, "private-post", Optional.empty()).getItems().isEmpty());
+        assertFalse(commentStore.getComment(projectId, "public-post", "private-post").isPresent());
+    }
+
+    @Test(timeout = 30_000L)
+    public void voteOnCommentIsCounted() {
+        IdeaStore.IdeaModel idea = MockModelUtil.getRandomIdea().toBuilder().projectId(projectId).build();
+        ideaStore.createIdea(idea);
+        CommentModel comment = commentStore.createCommentAndUpvote(MockModelUtil.getRandomComment().toBuilder()
+                .projectId(projectId)
+                .ideaId(idea.getIdeaId())
+                .build()).getCommentModel();
+        assertVotes(comment, VoteValue.Upvote, 2, 0);
+        assertVotes(comment, VoteValue.Upvote, 2, 0);
+        assertVotes(comment, VoteValue.Downvote, 1, 1);
+        assertVotes(comment, VoteValue.None, 1, 0);
+    }
+
+    private void assertVotes(CommentModel comment, VoteValue vote, int upvotes, int downvotes) {
+        CommentModel expected = comment.toBuilder().upvotes(upvotes).downvotes(downvotes).build();
+        assertEquals(expected, commentStore.voteComment(projectId, comment.getIdeaId(), comment.getCommentId(), userId, vote).getCommentModel());
+        assertEquals(Optional.of(expected), commentStore.getComment(projectId, comment.getIdeaId(), comment.getCommentId()));
+    }
+
+    private void assertSelectsLimitedToProject(String table, int expectedCount) {
+        assertEquals(selects.toString(), expectedCount, selects.size());
+        selects.forEach(sql -> assertTrue(sql, sql.contains("`" + table + "`.`projectId` = '" + projectId + "'")));
+    }
+}

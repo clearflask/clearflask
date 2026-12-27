@@ -9,13 +9,16 @@ import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.google.inject.util.Modules;
 import com.kik.config.ice.ConfigSystem;
+import com.smotana.clearflask.api.model.Category;
 import com.smotana.clearflask.api.model.ConfigAdmin;
 import com.smotana.clearflask.api.model.EmailSignup;
 import com.smotana.clearflask.api.model.Onboarding;
 import com.smotana.clearflask.api.model.Users;
+import com.smotana.clearflask.api.model.IdeaStatus;
 import com.smotana.clearflask.api.model.VersionedConfig;
 import com.smotana.clearflask.api.model.VersionedConfigAdmin;
 import com.smotana.clearflask.core.ServiceInjector;
+import com.smotana.clearflask.api.model.Workflow;
 import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.ProjectStore.SearchEngine;
 import com.smotana.clearflask.store.dynamo.InMemoryDynamoDbProvider;
@@ -160,6 +163,33 @@ public class ProjectStoreTest extends AbstractTest {
                         .notificationMethods(users.getOnboarding().getNotificationMethods().toBuilder().email(email).build())
                         .build()).build()).build()).build(), false);
         return store.getProject(projectId, false).get().getModel().getAccessRestrictedAt();
+    }
+
+    @Test(timeout = 10_000L)
+    public void testHiddenStatusesWithSameIdInTwoCategories() throws Exception {
+        String projectId = "hiddenStatuses";
+        VersionedConfigAdmin config = ModelUtil.createEmptyConfig(projectId);
+        Category category = config.getConfig().getContent().getCategories().get(0);
+        config = config.toBuilder().config(config.getConfig().toBuilder()
+                .content(config.getConfig().getContent().toBuilder()
+                        .categories(ImmutableList.of(
+                                category.toBuilder().categoryId("a").workflow(new Workflow(null, ImmutableList.of(
+                                        status("new", true), status("spam", true), status("rejected", true)))).build(),
+                                category.toBuilder().categoryId("b").workflow(new Workflow(null, ImmutableList.of(
+                                        status("new", null), status("spam", true), status("done", false)))).build()))
+                        .build())
+                .build()).build();
+        Project project = store.createProject(IdUtil.randomId(), projectId, config);
+
+        assertEquals(ImmutableSet.of("spam", "rejected"), project.getHiddenStatusIds());
+        assertTrue(project.isStatusHidden("a", "new"));
+        assertFalse(project.isStatusHidden("b", "new"));
+        assertFalse(project.isStatusHidden("a", null));
+        assertFalse(project.isStatusHidden("a", "missing"));
+    }
+
+    private static IdeaStatus status(String statusId, Boolean disablePublicDisplay) {
+        return new IdeaStatus(statusId, statusId, null, "#bbddaa", false, false, false, false, false, disablePublicDisplay);
     }
 
     @Test(timeout = 10_000L)

@@ -129,7 +129,8 @@ public class VoteResource extends AbstractResource implements VoteApi, VoteAdmin
     public CommentVoteUpdateResponse commentVoteUpdate(String projectId, String ideaId, String commentId, CommentVoteUpdate commentVoteUpdate) {
         String userId = getExtendedPrincipal().flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedUserSessionOpt)
                 .map(UserSession::getUserId).orElseThrow(BadRequestException::new);
-        assertIdeaVisible(ideaStore.getIdea(projectId, ideaId).orElseThrow(BadRequestException::new));
+        Project project = projectStore.getProject(projectId, true).orElseThrow(BadRequestException::new);
+        assertIdeaVisible(project, ideaStore.getIdea(projectId, ideaId).orElseThrow(BadRequestException::new));
 
         VoteValue vote = VoteValue.fromVoteOption(commentVoteUpdate.getVote());
         CommentModel comment = commentStore.voteComment(projectId, ideaId, commentId, userId, vote)
@@ -184,10 +185,11 @@ public class VoteResource extends AbstractResource implements VoteApi, VoteAdmin
         String userId = getExtendedPrincipal().flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedUserSessionOpt)
                 .map(UserSession::getUserId).orElseThrow(BadRequestException::new);
         Project project = projectStore.getProject(projectId, true).orElseThrow(BadRequestException::new);
-        IdeaModel idea = assertIdeaVisible(ideaStore.getIdea(projectId, ideaId).orElseThrow(BadRequestException::new));
+        IdeaModel idea = assertIdeaVisible(project, ideaStore.getIdea(projectId, ideaId).orElseThrow(BadRequestException::new));
 
         if (!Strings.isNullOrEmpty(idea.getMergedToPostId())) {
-            throw new ApiException(Response.Status.BAD_REQUEST, "Cannot change a merged post");
+            throw new ApiException(Response.Status.BAD_REQUEST, isMergedToUnreadable(project, ideaStore, idea)
+                    ? "Voting not allowed" : "Cannot change a merged post");
         }
 
         // Validate before applying anything to avoid a partial update
@@ -289,7 +291,7 @@ public class VoteResource extends AbstractResource implements VoteApi, VoteAdmin
                         voteOptionOpt.orElse(null),
                         expressionOpt.map(ImmutableList::copyOf).orElse(null),
                         fundAmountOpt.orElse(null)),
-                idea.toIdea(sanitizer),
+                withReadableReferences(project, ideaStore, idea).toIdea(sanitizer),
                 balanceOpt.orElse(null),
                 transactionOpt.orElse(null));
     }

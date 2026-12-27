@@ -47,6 +47,7 @@ import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.security.Sanitizer;
 import io.dataspray.singletable.Expression;
+import io.dataspray.singletable.ExpressionBuilder;
 import io.dataspray.singletable.IndexSchema;
 import io.dataspray.singletable.SingleTable;
 import io.dataspray.singletable.TableSchema;
@@ -679,7 +680,8 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
                 }
             }
         } else {
-            Condition conditions = DSL.noCondition();
+            // Table is shared by all projects
+            Condition conditions = JooqComment.COMMENT.PROJECTID.eq(projectId);
             Table table = JooqComment.COMMENT;
             List<SelectField> selectFields = Lists.newArrayList(JooqComment.COMMENT.POSTID, JooqComment.COMMENT.COMMENTID);
             if (parentCommentIdOpt.isPresent() && mergedPostIds.contains(parentCommentIdOpt.get())) {
@@ -692,7 +694,10 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
                     conditions = conditions.and(JooqComment.COMMENT.POSTID.in(Stream.concat(Stream.of(ideaId), mergedPostIds.stream()).toArray(String[]::new)));
                 }
                 if (parentCommentIdOpt.isPresent()) {
-                    table = JooqComment.COMMENT.join(JooqCommentParentId.COMMENT_PARENT_ID, JoinType.JOIN);
+                    table = JooqComment.COMMENT.join(JooqCommentParentId.COMMENT_PARENT_ID, JoinType.JOIN)
+                            .on(JooqCommentParentId.COMMENT_PARENT_ID.PROJECTID.eq(JooqComment.COMMENT.PROJECTID)
+                                    .and(JooqCommentParentId.COMMENT_PARENT_ID.POSTID.eq(JooqComment.COMMENT.POSTID))
+                                    .and(JooqCommentParentId.COMMENT_PARENT_ID.COMMENTID.eq(JooqComment.COMMENT.COMMENTID)));
                     selectFields.add(JooqCommentParentId.COMMENT_PARENT_ID.PARENTCOMMENTID);
                     conditions = conditions.and(JooqCommentParentId.COMMENT_PARENT_ID.PARENTCOMMENTID.eq(parentCommentIdOpt.get()));
                 }
@@ -755,6 +760,7 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
                         "projectId", projectId,
                         "ideaId", ideaId,
                         "commentId", commentId)))
+                .withExpected(new Expected(commentSchema.partitionKeyName()).exists())
                 .withReturnValues(ReturnValue.ALL_NEW)
                 .addAttributeUpdate(new AttributeUpdate("edited")
                         .put(commentSchema.toDynamoValue("edited", updated)))
@@ -796,28 +802,28 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
     public CommentAndIndexingFuture<Void> voteComment(String projectId, String ideaId, String commentId, String userId, VoteValue vote) {
         // Votes on posts, comments and categories share the same key space,
         // ensure this is a comment before changing the vote record.
-        CommentModel commentExisting = getComment(projectId, ideaId, commentId)
+        CommentModel commentPrev = getComment(projectId, ideaId, commentId)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Comment not found"));
-        if (commentExisting.isDeleted() && vote != VoteValue.None) {
+        if (commentPrev.isDeleted() && vote != VoteValue.None) {
             throw new ApiException(Response.Status.BAD_REQUEST, "Cannot vote on a deleted comment");
         }
 
         VoteValue votePrev = voteStore.vote(projectId, userId, commentId, vote);
         if (vote == votePrev) {
-            return new CommentAndIndexingFuture<>(getComment(projectId, ideaId, commentId).orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Comment not found")), Futures.immediateFuture(null));
+            return new CommentAndIndexingFuture<>(commentPrev, Futures.immediateFuture(null));
         }
 
-        ImmutableList.Builder<AttributeUpdate> attrUpdatesBuilder = ImmutableList.builder();
-        ImmutableList.Builder<String> updateExpressionBuilder = ImmutableList.builder();
+        ExpressionBuilder expressionBuilder = commentSchema.expressionBuilder()
+                .conditionExists();
         int upvoteDiff = 0;
         int downvoteDiff = 0;
         switch (votePrev) {
             case Upvote:
-                attrUpdatesBuilder.add(new AttributeUpdate("upvotes").addNumeric(-1));
+                expressionBuilder.setIncrement("upvotes", -1);
                 upvoteDiff--;
                 break;
             case Downvote:
-                attrUpdatesBuilder.add(new AttributeUpdate("downvotes").addNumeric(-1));
+                expressionBuilder.setIncrement("downvotes", -1);
                 downvoteDiff--;
                 break;
             case None:
@@ -827,11 +833,11 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
         }
         switch (vote) {
             case Upvote:
-                attrUpdatesBuilder.add(new AttributeUpdate("upvotes").addNumeric(1));
+                expressionBuilder.setIncrement("upvotes", 1);
                 upvoteDiff++;
                 break;
             case Downvote:
-                attrUpdatesBuilder.add(new AttributeUpdate("downvotes").addNumeric(1));
+                expressionBuilder.setIncrement("downvotes", 1);
                 downvoteDiff++;
                 break;
             case None:
@@ -839,13 +845,17 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
             default:
                 throw new RuntimeException("Unknown vote type: " + vote);
         }
+        Expression expression = expressionBuilder.build();
         CommentModel comment = updateExistingComment(new UpdateItemSpec()
                 .withPrimaryKey(commentSchema.primaryKey(Map.of(
                         "projectId", projectId,
                         "ideaId", ideaId,
                         "commentId", commentId)))
                 .withReturnValues(ReturnValue.ALL_NEW)
-                .withAttributeUpdate(attrUpdatesBuilder.build()));
+                .withUpdateExpression(expression.updateExpression().orElse(null))
+                .withConditionExpression(expression.conditionExpression().orElse(null))
+                .withNameMap(expression.nameMap().orElse(null))
+                .withValueMap(expression.valMap().orElse(null)));
 
         if (!userId.equals(comment.getAuthorUserId())) {
             userStore.userCommentVoteUpdateBloom(projectId, userId, commentId);
@@ -891,9 +901,7 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
 
     private CommentModel updateExistingComment(UpdateItemSpec updateItemSpec) {
         try {
-            return commentSchema.fromItem(commentSchema.table().updateItem(updateItemSpec
-                            .withExpected(new Expected(commentSchema.partitionKeyName()).exists()))
-                    .getItem());
+            return commentSchema.fromItem(commentSchema.table().updateItem(updateItemSpec).getItem());
         } catch (ConditionalCheckFailedException ex) {
             throw new ApiException(Response.Status.NOT_FOUND, "Comment not found", ex);
         }

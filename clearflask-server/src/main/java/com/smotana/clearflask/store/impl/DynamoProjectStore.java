@@ -1054,11 +1054,12 @@ public class DynamoProjectStore implements ProjectStore {
 
         @Override
         public ImmutableSet<String> getHiddenStatusIds() {
-            return this.versionedConfig.getConfig().getContent().getCategories().stream()
+            Map<Boolean, Set<String>> statusIdsByHidden = this.versionedConfig.getConfig().getContent().getCategories().stream()
                     .flatMap(category -> category.getWorkflow().getStatuses().stream())
-                    .filter(status -> status.getDisablePublicDisplay() == Boolean.TRUE)
-                    .map(IdeaStatus::getStatusId)
-                    .collect(ImmutableSet.toImmutableSet());
+                    .collect(Collectors.partitioningBy(
+                            status -> status.getDisablePublicDisplay() == Boolean.TRUE,
+                            Collectors.mapping(IdeaStatus::getStatusId, Collectors.toSet())));
+            return Sets.difference(statusIdsByHidden.get(true), statusIdsByHidden.get(false)).immutableCopy();
         }
 
         @Override
