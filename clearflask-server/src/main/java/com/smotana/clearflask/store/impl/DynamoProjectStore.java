@@ -58,6 +58,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -281,10 +282,40 @@ public class DynamoProjectStore implements ProjectStore {
     }
 
     /**
+     * Prepares claiming slugs and custom domains for a project.
+     *
+     * @param callerAccountId account making the change, either the owner of the project or a teammate
+     * @param slugsToRelease  other slugs written by the same transaction
+     */
+    private ImmutableList<TransactWriteItem> claimSlugs(Set<String> slugs, Set<String> slugsToRelease, String projectId, String accountId, String callerAccountId, boolean isSuperAdmin, String takenMessage) {
+        ImmutableList.Builder<TransactWriteItem> transactionsBuilder = ImmutableList.builder();
+        slugs.forEach(slug -> transactionsBuilder.add(new TransactWriteItem()
+                .withPut(claimSlug(slug, projectId, accountId, callerAccountId, isSuperAdmin, takenMessage))));
+        slugs.stream()
+                .flatMap(slug -> getCounterpart(slug).stream())
+                // A transaction cannot refer to the same item twice
+                .filter(counterpart -> !slugs.contains(counterpart) && !slugsToRelease.contains(counterpart))
+                .forEach(counterpart -> transactionsBuilder.add(new TransactWriteItem()
+                        .withConditionCheck(claimCounterpart(counterpart, projectId, callerAccountId, isSuperAdmin, takenMessage))));
+        return transactionsBuilder.build();
+    }
+
+    /**
      * Prepares claiming a slug or custom domain for a project. Throws if the account is not entitled to it.
      */
-    private Put claimSlug(String slug, String projectId, String accountId, boolean isSuperAdmin, String takenMessage) {
+    private Put claimSlug(String slug, String projectId, String accountId, String callerAccountId, boolean isSuperAdmin, String takenMessage) {
         Optional<SlugModel> existingOpt = getSlugModel(slug, false);
+
+        // When self-hosting, the installation's own hostname serves both the dashboard and the project claiming it
+        if (env.isSelfHostLike() && !isSuperAdmin && slug.equals(getOwnDomain())
+                && !existingOpt.filter(DynamoProjectStore::isResolving).map(SlugModel::getProjectId).filter(projectId::equals).isPresent()
+                && !isOwnedByAccount(slug, callerAccountId) && !isInstallationOwner(callerAccountId)) {
+            if (existingOpt.filter(DynamoProjectStore::isResolving).isPresent()) {
+                throw new ApiException(Response.Status.CONFLICT, takenMessage);
+            }
+            throw new ApiException(Response.Status.BAD_REQUEST, "'" + slug + "' is reserved for the administrator of this installation."
+                    + " Choose another domain or leave it empty, or sign in as the super admin with a verified email or as the first account of this installation.");
+        }
 
         ImmutableMap.Builder<String, String> nameMap = ImmutableMap.<String, String>builder()
                 .put("#partitionKey", slugSchema.partitionKeyName())
@@ -322,6 +353,73 @@ public class DynamoProjectStore implements ProjectStore {
                 .withConditionExpression(condition)
                 .withExpressionAttributeNames(nameMap.build())
                 .withExpressionAttributeValues(valMap.build());
+    }
+
+    /**
+     * When self-hosting, a project is reachable under its slug as a subdomain of the installation's own domain, but a
+     * custom domain with the same hostname takes precedence. Returns the slug for such a custom domain and vice versa.
+     */
+    private Optional<String> getCounterpart(String slug) {
+        String ownDomain = getOwnDomain();
+        if (!env.isSelfHostLike() || slug.equals(ownDomain)) {
+            return Optional.empty();
+        }
+        if (slug.endsWith("." + ownDomain)) {
+            return Optional.of(slug.substring(0, slug.length() - ownDomain.length() - 1));
+        }
+        return isCustomDomain(slug) ? Optional.empty() : Optional.of(slug + "." + ownDomain);
+    }
+
+    /**
+     * Throws if the counterpart serves a project of another account, and prepares checking that it stays that way.
+     */
+    private ConditionCheck claimCounterpart(String counterpart, String projectId, String callerAccountId, boolean isSuperAdmin, String takenMessage) {
+        Optional<SlugModel> existingOpt = getSlugModel(counterpart, false);
+        // Super admins may replace what a slug leads to, but would not notice their own slug leading elsewhere
+        boolean mayReplace = isSuperAdmin && !isCustomDomain(counterpart);
+        if (!mayReplace && existingOpt.filter(DynamoProjectStore::isResolving)
+                .filter(existing -> !projectId.equals(existing.getProjectId()))
+                .isPresent()
+                && !isOwnedByAccount(counterpart, callerAccountId)) {
+            throw new ApiException(Response.Status.CONFLICT, takenMessage);
+        }
+        ConditionCheck check = new ConditionCheck()
+                .withTableName(slugSchema.tableName())
+                .withKey(ItemUtils.toAttributeValueMap(slugSchema.primaryKey(Map.of("slug", counterpart))));
+        return existingOpt.isPresent()
+                ? check.withConditionExpression("attribute_not_exists(#partitionKey) OR #projectId = :projectId")
+                .withExpressionAttributeNames(Map.of("#partitionKey", slugSchema.partitionKeyName(), "#projectId", "projectId"))
+                .withExpressionAttributeValues(Map.of(":projectId", new AttributeValue(existingOpt.get().getProjectId())))
+                : check.withConditionExpression("attribute_not_exists(#partitionKey)")
+                .withExpressionAttributeNames(Map.of("#partitionKey", slugSchema.partitionKeyName()));
+    }
+
+    private String getOwnDomain() {
+        return configApp.domain().toLowerCase(Locale.ROOT);
+    }
+
+    private boolean isOwnedByAccount(String slug, String accountId) {
+        return getSlugModel(slug, false)
+                .flatMap(slugModel -> getProject(slugModel.getProjectId(), false))
+                .map(Project::getAccountId)
+                .filter(accountId::equals)
+                .isPresent();
+    }
+
+    /**
+     * The super admin email may have been left at its default, so the first account is trusted as well.
+     */
+    private boolean isInstallationOwner(String accountId) {
+        if (accountStore.getAccount(accountId, false)
+                .filter(account -> !Boolean.FALSE.equals(account.getEmailVerified()))
+                .filter(account -> superAdminPredicate.isEmailSuperAdmin(account.getEmail()))
+                .isPresent()) {
+            return true;
+        }
+        AtomicReference<com.smotana.clearflask.store.AccountStore.Account> firstAccount = new AtomicReference<>();
+        accountStore.listAllAccounts(account -> firstAccount.accumulateAndGet(account, (first, other) ->
+                first == null || other.getCreated().isBefore(first.getCreated()) ? other : first));
+        return firstAccount.get() != null && firstAccount.get().getAccountId().equals(accountId);
     }
 
     private static boolean isHeldOrReserved(SlugModel slugModel) {
@@ -535,19 +633,20 @@ public class DynamoProjectStore implements ProjectStore {
                 null);
         String takenMessage = "Project name, slug or domain already taken, please choose another.";
         try {
+            Set<String> slugsToClaim = new LinkedHashSet<>();
+            slugsToClaim.add(subdomain);
+            domainOpt.ifPresent(slugsToClaim::add);
             ImmutableList.Builder<TransactWriteItem> transactionsBuilder = ImmutableList.<TransactWriteItem>builder()
-                    .add(new TransactWriteItem().withPut(claimSlug(subdomain, projectId, accountId, false, takenMessage)))
+                    .addAll(claimSlugs(slugsToClaim, Set.of(), projectId, accountId, accountId, false, takenMessage))
                     .add(new TransactWriteItem().withPut(new Put()
                             .withTableName(projectSchema.tableName())
                             .withItem(projectSchema.toAttrMap(projectModel))
                             .withConditionExpression("attribute_not_exists(#partitionKey)")
                             .withExpressionAttributeNames(ImmutableMap.of("#partitionKey", projectSchema.partitionKeyName()))));
-            domainOpt.ifPresent(domain -> transactionsBuilder
-                    .add(new TransactWriteItem().withPut(claimSlug(domain, projectId, accountId, false, takenMessage))));
             dynamo.transactWriteItems(new TransactWriteItemsRequest().withTransactItems(
                     transactionsBuilder.build()));
         } catch (TransactionCanceledException ex) {
-            if (ex.getCancellationReasons().stream().map(CancellationReason::getCode).anyMatch("ConditionalCheckFailed"::equals)) {
+            if (ex.getCancellationReasons().stream().map(CancellationReason::getCode).anyMatch(code -> "ConditionalCheckFailed".equals(code) || "TransactionConflict".equals(code))) {
                 throw new ApiException(Response.Status.CONFLICT, takenMessage, ex);
             }
             throw ex;
@@ -560,7 +659,7 @@ public class DynamoProjectStore implements ProjectStore {
     }
 
     @Override
-    public void updateConfig(String projectId, Optional<String> previousVersionOpt, VersionedConfigAdmin versionedConfigAdmin, boolean isSuperAdmin) {
+    public void updateConfig(String projectId, Optional<String> previousVersionOpt, VersionedConfigAdmin versionedConfigAdmin, boolean isSuperAdmin, Optional<String> callerAccountIdOpt) {
         validateConfig(versionedConfigAdmin.getConfig());
         Project project = getProject(projectId, false)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
@@ -601,8 +700,9 @@ public class DynamoProjectStore implements ProjectStore {
 
         ImmutableList.Builder<TransactWriteItem> transactionsBuilder = ImmutableList.builder();
         // Claims go first, cancellation reasons are matched by index below
-        slugsToClaim.forEach(slug -> transactionsBuilder.add(new TransactWriteItem()
-                .withPut(claimSlug(slug, projectId, project.getAccountId(), isSuperAdmin, SLUG_TAKEN_MESSAGE))));
+        ImmutableList<TransactWriteItem> claims = claimSlugs(slugsToClaim, slugsToRelease, projectId, project.getAccountId(),
+                callerAccountIdOpt.orElseGet(project::getAccountId), isSuperAdmin, SLUG_TAKEN_MESSAGE);
+        transactionsBuilder.addAll(claims);
 
         HashMap<String, String> nameMap = Maps.newHashMap();
         HashMap<String, Object> valMap = Maps.newHashMap();
@@ -678,7 +778,7 @@ public class DynamoProjectStore implements ProjectStore {
             dynamo.transactWriteItems(new TransactWriteItemsRequest().withTransactItems(transactionsBuilder.build()));
         } catch (TransactionCanceledException ex) {
             List<CancellationReason> reasons = ex.getCancellationReasons();
-            if (reasons.stream().limit(slugsToClaim.size()).map(CancellationReason::getCode).anyMatch("ConditionalCheckFailed"::equals)) {
+            if (reasons.stream().limit(claims.size()).map(CancellationReason::getCode).anyMatch("ConditionalCheckFailed"::equals)) {
                 throw new ApiException(Response.Status.CONFLICT, SLUG_TAKEN_MESSAGE, ex);
             }
             if (reasons.stream().map(CancellationReason::getCode).anyMatch(code -> "ConditionalCheckFailed".equals(code) || "TransactionConflict".equals(code))) {

@@ -13,12 +13,17 @@
 ## to this compose file:
 ##   echo "CLEARFLASK_CONNECT_TOKEN=$(openssl rand -hex 16)" > .env
 ## One-click marketplace platforms inject this automatically (per-install secret).
+##
+## To serve it on your own domain, also add CLEARFLASK_DOMAIN. Outgoing email needs CLEARFLASK_SMTP_HOST and the
+## other CLEARFLASK_SMTP_* variables; without it, the administrator can sign up but emails are not delivered.
+## Sign up as CLEARFLASK_SUPER_ADMIN_EMAIL, or as admin@localhost if it is not set.
 volumes:
   data:
     driver: local
 services:
   clearflask-connect:
     image: ghcr.io/clearflask/clearflask-connect:latest
+    restart: unless-stopped
     depends_on:
       - clearflask-server
     ports:
@@ -42,6 +47,7 @@ services:
       - ./connect:/opt/clearflask/
   clearflask-server:
     image: ghcr.io/clearflask/clearflask-server:latest
+    restart: unless-stopped
     platform: linux/amd64
     # Only Connect needs to reach the server, over the compose network. Publishing 8080 would expose the API
     # directly, bypassing Connect's rate limiting and ban list.
@@ -49,6 +55,17 @@ services:
       - CLEARFLASK_ENVIRONMENT=PRODUCTION_PLATFORM
       - CLEARFLASK_CREATE_SERVER_CONFIG_IF_MISSING=1
       - CLEARFLASK_CONNECT_TOKEN=${CLEARFLASK_CONNECT_TOKEN:?set a generated shared token, e.g. openssl rand -hex 16}
+      # Taken from .env. Empty values are ignored, keeping what is set in ./server/config-platform.cfg.
+      - CLEARFLASK_DOMAIN=${CLEARFLASK_DOMAIN:-}
+      - CLEARFLASK_SUPER_ADMIN_EMAIL=${CLEARFLASK_SUPER_ADMIN_EMAIL:-}
+      - CLEARFLASK_SMTP_HOST=${CLEARFLASK_SMTP_HOST:-}
+      - CLEARFLASK_SMTP_PORT=${CLEARFLASK_SMTP_PORT:-}
+      - CLEARFLASK_SMTP_USER=${CLEARFLASK_SMTP_USER:-}
+      - CLEARFLASK_SMTP_PASSWORD=${CLEARFLASK_SMTP_PASSWORD:-}
+      - CLEARFLASK_SMTP_STRATEGY=${CLEARFLASK_SMTP_STRATEGY:-}
+      - CLEARFLASK_EMAIL_DISPLAY_NAME=${CLEARFLASK_EMAIL_DISPLAY_NAME:-}
+      - CLEARFLASK_EMAIL_FROM_LOCAL_PART=${CLEARFLASK_EMAIL_FROM_LOCAL_PART:-}
+      - CLEARFLASK_EMAIL_FROM_DOMAIN=${CLEARFLASK_EMAIL_FROM_DOMAIN:-}
       # Cap the JVM footprint for memory-constrained one-click hosts (e.g. Railway's
       # 1 GB plan). Without this the default max heap (25% of detected RAM) plus
       # metaspace + Tomcat's WAR scan spikes RSS past the container limit and the
@@ -69,6 +86,7 @@ services:
   # MySQL/MariaDB is the search/index engine (still required)
   mysql-db:
     image: mariadb:10.5
+    restart: unless-stopped
     command:
       - 'mysqld'
       - '--port=3306'

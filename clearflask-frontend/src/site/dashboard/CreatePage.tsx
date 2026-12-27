@@ -550,6 +550,8 @@ class CreatePage extends Component<Props & ConnectProps & WithTranslation<'site'
                       label={this.props.t('portal-domain')}
                       disabled={!!this.state.isSubmitting}
                       value={this.state.infoDomain !== undefined ? this.state.infoDomain : windowIso.parentDomain}
+                      placeholder={`${this.state.infoSlug || 'vandelay-industries'}.${windowIso.parentDomain}`}
+                      InputLabelProps={{ shrink: true }}
                       onChange={e => this.setState({ infoDomain: e.target.value })}
                     />
                   ) : (
@@ -685,7 +687,7 @@ class CreatePage extends Component<Props & ConnectProps & WithTranslation<'site'
     const templates = await templater.createTemplateV2({
       ...this.state,
       ...(isSelfHostLike() ? {
-        infoDomain: this.state.infoDomain || windowIso.parentDomain,
+        infoDomain: this.state.infoDomain !== undefined ? this.state.infoDomain : windowIso.parentDomain,
       } : {})
     });
     const config = editor.getConfig();

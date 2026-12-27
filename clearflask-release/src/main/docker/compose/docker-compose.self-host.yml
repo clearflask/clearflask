@@ -11,6 +11,7 @@ volumes:
 services:
   clearflask-connect:
     image: ghcr.io/clearflask/clearflask-connect:latest
+    restart: unless-stopped
     depends_on:
       - clearflask-server
     ports:
@@ -25,6 +26,7 @@ services:
       - ./connect:/opt/clearflask/
   clearflask-server:
     image: ghcr.io/clearflask/clearflask-server:latest
+    restart: unless-stopped
     # Only Connect needs to reach the server, over the compose network. Publishing 8080 on the host would
     # expose the API directly, bypassing Connect's rate limiting and ban list. Uncomment for debugging only.
     #ports:
@@ -46,6 +48,7 @@ services:
   # MySQL (enabled by default as an alternative to ElasticSearch)
   mysql-db:
     image: mariadb:10.5
+    restart: unless-stopped
     command:
       - 'mysqld'
       - '--port=3306'
@@ -79,6 +82,7 @@ services:
     profiles:
       - with-deps
     image: localstack/localstack:0.14.3
+    restart: unless-stopped
     expose:
       - 4566
       - 4571

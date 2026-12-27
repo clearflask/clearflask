@@ -71,11 +71,11 @@ public class LapsedLicenseConfigTest {
             resource.configSetAdmin(PROJECT_ID, CONFIG, null);
         }
         verify(planVerify, times(2)).verifyConfigMeetsPlanRestrictions("self-host", "owner", CONFIG);
-        verify(projects, times(2)).updateConfig(any(), any(), any(), anyBoolean());
+        verify(projects, times(2)).updateConfig(any(), any(), any(), anyBoolean(), any());
 
         doThrow(new RequiresUpgradeException("test")).when(planVerify).verifyConfigMeetsPlanRestrictions("self-host", "owner", CONFIG);
         assertThrows(RequiresUpgradeException.class, () -> resource.configSetAdmin(PROJECT_ID, CONFIG, null));
-        verify(projects, times(2)).updateConfig(any(), any(), any(), anyBoolean());
+        verify(projects, times(2)).updateConfig(any(), any(), any(), anyBoolean(), any());
     }
 
     @Test
@@ -83,12 +83,12 @@ public class LapsedLicenseConfigTest {
         inject("env", Environment.PRODUCTION_AWS);
         when(owner.getStatus()).thenReturn(SubscriptionStatus.BLOCKED);
         assertThrows(ForbiddenException.class, () -> resource.configSetAdmin(PROJECT_ID, CONFIG, null));
-        verify(projects, never()).updateConfig(any(), any(), any(), anyBoolean());
+        verify(projects, never()).updateConfig(any(), any(), any(), anyBoolean(), any());
 
         when(owner.getStatus()).thenReturn(SubscriptionStatus.ACTIVE);
         resource.configSetAdmin(PROJECT_ID, CONFIG, null);
         verify(planVerify).verifyConfigMeetsPlanRestrictions("selfhost-licensed", "owner", CONFIG);
-        verify(projects).updateConfig(any(), any(), any(), anyBoolean());
+        verify(projects).updateConfig(any(), any(), any(), anyBoolean(), any());
     }
 
     private static void injectMocks(Object target) throws Exception {

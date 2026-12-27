@@ -1147,6 +1147,21 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
     }
 
     @Override
+    public void waiveEmailVerification(String accountId) {
+        try {
+            accountSchema.table().updateItem(new UpdateItemSpec()
+                    .withPrimaryKey(accountSchema.primaryKey(Map.of("accountId", accountId)))
+                    .withConditionExpression("attribute_exists(#pk)")
+                    .withUpdateExpression("SET #required = :no")
+                    .withNameMap(Map.of("#pk", accountSchema.partitionKeyName(), "#required", "emailVerificationRequiredAtSignup"))
+                    .withValueMap(new ValueMap().withBoolean(":no", false)));
+        } catch (ConditionalCheckFailedException ignored) {
+            // Deleted in the meantime
+        }
+        accountCache.invalidate(accountId);
+    }
+
+    @Override
     public void finishEmailVerificationSend(String accountId, long claim, boolean sent) {
         try {
             UpdateItemSpec update = new UpdateItemSpec()

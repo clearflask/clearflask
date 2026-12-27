@@ -10,6 +10,7 @@ import { useSelector } from 'react-redux';
 import { Link, useHistory, useLocation } from 'react-router-dom';
 import ServerAdmin, { ReduxStateAdmin } from '../api/serverAdmin';
 import { Status } from '../api/server';
+import { isSelfHostLike } from '../common/util/detectEnv';
 import { takeUrlToken } from '../common/util/urlSecrets';
 
 const tokenKey = 'clearflask-admin-email-verification';
@@ -78,7 +79,8 @@ export default function EmailVerificationPage() {
     try {
       await (await ServerAdmin.get().dispatchAdmin()).accountResendVerificationAdmin();
       setSent(true);
-    } catch (_) { setError('We could not send the email. Please wait a moment and try again.'); }
+    } catch (_) { setError('We could not send the email. Please wait a moment and try again.'
+      + (isSelfHostLike() ? ' If it keeps failing, check that outgoing email is configured on this installation.' : '')); }
     finally { inFlight.current = false; setBusy(false); }
   };
   const confirm = async () => {

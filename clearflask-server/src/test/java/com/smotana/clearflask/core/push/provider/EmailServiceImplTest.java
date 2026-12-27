@@ -8,6 +8,7 @@ import ch.qos.logback.core.read.ListAppender;
 import com.amazonaws.services.simpleemailv2.AmazonSimpleEmailServiceV2;
 import com.amazonaws.services.simpleemailv2.model.SendEmailRequest;
 import com.amazonaws.services.simpleemailv2.model.SendEmailResult;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.io.Resources;
 import com.google.common.util.concurrent.GuavaRateLimiters;
 import com.google.inject.Inject;
@@ -262,6 +263,66 @@ public class EmailServiceImplTest extends AbstractTest {
 
         service.send(email("COMMENT_REPLY", "project", "user@example.test"));
         assertTrue(sent().get(1).getFromEmailAddress().startsWith("ClearFlask <support@"));
+    }
+
+    @Test(timeout = 30_000L)
+    public void testLoginLinksAreNeverCopied() throws Exception {
+        configSet(EmailServiceImpl.Config.class, "bccEmails", "operator@example.test");
+        service.send(email("ACCOUNT_SIGNUP", "account", "admin@example.test"));
+        assertEquals(ImmutableSet.of("events@clearflask.com", "operator@example.test"), lastBcc());
+        service.send(email("WEEKLY_DIGEST", "account", "admin@example.test"));
+        assertEquals(ImmutableSet.of(), lastBcc());
+
+        configSet(EmailServiceImpl.Config.class, "bccOnTagTypes", "WEEKLY_DIGEST");
+        String link = "https://portal.example/post/1?authToken=secret";
+        service.send(new Email("admin@example.test", "subject", "html", link, "account", "WEEKLY_DIGEST"));
+        assertEquals(ImmutableSet.of(), lastBcc());
+        service.send(new Email("admin@example.test", "subject", link, "text", "account", "WEEKLY_DIGEST"));
+        assertEquals(ImmutableSet.of(), lastBcc());
+        service.send(email("WEEKLY_DIGEST", "account", "admin@example.test"));
+        assertEquals(ImmutableSet.of("events@clearflask.com", "operator@example.test"), lastBcc());
+
+        configSet(EmailServiceImpl.Config.class, "bccOnTagTypes", "ADMIN_FORGOT_PASSWORD,ADMIN_EMAIL_VERIFICATION,FORGOT_PASSWORD,EMAIL_VERIFY,EMAIL_LOGIN,EMAIL_CHANGED");
+        for (String type : new String[]{"ADMIN_FORGOT_PASSWORD", "ADMIN_EMAIL_VERIFICATION", "FORGOT_PASSWORD", "EMAIL_VERIFY", "EMAIL_LOGIN", "EMAIL_CHANGED"}) {
+            int sentBefore = sent().size();
+            service.send(email(type, "account", "admin@example.test"));
+            assertEquals(sentBefore + 1, sent().size());
+            assertEquals(type, ImmutableSet.of(), lastBcc());
+        }
+    }
+
+    @Test(timeout = 30_000L)
+    public void testSelfHostedEmailsAreCopiedOnlyToOperator() throws Exception {
+        java.lang.reflect.Field serviceEnv = EmailServiceImpl.class.getDeclaredField("env");
+        serviceEnv.setAccessible(true);
+        for (Environment selfHost : new Environment[]{Environment.PRODUCTION_SELF_HOST, Environment.PRODUCTION_PLATFORM}) {
+            serviceEnv.set(service, selfHost);
+            configSet(EmailServiceImpl.Config.class, "bccEmails", "");
+            service.send(email("ACCOUNT_SIGNUP", "account", "admin@example.test"));
+            assertEquals(ImmutableSet.of(), lastBcc());
+            configSet(EmailServiceImpl.Config.class, "bccEmails", "operator@example.test");
+            service.send(email("ACCOUNT_SIGNUP", "account", "admin@example.test"));
+            assertEquals(ImmutableSet.of("operator@example.test"), lastBcc());
+        }
+    }
+
+    @Test(timeout = 30_000L)
+    public void testMailServerIsConfigured() throws Exception {
+        assertTrue(service.isConfigured());
+        configSet(EmailServiceImpl.Config.class, "useService", "smtp");
+        assertFalse(service.isConfigured());
+        configSet(EmailServiceImpl.Config.class, "smtpHost", "smtp.example.test");
+        assertTrue(service.isConfigured());
+        configSet(EmailServiceImpl.Config.class, "smtpHost", "localhost");
+        assertTrue(service.isConfigured());
+        configSet(EmailServiceImpl.Config.class, "enabled", "false");
+        assertFalse(service.isConfigured());
+    }
+
+    private ImmutableSet<String> lastBcc() {
+        List<SendEmailRequest> sent = sent();
+        List<String> bcc = sent.get(sent.size() - 1).getDestination().getBccAddresses();
+        return bcc == null ? ImmutableSet.of() : ImmutableSet.copyOf(bcc);
     }
 
     @Test(timeout = 30_000L)

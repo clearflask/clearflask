@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.web.security;
 
+import com.smotana.clearflask.core.ServiceInjector.Environment;
 import com.smotana.clearflask.core.push.message.OnAdminEmailVerification;
 import com.smotana.clearflask.core.push.provider.EmailService;
 import com.smotana.clearflask.store.AccountStore;
@@ -44,6 +45,45 @@ public class AdminEmailVerificationTest {
     }
     @Test(expected = IllegalArgumentException.class) public void invalidModeDoesNotDisableTheGate() throws Exception {
         Fixture f = new Fixture(); when(f.config.mode()).thenReturn("typo"); f.service.mode();
+    }
+    @Test public void platformWithoutMailServerDoesNotLockOutItsAdministrator() throws Exception {
+        Fixture f = new Fixture(); when(f.mail.isConfigured()).thenReturn(false);
+        assertTrue(f.service.requiresVerification(f.account));
+        inject(f.service, "env", Environment.PRODUCTION_PLATFORM);
+        assertEquals(AdminEmailVerification.Mode.optional, f.service.mode());
+        assertFalse(f.service.requiresVerification(f.account));
+        when(f.config.mode()).thenReturn("off");
+        assertEquals(AdminEmailVerification.Mode.off, f.service.mode());
+        when(f.config.mode()).thenReturn("mandatory"); when(f.mail.isConfigured()).thenReturn(true);
+        assertTrue(f.service.requiresVerification(f.account));
+    }
+    @Test public void accountLetInWithoutMailServerKeepsAccessOnceThereIsOne() throws Exception {
+        Fixture f = new Fixture(); inject(f.service, "env", Environment.PRODUCTION_PLATFORM);
+        doAnswer(invocation -> when(f.account.getEmailVerificationRequiredAtSignup()).thenReturn(false))
+                .when(f.accounts).waiveEmailVerification("owner");
+        f.service.onAdmitted(f.account);
+        when(f.mail.isConfigured()).thenReturn(false); when(f.config.mode()).thenReturn("off");
+        f.service.onAdmitted(f.account);
+        verify(f.accounts, never()).waiveEmailVerification(any());
+
+        when(f.config.mode()).thenReturn("mandatory");
+        assertFalse(f.service.requiresVerification(f.account));
+        f.service.onAdmitted(f.account); f.service.onAdmitted(f.account);
+        verify(f.accounts, times(1)).waiveEmailVerification("owner");
+        when(f.mail.isConfigured()).thenReturn(true);
+        assertFalse(f.service.requiresVerification(f.account));
+    }
+    @Test public void failedWaiverDoesNotFailTheRequest() throws Exception {
+        Fixture f = new Fixture(); inject(f.service, "env", Environment.PRODUCTION_PLATFORM);
+        when(f.mail.isConfigured()).thenReturn(false);
+        doThrow(new IllegalStateException()).when(f.accounts).waiveEmailVerification(any());
+        f.service.onAdmitted(f.account);
+    }
+    @Test public void failureNamesMissingMailServer() throws Exception {
+        Fixture f = new Fixture(); doThrow(new IllegalStateException("SMTP unavailable")).when(f.mail).send(any());
+        when(f.mail.isConfigured()).thenReturn(false);
+        ApiException ex = assertThrows(ApiException.class, () -> f.service.send(f.account));
+        assertTrue(ex.getUserFacingMessageOpt().get().contains("not configured"));
     }
     @Test public void offDoesNotAutomaticallySendVerification() throws Exception {
         Fixture f = new Fixture(); when(f.config.mode()).thenReturn("off");
@@ -132,7 +172,7 @@ public class AdminEmailVerificationTest {
         final OnAdminEmailVerification template = mock(OnAdminEmailVerification.class);
         final Account account = mock(Account.class);
         Fixture() throws Exception {
-            when(mail.isEnabled()).thenReturn(true);
+            when(mail.isEnabled()).thenReturn(true); when(mail.isConfigured()).thenReturn(true);
             when(config.mode()).thenReturn("mandatory"); when(config.resendCooldown()).thenReturn(Duration.ofMinutes(1)); when(config.origin()).thenReturn("");
             when(account.getEmailVerificationRequiredAtSignup()).thenReturn(true);
             when(account.getAccountId()).thenReturn("owner"); when(account.getEmail()).thenReturn("Owner@Example.com"); when(account.getEmailVerified()).thenReturn(false);
@@ -140,7 +180,7 @@ public class AdminEmailVerificationTest {
             when(accounts.claimEmailVerificationSend(anyString(), anyString(), anyLong(), anyLong())).thenReturn(Optional.of(account));
             when(tokens.createToken(anyString(), anyString(), anyString())).thenReturn(new TokenVerifyStore.Token("target", "opaque-token", Instant.now().plusSeconds(900).getEpochSecond()));
             when(template.email(any(), anyString(), anyString())).thenReturn(new EmailService.Email("Owner@Example.com", "Verify", "html", "text", "owner", "ADMIN_EMAIL_VERIFICATION"));
-            inject(service, "config", config); inject(service, "accounts", accounts); inject(service, "tokens", tokens); inject(service, "emailService", mail); inject(service, "email", template);
+            inject(service, "env", Environment.PRODUCTION_SELF_HOST); inject(service, "config", config); inject(service, "accounts", accounts); inject(service, "tokens", tokens); inject(service, "emailService", mail); inject(service, "email", template);
         }
     }
     private static void inject(Object target, String name, Object value) throws Exception {

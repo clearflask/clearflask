@@ -33,7 +33,7 @@ server:
     # Create indexes on startup
     createIndexesOnStartup: true
 
-    # Enable telemetry
+    # Report server errors to ClearFlask. Set to false to disable.
     enableTelemetry: true
 
     # Super admin email regex: accounts whose verified email matches become super admin.

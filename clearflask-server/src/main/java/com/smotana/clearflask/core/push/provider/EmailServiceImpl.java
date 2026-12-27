@@ -43,6 +43,7 @@ import com.kik.config.ice.ConfigSystem;
 import com.kik.config.ice.annotations.DefaultValue;
 import com.smotana.clearflask.core.ManagedService;
 import com.smotana.clearflask.core.ServiceInjector.Environment;
+import com.smotana.clearflask.core.push.NotificationServiceImpl;
 import com.smotana.clearflask.util.LogUtil;
 import com.smotana.clearflask.web.Application;
 import lombok.extern.slf4j.Slf4j;
@@ -102,6 +103,11 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
             return Arrays.stream(values()).filter(a -> a.typeTags.contains(typeTag)).findAny().orElse(OTHER);
         }
     }
+
+    /** Emails that hold a secret by themselves, others may still link with a login token */
+    private static final ImmutableSet<String> SECRET_TAG_TYPES = ImmutableSet.of(
+            "ADMIN_FORGOT_PASSWORD", "ADMIN_EMAIL_VERIFICATION", "FORGOT_PASSWORD", "EMAIL_VERIFY",
+            "EMAIL_LOGIN", "EMAIL_CHANGED");
 
     public interface Config {
         @DefaultValue("true")
@@ -172,7 +178,7 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
 
         Observable<Integer> recipientProjectLoginHourlyLimitObservable();
 
-        @DefaultValue(value = "TRIAL_ENDING,TRIAL_ENDED,ACCOUNT_SIGNUP,INVOICE_PAYMENT_SUCCESS,PAYMENT_FAILURE,WEEKLY_DIGEST,PROJECT_DELETION_IMMINENT", innerType = String.class)
+        @DefaultValue(value = "TRIAL_ENDING,TRIAL_ENDED,ACCOUNT_SIGNUP,INVOICE_PAYMENT_SUCCESS,PAYMENT_FAILURE,PROJECT_DELETION_IMMINENT", innerType = String.class)
         List<String> bccOnTagTypes();
 
         @DefaultValue(value = "", innerType = String.class)
@@ -184,7 +190,8 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
         @DefaultValue("SMTP_TLS")
         String smtpStrategy();
 
-        @DefaultValue("localhost")
+        /** If empty, localhost is used and email is considered not configured. */
+        @DefaultValue("")
         String smtpHost();
 
         @DefaultValue("587")
@@ -391,6 +398,17 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
     public boolean isEnabled() { return config.enabled(); }
 
     @Override
+    public boolean isConfigured() {
+        return config.enabled()
+                && ("ses".equals(config.useService())
+                || !Strings.isNullOrEmpty(config.smtpHost()));
+    }
+
+    private String getSmtpHost() {
+        return Strings.isNullOrEmpty(config.smtpHost()) ? "localhost" : config.smtpHost();
+    }
+
+    @Override
     public void send(Email email) {
         boolean verification = "ADMIN_EMAIL_VERIFICATION".equals(email.getTypeTag());
         if (!config.enabled()) {
@@ -428,10 +446,7 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
 
             Destination destination = new Destination()
                     .withToAddresses(email.getToAddress());
-            if (config.bccOnTagTypes() != null
-                    && config.bccOnTagTypes().contains(email.getTypeTag())) {
-                destination.withBccAddresses(getBccEmails());
-            }
+            destination.withBccAddresses(getBccEmails(email));
 
             SendEmailResult sendEmailResult;
             try {
@@ -485,7 +500,7 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
                 System.setProperty("mail.smtp.ssl.protocols", config.smtpTlsProtocols());
                 this.smtpOpt = Optional.of(MailerBuilder
                         .withSMTPServer(
-                                config.smtpHost(),
+                                getSmtpHost(),
                                 config.smtpPort(),
                                 config.smtpUser(),
                                 config.smtpPassword())
@@ -499,16 +514,13 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
                     .withSubject(email.getSubject())
                     .withHTMLText(email.getContentHtml())
                     .withPlainText(email.getContentText());
-            if (config.bccOnTagTypes() != null
-                    && config.bccOnTagTypes().contains(email.getTypeTag())) {
-                Set<String> bccEmails = getBccEmails();
-                if (!bccEmails.isEmpty()) {
-                    emailBuilder.bcc(String.join(",", bccEmails));
-                }
+            Set<String> bccEmails = getBccEmails(email);
+            if (!bccEmails.isEmpty()) {
+                emailBuilder.bcc(String.join(",", bccEmails));
             }
             org.simplejavamail.email.Email message = emailBuilder.buildEmail();
             if (verification) {
-                MailerBuilder.withSMTPServer(config.smtpHost(), config.smtpPort(), config.smtpUser(), config.smtpPassword())
+                MailerBuilder.withSMTPServer(getSmtpHost(), config.smtpPort(), config.smtpUser(), config.smtpPassword())
                         .withTransportStrategy(Enums.getIfPresent(TransportStrategy.class, config.smtpStrategy()).or(TransportStrategy.SMTP_TLS))
                         .withSessionTimeout(10_000).buildMailer()
                         .sendMail(message, false);
@@ -543,9 +555,17 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
                 : email.getOnBehalfOf() + " via " + emailDisplayName;
     }
 
-    private Set<String> getBccEmails() {
+    private Set<String> getBccEmails(Email message) {
         Set<String> bccEmails = Sets.newHashSet();
-        if (configApp.enableTelemetry()) {
+        if (config.bccOnTagTypes() == null
+                || !config.bccOnTagTypes().contains(message.getTypeTag())
+                // Whoever receives a copy could sign in as the recipient
+                || SECRET_TAG_TYPES.contains(message.getTypeTag())
+                || hasLoginToken(message)) {
+            return bccEmails;
+        }
+        // Emails of a self-hosted installation belong to its operator
+        if (configApp.enableTelemetry() && !env.isSelfHostLike()) {
             bccEmails.add("events@clearflask.com");
         }
         Optional.ofNullable(config.bccEmails())
@@ -553,6 +573,11 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
                         .filter(email -> !Strings.isNullOrEmpty(email))
                         .forEach(bccEmails::add));
         return bccEmails;
+    }
+
+    private static boolean hasLoginToken(Email email) {
+        return email.getContentText().contains(NotificationServiceImpl.AUTH_TOKEN_PARAM_NAME + "=")
+                || Strings.nullToEmpty(email.getContentHtml()).contains(NotificationServiceImpl.AUTH_TOKEN_PARAM_NAME + "=");
     }
 
     public static Module module() {

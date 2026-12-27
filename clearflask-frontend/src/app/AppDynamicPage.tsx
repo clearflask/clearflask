@@ -13,6 +13,7 @@ import { getSearchKey, ReduxState, Server, Status } from '../api/server';
 import DynamicMuiIcon from '../common/icon/DynamicMuiIcon';
 import RichViewer from '../common/RichViewer';
 import { isSharedAccountOrigin } from '../common/util/accountOrigin';
+import { isSelfHostLike } from '../common/util/detectEnv';
 import { preserveEmbed } from '../common/util/historyUtil';
 import { getProjectLink } from '../common/util/projectUtil';
 import { safeLinkUrl } from '../common/util/safeUrl';
@@ -359,8 +360,9 @@ export const PageTitleDescription = (props: {
     );
     desc = (
       <div className={classes.description}>
-        {/* The server does not sanitize descriptions and RichViewer cannot do so during SSR */}
-        {isSharedAccountOrigin() ? (<NoSsr>{description}</NoSsr>) : description}
+        {/* The server does not sanitize descriptions and RichViewer cannot do so during SSR. Self-host serves the
+            dashboard from the same origin, possibly under another hostname than the configured one. */}
+        {isSharedAccountOrigin() || isSelfHostLike() ? (<NoSsr>{description}</NoSsr>) : description}
       </div>
     );
   }
