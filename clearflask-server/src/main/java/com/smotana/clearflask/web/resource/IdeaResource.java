@@ -265,14 +265,17 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                             project::getCategoryExpressionWeight));
         }
 
-        if (ideaCreateAdmin.getNotifySubscribers() != null) {
+        boolean isPrivate = IdeaVisibility.PRIVATE.equals(ideaModel.getVisibility());
+        if (ideaCreateAdmin.getNotifySubscribers() != null && !isPrivate) {
             notificationService.onPostCreated(project, ideaModel, ideaCreateAdmin.getNotifySubscribers(), author);
         }
         // Notify the author if the post was created on their behalf by a different user or via API
         Optional<String> loggedInUserId = getExtendedPrincipal()
                 .flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedUserSessionOpt)
                 .map(UserSession::getUserId);
-        if (!loggedInUserId.isPresent() || !loggedInUserId.get().equals(author.getUserId())) {
+        if ((!loggedInUserId.isPresent() || !loggedInUserId.get().equals(author.getUserId()))
+                // Only moderators can open a private post
+                && (!isPrivate || Boolean.TRUE.equals(author.getIsMod()))) {
             notificationService.onPostCreatedOnBehalfOf(project, ideaModel, author);
         }
         webhookService.eventPostNew(ideaModel, author);
