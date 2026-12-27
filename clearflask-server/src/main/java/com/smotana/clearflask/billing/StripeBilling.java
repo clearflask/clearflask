@@ -27,6 +27,7 @@ import com.stripe.exception.StripeException;
 import com.stripe.model.Customer;
 import com.stripe.model.Price;
 import com.stripe.model.Subscription;
+import com.stripe.model.SubscriptionItem;
 import com.stripe.model.checkout.Session;
 import com.stripe.net.RequestOptions;
 import com.stripe.param.CustomerCreateParams;
@@ -85,8 +86,10 @@ import java.util.UUID;
  * <p>Plan ID resolution: each ClearFlask plan ID (e.g. {@code cloud-monthly2}) maps to a
  * Stripe Price ID via {@code metadata.clearflask_plan_id}. Lookups cached for 10 minutes.
  *
- * <p>Idempotency: every mutating Stripe call passes an idempotency key derived from the
- * accountId + operation name so safe retries don't double-bill.
+ * <p>Idempotency: Stripe calls that create something or happen only once pass an idempotency key
+ * derived from the accountId + operation name so safe retries don't double-bill. Calls that set a
+ * value and can legitimately be repeated (cancel, resume, change plan) must not use a fixed key:
+ * Stripe would replay the first response for 24h and ignore the repeated change.
  */
 @Slf4j
 @Singleton
@@ -159,9 +162,12 @@ public class StripeBilling extends ManagedService implements Billing {
 
     private static final class SubSnapshot {
         final Subscription sub; // may be null
+        /** Most recently ended subscription, may be null. */
+        final Subscription lastEndedSub;
         final boolean hasPaymentMethod;
-        SubSnapshot(Subscription sub, boolean hasPaymentMethod) {
+        SubSnapshot(Subscription sub, Subscription lastEndedSub, boolean hasPaymentMethod) {
             this.sub = sub;
+            this.lastEndedSub = lastEndedSub;
             this.hasPaymentMethod = hasPaymentMethod;
         }
     }
@@ -204,7 +210,14 @@ public class StripeBilling extends ManagedService implements Billing {
     @Override
     public String createCheckoutSession(AccountStore.Account accountInDyn, Optional<String> targetPlanIdOpt) {
         String planId = targetPlanIdOpt.filter(s -> !Strings.isNullOrEmpty(s)).orElse(accountInDyn.getPlanid());
+        boolean hasCustomer = !Strings.isNullOrEmpty(accountInDyn.getStripeCustomerId());
         try {
+            invalidateSubCache(accountInDyn.getAccountId());
+            SubSnapshot snap = loadSubSnapshot(accountInDyn);
+            if (snap.sub != null) {
+                throw new ApiException(Response.Status.CONFLICT,
+                        "You already have a subscription, please manage it in the billing portal");
+            }
             String priceId = resolvePriceId(planId)
                     .orElseThrow(() -> new ApiException(Response.Status.INTERNAL_SERVER_ERROR,
                             "Plan " + planId + " is not configured in Stripe"));
@@ -220,13 +233,13 @@ public class StripeBilling extends ManagedService implements Billing {
             // so the entitlement mapper surfaces it as ACTIVE (not ACTIVETRIAL).
             // New Stripe subscription gets the standard trial unless the plan opts out. (The old
             // KillBill charged-through-date handoff is gone now that KillBill no longer bills.)
-            if (!PlanStore.PLANS_WITHOUT_TRIAL.contains(planId)) {
+            // A returning customer already had a subscription and does not get another trial.
+            if (!PlanStore.PLANS_WITHOUT_TRIAL.contains(planId) && snap.lastEndedSub == null) {
                 subData.setTrialPeriodDays(config.defaultTrialDays());
             }
 
-            SessionCreateParams params = SessionCreateParams.builder()
+            SessionCreateParams.Builder paramsBuilder = SessionCreateParams.builder()
                     .setMode(SessionCreateParams.Mode.SUBSCRIPTION)
-                    .setCustomerEmail(accountInDyn.getEmail())
                     .addLineItem(SessionCreateParams.LineItem.builder()
                             .setPrice(priceId)
                             .setQuantity(1L)
@@ -240,11 +253,21 @@ public class StripeBilling extends ManagedService implements Billing {
                     .setSubscriptionData(subData.build())
                     .setAllowPromotionCodes(true)
                     .putMetadata(META_CLEARFLASK_ACCOUNT_ID, accountInDyn.getAccountId())
-                    .putMetadata(META_CLEARFLASK_PLAN_ID, planId)
-                    .build();
+                    .putMetadata(META_CLEARFLASK_PLAN_ID, planId);
+            // Without the existing customer, Checkout would create a second one that this account is
+            // not linked to. The key varies with the last ended subscription so that resubscribing
+            // again does not return an already completed session.
+            String idempotencyOperation = "checkoutSession:" + planId;
+            if (hasCustomer) {
+                paramsBuilder.setCustomer(accountInDyn.getStripeCustomerId());
+                idempotencyOperation += ":" + accountInDyn.getStripeCustomerId()
+                        + ":" + (snap.lastEndedSub == null ? "none" : snap.lastEndedSub.getId());
+            } else {
+                paramsBuilder.setCustomerEmail(accountInDyn.getEmail());
+            }
 
-            Session session = Session.create(params, idempotency(accountInDyn.getAccountId(),
-                    "checkoutSession:" + planId));
+            Session session = Session.create(paramsBuilder.build(),
+                    idempotency(accountInDyn.getAccountId(), idempotencyOperation));
             // Recovery for the idempotency-key dead-end: if the user already completed this
             // Checkout in a prior visit and is clicking "Add card" again, Stripe returns the
             // SAME (now complete) session. Its hosted page renders "You're all done here"
@@ -313,16 +336,24 @@ public class StripeBilling extends ManagedService implements Billing {
                         sessionId, accountId);
                 return;
             }
-            if (!Strings.isNullOrEmpty(a.getStripeCustomerId())) {
-                if (!a.getStripeCustomerId().equals(customerId)) {
+            // Checkout just changed the Stripe state, a cached snapshot may predate it.
+            invalidateSubCache(accountId);
+            boolean newlyLinked = Strings.isNullOrEmpty(a.getStripeCustomerId());
+            if (newlyLinked) {
+                accountStore.setStripeCustomerId(accountId, Optional.of(customerId));
+                log.info("Finalized Checkout session {} -> account {} -> stripeCustomerId {}",
+                        sessionId, accountId, customerId);
+            } else {
+                boolean isLinkedCustomer = a.getStripeCustomerId().equals(customerId);
+                if (!isLinkedCustomer) {
                     log.error("Stripe Checkout session {} customer {} does not match existing account.stripeCustomerId {}",
                             sessionId, customerId, a.getStripeCustomerId());
                 }
-                return;
+                if (cancelIfDuplicateSubscription(a, session.getSubscription(), isLinkedCustomer)
+                        || !isLinkedCustomer) {
+                    return;
+                }
             }
-            accountStore.setStripeCustomerId(accountId, Optional.of(customerId));
-            log.info("Finalized Checkout session {} -> account {} -> stripeCustomerId {}",
-                    sessionId, accountId, customerId);
             // Stripe Checkout attaches the entered card as the *subscription's*
             // default_payment_method but does NOT set it on customer.invoice_settings.
             // Our BillingPage reads customer.invoice_settings.default_payment_method via
@@ -334,12 +365,15 @@ public class StripeBilling extends ManagedService implements Billing {
                 if (!Strings.isNullOrEmpty(subId)) {
                     Subscription createdSub = Subscription.retrieve(subId);
                     String subPmId = createdSub.getDefaultPaymentMethod();
-                    if (!Strings.isNullOrEmpty(subPmId)) {
-                        Customer.retrieve(customerId).update(CustomerUpdateParams.builder()
+                    Customer customer = Strings.isNullOrEmpty(subPmId) ? null : Customer.retrieve(customerId);
+                    // The success page may be reloaded long after; keep a card chosen since then.
+                    if (customer != null && (newlyLinked || !hasDefaultPaymentMethod(customer))) {
+                        customer.update(CustomerUpdateParams.builder()
                                 .setInvoiceSettings(CustomerUpdateParams.InvoiceSettings.builder()
                                         .setDefaultPaymentMethod(subPmId)
                                         .build())
                                 .build());
+                        invalidateSubCache(accountId);
                         log.info("Finalized Checkout session {}: propagated PM {} -> customer {}.invoice_settings",
                                 sessionId, subPmId, customerId);
                     }
@@ -351,6 +385,85 @@ public class StripeBilling extends ManagedService implements Billing {
         } catch (StripeException ex) {
             throw stripeError("finalizeCheckoutSession", sessionId, ex);
         }
+    }
+
+    /**
+     * Two Checkout sessions of one account can both be completed, e.g. in two tabs. The account can
+     * only use one subscription, so cancel the one just bought if the linked customer already has a
+     * working one.
+     */
+    private boolean cancelIfDuplicateSubscription(AccountStore.Account a, String newSubId, boolean isLinkedCustomer) throws StripeException {
+        if (Strings.isNullOrEmpty(newSubId)) {
+            return false;
+        }
+        Subscription newSub = Subscription.retrieve(newSubId);
+        if (isEnded(newSub)) {
+            return false;
+        }
+        SubscriptionListParams params = SubscriptionListParams.builder()
+                .setCustomer(a.getStripeCustomerId())
+                .setStatus(SubscriptionListParams.Status.ALL)
+                .setLimit(config.listPageSize())
+                .build();
+        for (Subscription other : Subscription.list(params).autoPagingIterable()) {
+            boolean isWorking = "active".equals(other.getStatus())
+                    || "trialing".equals(other.getStatus())
+                    || "past_due".equals(other.getStatus());
+            boolean isOlder = !isLinkedCustomer
+                    || (other.getCreated() != null && newSub.getCreated() != null
+                    && other.getCreated() < newSub.getCreated());
+            if (newSubId.equals(other.getId()) || !isWorking || !isOlder) {
+                continue;
+            }
+            newSub.cancel(SubscriptionCancelParams.builder()
+                            .setInvoiceNow(true)
+                            .setProrate(true)
+                            .build());
+            invalidateSubCache(a.getAccountId());
+            log.error("ACTION REQUIRED: Account {} bought subscription {} while subscription {} is already running; cancelled the new one, check if a refund is due",
+                    a.getAccountId(), newSubId, other.getId());
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Find the account of a Stripe customer. If the customer is not linked yet, use the account named in
+     * the metadata of its subscription, which only our server sets. Events of a new customer can arrive
+     * before the Checkout session is finalized.
+     */
+    public Optional<AccountStore.Account> findOrLinkAccount(String customerId, java.util.Map<String, String> subscriptionMetadata, boolean allowLink) {
+        if (Strings.isNullOrEmpty(customerId)) {
+            return Optional.empty();
+        }
+        Optional<AccountStore.Account> linkedOpt = accountStore.getAccountByStripeCustomerId(customerId);
+        String accountId = subscriptionMetadata == null ? null : subscriptionMetadata.get(META_CLEARFLASK_ACCOUNT_ID);
+        if (linkedOpt.isPresent() || Strings.isNullOrEmpty(accountId)) {
+            return linkedOpt;
+        }
+        AccountStore.Account a = accountStore.getAccount(accountId, false).orElse(null);
+        if (a == null) {
+            return Optional.empty();
+        }
+        if (customerId.equals(a.getStripeCustomerId())) {
+            return Optional.of(a);
+        }
+        if (!Strings.isNullOrEmpty(a.getStripeCustomerId())) {
+            log.warn("Stripe: customer {} names account {} which is linked to another customer {}",
+                    customerId, accountId, a.getStripeCustomerId());
+            return Optional.empty();
+        }
+        if (!allowLink) {
+            return Optional.empty();
+        }
+        log.info("Stripe: linking customer {} to account {}", customerId, accountId);
+        invalidateSubCache(accountId);
+        return Optional.of(accountStore.setStripeCustomerId(accountId, Optional.of(customerId)));
+    }
+
+    /** Whether the subscription has ended for good. */
+    public static boolean isEnded(Subscription sub) {
+        return statusRank(sub.getStatus()) == Integer.MAX_VALUE;
     }
 
     /* ============================ Billing interface ============================ */
@@ -448,6 +561,15 @@ public class StripeBilling extends ManagedService implements Billing {
      */
     @Override
     public void cancelAllSubscriptionsImmediately(String accountId) {
+        cancelAllSubscriptions(accountId, false);
+    }
+
+    @Override
+    public void cancelAllSubscriptionsOrFail(String accountId) {
+        cancelAllSubscriptions(accountId, true);
+    }
+
+    private void cancelAllSubscriptions(String accountId, boolean failOnError) {
         AccountStore.Account a = accountStore.getAccount(accountId, true).orElse(null);
         if (a == null || Strings.isNullOrEmpty(a.getStripeCustomerId())) {
             return;
@@ -465,17 +587,23 @@ public class StripeBilling extends ManagedService implements Billing {
                     sub.cancel(SubscriptionCancelParams.builder()
                                     .setInvoiceNow(false)
                                     .setProrate(false)
-                                    .build(),
-                            idempotency(accountId, "resetCancel:" + sub.getId()));
+                                    .build());
                     log.info("Stripe: cancelled subscription {} for account {} (reset path)",
                             sub.getId(), accountId);
                 } catch (StripeException ex) {
+                    if (failOnError) {
+                        throw ex;
+                    }
                     log.warn("Stripe: failed to cancel subscription {} for account {} (continuing)",
                             sub.getId(), accountId, ex);
                 }
             }
             invalidateSubCache(accountId);
         } catch (StripeException ex) {
+            invalidateSubCache(accountId);
+            if (failOnError) {
+                throw stripeError("cancelAllSubscriptions", accountId, ex);
+            }
             log.warn("Stripe: cancelAllSubscriptionsImmediately failed for {} (continuing)", accountId, ex);
         }
     }
@@ -486,8 +614,8 @@ public class StripeBilling extends ManagedService implements Billing {
      * {@code customer.subscription.deleted} webhook (and subsequent reconciles) map this to
      * {@code BLOCKED} via {@link StripeStatusMapper}.
      *
-     * <p>Best-effort: catches StripeException + logs. Safe to retry — idempotency keys are
-     * derived from sub.id; Stripe deduplicates.
+     * <p>Best-effort: catches StripeException + logs. Safe to retry, both steps have the
+     * same outcome when repeated.
      *
      * <p>Order matters: (1) metadata update → (2) cancel. If the cancel fails mid-flight,
      * the metadata is already set, and the next daily escalation run will retry the cancel
@@ -518,8 +646,7 @@ public class StripeBilling extends ManagedService implements Billing {
                 sub.cancel(SubscriptionCancelParams.builder()
                                 .setInvoiceNow(false)
                                 .setProrate(false)
-                                .build(),
-                        idempotency(a.getAccountId(), "overdueCancel:" + sub.getId()));
+                                .build());
                 invalidateSubCache(a.getAccountId());
                 log.info("Stripe: overdue-cancelled subscription {} for account {}",
                         sub.getId(), a.getAccountId());
@@ -587,7 +714,9 @@ public class StripeBilling extends ManagedService implements Billing {
         AccountStore.Account a = requireAccount(account.getExternalKey());
         try {
             SubSnapshot snap = loadSubSnapshot(a);
-            Subscription stripeSub = snap.sub;
+            // Without a live subscription, how the last one ended tells a customer who cancelled from an
+            // overdue one.
+            Subscription stripeSub = snap.sub != null ? snap.sub : snap.lastEndedSub;
             boolean hasPm = snap.hasPaymentMethod;
             String planId = subscription == null ? a.getPlanid() : subscription.getPlanName();
             // Memoize: the mapper only invokes isLimited.getAsBoolean() in the branches that
@@ -657,22 +786,8 @@ public class StripeBilling extends ManagedService implements Billing {
             return;
         }
         try {
-            Optional<Subscription> subOpt = findActiveSubscription(a);
-            if (subOpt.isEmpty()) {
+            if (!syncPlan(accountId)) {
                 return;
-            }
-            Subscription stripeSub = subOpt.get();
-
-            // Pull planid from Stripe metadata; if it differs from local, sync. This
-            // catches plan changes made on the Stripe side that didn't propagate via
-            // webhook (e.g. webhook delivery failure, downtime).
-            if (stripeSub.getMetadata() != null) {
-                String planFromStripe = stripeSub.getMetadata().get(META_CLEARFLASK_PLAN_ID);
-                if (!Strings.isNullOrEmpty(planFromStripe) && !planFromStripe.equals(a.getPlanid())) {
-                    log.info("Stripe sync: planid drift {} -> {} for account {} (subscription {})",
-                            a.getPlanid(), planFromStripe, accountId, stripeSub.getId());
-                    accountStore.setPlan(accountId, planFromStripe, Optional.empty());
-                }
             }
 
             // Sync subscription status (trialing/active/past_due/canceled/etc.) into
@@ -684,6 +799,45 @@ public class StripeBilling extends ManagedService implements Billing {
         }
     }
 
+    /**
+     * Pull planid from the metadata of the live Stripe subscription; if it differs from local, sync. This
+     * catches plan changes made on the Stripe side. An ended subscription never changes the plan, the
+     * account may have moved on to a plan that is not billed via Stripe.
+     *
+     * @return whether there is a live subscription
+     */
+    public boolean syncPlan(String accountId) {
+        AccountStore.Account a = accountStore.getAccount(accountId, false)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Account not found"));
+        try {
+            Subscription stripeSub = loadSubSnapshot(a).sub;
+            if (stripeSub != null && isPlanDrift(stripeSub, a)) {
+                // The snapshot may predate a cancellation, possibly made by another server. Moving to a plan
+                // not billed via Stripe cancels first and sets the plan after, so what Stripe returns now is
+                // at least as recent as the plan read above.
+                stripeSub = fetchSubSnapshot(a).sub;
+            }
+            if (stripeSub == null) {
+                return false;
+            }
+            if (isPlanDrift(stripeSub, a)) {
+                String planFromStripe = stripeSub.getMetadata().get(META_CLEARFLASK_PLAN_ID);
+                log.info("Stripe sync: planid drift {} -> {} for account {} (subscription {})",
+                        a.getPlanid(), planFromStripe, accountId, stripeSub.getId());
+                accountStore.setPlan(accountId, planFromStripe, Optional.empty());
+            }
+            return true;
+        } catch (StripeException ex) {
+            throw stripeError("syncPlan", accountId, ex);
+        }
+    }
+
+    private static boolean isPlanDrift(Subscription stripeSub, AccountStore.Account a) {
+        String planFromStripe = stripeSub.getMetadata() == null ? null
+                : stripeSub.getMetadata().get(META_CLEARFLASK_PLAN_ID);
+        return !Strings.isNullOrEmpty(planFromStripe) && !planFromStripe.equals(a.getPlanid());
+    }
+
     @Override
     public org.killbill.billing.client.model.gen.Subscription cancelSubscription(String accountId) {
         AccountStore.Account a = requireAccount(accountId);
@@ -691,8 +845,7 @@ public class StripeBilling extends ManagedService implements Billing {
             Subscription sub = findActiveSubscription(a)
                     .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "No subscription to cancel"));
             Subscription updated = sub.update(
-                    SubscriptionUpdateParams.builder().setCancelAtPeriodEnd(true).build(),
-                    idempotency(accountId, "cancelSubscription:" + sub.getId()));
+                    SubscriptionUpdateParams.builder().setCancelAtPeriodEnd(true).build());
             invalidateSubCache(accountId);
             return synthSubscription(a, updated);
         } catch (StripeException ex) {
@@ -707,8 +860,7 @@ public class StripeBilling extends ManagedService implements Billing {
             Subscription sub = findActiveSubscription(a)
                     .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "No subscription to resume"));
             Subscription updated = sub.update(
-                    SubscriptionUpdateParams.builder().setCancelAtPeriodEnd(false).build(),
-                    idempotency(accountId, "resumeSubscription:" + sub.getId()));
+                    SubscriptionUpdateParams.builder().setCancelAtPeriodEnd(false).build());
             invalidateSubCache(accountId);
             return synthSubscription(a, updated);
         } catch (StripeException ex) {
@@ -734,6 +886,11 @@ public class StripeBilling extends ManagedService implements Billing {
                         "Upgrade requires Stripe Checkout. Initiate checkout for plan " + planId + ".");
             }
 
+            // The subscription has ended, so the customer has to start a new one in Checkout.
+            Subscription sub = findActiveSubscription(a)
+                    .orElseThrow(() -> new ApiException(Response.Status.CONFLICT,
+                            "Upgrade requires Stripe Checkout. Initiate checkout for plan " + planId + "."));
+
             Optional<String> priceIdOpt;
             if (recurringPriceOpt.isPresent() && PlanStore.ALLOW_USER_CHOOSE_PRICING_FOR_PLANS.contains(planId)) {
                 priceIdOpt = Optional.of(createOrReuseOneOffMonthlyPrice(accountId, planId, recurringPriceOpt.get()));
@@ -743,10 +900,13 @@ public class StripeBilling extends ManagedService implements Billing {
             String newPriceId = priceIdOpt.orElseThrow(() -> new ApiException(Response.Status.INTERNAL_SERVER_ERROR,
                     "Plan " + planId + " is not configured in Stripe"));
 
-            Subscription sub = findActiveSubscription(a)
-                    .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "No subscription to change"));
-
-            String itemId = sub.getItems().getData().isEmpty() ? null : sub.getItems().getData().get(0).getId();
+            SubscriptionItem item = sub.getItems().getData().isEmpty() ? null : sub.getItems().getData().get(0);
+            String itemId = item == null ? null : item.getId();
+            if (item != null && item.getPrice() != null && newPriceId.equals(item.getPrice().getId())
+                    && sub.getMetadata() != null && planId.equals(sub.getMetadata().get(META_CLEARFLASK_PLAN_ID))) {
+                accountStore.setPlan(accountId, planId, Optional.empty());
+                return synthSubscription(a, sub);
+            }
             SubscriptionUpdateParams.Item.Builder itemBuilder = SubscriptionUpdateParams.Item.builder()
                     .setPrice(newPriceId);
             if (itemId != null) {
@@ -757,8 +917,7 @@ public class StripeBilling extends ManagedService implements Billing {
                     .putMetadata(META_CLEARFLASK_PLAN_ID, planId)
                     .setProrationBehavior(SubscriptionUpdateParams.ProrationBehavior.CREATE_PRORATIONS)
                     .build();
-            Subscription updated = sub.update(params,
-                    idempotency(accountId, "changePlan:" + sub.getId() + ":" + planId));
+            Subscription updated = sub.update(params);
             accountStore.setPlan(accountId, planId, Optional.empty());
             invalidateSubCache(accountId);
             return synthSubscription(a, updated);
@@ -787,7 +946,8 @@ public class StripeBilling extends ManagedService implements Billing {
             Price price = Price.create(priceParams,
                     idempotency(accountId, "createFlatYearlyPrice:" + yearlyPrice));
 
-            Optional<Subscription> activeOpt = findActiveSubscription(a);
+            SubSnapshot snap = loadSubSnapshot(a);
+            Optional<Subscription> activeOpt = Optional.ofNullable(snap.sub);
             Subscription resultSub;
             if (activeOpt.isPresent()) {
                 // Existing Stripe subscription: reprice its item onto the custom flat-yearly price.
@@ -802,8 +962,7 @@ public class StripeBilling extends ManagedService implements Billing {
                         .addItem(itemBuilder.build())
                         .putMetadata(META_CLEARFLASK_PLAN_ID, "flat-yearly")
                         .build();
-                resultSub = sub.update(params,
-                        idempotency(accountId, "changePlanToFlatYearly:" + yearlyPrice));
+                resultSub = sub.update(params);
             } else {
                 // Non-Stripe (grandfathered/NoOp) or never-subscribed account: create a fresh Stripe
                 // customer + subscription on the custom flat-yearly price. Starts DEFAULT_INCOMPLETE
@@ -826,7 +985,8 @@ public class StripeBilling extends ManagedService implements Billing {
                                     .build());
                 }
                 resultSub = Subscription.create(fresh.build(),
-                        idempotency(accountId, "createFlatYearlySub:" + yearlyPrice));
+                        idempotency(accountId, "createFlatYearlySub:" + yearlyPrice
+                                + (snap.lastEndedSub == null ? "" : ":" + snap.lastEndedSub.getId())));
             }
             accountStore.setPlan(accountId, "flat-yearly", Optional.empty());
             invalidateSubCache(accountId);
@@ -946,8 +1106,7 @@ public class StripeBilling extends ManagedService implements Billing {
             // credit as negative balance.
             long currentBalance = customer.getBalance() == null ? 0L : customer.getBalance();
             long newBalance = currentBalance - amount * 100;
-            customer.update(com.stripe.param.CustomerUpdateParams.builder().setBalance(newBalance).build(),
-                    idempotency(accountId, "creditAdjustment:" + amount + ":" + description));
+            customer.update(com.stripe.param.CustomerUpdateParams.builder().setBalance(newBalance).build());
         } catch (StripeException ex) {
             throw stripeError("creditAdjustment", accountId, ex);
         }
@@ -1088,22 +1247,33 @@ public class StripeBilling extends ManagedService implements Billing {
      */
     private SubSnapshot loadSubSnapshot(AccountStore.Account a) throws StripeException {
         if (a == null || Strings.isNullOrEmpty(a.getStripeCustomerId())) {
-            return new SubSnapshot(null, false);
+            return new SubSnapshot(null, null, false);
         }
         SubSnapshot cached = subSnapshotCache.getIfPresent(a.getAccountId());
         if (cached != null) {
             return cached;
         }
+        return fetchSubSnapshot(a);
+    }
+
+    /** Always asks Stripe and replaces the cached snapshot. */
+    private SubSnapshot fetchSubSnapshot(AccountStore.Account a) throws StripeException {
         SubscriptionListParams params = SubscriptionListParams.builder()
                 .setCustomer(a.getStripeCustomerId())
                 .setStatus(SubscriptionListParams.Status.ALL)
                 .setLimit(config.listPageSize())
                 .build();
         Subscription best = null;
+        Subscription lastEnded = null;
         int bestRank = Integer.MAX_VALUE;
         for (Subscription s : Subscription.list(params).autoPagingIterable()) {
             int rank = statusRank(s.getStatus());
-            if (rank == Integer.MAX_VALUE) continue; // canceled / incomplete_expired
+            if (rank == Integer.MAX_VALUE) { // canceled / incomplete_expired
+                if (lastEnded == null || endedAt(s) > endedAt(lastEnded)) {
+                    lastEnded = s;
+                }
+                continue;
+            }
             if (rank < bestRank
                     || (rank == bestRank && best != null && s.getCreated() != null
                             && best.getCreated() != null && s.getCreated() > best.getCreated())) {
@@ -1112,11 +1282,20 @@ public class StripeBilling extends ManagedService implements Billing {
             }
         }
         Customer customer = Customer.retrieve(a.getStripeCustomerId());
-        boolean hasPm = customer.getInvoiceSettings() != null
-                && !Strings.isNullOrEmpty(customer.getInvoiceSettings().getDefaultPaymentMethod());
-        SubSnapshot snap = new SubSnapshot(best, hasPm);
+        SubSnapshot snap = new SubSnapshot(best, lastEnded, hasDefaultPaymentMethod(customer));
         subSnapshotCache.put(a.getAccountId(), snap);
         return snap;
+    }
+
+    private static boolean hasDefaultPaymentMethod(Customer customer) {
+        return customer.getInvoiceSettings() != null
+                && !Strings.isNullOrEmpty(customer.getInvoiceSettings().getDefaultPaymentMethod());
+    }
+
+    private static long endedAt(Subscription sub) {
+        if (sub.getEndedAt() != null) return sub.getEndedAt();
+        if (sub.getCanceledAt() != null) return sub.getCanceledAt();
+        return sub.getCreated() == null ? 0L : sub.getCreated();
     }
 
     /** Lower rank wins. {@code Integer.MAX_VALUE} means terminal / not a candidate. */

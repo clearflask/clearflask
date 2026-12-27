@@ -63,9 +63,9 @@ public class StripeSyncService extends ManagedService {
     @Inject
     private Config config;
     @Inject
-    private AccountStore accountStore;
-    @Inject
     private Billing billing;
+    @Inject
+    private StripeBilling stripeBilling;
 
     private ListeningScheduledExecutorService executor;
 
@@ -109,7 +109,8 @@ public class StripeSyncService extends ManagedService {
             checked++;
             String customerId = sub.getCustomer();
             if (customerId == null) continue;
-            Optional<AccountStore.Account> aOpt = accountStore.getAccountByStripeCustomerId(customerId);
+            Optional<AccountStore.Account> aOpt = stripeBilling.findOrLinkAccount(
+                    customerId, sub.getMetadata(), !StripeBilling.isEnded(sub));
             if (aOpt.isEmpty()) {
                 log.debug("StripeSyncService: Stripe customer {} has no local account; skipping", customerId);
                 continue;
@@ -117,6 +118,7 @@ public class StripeSyncService extends ManagedService {
             AccountStore.Account a = aOpt.get();
             SubscriptionStatus before = a.getStatus();
             try {
+                stripeBilling.syncPlan(a.getAccountId());
                 org.killbill.billing.client.model.gen.Account synthAccount = billing.getAccount(a.getAccountId());
                 org.killbill.billing.client.model.gen.Subscription synthSub = billing.getSubscription(a.getAccountId());
                 SubscriptionStatus after = billing.updateAndGetEntitlementStatus(before, synthAccount, synthSub,

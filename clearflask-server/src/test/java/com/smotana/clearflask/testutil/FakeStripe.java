@@ -1,0 +1,219 @@
+// SPDX-FileCopyrightText: 2026 Matus Faro <matus@smotana.com>
+// SPDX-License-Identifier: Apache-2.0
+package com.smotana.clearflask.testutil;
+
+import com.google.common.base.Splitter;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+import com.stripe.Stripe;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import lombok.Value;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.stream.Collectors;
+
+/**
+ * The few Stripe endpoints that billing uses, including replay of responses, also failed ones, to requests that repeat an
+ * idempotency key.
+ */
+public class FakeStripe implements AutoCloseable {
+
+    @Value
+    public static class Request {
+        String method;
+        String path;
+        Map<String, String> params;
+    }
+
+    public final List<Request> requests = new CopyOnWriteArrayList<>();
+    public final Map<String, JsonObject> subscriptions = new LinkedHashMap<>();
+    public final Map<String, JsonObject> sessions = new LinkedHashMap<>();
+    private final Map<String, JsonObject> customers = new LinkedHashMap<>();
+    private final Map<String, String> replays = new ConcurrentHashMap<>();
+    private final Set<String> failedKeys = ConcurrentHashMap.newKeySet();
+    private final HttpServer server;
+    private final String prevApiBase = Stripe.getApiBase();
+    private final String prevApiKey = Stripe.apiKey;
+    /** Fails requests that start with this method and path */
+    public volatile String failOn = null;
+
+    public FakeStripe() throws IOException {
+        server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/", this::handle);
+        server.start();
+        Stripe.apiKey = "sk_test_fake";
+        Stripe.overrideApiBase("http://127.0.0.1:" + server.getAddress().getPort());
+    }
+
+    @Override
+    public void close() {
+        server.stop(0);
+        Stripe.overrideApiBase(prevApiBase);
+        Stripe.apiKey = prevApiKey;
+    }
+
+    public JsonObject addSubscription(String id, String customerId, String accountId, String planId, String status, long created) {
+        JsonObject price = new JsonObject();
+        price.addProperty("id", "price_" + planId);
+        price.addProperty("object", "price");
+        JsonObject item = new JsonObject();
+        item.addProperty("id", "si_" + id);
+        item.addProperty("object", "subscription_item");
+        item.add("price", price);
+        JsonObject metadata = new JsonObject();
+        metadata.addProperty("clearflask_account_id", accountId);
+        metadata.addProperty("clearflask_plan_id", planId);
+        JsonObject sub = new JsonObject();
+        sub.addProperty("id", id);
+        sub.addProperty("object", "subscription");
+        sub.addProperty("customer", customerId);
+        sub.addProperty("status", status);
+        sub.addProperty("created", created);
+        sub.addProperty("cancel_at_period_end", false);
+        sub.add("metadata", metadata);
+        sub.add("items", list(List.of(item)));
+        subscriptions.put(id, sub);
+        return sub;
+    }
+
+    public void addCompletedSession(String id, String customerId, String subscriptionId, String accountId) {
+        JsonObject metadata = new JsonObject();
+        metadata.addProperty("clearflask_account_id", accountId);
+        JsonObject session = new JsonObject();
+        session.addProperty("id", id);
+        session.addProperty("object", "checkout.session");
+        session.addProperty("status", "complete");
+        session.addProperty("customer", customerId);
+        session.addProperty("subscription", subscriptionId);
+        session.add("metadata", metadata);
+        sessions.put(id, session);
+    }
+
+    public List<Request> requests(String method, String pathPrefix) {
+        return requests.stream()
+                .filter(r -> r.getMethod().equals(method) && r.getPath().startsWith(pathPrefix))
+                .collect(Collectors.toList());
+    }
+
+    private synchronized void handle(HttpExchange exchange) throws IOException {
+        String method = exchange.getRequestMethod();
+        String path = exchange.getRequestURI().getPath();
+        String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+        Map<String, String> params = parse("GET".equals(method) ? exchange.getRequestURI().getRawQuery() : body);
+        String key = exchange.getRequestHeaders().getFirst("Idempotency-Key");
+        if (failOn != null && (method + " " + path).startsWith(failOn) || key != null && failedKeys.contains(key)) {
+            if (key != null) {
+                failedKeys.add(key);
+            }
+            respond(exchange, 500, "{\"error\":{\"type\":\"api_error\",\"message\":\"failed by test\"}}");
+            return;
+        }
+        String response = key == null ? null : replays.get(key);
+        if (response == null) {
+            requests.add(new Request(method, path, params));
+            response = process(method, path, params).toString();
+            if (key != null) {
+                replays.put(key, response);
+            }
+        }
+        respond(exchange, 200, response);
+    }
+
+    private JsonObject process(String method, String path, Map<String, String> params) {
+        List<String> parts = Splitter.on('/').omitEmptyStrings().splitToList(path);
+        String id = parts.get(parts.size() - 1);
+        if (path.equals("/v1/subscriptions")) {
+            return list(subscriptions.values().stream()
+                    .filter(s -> !params.containsKey("customer") || params.get("customer").equals(s.get("customer").getAsString()))
+                    .collect(Collectors.toList()));
+        } else if (path.startsWith("/v1/subscriptions/")) {
+            JsonObject sub = subscriptions.get(id);
+            if ("DELETE".equals(method)) {
+                sub.addProperty("status", "canceled");
+                sub.addProperty("ended_at", System.currentTimeMillis() / 1000);
+            } else if (params.containsKey("cancel_at_period_end")) {
+                sub.addProperty("cancel_at_period_end", Boolean.parseBoolean(params.get("cancel_at_period_end")));
+            } else if (params.containsKey("metadata[clearflask_plan_id]")) {
+                sub.getAsJsonObject("metadata").addProperty("clearflask_plan_id", params.get("metadata[clearflask_plan_id]"));
+                sub.getAsJsonObject("items").getAsJsonArray("data").get(0).getAsJsonObject().getAsJsonObject("price")
+                        .addProperty("id", params.get("items[0][price]"));
+            }
+            return sub;
+        } else if (path.startsWith("/v1/customers/")) {
+            JsonObject customer = customers.computeIfAbsent(id, i -> {
+                JsonObject c = new JsonObject();
+                c.addProperty("id", i);
+                c.addProperty("object", "customer");
+                return c;
+            });
+            if (params.containsKey("balance")) {
+                customer.addProperty("balance", Long.parseLong(params.get("balance")));
+            }
+            return customer;
+        } else if (path.equals("/v1/prices")) {
+            return list(List.of("cloud-monthly2", "cloud-yearly", "selfhost-monthly2").stream().map(planId -> {
+                JsonObject metadata = new JsonObject();
+                metadata.addProperty("clearflask_plan_id", planId);
+                JsonObject price = new JsonObject();
+                price.addProperty("id", "price_" + planId);
+                price.addProperty("object", "price");
+                price.add("metadata", metadata);
+                return price;
+            }).collect(Collectors.toList()));
+        } else if (path.equals("/v1/checkout/sessions")) {
+            JsonObject session = new JsonObject();
+            String sessionId = "cs_" + (sessions.size() + 1);
+            session.addProperty("id", sessionId);
+            session.addProperty("object", "checkout.session");
+            session.addProperty("status", "open");
+            session.addProperty("url", "https://checkout.example/" + sessionId);
+            sessions.put(sessionId, session);
+            return session;
+        } else if (path.startsWith("/v1/checkout/sessions/")) {
+            return sessions.get(id);
+        }
+        throw new IllegalStateException("Not supported: " + method + " " + path);
+    }
+
+    private static JsonObject list(Iterable<JsonObject> items) {
+        JsonArray data = new JsonArray();
+        items.forEach(data::add);
+        JsonObject list = new JsonObject();
+        list.addProperty("object", "list");
+        list.addProperty("has_more", false);
+        list.addProperty("url", "/v1/list");
+        list.add("data", data);
+        return list;
+    }
+
+    private static Map<String, String> parse(String encoded) {
+        Map<String, String> params = new LinkedHashMap<>();
+        if (encoded != null && !encoded.isEmpty()) {
+            for (String pair : encoded.split("&")) {
+                String[] kv = pair.split("=", 2);
+                params.put(URLDecoder.decode(kv[0], StandardCharsets.UTF_8),
+                        URLDecoder.decode(kv.length > 1 ? kv[1] : "", StandardCharsets.UTF_8));
+            }
+        }
+        return params;
+    }
+
+    private static void respond(HttpExchange exchange, int status, String body) throws IOException {
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().add("Content-Type", "application/json");
+        exchange.sendResponseHeaders(status, bytes.length);
+        exchange.getResponseBody().write(bytes);
+        exchange.close();
+    }
+}

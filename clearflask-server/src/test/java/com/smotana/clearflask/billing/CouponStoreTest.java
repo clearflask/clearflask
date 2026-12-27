@@ -74,5 +74,10 @@ public class CouponStoreTest extends AbstractTest {
         assertEquals(redeemedCouponOpt, couponStore.redeem(couponId, "account1"));
 
         assertEquals(Optional.empty(), couponStore.redeem(couponId, "account2   "));
+
+        assertEquals(Optional.empty(), couponStore.redeemFirst(couponId, "account1"));
+        assertEquals("account1", couponStore.redeemFirst(couponIds.get(1), "account1").get().getRedeemedAccountId());
+        assertEquals(Optional.empty(), couponStore.redeemFirst(couponIds.get(1), "account1"));
+        assertEquals(Optional.empty(), couponStore.redeemFirst("unknown", "account1"));
     }
 }

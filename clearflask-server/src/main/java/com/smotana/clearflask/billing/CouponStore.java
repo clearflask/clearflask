@@ -21,7 +21,15 @@ public interface CouponStore {
 
     Optional<CouponModel> check(String couponId);
 
+    /**
+     * Redeem a coupon. Succeeds again for the account that already redeemed it.
+     */
     Optional<CouponModel> redeem(String couponId, String accountId);
+
+    /**
+     * Redeem a coupon that has not been redeemed by anyone yet, including the given account.
+     */
+    Optional<CouponModel> redeemFirst(String couponId, String accountId);
 
     @Value
     @Builder(toBuilder = true)

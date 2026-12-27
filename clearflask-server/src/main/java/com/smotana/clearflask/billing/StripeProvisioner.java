@@ -327,6 +327,8 @@ public class StripeProvisioner {
         }
         WebhookEndpointCreateParams params = WebhookEndpointCreateParams.builder()
                 .setUrl(url)
+                // The SDK only deserializes events of its own API version.
+                .putExtraParam("api_version", com.stripe.Stripe.API_VERSION)
                 .addEnabledEvent(WebhookEndpointCreateParams.EnabledEvent.CUSTOMER__SUBSCRIPTION__CREATED)
                 .addEnabledEvent(WebhookEndpointCreateParams.EnabledEvent.CUSTOMER__SUBSCRIPTION__UPDATED)
                 .addEnabledEvent(WebhookEndpointCreateParams.EnabledEvent.CUSTOMER__SUBSCRIPTION__DELETED)

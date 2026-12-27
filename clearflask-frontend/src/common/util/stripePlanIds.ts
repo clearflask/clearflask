@@ -18,13 +18,13 @@ export const STRIPE_BILLED_PLAN_IDS: ReadonlySet<string> = new Set([
   //  - 'flat-yearly': provisioned as a Product but with variable per-customer pricing (no default
   //    Price; StripeProvisioner.upsertPrices SKIPS it), so a direct Checkout for it 500s. The
   //    flat-yearly $0 comps must reach the picker, not a dead direct Checkout.
+  //  - 'sponsor-monthly': same variable per-customer pricing as 'flat-yearly'.
   'cloud-starter-monthly',
   'cloud-monthly2',
   'cloud-yearly',
   'selfhost-monthly2',
   'selfhost-yearly2',
   'selfhost-yearly',
-  'sponsor-monthly',
   'sponsor-monthly-5',
 ]);
 

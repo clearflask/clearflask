@@ -118,11 +118,20 @@ public class DynamoCouponStore extends ManagedService implements CouponStore {
 
     @Override
     public Optional<CouponModel> redeem(String couponId, String accountId) {
+        return redeem(couponId, accountId, true);
+    }
+
+    @Override
+    public Optional<CouponModel> redeemFirst(String couponId, String accountId) {
+        return redeem(couponId, accountId, false);
+    }
+
+    private Optional<CouponModel> redeem(String couponId, String accountId, boolean allowRepeat) {
         ExpressionBuilder expressionBuilder = couponSchema.expressionBuilder();
         Expression expression = expressionBuilder
                 .conditionExists()
                 .condition("attribute_not_exists(" + expressionBuilder.fieldMapping("redeemedAccountId") + ")" +
-                        " OR " + expressionBuilder.fieldMapping("redeemedAccountId") + " = " + expressionBuilder.valueMapping("redeemedAccountId", accountId))
+                        (allowRepeat ? " OR " + expressionBuilder.fieldMapping("redeemedAccountId") + " = " + expressionBuilder.valueMapping("redeemedAccountId", accountId) : ""))
                 .set("redeemedAccountId", accountId)
                 .remove("ttlInEpochSec")
                 .build();

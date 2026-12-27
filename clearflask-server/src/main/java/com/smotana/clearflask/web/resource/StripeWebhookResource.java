@@ -2,22 +2,23 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.web.resource;
 
-import com.google.common.base.Strings;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.inject.AbstractModule;
 import com.google.inject.Module;
 import com.google.inject.multibindings.Multibinder;
 import com.google.inject.name.Names;
-import com.smotana.clearflask.api.model.SubscriptionStatus;
 import com.smotana.clearflask.billing.Billing;
 import com.smotana.clearflask.billing.PlanStore;
 import com.smotana.clearflask.billing.StripeBilling;
-import com.smotana.clearflask.billing.StripeStatusMapper;
 import com.smotana.clearflask.core.ClearFlaskCreditSync;
 import com.smotana.clearflask.core.push.NotificationService;
 import com.smotana.clearflask.store.AccountStore;
 import com.smotana.clearflask.store.WebhookEventDedupStore;
 import com.smotana.clearflask.util.LogUtil;
+import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
+import com.stripe.Stripe;
+import com.stripe.exception.EventDataObjectDeserializationException;
 import com.stripe.exception.SignatureVerificationException;
 import com.stripe.model.Event;
 import com.stripe.model.EventDataObjectDeserializer;
@@ -38,13 +39,15 @@ import javax.ws.rs.core.MediaType;
 import javax.ws.rs.core.Response;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Optional;
 
 /**
  * Stripe webhook receiver. Verifies signatures via {@link Webhook#constructEvent}.
  *
- * <p>Idempotent: dedup on {@code event.id} via 24h Caffeine cache.
+ * <p>Dedup on {@code event.id} via {@link WebhookEventDedupStore}. If handling fails, a non-2xx response
+ * makes Stripe deliver the event again, so handlers must tolerate being re-run after a failure.
  *
  * <p>Events handled:
  * <ul>
@@ -105,21 +108,40 @@ public class StripeWebhookResource {
             }
             return Response.status(Response.Status.UNAUTHORIZED).build();
         }
-        // Atomic claim BEFORE processing so retries from Stripe (or fan-out from a
-        // load-balanced multi-instance deployment) never re-run the handler. The
-        // trade-off is that a crash between claim and handler completion drops the
-        // event; the daily StripeSyncService reconcile + per-page syncActions catch
-        // any resulting status drift.
-        if (!dedupStore.tryClaim(event.getId())) {
-            log.debug("Stripe webhook: event {} already processed, skipping", event.getId());
-            return Response.ok().build();
+        return process(event);
+    }
+
+    @VisibleForTesting
+    Response process(Event event) {
+        // Atomic claim BEFORE processing so concurrent deliveries from Stripe (or fan-out
+        // from a load-balanced multi-instance deployment) never run the handler twice.
+        switch (dedupStore.tryClaim(event.getId())) {
+            case ALREADY_COMPLETE:
+                log.debug("Stripe webhook: event {} already processed, skipping", event.getId());
+                return Response.ok().build();
+            case IN_PROGRESS:
+                // Not a success yet: Stripe has to deliver it again in case the other handler fails
+                return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+            default:
+                break;
         }
         try {
             handle(event);
         } catch (Exception ex) {
             log.warn("Stripe webhook handler failed for event {} type {}",
                     event.getId(), event.getType(), ex);
+            try {
+                dedupStore.release(event.getId());
+            } catch (Exception ex2) {
+                log.warn("Stripe webhook: failed to release event {}, will be retried after its lease ends",
+                        event.getId(), ex2);
+            }
             return Response.status(Response.Status.INTERNAL_SERVER_ERROR).build();
+        }
+        try {
+            dedupStore.complete(event.getId());
+        } catch (Exception ex) {
+            log.warn("Stripe webhook: failed to mark event {} complete", event.getId(), ex);
         }
         return Response.ok().build();
     }
@@ -155,76 +177,77 @@ public class StripeWebhookResource {
     }
 
     private void onCheckoutSessionCompleted(Event event) {
-        Session session = (Session) deserialize(event).orElse(null);
-        if (session == null) return;
-        try {
-            stripeBilling.finalizeCheckoutSession(session.getId());
-        } catch (Exception ex) {
-            log.warn("Stripe webhook: finalizeCheckoutSession failed for {}", session.getId(), ex);
-        }
+        Session session = (Session) deserialize(event);
+        stripeBilling.finalizeCheckoutSession(session.getId());
+        // The subscription events may have arrived before the account was linked
+        stripeBilling.findOrLinkAccount(session.getCustomer(), session.getMetadata(), false)
+                .ifPresent(account -> syncAccount(account.getAccountId(), event.getType()));
     }
 
     private void onSubscriptionChanged(Event event) {
-        com.stripe.model.Subscription sub = (com.stripe.model.Subscription) deserialize(event).orElse(null);
-        if (sub == null) return;
-        AccountStore.Account account = lookupAccount(sub.getCustomer()).orElse(null);
+        com.stripe.model.Subscription sub = (com.stripe.model.Subscription) deserialize(event);
+        AccountStore.Account account = stripeBilling.findOrLinkAccount(
+                sub.getCustomer(), sub.getMetadata(), !StripeBilling.isEnded(sub)).orElse(null);
         if (account == null) {
             log.warn("Stripe webhook: no local account for customer {} on event {}",
                     sub.getCustomer(), event.getType());
             return;
         }
-        if (sub.getMetadata() != null) {
-            String planFromMeta = sub.getMetadata().get(StripeBilling.META_CLEARFLASK_PLAN_ID);
-            if (planFromMeta != null && !planFromMeta.equals(account.getPlanid())) {
-                log.info("Stripe webhook: syncing planid {} -> {} for account {}",
-                        account.getPlanid(), planFromMeta, account.getAccountId());
-                accountStore.setPlan(account.getAccountId(), planFromMeta, Optional.empty());
-            }
-        }
+        syncAccount(account.getAccountId(), event.getType());
+    }
+
+    /**
+     * Sync plan and status from the current state in Stripe. The event payload is not used since events
+     * can be delivered late and out of order.
+     */
+    private void syncAccount(String accountId, String eventType) {
         // The webhook means Stripe state just changed -- drop the per-account snapshot
-        // cache so the upcoming getSubscription / updateAndGetEntitlementStatus calls
-        // read fresh from Stripe rather than returning the 5s-stale snapshot.
-        stripeBilling.invalidateSnapshot(account.getAccountId());
-        SubscriptionStatus before = account.getStatus();
-        org.killbill.billing.client.model.gen.Account synthAccount = billing.getAccount(account.getAccountId());
-        // Try the live re-fetch first (always returns the current state, immune to
-        // out-of-order webhook delivery). If it throws because no active sub remains --
-        // the common case for customer.subscription.deleted on the last sub -- map the
-        // event payload directly so we still flip local status to CANCELLED/BLOCKED.
-        // Otherwise the local row would stay in its prior state until the next reconcile
-        // or BillingPage load, and the metadata-aware mapper would lose the
-        // META_OVERDUE_CANCELLED signal carried on the deleted sub.
-        try {
-            org.killbill.billing.client.model.gen.Subscription synthSub = billing.getSubscription(account.getAccountId());
-            billing.updateAndGetEntitlementStatus(before, synthAccount, synthSub,
-                    "Stripe webhook " + event.getType());
-            return;
-        } catch (Exception ex) {
-            log.debug("Stripe webhook: getSubscription failed for {} -- falling back to event payload: {}",
-                    account.getAccountId(), ex.getMessage());
-        }
-        boolean hasPm = billing.getDefaultPaymentMethodDetails(account.getAccountId()).isPresent();
-        SubscriptionStatus mapped = StripeStatusMapper.map(sub, hasPm, () -> false);
-        if (!mapped.equals(before)) {
-            log.info("Stripe webhook ({}): status {} -> {} for account {} via event payload",
-                    event.getType(), before, mapped, account.getAccountId());
-            accountStore.updateStatus(account.getAccountId(), mapped);
-        }
+        // cache so the calls below read fresh from Stripe rather than returning the
+        // 5s-stale snapshot.
+        stripeBilling.invalidateSnapshot(accountId);
+        stripeBilling.syncPlan(accountId);
+        AccountStore.Account account = accountStore.getAccount(accountId, false)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Account not found"));
+        billing.updateAndGetEntitlementStatus(
+                account.getStatus(),
+                billing.getAccount(accountId),
+                billing.getSubscription(accountId),
+                "Stripe webhook " + eventType);
     }
 
     private void onTrialWillEnd(Event event) {
-        com.stripe.model.Subscription sub = (com.stripe.model.Subscription) deserialize(event).orElse(null);
-        if (sub == null || sub.getTrialEnd() == null) return;
-        AccountStore.Account account = lookupAccount(sub.getCustomer()).orElse(null);
+        com.stripe.model.Subscription sub = (com.stripe.model.Subscription) deserialize(event);
+        if (sub.getTrialEnd() == null) return;
+        AccountStore.Account account = stripeBilling.findOrLinkAccount(
+                sub.getCustomer(), sub.getMetadata(), !StripeBilling.isEnded(sub)).orElse(null);
         if (account == null) return;
         notificationService.onTrialEnding(account, java.time.Instant.ofEpochSecond(sub.getTrialEnd()));
     }
 
     private void onInvoicePaymentSucceeded(Event event) {
-        com.stripe.model.Invoice invoice = (com.stripe.model.Invoice) deserialize(event).orElse(null);
-        if (invoice == null) return;
-        AccountStore.Account account = lookupAccount(invoice.getCustomer()).orElse(null);
+        com.stripe.model.Invoice invoice = (com.stripe.model.Invoice) deserialize(event);
+        AccountStore.Account account = lookupAccount(invoice, true).orElse(null);
         if (account == null) return;
+
+        String planName = invoice.getMetadata() == null
+                ? null
+                : invoice.getMetadata().get(StripeBilling.META_CLEARFLASK_PLAN_ID);
+        if (planName == null) planName = account.getPlanid();
+        String summary = "Credit for " + planStore.prettifyPlanName(planName) + " plan";
+        // Before the email, so that a retry after a failure here doesn't send the email twice
+        try {
+            double amount = invoice.getAmountPaid() == null ? 0d : invoice.getAmountPaid() / 100.0;
+            clearFlaskCreditSync.process(invoice.getId(), account, amount, summary);
+        } catch (IOException ex) {
+            throw new UncheckedIOException(ex);
+        } catch (ApiException ex) {
+            if (ex.getStatus().getFamily() == Response.Status.Family.SERVER_ERROR
+                    || ex.getStatus() == Response.Status.TOO_MANY_REQUESTS) {
+                throw ex;
+            }
+            // Retrying doesn't fix a rejected request, don't hold back the email
+            log.error("Stripe webhook: clearFlaskCreditSync rejected for invoice {}", invoice.getId(), ex);
+        }
 
         Optional<Billing.PaymentMethodDetails> pmOpt = billing.getDefaultPaymentMethodDetails(account.getAccountId());
         boolean isCardExpiringSoon = pmOpt
@@ -235,24 +258,11 @@ public class StripeWebhookResource {
                 account.getEmail(),
                 invoice.getId(),
                 isCardExpiringSoon);
-
-        String planName = invoice.getMetadata() == null
-                ? null
-                : invoice.getMetadata().get(StripeBilling.META_CLEARFLASK_PLAN_ID);
-        if (planName == null) planName = account.getPlanid();
-        String summary = "Credit for " + planStore.prettifyPlanName(planName) + " plan";
-        try {
-            double amount = invoice.getAmountPaid() == null ? 0d : invoice.getAmountPaid() / 100.0;
-            clearFlaskCreditSync.process(invoice.getId(), account, amount, summary);
-        } catch (Exception ex) {
-            log.warn("Stripe webhook: clearFlaskCreditSync failed for invoice {}", invoice.getId(), ex);
-        }
     }
 
     private void onInvoicePaymentFailed(Event event) {
-        com.stripe.model.Invoice invoice = (com.stripe.model.Invoice) deserialize(event).orElse(null);
-        if (invoice == null) return;
-        AccountStore.Account account = lookupAccount(invoice.getCustomer()).orElse(null);
+        com.stripe.model.Invoice invoice = (com.stripe.model.Invoice) deserialize(event);
+        AccountStore.Account account = lookupAccount(invoice, false).orElse(null);
         if (account == null) return;
         long amount = invoice.getAmountDue() == null ? 0L : invoice.getAmountDue() / 100L;
         boolean hasPaymentMethod = billing.getDefaultPaymentMethodDetails(account.getAccountId()).isPresent();
@@ -265,15 +275,27 @@ public class StripeWebhookResource {
                 hasPaymentMethod);
     }
 
-    private Optional<StripeObject> deserialize(Event event) {
+    private StripeObject deserialize(Event event) {
         EventDataObjectDeserializer d = event.getDataObjectDeserializer();
-        if (d == null) return Optional.empty();
-        return d.getObject();
+        Optional<StripeObject> objectOpt = d.getObject();
+        if (objectOpt.isPresent()) {
+            return objectOpt.get();
+        }
+        // Empty if the endpoint uses another API version than the SDK
+        log.warn("Stripe webhook: event {} has API version {}, SDK expects {}",
+                event.getId(), event.getApiVersion(), Stripe.API_VERSION);
+        try {
+            return d.deserializeUnsafe();
+        } catch (EventDataObjectDeserializationException ex) {
+            throw new IllegalStateException("Cannot deserialize Stripe event " + event.getId(), ex);
+        }
     }
 
-    private Optional<AccountStore.Account> lookupAccount(String stripeCustomerId) {
-        if (Strings.isNullOrEmpty(stripeCustomerId)) return Optional.empty();
-        return accountStore.getAccountByStripeCustomerId(stripeCustomerId);
+    private Optional<AccountStore.Account> lookupAccount(com.stripe.model.Invoice invoice, boolean allowLink) {
+        return stripeBilling.findOrLinkAccount(
+                invoice.getCustomer(),
+                invoice.getSubscriptionDetails() == null ? null : invoice.getSubscriptionDetails().getMetadata(),
+                allowLink);
     }
 
     private static boolean isCardExpiringSoon(Optional<Long> yearOpt, Optional<Long> monthOpt, int withinDays) {

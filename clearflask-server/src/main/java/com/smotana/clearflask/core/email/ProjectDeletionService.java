@@ -88,13 +88,22 @@ public class ProjectDeletionService extends ManagedService {
                 .setNameFormat("ProjectDeletionReminderService-worker-%d").build()));
         Duration nextRuntime = WeeklyDigestService.getNextRuntime(now(), config.sendAtTime(), config.jitterSeconds());
         log.info("ProjectDeletionReminderService next runtime {}", nextRuntime);
-        executor.scheduleAtFixedRate(this::processAll, nextRuntime, Duration.ofDays(1));
+        executor.scheduleAtFixedRate(this::processAllSafely, nextRuntime, Duration.ofDays(1));
     }
 
     @Override
     protected void serviceStop() throws Exception {
         executor.shutdownNow();
         executor.awaitTermination(30, TimeUnit.SECONDS);
+    }
+
+    /** An exception would cancel all later runs */
+    private void processAllSafely() {
+        try {
+            processAll();
+        } catch (Exception ex) {
+            log.error("Project deletion: run failed", ex);
+        }
     }
 
     @Extern
@@ -164,6 +173,7 @@ public class ProjectDeletionService extends ManagedService {
             if (!SubscriptionStatus.ACTIVE.equals(status)) {
                 // TODO switch to debug
                 log.info("Project deletion: Account {} has switched status from ACTIVE to {}", account.getEmail(), status);
+                account = accountStore.getAccount(account.getAccountId(), false).orElseThrow();
             }
         }
 
@@ -194,14 +204,21 @@ public class ProjectDeletionService extends ManagedService {
             return;
         }
 
-        // Send email reminder if reminder was never sent or was sent a long time ago (2 x reminderDaysBeforeDeletion)
+        // Send email reminder if reminder was never sent, was sent before the account last changed status
+        // or was sent a long time ago (2 x reminderDaysBeforeDeletion)
         if (account.getProjectDeletionReminderSent() == null
+                || (account.getStatusChangedAt() != null
+                && account.getProjectDeletionReminderSent().isBefore(account.getStatusChangedAt()))
                 || account.getProjectDeletionReminderSent().isBefore(deletionEligibility
                 .minus(config.reminderDaysBeforeDeletion() + config.reminderDaysBeforeDeletion(), ChronoUnit.DAYS))) {
 
             if (!config.emailReminderEnabled()) {
                 log.warn("ACTION REQUIRED: Account eligible for receiving reminder of imminent project deletion, disabled by config, verify logic and re-enable; account {} status {} created {} deletionEligibility {}",
                         account.getEmail(), status, account.getCreated(), deletionEligibility);
+                return;
+            }
+
+            if (refreshIfStatusConfirmed(account, status).isEmpty()) {
                 return;
             }
 
@@ -237,18 +254,46 @@ public class ProjectDeletionService extends ManagedService {
             return;
         }
 
+        // The stored status may be outdated and deletion is irreversible
+        Optional<Account> confirmedAccountOpt = refreshIfStatusConfirmed(account, status);
+        if (confirmedAccountOpt.isEmpty()) {
+            return;
+        }
+        Account confirmedAccount = confirmedAccountOpt.get();
+
         // Delete all projects to free up resources
         log.info("Project deletion: Account {} eligible for deletion", account.getEmail());
-        account.getProjectIds().forEach(projectId -> {
+        confirmedAccount.getProjectIds().forEach(projectId -> {
             if (config.deletionEnabled()) {
                 log.info("Project deletion: Account {} eligible for project deletion, deleting project {}",
-                        account.getEmail(), projectId);
-                projectResource.projectDeleteAdmin(account, projectId);
+                        confirmedAccount.getEmail(), projectId);
+                projectResource.projectDeleteAdmin(confirmedAccount, projectId);
             } else {
                 log.warn("ACTION REQUIRED: Account {} eligible for project deletion, deletion disabled by config, not deleting project {}",
-                        account.getEmail(), projectId);
+                        confirmedAccount.getEmail(), projectId);
             }
         });
+    }
+
+    /**
+     * Re-read the account and check with billing that it is still in the expected status.
+     */
+    private Optional<Account> refreshIfStatusConfirmed(Account account, SubscriptionStatus expectedStatus) {
+        Optional<Account> accountOpt = accountStore.getAccount(account.getAccountId(), false);
+        if (accountOpt.isEmpty()) {
+            return Optional.empty();
+        }
+        SubscriptionStatus status = billing.updateAndGetEntitlementStatus(
+                accountOpt.get().getStatus(),
+                billing.getAccount(account.getAccountId()),
+                billing.getSubscription(account.getAccountId()),
+                "project deletion check");
+        if (!expectedStatus.equals(status)) {
+            log.info("Project deletion: Account {} was in {} status, but billing indicates {}, skipping",
+                    account.getEmail(), expectedStatus, status);
+            return Optional.empty();
+        }
+        return accountOpt;
     }
 
     private ZonedDateTime now() {

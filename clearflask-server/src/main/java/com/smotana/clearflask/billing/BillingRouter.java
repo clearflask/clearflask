@@ -37,8 +37,10 @@ import java.util.UUID;
  * <ol>
  *   <li>If running in PRODUCTION_SELF_HOST environment, the router is bypassed entirely:
  *       ServiceInjector binds {@link Billing} directly to {@link SelfHostBilling}.
- *   <li>{@code account.stripeCustomerId != null} -&gt; {@link StripeBilling}.
- *       Once an account has a Stripe customer it stays on Stripe forever.
+ *   <li>{@code account.stripeCustomerId != null} -&gt; {@link StripeBilling}, unless the account
+ *       moved to a NoOp plan (e.g. a lifetime coupon). Such an account keeps its Stripe customer, so
+ *       operations on the customer rather than on the plan still go to Stripe, see
+ *       {@link #pickByCustomer}.
  *   <li>{@code account.planid} is in the NoOp set AND the {@code routeGrandfatheredToNoOp}
  *       config flag is enabled -&gt; {@link NoOpBilling}. (Phase 2+: lets grandfathered $0
  *       customers exist without any external billing artifacts.)
@@ -114,7 +116,7 @@ public class BillingRouter implements Billing {
 
     private Billing pick(AccountStore.Account account) {
         if (!Strings.isNullOrEmpty(account.getStripeCustomerId())) {
-            return stripe;
+            return isNeverBilledViaStripe(account.getPlanid()) ? noOp : stripe;
         }
         if (config.routeGrandfatheredToNoOp()
                 && NoOpBilling.NOOP_BILLED_PLAN_IDS.contains(account.getPlanid())) {
@@ -124,6 +126,24 @@ public class BillingRouter implements Billing {
         // NoOpBilling (-> NOPAYMENTMETHOD) once routeOrphansToNoOp is flipped, removing the last
         // live KillBill dependency.
         return noOp;
+    }
+
+    /**
+     * For operations that concern the Stripe customer (its invoices, cards, balance and any subscription
+     * left on it) regardless of the plan the account is on.
+     */
+    private Billing pickByCustomer(String accountId) {
+        return accountStore.getAccount(accountId, true)
+                .filter(account -> !Strings.isNullOrEmpty(account.getStripeCustomerId()))
+                .map(account -> stripe)
+                .orElse(noOp);
+    }
+
+    /**
+     * NoOp plans, except flat-yearly which is also sold via Stripe with a per-customer price.
+     */
+    private static boolean isNeverBilledViaStripe(String planId) {
+        return NoOpBilling.NOOP_BILLED_PLAN_IDS.contains(planId) && !"flat-yearly".equals(planId);
     }
 
     /**
@@ -147,7 +167,7 @@ public class BillingRouter implements Billing {
 
     @Override
     public Account getAccount(String accountId) {
-        return pick(accountId).getAccount(accountId);
+        return pickByCustomer(accountId).getAccount(accountId);
     }
 
     @Override
@@ -203,7 +223,7 @@ public class BillingRouter implements Billing {
 
     @Override
     public void syncActions(String accountId) {
-        pick(accountId).syncActions(accountId);
+        pickByCustomer(accountId).syncActions(accountId);
     }
 
     @Override
@@ -247,12 +267,19 @@ public class BillingRouter implements Billing {
         // the active Stripe sub instead (immediate, no proration), then route through NoOp
         // for the local planid write. We deliberately keep stripeCustomerId on the account
         // -- if they re-upgrade later we reuse their Stripe Customer and saved card.
-        boolean accountIsStripe = !Strings.isNullOrEmpty(current.getStripeCustomerId());
-        if (accountIsStripe && targetIsNoOp) {
+        if (!accountHasNoStripe && isNeverBilledViaStripe(planId)) {
             log.info("Downgrade from Stripe-billed plan {} to grandfathered/free {} for account {} -- cancelling Stripe sub, routing through NoOpBilling",
                     current.getPlanid(), planId, accountId);
-            stripe.cancelAllSubscriptionsImmediately(accountId);
-            return noOp.changePlan(accountId, planId, recurringPriceOpt);
+            stripe.cancelAllSubscriptionsOrFail(accountId);
+            Subscription subscription = noOp.changePlan(accountId, planId, recurringPriceOpt);
+            // NoOpBilling keeps whatever status is stored, so a trial or cancellation would stick.
+            accountStore.updateStatus(accountId, SubscriptionStatus.ACTIVE);
+            return subscription;
+        }
+        // Without a live subscription, e.g. when coming from a NoOp plan, StripeBilling answers with the
+        // same 409 as above.
+        if (!accountHasNoStripe) {
+            return stripe.changePlan(accountId, planId, recurringPriceOpt);
         }
         return pick(current).changePlan(accountId, planId, recurringPriceOpt);
     }
@@ -277,20 +304,20 @@ public class BillingRouter implements Billing {
 
     @Override
     public Invoices getInvoices(String accountId, Optional<String> cursorOpt) {
-        return pick(accountId).getInvoices(accountId, cursorOpt);
+        return pickByCustomer(accountId).getInvoices(accountId, cursorOpt);
     }
 
     @Override
     public String getInvoiceHtml(UUID invoiceId, Optional<String> accountIdOpt) {
         if (accountIdOpt.isPresent()) {
-            return pick(accountIdOpt.get()).getInvoiceHtml(invoiceId, accountIdOpt);
+            return pickByCustomer(accountIdOpt.get()).getInvoiceHtml(invoiceId, accountIdOpt);
         }
         return noOp.getInvoiceHtml(invoiceId, accountIdOpt);
     }
 
     @Override
     public Optional<PaymentMethodDetails> getDefaultPaymentMethodDetails(String accountId) {
-        return pick(accountId).getDefaultPaymentMethodDetails(accountId);
+        return pickByCustomer(accountId).getDefaultPaymentMethodDetails(accountId);
     }
 
     @Override
@@ -309,7 +336,7 @@ public class BillingRouter implements Billing {
 
     @Override
     public void creditAdjustment(String accountId, long amount, String description) {
-        pick(accountId).creditAdjustment(accountId, amount, description);
+        pickByCustomer(accountId).creditAdjustment(accountId, amount, description);
     }
 
     @Override
@@ -334,7 +361,7 @@ public class BillingRouter implements Billing {
 
     @Override
     public void closeAccount(String accountId) {
-        pick(accountId).closeAccount(accountId);
+        pickByCustomer(accountId).closeAccount(accountId);
     }
 
     @Override
@@ -357,6 +384,11 @@ public class BillingRouter implements Billing {
     public void cancelAllSubscriptionsImmediately(String accountId) {
         // Stripe-only mechanic; route directly.
         stripe.cancelAllSubscriptionsImmediately(accountId);
+    }
+
+    @Override
+    public void cancelAllSubscriptionsOrFail(String accountId) {
+        stripe.cancelAllSubscriptionsOrFail(accountId);
     }
 
     @Override
