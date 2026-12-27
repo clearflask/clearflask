@@ -20,6 +20,7 @@ import v8 from 'v8';
 import {CertGetOrCreateResponse} from "../api/connect";
 import {isSelfHostLike} from '../common/util/detectEnv';
 import {getI18n} from '../i18n-ssr';
+import acmeChallenge from './acmeChallenge';
 import {injectClientGlobals} from './clientGlobals';
 import connectConfig from './config';
 import httpx from './httpx';
@@ -29,7 +30,7 @@ import ServerConnect from './serverConnect';
 import {connectTokenHeader, createApiProxy} from './apiProxy';
 import {getRequestBodyLimits} from './requestBody';
 import requestGuard from './requestGuard';
-import {getHostname, hostCacheControl, isUnframeable} from './requestUtil';
+import {asyncHandler, getCertName, getHostname, getHstsPolicy, hostCacheControl, isUnframeable} from './requestUtil';
 
 // Reports go to ClearFlask, so self-hosted installations do not send any
 if (!isSelfHostLike()) {
@@ -88,15 +89,9 @@ const loadCert = shareInFlight<CertGetOrCreateResponse>(servername => ServerConn
     { domain: servername },
     undefined,
     { [connectTokenHeader]: connectConfig.connectToken }));
-const sniCallback: ServerOptions['SNICallback'] = async (servername, callback) => {
-  servername = servername.toLowerCase();
-
-  // The parent domain's wildcard cert covers a single label (foo.clearflask.com),
-  // so a deeper name (a.b.clearflask.com) can never be served — only subdomain
-  // scanners ask for those. Reject before involving the backend.
-  const parentSuffix = '.' + connectConfig.parentDomain;
-  if (servername.endsWith(parentSuffix)
-    && servername.slice(0, -parentSuffix.length).includes('.')) {
+const sniCallback: ServerOptions['SNICallback'] = async (servernameRaw, callback) => {
+  const servername = getCertName(servernameRaw);
+  if (servername === undefined) {
     callback(new Error('No certificate found'), null as any);
     return;
   }
@@ -137,10 +132,18 @@ const sniCallback: ServerOptions['SNICallback'] = async (servername, callback) =
     }
 
     // Create secure context
-    secureContext = tls.createSecureContext({
-      key: certAndKey.keypair.privateKeyPem,
-      cert: certAndKey.cert.cert + "\n" + certAndKey.cert.chain,
-    });
+    try {
+      secureContext = tls.createSecureContext({
+        key: certAndKey.keypair.privateKeyPem,
+        cert: certAndKey.cert.cert + "\n" + certAndKey.cert.chain,
+      });
+    } catch (e) {
+      // Nothing catches a rejection of this callback, it would end the process
+      console.error('Unusable cert for servername', servername, e);
+      certFailureCache.set(servername, true);
+      callback(new Error('No certificate found'), null as any);
+      return;
+    }
 
     // Add to cache under every name the cert covers — including the wildcard
     // altname, so all single-label subdomains share one entry. expiresAt and
@@ -163,33 +166,7 @@ function addHealthRoute(server: express.Express, serverApi: ReturnType<typeof cr
 }
 
 function addAcmeRoute(server) {
-  server.get('/.well-known/acme-challenge/:key', async function (req, res) {
-    const key = req.params.key;
-    try {
-      const challenge = await ServerConnect.get()
-        .dispatch()
-        .certChallengeHttpGetConnect(
-          { key },
-          undefined,
-          { [connectTokenHeader]: connectConfig.connectToken });
-      console.log('Challenge found for key', key);
-      res.status(200);
-      res.send(challenge.result);
-      return;
-    } catch (response: any) {
-      if (response?.status === 404) {
-        res.status(404);
-        res.send('Not found');
-        console.log('Challenge not found for key', key);
-        return;
-      }
-      console.log('Challenge failed for key', key, response);
-      res.status(500);
-      res.send('Internal server error');
-      throw response;
-    }
-  }
-  );
+  server.get('/.well-known/acme-challenge/:key', asyncHandler(acmeChallenge));
 }
 
 /**
@@ -199,11 +176,10 @@ function addAcmeRoute(server) {
 function securityHeaders(req, res, next) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  // Same policy the Java side already sends on /api for every host, so the browser's stored policy does not
-  // flip between page loads and API calls. Browsers ignore HSTS over plain http, so http-only self-host
-  // installs are unaffected.
-  res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
-  if (isUnframeable(getHostname(req.headers), req.path)) {
+  const hostname = getHostname(req.headers);
+  // Browsers ignore HSTS over plain http, so http-only self-host installs are unaffected.
+  res.setHeader('Strict-Transport-Security', getHstsPolicy(hostname));
+  if (isUnframeable(hostname, req.path)) {
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
     res.setHeader('Content-Security-Policy', "frame-ancestors 'self'");
   }
@@ -241,7 +217,7 @@ function createApp(serverApi: ReturnType<typeof createApiProxy>) {
     });
   }
 
-  serverApp.get('/robots.txt', async (req, res) => {
+  serverApp.get('/robots.txt', asyncHandler(async (req, res) => {
     res.header('Cache-Control', hostCacheControl(req.headers, 'public, max-age=0'));
     var doIndex = true;
     const hostname = getHostname(req.headers);
@@ -258,7 +234,7 @@ function createApp(serverApi: ReturnType<typeof createApiProxy>) {
     }
     res.sendFile(path.resolve(connectConfig.publicPath,
       doIndex ? 'robots.txt' : 'robots-deny.txt'));
-  });
+  }));
 
   if (connectConfig.parentDomain !== 'clearflask.com') {
     ['asset-manifest.json', 'index.html', 'api/openapi.yaml'].forEach(file => {
@@ -291,7 +267,7 @@ function createApp(serverApi: ReturnType<typeof createApiProxy>) {
     i18nextMiddleware.handle(getI18n())
   );
 
-  serverApp.all('/*', reactRender);
+  serverApp.all('/*', asyncHandler(reactRender));
 
   // Malformed percent-encoding in the path; Express already answers 400 but
   // would print a stack trace for every scanner request.

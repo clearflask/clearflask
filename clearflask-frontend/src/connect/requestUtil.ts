@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2019-2026 Matus Faro <matus@smotana.com>
 // SPDX-License-Identifier: Apache-2.0
+import type { Handler } from 'express';
 import type { IncomingHttpHeaders } from 'http';
 import connectConfig, { ConnectConfig } from './config';
 
@@ -7,6 +8,44 @@ type HostConfig = Pick<ConnectConfig, 'parentDomain' | 'forceRedirectHttpToHttps
 
 export function isSelfHost(): boolean {
   return process.env.ENV === 'selfhost' || process.env.ENV === 'platform';
+}
+
+/** Express 4 ignores the promise returned by a handler, and an unhandled rejection ends the process. */
+export function asyncHandler(handler: (...args: Parameters<Handler>) => unknown): Handler {
+  return async (req, res, next) => {
+    try {
+      await handler(req, res, next);
+    } catch (e) {
+      next(e || new Error('Request failed'));
+    }
+  };
+}
+
+/**
+ * Name to look up the certificate of a TLS client under, or undefined if there cannot be one. Letter case and a
+ * trailing dot do not make it another host.
+ */
+export function getCertName(servername: string, parentDomain: string = connectConfig.parentDomain): string | undefined {
+  if (servername.length > 254) return undefined;
+  const name = servername.toLowerCase().replace(/\.+$/, '');
+  // The parent domain's wildcard cert covers a single label (foo.clearflask.com),
+  // so a deeper name (a.b.clearflask.com) can never be served — only subdomain
+  // scanners ask for those. Reject before involving the backend.
+  const parentSuffix = '.' + parentDomain;
+  if (name.endsWith(parentSuffix) && name.slice(0, -parentSuffix.length).includes('.')) return undefined;
+  return name || undefined;
+}
+
+const HOSTED_DOMAIN = 'clearflask.com';
+
+/**
+ * Only our own domain may commit all of its subdomains to https. Others may run unrelated http-only hosts below the
+ * one we serve. The policy without includeSubDomains is still sent, as it replaces a wider one stored earlier.
+ */
+export function getHstsPolicy(hostname: string, config: Pick<ConnectConfig, 'parentDomain'> = connectConfig): string {
+  const isOwn = config.parentDomain === HOSTED_DOMAIN
+    && (hostname === HOSTED_DOMAIN || hostname.endsWith('.' + HOSTED_DOMAIN));
+  return isOwn ? 'max-age=31536000; includeSubDomains; preload' : 'max-age=31536000';
 }
 
 function parseHostname(host: string | undefined): string {
