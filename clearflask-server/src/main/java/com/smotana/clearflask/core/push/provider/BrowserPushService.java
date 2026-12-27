@@ -5,6 +5,7 @@ package com.smotana.clearflask.core.push.provider;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.NonNull;
+import lombok.ToString;
 import lombok.Value;
 
 public interface BrowserPushService {
@@ -16,6 +17,7 @@ public interface BrowserPushService {
     @AllArgsConstructor
     class BrowserPush {
         @NonNull
+        @ToString.Exclude // Contains the push keys
         private final String subscription;
         @NonNull
         private final String title;
@@ -26,6 +28,7 @@ public interface BrowserPushService {
         @NonNull
         private final String userId;
         @NonNull
+        @ToString.Exclude // Contains a login token
         private final String url;
     }
 }
