@@ -92,10 +92,10 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         ConfigAdmin configAdmin = project.getVersionedConfigAdmin().getConfig();
-        IdeaStore.IdeaModel idea = assertIdeaVisible(ideaStore.getIdea(projectId, ideaIdOrMergedIdeaId)
+        IdeaStore.IdeaModel idea = assertIdeaVisible(project, ideaStore.getIdea(projectId, ideaIdOrMergedIdeaId)
                 .orElseThrow(() -> new BadRequestException("Cannot create comment, containing idea doesn't exist")));
         if (!ideaIdOrMergedIdeaId.equals(ideaId)) {
-            ideaStore.getIdea(projectId, ideaId).ifPresent(this::assertIdeaVisible);
+            ideaStore.getIdea(projectId, ideaId).ifPresent(parentIdea -> assertIdeaVisible(project, parentIdea));
         }
         Optional<CommentModel> parentCommentOpt = Optional.ofNullable(Strings.emptyToNull(create.getParentCommentId()))
                 .map(parentCommentId -> commentStore.getComment(projectId, ideaIdOrMergedIdeaId, parentCommentId)
@@ -202,21 +202,23 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
     public IdeaCommentSearchResponse ideaCommentSearch(String projectId, String ideaId, IdeaCommentSearch ideaCommentSearch) {
         boolean isParent = ideaCommentSearch.getParentCommentId() != null;
         boolean isInitial = isParent && (ideaCommentSearch.getExcludeChildrenCommentIds() == null || ideaCommentSearch.getExcludeChildrenCommentIds().isEmpty());
+        Project project = projectStore.getProject(projectId, true)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         IdeaStore.IdeaModel idea = ideaStore.getIdea(projectId, ideaId)
-                // Filter out private posts for non-admin users
-                .filter(ideaModel -> isProjectModOrAdmin() || !IdeaVisibility.PRIVATE.equals(ideaModel.getVisibility()))
+                .filter(ideaModel -> isIdeaReadable(project, ideaModel))
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Post not found"));
+        ImmutableSet<String> mergedPostIds = filterReadableIdeaIds(project, ideaStore, idea.getMergedPostIds());
         ImmutableSet<CommentModel> comments = commentStore.getCommentsForPost(
                 projectId,
                 ideaId,
-                idea.getMergedPostIds(),
+                mergedPostIds,
                 Optional.ofNullable(Strings.emptyToNull(ideaCommentSearch.getParentCommentId())),
                 ideaCommentSearch.getExcludeChildrenCommentIds() == null ? ImmutableSet.of() : ImmutableSet.copyOf(ideaCommentSearch.getExcludeChildrenCommentIds()));
         return new IdeaCommentSearchResponse(toCommentWithVotesAndAddMergedPostsAsComments(
                 projectId,
                 comments,
                 Optional.of(ideaId),
-                idea.getMergedPostIds(),
+                mergedPostIds,
                 isInitial ? configCommentStore.searchInitialFetchMax() : configCommentStore.searchSubsequentFetchMax(),
                 ideaCommentSearch.getExcludeChildrenCommentIds() == null ? ImmutableList.of() : ideaCommentSearch.getExcludeChildrenCommentIds()));
     }
@@ -226,15 +228,15 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
     @Override
     public Comment commentUpdate(String projectId, String ideaId, String commentId, CommentUpdate update) {
         sanitizer.content(update.getContent());
-        IdeaStore.IdeaModel idea = assertIdeaVisible(ideaStore.getIdea(projectId, ideaId)
+        Project project = projectStore.getProject(projectId, true)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
+        IdeaStore.IdeaModel idea = assertIdeaVisible(project, ideaStore.getIdea(projectId, ideaId)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Post not found")));
 
         CommentStore.CommentAndIndexingFuture<?> commentAndFuture = commentStore.updateComment(projectId, ideaId, commentId, Instant.now(), update);
         CommentModel commentModel = commentAndFuture.getCommentModel();
 
         // Propagate comment update to Slack
-        ProjectStore.Project project = projectStore.getProject(projectId, false)
-                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project not found"));
         UserStore.UserModel author = userStore.getUser(projectId, commentModel.getAuthorUserId())
                 .orElse(null);
         slackStore.cfCommentUpdatedAsync(project, idea, commentModel, author);
@@ -246,7 +248,9 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
     @Limit(requiredPermits = 1)
     @Override
     public Comment commentDelete(String projectId, String ideaId, String commentId) {
-        ideaStore.getIdea(projectId, ideaId).ifPresent(this::assertIdeaVisible);
+        Project project = projectStore.getProject(projectId, true)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
+        ideaStore.getIdea(projectId, ideaId).ifPresent(idea -> assertIdeaVisible(project, idea));
         return commentStore.markAsDeletedComment(projectId, ideaId, commentId)
                 .getCommentModel().toComment(sanitizer);
     }
@@ -265,7 +269,7 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
                 Optional.ofNullable(Strings.emptyToNull(cursor)));
         return new CommentSearchResponse(
                 response.getCursorOpt().orElse(null),
-                toCommentWithVotes(projectId, filterCommentsOnPrivatePosts(projectId, response.getComments())));
+                toCommentWithVotes(projectId, filterCommentsOnUnreadablePosts(projectId, response.getComments())));
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE, Role.PROJECT_MODERATOR_ACTIVE})
@@ -321,19 +325,21 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
     }
 
     /**
-     * Drops comments belonging to private posts for non-admin users.
+     * Drops comments belonging to posts the caller cannot read.
      */
-    private ImmutableList<CommentModel> filterCommentsOnPrivatePosts(String projectId, ImmutableCollection<CommentModel> comments) {
+    private ImmutableList<CommentModel> filterCommentsOnUnreadablePosts(String projectId, ImmutableCollection<CommentModel> comments) {
         if (comments.isEmpty() || isProjectModOrAdmin()) {
             return ImmutableList.copyOf(comments);
         }
+        Project project = projectStore.getProject(projectId, true)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         ImmutableMap<String, IdeaStore.IdeaModel> ideas = ideaStore.getIdeas(projectId, comments.stream()
                 .map(CommentModel::getIdeaId)
                 .collect(ImmutableSet.toImmutableSet()));
         return comments.stream()
                 // A post that cannot be fetched is also filtered out, fail closed
                 .filter(comment -> Optional.ofNullable(ideas.get(comment.getIdeaId()))
-                        .filter(idea -> !IdeaVisibility.PRIVATE.equals(idea.getVisibility()))
+                        .filter(idea -> isIdeaReadable(project, idea))
                         .isPresent())
                 .collect(ImmutableList.toImmutableList());
     }

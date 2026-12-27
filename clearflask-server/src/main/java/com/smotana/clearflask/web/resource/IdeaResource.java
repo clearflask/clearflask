@@ -287,19 +287,15 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     @Limit(requiredPermits = 1)
     @Override
     public IdeaWithVote ideaGet(String projectId, String ideaId) {
+        Project project = projectStore.getProject(projectId, true)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         Optional<UserModel> userOpt = getExtendedPrincipal()
                 .flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedUserSessionOpt)
                 .map(UserSession::getUserId)
                 .flatMap(userId -> userStore.getUser(projectId, userId));
         return ideaStore.getIdea(projectId, ideaId)
-                .filter(ideaModel -> {
-                    // Filter out private posts for non-admin users
-                    if (IdeaVisibility.PRIVATE.equals(ideaModel.getVisibility())) {
-                        return securityContext.isUserInRole(Role.PROJECT_ADMIN)
-                                || securityContext.isUserInRole(Role.PROJECT_MODERATOR);
-                    }
-                    return true;
-                })
+                .filter(ideaModel -> isIdeaReadable(project, ideaModel))
+                .map(ideaModel -> withReadableReferences(project, ideaStore, ideaModel))
                 .map(ideaModel -> userOpt.map(user -> toIdeaWithVote(user, ideaModel))
                         .orElseGet(() -> ideaModel.toIdeaWithVote(
                                 IdeaVote.builder().build(),
@@ -311,18 +307,17 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     @Limit(requiredPermits = 1)
     @Override
     public IdeaGetAllResponse ideaGetAll(String projectId, IdeaGetAll ideaGetAll) {
+        Project project = projectStore.getProject(projectId, true)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         Optional<UserModel> userOpt = getExtendedPrincipal()
                 .flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedUserSessionOpt)
                 .map(UserSession::getUserId)
                 .flatMap(userId -> userStore.getUser(projectId, userId));
-        boolean isModOrAdmin = securityContext.isUserInRole(Role.PROJECT_ADMIN)
-                || securityContext.isUserInRole(Role.PROJECT_MODERATOR);
-        ImmutableCollection<IdeaModel> ideaModels = ideaStore.getIdeas(projectId, ideaGetAll.getPostIds().stream()
+        ImmutableCollection<IdeaModel> ideaModels = withReadableReferences(project, ideaStore, ideaStore.getIdeas(projectId, ideaGetAll.getPostIds().stream()
                 .filter(Objects::nonNull)
                 .collect(ImmutableList.toImmutableList())).values().stream()
-                // Filter out private posts for non-admin users
-                .filter(ideaModel -> isModOrAdmin || !IdeaVisibility.PRIVATE.equals(ideaModel.getVisibility()))
-                .collect(ImmutableList.toImmutableList());
+                .filter(ideaModel -> isIdeaReadable(project, ideaModel))
+                .collect(ImmutableList.toImmutableList()));
         return new IdeaGetAllResponse(userOpt.map(user -> toIdeasWithVotes(user, ideaModels))
                 .orElseGet(() -> ideaModels.stream()
                         .map(ideaModel -> ideaModel.toIdeaWithVote(
@@ -379,8 +374,8 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         if (idea == null || parentIdea == null) {
             throw new ApiException(Response.Status.BAD_REQUEST, "Does not exist");
         }
-        assertIdeaVisible(idea);
-        assertIdeaVisible(parentIdea);
+        assertIdeaVisible(project, idea);
+        assertIdeaVisible(project, parentIdea);
         boolean isUserMergeable = project.getCategory(idea.getCategoryId())
                 .flatMap(c -> Optional.ofNullable(c.getUserMergeableCategoryIds()))
                 .stream()
@@ -390,7 +385,9 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
             throw new ApiException(Response.Status.BAD_REQUEST, "Cannot merge into this category");
         }
         IdeaStore.MergeResponse mergeResponse = ideaStore.mergeIdeas(projectId, ideaId, parentIdeaId, false, project::getCategoryExpressionWeight);
-        return new IdeaConnectResponse(mergeResponse.getIdea().toIdea(sanitizer), mergeResponse.getParentIdea().toIdea(sanitizer));
+        return new IdeaConnectResponse(
+                withReadableReferences(project, ideaStore, mergeResponse.getIdea()).toIdea(sanitizer),
+                withReadableReferences(project, ideaStore, mergeResponse.getParentIdea()).toIdea(sanitizer));
     }
 
     @RolesAllowed({Role.PROJECT_MODERATOR_ACTIVE})
@@ -419,30 +416,49 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     public IdeaWithVoteSearchResponse ideaSearch(String projectId, IdeaSearch ideaSearch, String cursor) {
         sanitizer.searchText(ideaSearch.getSearchText());
 
+        Project project = projectStore.getProject(projectId, true)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         Optional<UserModel> userOpt = getExtendedPrincipal()
                 .flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedUserSessionOpt)
                 .map(UserSession::getUserId)
                 .flatMap(userId -> userStore.getUser(projectId, userId));
+        IdeaWithVoteSearchResponse emptyResponse = new IdeaWithVoteSearchResponse(
+                null,
+                ImmutableList.of(),
+                null);
+
+        // Similar posts reveal the contents of the post they are compared with
+        if (!Strings.isNullOrEmpty(ideaSearch.getSimilarToIdeaId())
+                && !ideaStore.getIdea(projectId, ideaSearch.getSimilarToIdeaId())
+                .filter(idea -> isIdeaReadable(project, idea))
+                .isPresent()) {
+            return emptyResponse;
+        }
+
         SearchResponse searchResponse = ideaStore.searchIdeas(
                 projectId,
                 ideaSearch,
                 userOpt.map(UserModel::getUserId),
-                ImmutableSet.of(),
+                isProjectModOrAdmin() ? ImmutableSet.of() : project.getHiddenStatusIds(),
                 Optional.ofNullable(Strings.emptyToNull(cursor)));
         if (searchResponse.getIdeaIds().isEmpty()) {
-            return new IdeaWithVoteSearchResponse(
-                    null,
-                    ImmutableList.of(),
-                    null);
+            return emptyResponse;
         }
 
         ImmutableMap<String, IdeaModel> ideasById = ideaStore.getIdeas(projectId, searchResponse.getIdeaIds());
 
-        ImmutableList<IdeaModel> ideaModels = searchResponse.getIdeaIds().stream()
+        ImmutableList<IdeaModel> ideaModels = withReadableReferences(project, ideaStore, searchResponse.getIdeaIds().stream()
                 .map(ideasById::get)
                 .filter(Objects::nonNull)
                 .filter(idea -> !IdeaVisibility.PRIVATE.equals(idea.getVisibility()))
-                .collect(ImmutableList.toImmutableList());
+                .filter(idea -> isIdeaVisible(project, idea))
+                .collect(ImmutableList.toImmutableList()));
+
+        // The search index may be missing visibility of a post, do not let the hit count reveal that it matched
+        long totalHits = Math.max(0L, searchResponse.getTotalHits() - (searchResponse.getIdeaIds().size() - ideaModels.size()));
+        if (totalHits == 0L && !searchResponse.isTotalHitsGte()) {
+            return emptyResponse;
+        }
 
         return new IdeaWithVoteSearchResponse(
                 searchResponse.getCursorOpt().orElse(null),
@@ -453,7 +469,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                                         sanitizer))
                                 .collect(ImmutableList.toImmutableList())),
                 new Hits(
-                        searchResponse.getTotalHits(),
+                        totalHits,
                         searchResponse.isTotalHitsGte() ? true : null));
     }
 
@@ -490,12 +506,12 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         sanitizer.postTitle(ideaUpdate.getTitle());
         sanitizer.content(ideaUpdate.getDescription());
 
-        // Filter out private posts for non-admin users before allowing update
-        assertIdeaVisible(ideaStore.getIdea(projectId, ideaId)
+        Project project = projectStore.getProject(projectId, true)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
+        assertIdeaVisible(project, ideaStore.getIdea(projectId, ideaId)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Idea not found")));
 
-        return ideaStore.updateIdea(projectId, ideaId, ideaUpdate)
-                .getIdea()
+        return withReadableReferences(project, ideaStore, ideaStore.updateIdea(projectId, ideaId, ideaUpdate).getIdea())
                 .toIdea(sanitizer);
     }
 
@@ -588,7 +604,9 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     @Limit(requiredPermits = 1)
     @Override
     public void ideaDelete(String projectId, String ideaId) {
-        ideaStore.getIdea(projectId, ideaId).ifPresent(this::assertIdeaVisible);
+        Project project = projectStore.getProject(projectId, true)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
+        ideaStore.getIdea(projectId, ideaId).ifPresent(idea -> assertIdeaVisible(project, idea));
         ideaStore.deleteIdea(projectId, ideaId, false);
         commentStore.deleteCommentsForIdea(projectId, ideaId);
 
@@ -596,8 +614,6 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                 .flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedUserSessionOpt)
                 .map(UserSession::getUserId)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "User not found"));
-        Project project = projectStore.getProject(projectId, true)
-                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         billing.recordUsage(Billing.UsageType.POST_DELETED, project.getAccountId(), project.getProjectId(), userId);
     }
 

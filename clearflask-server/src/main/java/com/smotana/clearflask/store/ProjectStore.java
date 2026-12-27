@@ -13,6 +13,7 @@ import com.smotana.clearflask.web.Application;
 import io.dataspray.singletable.DynamoTable;
 import lombok.*;
 
+import javax.annotation.Nullable;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Consumer;
@@ -118,6 +119,16 @@ public interface ProjectStore {
         Optional<Category> getCategory(String categoryId);
 
         Optional<IdeaStatus> getStatus(String categoryId, String statusId);
+
+        /**
+         * Whether the status has disablePublicDisplay set to true. Posts in it should be hidden from non-admin users.
+         */
+        default boolean isStatusHidden(String categoryId, @Nullable String statusId) {
+            return !Strings.isNullOrEmpty(statusId)
+                    && getStatus(categoryId, statusId)
+                    .filter(status -> status.getDisablePublicDisplay() == Boolean.TRUE)
+                    .isPresent();
+        }
 
         /**
          * Returns all status IDs that have disablePublicDisplay set to true.
