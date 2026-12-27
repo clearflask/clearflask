@@ -171,3 +171,11 @@ test('current license can be checked again', async () => {
   await click('Apply');
   expect(dispatcher.accountUpdateAdmin).toHaveBeenCalledWith({ accountUpdateAdmin: { applyLicenseKey: 'license' } });
 });
+
+test('balance is only overdue if there is a payment issue', () => {
+  render(Admin.SubscriptionStatus.Active, { accountReceivable: 16 });
+  expect(container.textContent).toContain('Due on next invoice:$16');
+  expect(container.textContent).not.toContain('Overdue');
+  render(Admin.SubscriptionStatus.ActivePaymentRetry, { accountReceivable: 16 });
+  expect(container.textContent).toContain('Overdue:$16');
+});

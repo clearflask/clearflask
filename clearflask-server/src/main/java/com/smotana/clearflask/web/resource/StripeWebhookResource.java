@@ -99,10 +99,20 @@ public class StripeWebhookResource {
         String body = readBody(req);
         String signature = req.getHeader("Stripe-Signature");
         if (signature == null) {
-            log.warn("Stripe webhook missing Stripe-Signature header");
+            if (LogUtil.rateLimitAllowLog("stripe-webhook-no-signature")) {
+                log.warn("Stripe webhook missing Stripe-Signature header");
+            }
             return Response.status(Response.Status.BAD_REQUEST).build();
         }
-        String secret = stripeBilling.webhookSecret();
+        String secret;
+        try {
+            secret = stripeBilling.webhookSecret();
+        } catch (ApiException ex) {
+            if (LogUtil.rateLimitAllowLog("stripe-webhook-no-secret")) {
+                log.warn("Stripe webhook cannot be verified", ex);
+            }
+            return Response.status(ex.getStatus()).build();
+        }
         Event event;
         try {
             // Webhook#constructEvent parses the body first, which until verified can be sent by anyone

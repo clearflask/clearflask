@@ -51,6 +51,9 @@ public class FakeStripe implements AutoCloseable {
     /** Error returned for {@link #failOn} instead of a server error */
     public volatile String failWith = null;
     public volatile int failStatus = 404;
+    /** Resuming leaves the subscription paused with an open invoice of this id */
+    public volatile String unpaidInvoiceOnResume = null;
+    public final Map<String, List<String>> attachedPaymentMethods = new ConcurrentHashMap<>();
 
     public FakeStripe() throws IOException {
         server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
@@ -176,6 +179,10 @@ public class FakeStripe implements AutoCloseable {
             if (!"paused".equals(sub.get("status").getAsString())) {
                 throw new IllegalStateException("Not paused");
             }
+            if (unpaidInvoiceOnResume != null) {
+                addInvoice(unpaidInvoiceOnResume, sub, "open");
+                return sub;
+            }
             sub.addProperty("status", "active");
             return sub;
         } else if (path.startsWith("/v1/invoices/") && id.equals("pay")) {
@@ -203,10 +210,20 @@ public class FakeStripe implements AutoCloseable {
                         .addProperty("id", params.get("items[0][price]"));
             }
             return sub;
+        } else if (path.startsWith("/v1/customers/") && id.equals("payment_methods")) {
+            return list(attachedPaymentMethods.getOrDefault(parts.get(parts.size() - 2), List.of()).stream().map(paymentMethodId -> {
+                JsonObject paymentMethod = new JsonObject();
+                paymentMethod.addProperty("id", paymentMethodId);
+                paymentMethod.addProperty("object", "payment_method");
+                return paymentMethod;
+            }).collect(Collectors.toList()));
         } else if (path.startsWith("/v1/customers/")) {
             JsonObject customer = customer(id);
             if (params.containsKey("balance")) {
                 customer.addProperty("balance", Long.parseLong(params.get("balance")));
+            }
+            if (params.containsKey("invoice_settings[default_payment_method]")) {
+                setPaymentMethod(id, params.get("invoice_settings[default_payment_method]"));
             }
             return customer;
         } else if (path.equals("/v1/prices")) {

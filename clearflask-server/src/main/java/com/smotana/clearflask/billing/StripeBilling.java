@@ -33,6 +33,7 @@ import com.stripe.model.SubscriptionItem;
 import com.stripe.model.checkout.Session;
 import com.stripe.net.RequestOptions;
 import com.stripe.param.CustomerCreateParams;
+import com.stripe.param.CustomerListPaymentMethodsParams;
 import com.stripe.param.CustomerUpdateParams;
 import com.stripe.param.PriceCreateParams;
 import com.stripe.param.PriceListParams;
@@ -367,7 +368,9 @@ public class StripeBilling extends ManagedService implements Billing {
                 String subId = session.getSubscription();
                 if (!Strings.isNullOrEmpty(subId)) {
                     Subscription createdSub = Subscription.retrieve(subId);
-                    String subPmId = createdSub.getDefaultPaymentMethod();
+                    // The success page of an ended subscription may be opened again. Setting its card would
+                    // look like the customer just added it, which starts a paused subscription.
+                    String subPmId = isEnded(createdSub) ? null : createdSub.getDefaultPaymentMethod();
                     Customer customer = Strings.isNullOrEmpty(subPmId) ? null : Customer.retrieve(customerId);
                     // The success page may be reloaded long after; keep a card chosen since then.
                     if (customer != null && (newlyLinked || !hasDefaultPaymentMethod(customer))) {
@@ -908,12 +911,24 @@ public class StripeBilling extends ManagedService implements Billing {
         }
     }
 
-    /** Whether the subscription has a payment method to charge, even if it is not being charged yet. */
+    /**
+     * Whether a customer with a live subscription has any payment method, even one that is not the default and
+     * so is not charged.
+     */
     public boolean hasPaymentMethod(String accountId) {
         AccountStore.Account a = requireAccount(accountId);
         try {
             Subscription sub = fetchSubSnapshot(a).sub;
-            return sub != null && findPaymentMethodId(a, sub).isPresent();
+            if (sub == null) {
+                return false;
+            }
+            if (findPaymentMethodId(a, sub).isPresent()) {
+                return true;
+            }
+            Customer customer = Customer.retrieve(a.getStripeCustomerId());
+            return !Strings.isNullOrEmpty(customer.getDefaultSource())
+                    || !customer.listPaymentMethods(CustomerListPaymentMethodsParams.builder().setLimit(1L).build())
+                    .getData().isEmpty();
         } catch (StripeException ex) {
             throw stripeError("hasPaymentMethod", accountId, ex);
         }
@@ -929,13 +944,15 @@ public class StripeBilling extends ManagedService implements Billing {
 
     private Subscription startAwaitingPayment(AccountStore.Account a, Subscription sub) throws StripeException {
         if (findPaymentMethodId(a, sub).isEmpty()) {
-            throw new ApiException(Response.Status.BAD_REQUEST, "Please add a payment method first");
+            throw new ApiException(Response.Status.BAD_REQUEST,
+                    "Please add a payment method first. If you already added one, make it your default payment method.");
         }
+        boolean isPaid = false;
         try {
             Invoice invoice = Strings.isNullOrEmpty(sub.getLatestInvoice()) ? null : Invoice.retrieve(sub.getLatestInvoice());
             if (invoice != null && "open".equals(invoice.getStatus())) {
                 // Also left by an earlier attempt to resume, resuming again would create another invoice
-                invoice.pay();
+                isPaid = "paid".equals(invoice.pay().getStatus());
                 sub = Subscription.retrieve(sub.getId());
             } else if ("paused".equals(sub.getStatus())) {
                 sub = sub.resume(SubscriptionResumeParams.builder()
@@ -953,6 +970,11 @@ public class StripeBilling extends ManagedService implements Billing {
                         "Your payment method could not be charged, please update it or pay the open invoice", ex);
             }
             throw ex;
+        }
+        if (!isPaid && isAwaitingPayment(sub)) {
+            // Stripe may accept the request and leave the invoice open
+            throw new ApiException(Response.Status.BAD_REQUEST,
+                    "Your payment has not gone through yet, please update your payment method or pay the open invoice");
         }
         log.info("Stripe: started subscription {} for account {}, status {}",
                 sub.getId(), a.getAccountId(), sub.getStatus());
@@ -1246,6 +1268,10 @@ public class StripeBilling extends ManagedService implements Billing {
         // Must not swallow a failure: once the account is deleted, nothing links to the
         // subscription anymore and it would keep charging the customer.
         cancelAllSubscriptionsOrFail(accountId);
+        if (SubscriptionStatus.ACTIVETRIAL.equals(a.getStatus())) {
+            // Otherwise the webhook of the cancellation sends an email about the end of the trial
+            accountStore.updateStatus(accountId, SubscriptionStatus.CANCELLED);
+        }
     }
 
     /* ============================ helpers ============================ */

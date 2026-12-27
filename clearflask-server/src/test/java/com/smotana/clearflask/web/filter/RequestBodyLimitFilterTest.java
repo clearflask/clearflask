@@ -32,6 +32,7 @@ import java.net.http.HttpResponse;
 import java.net.http.HttpResponse.BodyHandlers;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.*;
 
@@ -135,6 +136,16 @@ public class RequestBodyLimitFilterTest {
         for (boolean chunked : new boolean[]{false, true}) {
             assertResponse(200, String.valueOf(MAX - overhead), post("json", largest, chunked));
             assertTooLarge(post("json", tooLarge, chunked));
+        }
+    }
+
+    @Test
+    public void malformedJsonIsRefusedWithoutRepeatingIt() throws Exception {
+        for (String body : new String[]{"{\"" + "a".repeat(MAX / 2) + "\":", "{\"value\":\"a\"} {", "[]", "{\"value\":{}}"}) {
+            HttpResponse<String> response = post("json", body, false);
+            assertEquals(body, 400, response.statusCode());
+            assertTrue(response.body(), response.body().contains("Malformed JSON"));
+            assertFalse(response.body(), response.body().contains("aaaa"));
         }
     }
 

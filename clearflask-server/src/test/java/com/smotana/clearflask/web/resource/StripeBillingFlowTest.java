@@ -39,6 +39,7 @@ import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -443,6 +444,71 @@ public class StripeBillingFlowTest {
     }
 
     @Test(timeout = 30_000L)
+    public void paymentMethodThatIsNotDefaultIsFoundButNotCharged() throws Exception {
+        addAccount("cloud-monthly2", NOPAYMENTMETHOD, "cus_1");
+        stripe.addSubscription("sub_1", "cus_1", "acct", "cloud-monthly2", "paused", 1);
+        stripe.attachedPaymentMethods.put("cus_1", List.of("pm_1"));
+        assertTrue(stripeBilling.hasPaymentMethod("acct"));
+        assertStatus(Response.Status.BAD_REQUEST, () -> router.resumeSubscription("acct"));
+        assertTrue(stripe.requests("POST", "/v1/").isEmpty());
+
+        stripe.attachedPaymentMethods.clear();
+        assertFalse(stripeBilling.hasPaymentMethod("acct"));
+        stripe.customer("cus_1").addProperty("default_source", "card_1");
+        assertTrue(stripeBilling.hasPaymentMethod("acct"));
+    }
+
+    @Test(timeout = 30_000L)
+    public void reopenedCheckoutPageOnlySetsPaymentMethodOfLiveSubscription() throws Exception {
+        addAccount("cloud-monthly2", NOPAYMENTMETHOD, "cus_1");
+        JsonObject previous = stripe.addSubscription("sub_1", "cus_1", "acct", "cloud-monthly2", "canceled", 1);
+        previous.addProperty("default_payment_method", "pm_1");
+        stripe.addCompletedSession("cs_done", "cus_1", "sub_1", "acct");
+        JsonObject paused = stripe.addSubscription("sub_2", "cus_1", "acct", "cloud-monthly2", "paused", 2);
+
+        stripeBilling.finalizeCheckoutSession("cs_done");
+        assertTrue(stripe.requests("POST", "/v1/").isEmpty());
+        assertEquals("paused", paused.get("status").getAsString());
+
+        stripe.subscriptions.remove("sub_2");
+        previous.addProperty("status", "active");
+        stripeBilling.finalizeCheckoutSession("cs_done");
+        assertEquals("pm_1", stripe.requests("POST", "/v1/customers/cus_1").get(0).getParams()
+                .get("invoice_settings[default_payment_method]"));
+    }
+
+    @Test(timeout = 30_000L)
+    public void unpaidInvoiceAfterResumeIsReported() throws Exception {
+        addAccount("cloud-monthly2", NOPAYMENTMETHOD, "cus_1");
+        JsonObject sub = stripe.addSubscription("sub_1", "cus_1", "acct", "cloud-monthly2", "paused", 1);
+        stripe.setPaymentMethod("cus_1", "pm_1");
+        stripe.unpaidInvoiceOnResume = "in_1";
+        assertStatus(Response.Status.BAD_REQUEST, () -> router.resumeSubscription("acct"));
+
+        router.resumeSubscription("acct");
+        assertEquals("active", sub.get("status").getAsString());
+        assertEquals(1, stripe.requests("POST", "/v1/subscriptions/sub_1/resume").size());
+        assertEquals(1, stripe.requests("POST", "/v1/invoices/in_1/pay").size());
+    }
+
+    @Test(timeout = 30_000L)
+    public void closingTrialAccountSendsNoTrialEndedEmail() throws Exception {
+        when(accountStore.shouldSendTrialEndedNotification(anyString(), anyString())).thenReturn(true);
+        for (boolean isClosed : new boolean[]{true, false}) {
+            addAccount("cloud-monthly2", ACTIVETRIAL, "cus_1");
+            JsonObject sub = stripe.addSubscription("sub_1", "cus_1", "acct", "cloud-monthly2", "trialing", 1);
+            if (isClosed) {
+                router.closeAccount("acct");
+            } else {
+                sub.addProperty("status", "canceled");
+            }
+            assertEquals(200, deliver("customer.subscription.deleted", sub));
+            assertAccount("cloud-monthly2", CANCELLED);
+            verify(notifications, times(isClosed ? 0 : 1)).onTrialEnded(any(), anyBoolean());
+        }
+    }
+
+    @Test(timeout = 30_000L)
     public void openInvoiceIsPaidInsteadOfCreatingAnother() throws Exception {
         for (String status : new String[]{"paused", "incomplete"}) {
             addAccount("selfhost-monthly2", NOPAYMENTMETHOD, "cus_1");
@@ -506,12 +572,14 @@ public class StripeBillingFlowTest {
     @Test(timeout = 30_000L)
     public void unsignedBodyIsNotParsed() throws Exception {
         ServiceSecretStore secrets = mock(ServiceSecretStore.class);
-        when(secrets.get(anyString())).thenReturn(Optional.of("whsec_test"));
+        when(secrets.get(anyString())).thenReturn(Optional.empty(), Optional.of("whsec_test"));
         inject(stripeBilling, "serviceSecretStore", secrets);
         StripeBilling.Config config = mock(StripeBilling.Config.class);
         when(config.webhookToleranceSeconds()).thenReturn(300L);
         inject(webhook, "stripeConfig", config);
 
+        assertEquals(400, post("{}", null));
+        assertEquals(503, post("{}", "x"));
         for (String signature : new String[]{"x", "t=x", "t", "t=1,v1", "t=" + Instant.now().getEpochSecond() + ",v1=00"}) {
             assertEquals(signature, 401, post("{\"" + "a".repeat(10_000) + "\":", signature));
         }
