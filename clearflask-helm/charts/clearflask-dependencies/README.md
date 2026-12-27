@@ -99,7 +99,7 @@ helm install clearflask-deps . \
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
-| `networkPolicy.enabled` | Only allow the ClearFlask server to connect. `null` enables it on new installs and leaves existing releases as is | `null` |
+| `networkPolicy.enabled` | Only allow the ClearFlask server to connect. `null` enables it on new installs and leaves existing releases as is on `helm upgrade`; always enabled with `helm template` | `null` |
 | `networkPolicy.serverPodLabels` | Labels of the ClearFlask server pods | `app.kubernetes.io/name: clearflask`, `app.kubernetes.io/component: server` |
 | `networkPolicy.serverNamespaceLabels` | Labels of the server namespace, if different from this release | `{}` |
 | `networkPolicy.extraFrom` | Additional NetworkPolicy peers to allow | `[]` |
@@ -107,7 +107,7 @@ helm install clearflask-deps . \
 LocalStack has no authentication, so any pod that can reach it can read and modify all ClearFlask data. The policy only
 helps on clusters whose network plugin enforces NetworkPolicies.
 
-Releases installed before this option existed are not changed on upgrade. Turn it on with:
+Releases installed before this option existed are not changed by `helm upgrade`. Turn it on with:
 
 ```bash
 helm upgrade clearflask-deps . --reuse-values --set networkPolicy.enabled=true
@@ -115,6 +115,11 @@ helm upgrade clearflask-deps . --reuse-values --set networkPolicy.enabled=true
 
 Set `serverNamespaceLabels` first if ClearFlask runs in another namespace, `serverPodLabels` if it was installed with
 `nameOverride`, and `extraFrom` for any other client such as a backup job.
+
+Tools that render the chart with `helm template`, such as Argo CD or `helm template | kubectl apply`, always count as a
+new install, so updating the chart adds the policy to an existing deployment too. Before updating, set the values above
+if any of them applies to you, or set `networkPolicy.enabled=false` to keep the previous behavior. Otherwise ClearFlask
+can lose access to its database.
 
 ### ElasticSearch Configuration
 

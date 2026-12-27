@@ -112,7 +112,9 @@ elasticsearch:
 ## LocalStack has no authentication: without this policy, or on a cluster whose network plugin does not enforce
 ## policies, any pod in the cluster can read and modify all ClearFlask data.
 networkPolicy:
-  # true or false. When null, enabled on new installs and left as is on upgrades.
+  # true or false. When null, enabled on new installs and left as is on upgrades with "helm upgrade".
+  # Tools that render with "helm template", such as Argo CD, always count as a new install: with those, set this
+  # explicitly, or check the labels below before updating an existing install.
   enabled: null
 
   # Labels of the ClearFlask server pods. Adjust if the clearflask chart is installed with nameOverride.
