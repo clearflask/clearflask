@@ -86,6 +86,23 @@ describe('OAuth of an embedded portal', () => {
     unsubscribe();
   });
 
+  test('is checked when the user returns only while it is awaited', () => {
+    setFramed(true);
+    const onSuccess = jest.fn();
+    var isAwaiting = true;
+    const unsubscribe = flow.listenForSuccess(onSuccess, () => isAwaiting);
+    const comeBack = () => document.dispatchEvent(new Event('visibilitychange'));
+    comeBack();
+    expect(onSuccess).toHaveBeenCalledTimes(1);
+    isAwaiting = false;
+    comeBack();
+    expect(onSuccess).toHaveBeenCalledTimes(1);
+    isAwaiting = true;
+    unsubscribe();
+    comeBack();
+    expect(onSuccess).toHaveBeenCalledTimes(1);
+  });
+
   test('blocked storage does not break signing in', () => {
     jest.spyOn(console, 'log').mockImplementation(() => { });
     const blocked = () => { throw new Error('SecurityError'); };

@@ -188,6 +188,7 @@ export default class ServerAdmin {
           projectId,
           config: versionedConfigAdmin,
           user: loggedInUser,
+          browserPushPublicKey: bind.browserPushPublicKey,
         },
       };
       project.server.getStore().dispatch(action);
@@ -523,6 +524,7 @@ function reducerConfigs(state: StateConfigs = stateConfigsDefault, action: AllAc
               config: action.payload.config,
               user: action.payload.user,
               isExternal: false,
+              browserPushPublicKey: action.payload.browserPushPublicKey,
             },
           },
         },

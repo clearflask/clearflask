@@ -453,8 +453,8 @@ function reducerConf(state: StateConf = stateConfDefault, action: AllActions): S
   switch (action.type) {
     case Client.configBindSlugActionStatus.Pending:
     case Client.configAndUserBindSlugActionStatus.Pending:
-      // Binding again must not take down the page, with whatever was typed in it
-      if (state.conf) return state;
+      // Binding again must not take down the page or its login, with whatever was typed in it
+      if (state.conf || state.onboardBefore) return state;
       return {
         status: Status.PENDING,
         rejectionMessage: undefined,
@@ -483,7 +483,7 @@ function reducerConf(state: StateConf = stateConfDefault, action: AllActions): S
       };
     case Client.configBindSlugActionStatus.Rejected:
     case Client.configAndUserBindSlugActionStatus.Rejected:
-      if (state.conf) return state;
+      if (state.conf || state.onboardBefore) return state;
       return {
         status: Status.REJECTED,
         rejectionMessage: action.payload.userFacingMessage,
@@ -1610,7 +1610,11 @@ function reducerUsers(state: StateUsers = stateUsersDefault, action: AllActions)
     case Client.configAndUserBindSlugActionStatus.Rejected:
       return {
         ...state,
-        loggedIn: {
+        // Only an answer without a user means that the session ended
+        loggedIn: state.loggedIn.user ? {
+          ...state.loggedIn,
+          status: Status.FULFILLED,
+        } : {
           status: Status.REJECTED,
         },
       };

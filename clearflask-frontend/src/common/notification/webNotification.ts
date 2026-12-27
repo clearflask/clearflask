@@ -53,7 +53,8 @@ export default class WebNotification {
 
   /** Browsers have to subscribe with the key of the server that will send to them */
   setServerPublicKey(publicKey?: string) {
-    this.serverPublicKey = publicKey;
+    // Not every response carries the key
+    if (publicKey) this.serverPublicKey = publicKey;
   }
 
   getStatus(): Status {

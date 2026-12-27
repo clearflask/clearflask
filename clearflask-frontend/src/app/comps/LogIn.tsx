@@ -162,6 +162,14 @@ class LogIn extends Component<Props & ConnectProps & WithStyles<typeof styles, t
   });
   oauthListenerUnsubscribe: Unsubscribe | undefined;
 
+  componentDidUpdate(prevProps: Props & ConnectProps) {
+    if (!prevProps.loggedInUser && !!this.props.loggedInUser) {
+      this.oauthListenerUnsubscribe?.();
+      this.oauthListenerUnsubscribe = undefined;
+      if (this.state.awaitExternalBind) this.setState({ awaitExternalBind: undefined });
+    }
+  }
+
   componentWillUnmount() {
     this.oauthListenerUnsubscribe?.();
   }
@@ -763,7 +771,7 @@ class LogIn extends Component<Props & ConnectProps & WithStyles<typeof styles, t
           }));
         }
       }
-    });
+    }, () => !!this.state.awaitExternalBind && (!!this.props.open || !!this.props.inline));
   }
 
   onClickOauthNotif(oauthConfig: Client.NotificationMethodsOauth) {

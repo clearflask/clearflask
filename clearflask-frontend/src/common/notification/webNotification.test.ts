@@ -71,6 +71,12 @@ describe('key of the server', () => {
     expect(await setup(OTHER_KEY).renewIfKeyChanged()).toBe('"new"');
     expect(calls).toEqual(['unsubscribe', 'subscribe']);
   });
+  test('is not forgotten if a response does not carry it', async () => {
+    const webNotification = setup(KEY);
+    webNotification.setServerPublicKey(undefined);
+    expect(await webNotification.renewIfKeyChanged()).toBeUndefined();
+    expect(calls).toEqual([]);
+  });
   test('leaves a working or missing subscription alone', async () => {
     expect(await setup(KEY).renewIfKeyChanged()).toBeUndefined();
     expect(await setup().renewIfKeyChanged()).toBeUndefined();

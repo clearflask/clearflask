@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2019-2022 Matus Faro <matus@smotana.com>
 // SPDX-License-Identifier: Apache-2.0
 import { History, Location } from 'history';
-import React, { Component } from 'react';
+import React, { Component, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Provider } from 'react-redux';
 import { match } from 'react-router';
@@ -57,9 +57,17 @@ interface Props {
   history: History;
   location: Location;
 }
-const AppRoot = (props: React.HTMLAttributes<HTMLDivElement>) => {
+export const AppRoot = ({ isInsideContainer, ...props }: React.HTMLAttributes<HTMLDivElement> & { isInsideContainer?: boolean }) => {
   const { i18n } = useTranslation();
-  return <div dir={i18n.dir()} {...props} />;
+  const dir = i18n.dir();
+  // Menus and popovers are attached to the body
+  useEffect(() => {
+    if (isInsideContainer || windowIso.isSsr) return;
+    const root = windowIso.document.documentElement;
+    root.dir = dir;
+    return () => root.removeAttribute('dir');
+  }, [dir, isInsideContainer]);
+  return <div dir={dir} {...props} />;
 };
 
 class App extends Component<Props> {
@@ -171,6 +179,8 @@ class App extends Component<Props> {
       }
     }
 
+    // The dashboard has already set the key for its previews
+    if (this.props.isInsideContainer || !browserPushPublicKey) return;
     WebNotification.getInstance().setServerPublicKey(browserPushPublicKey);
     if (!!result?.user?.browserPush) {
       const newBrowserPushToken = await WebNotification.getInstance().renewIfKeyChanged();
@@ -229,6 +239,7 @@ class App extends Component<Props> {
           <AppRoot
             key={appRootId}
             id={appRootId}
+            isInsideContainer={this.props.isInsideContainer}
             style={{
               flexGrow: 1,
               display: 'flex',

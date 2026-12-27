@@ -1634,6 +1634,9 @@ components:
                   $ref: 'api-project.yaml#/components/schemas/VersionedConfigAdmin'
                 user:
                   $ref: 'api-user.yaml#/components/schemas/UserMeWithBalance'
+                browserPushPublicKey:
+                  description: Key browsers have to subscribe with to receive notifications from this server
+                  type: string
 /project/{projectId}/admin:
   delete:
     operationId: projectDeleteAdmin

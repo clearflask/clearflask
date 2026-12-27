@@ -311,7 +311,8 @@ export class OAuthFlow {
     return oAuthToken;
   }
 
-  listenForSuccess(onSuccess: () => void): Unsubscribe {
+  /** @param isAwaiting whether it is still worth checking when the user returns to an embedded page */
+  listenForSuccess(onSuccess: () => void, isAwaiting?: () => boolean): Unsubscribe {
     if (windowIso.isSsr) return () => { };
 
     // This is one of those funny JS cases where you can have a circular reference of variables (listener and unsubscribe)
@@ -331,7 +332,7 @@ export class OAuthFlow {
     }
     // Some providers cut the connection between the popup and its opener, check again once the user is back
     const visibilityListener = () => {
-      if (!windowIso.isSsr && windowIso.document.visibilityState === 'visible') onSuccess();
+      if (!windowIso.isSsr && windowIso.document.visibilityState === 'visible' && isAwaiting?.()) onSuccess();
     }
     const unsubscribe = () => {
       if (windowIso.isSsr) return;

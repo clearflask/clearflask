@@ -789,7 +789,8 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         return new NewProjectResult(
                 projectId,
                 project.getVersionedConfigAdmin(),
-                accountUser.toUserMeWithBalance(project.getIntercomEmailToIdentityFun(), sanitizer));
+                accountUser.toUserMeWithBalance(project.getIntercomEmailToIdentityFun(), sanitizer),
+                browserPushService.getPublicKey().orElse(null));
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN})

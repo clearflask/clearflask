@@ -62,8 +62,24 @@ test('binding again keeps the page and the signed in user', () => {
   expect(state.users.loggedIn.user?.userId).toBe('a');
   apply(Client.configAndUserBindSlugActionStatus.Rejected, {}, {});
   expect(state.conf.conf).toBeDefined();
+  expect(state.users.loggedIn).toEqual({ status: Status.FULFILLED, user: { userId: 'a' } });
+  [Client.userBindActionStatus, Client.userBindSlugActionStatus].forEach(bindStatus => {
+    apply(bindStatus.Pending, {});
+    apply(bindStatus.Rejected, {}, {});
+    expect(state.users.loggedIn).toEqual({ status: Status.FULFILLED, user: { userId: 'a' } });
+  });
   apply(Client.configAndUserBindSlugActionStatus.Fulfilled, {}, { ...bind, user: undefined });
   expect(state.users.loggedIn).toEqual({ status: Status.FULFILLED });
+});
+
+test('binding again keeps the login of a private project', () => {
+  const onboardBefore = { visibility: Client.OnboardingVisibilityEnum.Private };
+  apply(Client.configBindSlugActionStatus.Fulfilled, {}, { onboardBefore });
+  apply(Client.configAndUserBindSlugActionStatus.Pending, {});
+  expect(state.conf.onboardBefore).toEqual(onboardBefore);
+  apply(Client.configAndUserBindSlugActionStatus.Rejected, {}, {});
+  expect(state.conf.onboardBefore).toEqual(onboardBefore);
+  expect(state.users.loggedIn).toEqual({ status: Status.REJECTED });
 });
 
 describe('post searches', () => {
