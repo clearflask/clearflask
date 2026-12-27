@@ -13,6 +13,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonSyntaxException;
+import com.jayway.jsonpath.InvalidPathException;
 import com.jayway.jsonpath.JsonPathException;
 import com.smotana.clearflask.store.impl.DynamoElasticUserStore;
 import com.smotana.clearflask.web.ApiException;
@@ -155,6 +156,11 @@ public class OAuthUtil {
                 boolean emailVerified = emailOpt.isPresent()
                         && isEmailVerified(emailUrlOpt.orElse(userProfileUrl), emailJsonPathOpt.get(), emailResponse);
                 return Optional.of(new OAuthResult(guidOpt.get(), nameOpt, emailOpt, emailVerified));
+            } catch (InvalidPathException ex) {
+                if (LogUtil.rateLimitAllowLog("oauth-invalid-jsonpath-" + projectId)) {
+                    log.warn("OAuth provider has an invalid path configured, projectId {}: {}", projectId, ex.getMessage());
+                }
+                return Optional.empty();
             } catch (JsonPathException ex) {
                 log.debug("OAuth provider failed parsing profile, projectId {} url {}",
                         projectId, reqProfile.getURI(), ex);

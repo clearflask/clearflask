@@ -6,6 +6,7 @@ import com.github.rholder.retry.RetryException;
 import com.github.rholder.retry.RetryerBuilder;
 import com.github.rholder.retry.StopStrategies;
 import com.github.rholder.retry.WaitStrategies;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Charsets;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
@@ -47,6 +48,7 @@ import com.smotana.clearflask.store.impl.DynamoElasticUserStore;
 import com.smotana.clearflask.store.mysql.DefaultMysqlProvider;
 import com.smotana.clearflask.util.DateUtil;
 import com.smotana.clearflask.util.Extern;
+import com.smotana.clearflask.util.JsonPathUtil;
 import com.smotana.clearflask.util.OutboundUrlGuard;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
@@ -1036,19 +1038,25 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
 
     /**
      * URLs in project config that the server itself will request later (the authorize URL is only ever visited by
-     * the browser). Checked on save so admins get immediate feedback; the request path enforces the same policy
-     * again at connection time.
+     * the browser), and paths evaluated on their responses. Checked on save so admins get immediate feedback; the
+     * request path enforces the same policy again at connection time.
      * <p>
      * Only providers that are new or whose URLs changed are checked. Configs saved before this validation existed
      * may hold providers that would not pass it (half-filled custom providers, placeholder URLs); failing every
      * unrelated settings save until those are cleaned up would lock admins out of their own settings. Empty URLs are
      * skipped for the same reason: a provider is commonly saved before all of its fields are filled in.
      */
-    private void validateOutboundUrls(Optional<ConfigAdmin> configPrevious, ConfigAdmin configAdmin) {
+    @VisibleForTesting
+    void validateOutboundUrls(Optional<ConfigAdmin> configPrevious, ConfigAdmin configAdmin) {
         ImmutableSet<NotificationMethodsOauth> previousOauths = configPrevious
                 .map(ProjectResource::getOauthProviders)
                 .orElse(ImmutableSet.of());
         for (NotificationMethodsOauth oauth : getOauthProviders(configAdmin)) {
+            if (previousOauths.stream().noneMatch(previous -> sameJsonPaths(previous, oauth))) {
+                validateJsonPathIfPresent(oauth.getGuidJsonPath(), "OAuth GUID path");
+                validateJsonPathIfPresent(oauth.getNameJsonPath(), "OAuth name path");
+                validateJsonPathIfPresent(oauth.getEmailJsonPath(), "OAuth email path");
+            }
             if (previousOauths.stream().anyMatch(previous -> sameOutboundUrls(previous, oauth))) {
                 continue;
             }
@@ -1062,6 +1070,18 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         if (!Strings.isNullOrEmpty(url)) {
             outboundUrlGuard.validate(url, what);
         }
+    }
+
+    private void validateJsonPathIfPresent(String jsonPath, String what) {
+        if (!Strings.isNullOrEmpty(jsonPath) && !JsonPathUtil.isSupported(jsonPath)) {
+            throw new ApiException(Response.Status.BAD_REQUEST, what + " is not supported, use only property names, indexes and simple comparisons");
+        }
+    }
+
+    private static boolean sameJsonPaths(NotificationMethodsOauth a, NotificationMethodsOauth b) {
+        return Objects.equals(a.getGuidJsonPath(), b.getGuidJsonPath())
+                && Objects.equals(a.getNameJsonPath(), b.getNameJsonPath())
+                && Objects.equals(a.getEmailJsonPath(), b.getEmailJsonPath());
     }
 
     private static boolean sameOutboundUrls(NotificationMethodsOauth a, NotificationMethodsOauth b) {

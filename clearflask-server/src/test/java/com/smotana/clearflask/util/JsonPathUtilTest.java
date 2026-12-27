@@ -3,12 +3,16 @@
 package com.smotana.clearflask.util;
 
 import lombok.extern.slf4j.Slf4j;
+import com.google.common.collect.ImmutableList;
+import com.jayway.jsonpath.JsonPathException;
 import org.junit.Test;
 
 import java.util.Optional;
 
 import static com.smotana.clearflask.util.JsonPathUtil.findFirstAsString;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.fail;
 
 @Slf4j
 public class JsonPathUtilTest {
@@ -91,5 +95,74 @@ public class JsonPathUtilTest {
                 "  }\n" +
                 "]\n";
         assertEquals(Optional.of("octocat@github.com"), findFirstAsString("[?(@.verified == true)][?(@.primary == true)].email", input2));
+    }
+
+    @Test(timeout = 10_000L)
+    public void supportsCommonPaths() {
+        String input = "{\"id\":12345678901,\"email\":\"a@example.com\",\"data\":[{\"id\":\"7\",\"email\":\"b@example.com\"},{\"id\":\"8\"}],"
+                + "\"handle~\":{\"emailAddress\":\"c@example.com\"},\"@type\":\"user\",\"user-info\":{\"full name\":\"Ann\"}}";
+        assertEquals(Optional.of("12345678901"), findFirstAsString("id", input));
+        assertEquals(Optional.of("12345678901"), findFirstAsString(" $.id ", input));
+        assertEquals(Optional.of("a@example.com"), findFirstAsString("$.email", input));
+        assertEquals(Optional.of("a@example.com"), findFirstAsString("$['email']", input));
+        assertEquals(Optional.of("b@example.com"), findFirstAsString("data[0].email", input));
+        assertEquals(Optional.of("8"), findFirstAsString("data[-1].id", input));
+        assertEquals(Optional.of("8"), findFirstAsString("data[-1:].id", input));
+        assertEquals(Optional.of("7"), findFirstAsString("$.data[*].id", input));
+        assertEquals(Optional.of("8"), findFirstAsString("$.data[?(@.id == '8' && @.id != \"7\")].id", input));
+        assertEquals(Optional.of("7"), findFirstAsString("$.data[?(@.email)].id", input));
+        assertEquals(Optional.of("c@example.com"), findFirstAsString("$.['handle~'].emailAddress", input));
+        assertEquals(Optional.of("c@example.com"), findFirstAsString("$..emailAddress", input));
+        assertEquals(Optional.of("user"), findFirstAsString("$.@type", input));
+        assertEquals(Optional.of("Ann"), findFirstAsString("user-info[\"full name\"]", input));
+        assertEquals(Optional.empty(), findFirstAsString("missing.path", input));
+    }
+
+    @Test(timeout = 10_000L)
+    public void rejectsExpensivePaths() {
+        String input = "{\"a\":[{\"v\":\"" + "a".repeat(100_000) + "\"}]}";
+        for (String path : ImmutableList.of(
+                "$.a[?(@.v =~ /.*.*.*.*x/)]",
+                "$.a[?(@.v=~/(a+)+\\1b/)].v",
+                "$.a[?(@['v'] =~ /.*.*.*.*x/)]",
+                "$.a[?(@.v == 'x' || @.v =~ /.*.*.*.*x/)]",
+                "$.a[?(/.*.*.*.*x/ =~ @.v)]",
+                "$.a[?(!(@.v =~ /.*.*.*.*x/))]",
+                "$.a[?(@.v == $..*..*)]",
+                "$..*..*..*",
+                "$..a..v",
+                "$.a[0,0][0,0]",
+                "$['a','a']['v','v']",
+                "$.a.length()",
+                "$.concat($..*, $..*)",
+                "$.a[?]",
+                "",
+                "a".repeat(1000))) {
+            assertFalse(path, JsonPathUtil.isSupported(path));
+            try {
+                findFirstAsString(path, input);
+                fail("Expected path to be rejected: " + path);
+            } catch (JsonPathException ex) {
+                // Expected
+            }
+        }
+    }
+
+    @Test(timeout = 10_000L)
+    public void boundsEvaluationOfHostileDocuments() {
+        String key = "k".repeat(500_000);
+        try {
+            findFirstAsString("$..x", "{\"" + key + "\":[" + "[],".repeat(150_000) + "[]]}");
+            fail("Expected document to be rejected");
+        } catch (JsonPathException ex) {
+            // Expected
+        }
+        assertEquals(Optional.empty(), findFirstAsString("$..*.*.*", "[" + "[],".repeat(300_000) + "[]]"));
+        try {
+            findFirstAsString("$..*", "[".repeat(1_000_000));
+            fail("Expected document to be rejected");
+        } catch (JsonPathException ex) {
+            // Expected
+        }
     }
 }
