@@ -80,6 +80,9 @@ import java.util.Optional;
 public class UserResource extends AbstractResource implements UserApi, UserAdminApi {
 
     public interface Config {
+        /**
+         * Must not exceed DynamoProjectStore.Config.slugReserveAfterMigration
+         */
         @DefaultValue("P300D")
         Duration sessionExpiry();
 

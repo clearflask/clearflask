@@ -21,6 +21,9 @@ import com.google.inject.Singleton;
 import com.kik.config.ice.ConfigSystem;
 import com.kik.config.ice.annotations.DefaultValue;
 import com.smotana.clearflask.api.model.*;
+import com.smotana.clearflask.core.ServiceInjector.Environment;
+import com.smotana.clearflask.store.CertStore.KeypairModel;
+import com.smotana.clearflask.store.CertStore.KeypairModel.KeypairType;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.ProjectStore.WebhookListener.ResourceType;
 import com.smotana.clearflask.store.VoteStore.VoteValue;
@@ -40,9 +43,12 @@ import javax.ws.rs.core.Response;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -57,6 +63,9 @@ import static com.smotana.clearflask.util.ProjectUpgraderImpl.PROJECT_VERSION_LA
 @Singleton
 public class DynamoProjectStore implements ProjectStore {
 
+    private static final String SLUG_TAKEN_MESSAGE = "Slug is already taken, please choose another.";
+    private static final String PROJECT_MODIFIED_MESSAGE = "Project was modified by someone else while you were editing. Cannot merge changes.";
+
     public interface Config {
         @DefaultValue("true")
         boolean enableSlugCacheRead();
@@ -65,11 +74,18 @@ public class DynamoProjectStore implements ProjectStore {
         Duration slugCacheExpireAfterWrite();
 
         /**
-         * During slug migration, how long to keep the old slug before releasing.
+         * During slug migration, how long the old slug keeps leading to the project.
          * If changed, update documentation including in api-project.yaml.
          */
         @DefaultValue("P1D")
         Duration slugExpireAfterMigration();
+
+        /**
+         * How long after slugExpireAfterMigration the old slug cannot be claimed by another account.
+         * Must outlast UserResource.Config.sessionExpiry, browsers still hold sessions for that hostname.
+         */
+        @DefaultValue("P310D")
+        Duration slugReserveAfterMigration();
 
         @DefaultValue("true")
         boolean enableConfigCacheRead();
@@ -88,6 +104,8 @@ public class DynamoProjectStore implements ProjectStore {
     private Config config;
     @Inject
     private Application.Config configApp;
+    @Inject
+    private Environment env;
     @Inject
     private AmazonDynamoDB dynamo;
     @Inject
@@ -113,9 +131,11 @@ public class DynamoProjectStore implements ProjectStore {
     private IndexSchema<ProjectModel> projectShardedSchema;
     private TableSchema<SlugModel> slugSchema;
     private IndexSchema<SlugModel> slugByProjectSchema;
+    private TableSchema<ReleasedDomainModel> releasedDomainSchema;
+    private TableSchema<KeypairModel> keypairSchema;
     private TableSchema<InvitationModel> invitationSchema;
     private IndexSchema<InvitationModel> invitationByProjectSchema;
-    private Cache<String, Optional<String>> slugCache;
+    private Cache<String, Optional<SlugModel>> slugCache;
     private Cache<String, Optional<Project>> projectCache;
 
     @Inject
@@ -131,39 +151,135 @@ public class DynamoProjectStore implements ProjectStore {
         projectShardedSchema = singleTable.parseGlobalSecondaryIndexSchema(2, ProjectModel.class);
         slugSchema = singleTable.parseTableSchema(SlugModel.class);
         slugByProjectSchema = singleTable.parseGlobalSecondaryIndexSchema(2, SlugModel.class);
+        releasedDomainSchema = singleTable.parseTableSchema(ReleasedDomainModel.class);
+        keypairSchema = singleTable.parseTableSchema(KeypairModel.class);
         invitationSchema = singleTable.parseTableSchema(InvitationModel.class);
         invitationByProjectSchema = singleTable.parseGlobalSecondaryIndexSchema(1, InvitationModel.class);
     }
 
     @Extern
     @Override
-    public Optional<Project> getProjectBySlug(String slug, boolean useCache) {
-        // A subdomain belongs to the project owning the bare slug. It must take precedence, otherwise
-        // a project with a custom domain set to that hostname would shadow it.
-        if (slug.endsWith("." + configApp.domain())) {
-            Optional<String> projectIdOpt = getProjectIdByExactSlug(slug.substring(0, slug.indexOf('.')), useCache);
-            if (projectIdOpt.isPresent()) {
-                return getProject(projectIdOpt.get(), useCache);
-            }
+    public Optional<Project> getProjectBySlug(String slugRaw, boolean useCache) {
+        // A trailing dot and letter case do not change which host a hostname refers to
+        String slug = (slugRaw.endsWith(".") ? slugRaw.substring(0, slugRaw.length() - 1) : slugRaw).toLowerCase(Locale.ROOT);
+        Optional<String> subdomainOpt = slug.endsWith("." + configApp.domain())
+                ? Optional.of(slug.substring(0, slug.indexOf('.')))
+                : Optional.empty();
+
+        Optional<SlugModel> slugModelOpt;
+        if (env.isSelfHostLike()) {
+            // Custom domains are commonly under the install's own domain
+            slugModelOpt = getSlugModel(slug, useCache)
+                    .filter(DynamoProjectStore::isResolving)
+                    .or(() -> subdomainOpt.flatMap(subdomain -> getSlugModel(subdomain, useCache)));
+        } else {
+            // A subdomain belongs to the project owning the bare slug. It must take precedence, otherwise
+            // a project with a custom domain set to that hostname would shadow it.
+            slugModelOpt = subdomainOpt.flatMap(subdomain -> getSlugModel(subdomain, useCache))
+                    .or(() -> getSlugModel(slug, useCache));
         }
-        return getProjectIdByExactSlug(slug, useCache)
-                .flatMap(projectId -> getProject(projectId, useCache));
+        return slugModelOpt
+                .filter(DynamoProjectStore::isResolving)
+                .flatMap(slugModel -> getProject(slugModel.getProjectId(), useCache));
     }
 
-    private Optional<String> getProjectIdByExactSlug(String slug, boolean useCache) {
+    private Optional<SlugModel> getSlugModel(String slug, boolean useCache) {
         if (config.enableSlugCacheRead() && useCache) {
-            Optional<String> projectIdCachedOpt = slugCache.getIfPresent(slug);
+            Optional<SlugModel> slugModelCachedOpt = slugCache.getIfPresent(slug);
             //noinspection OptionalAssignedToNull
-            if (projectIdCachedOpt != null) {
-                return projectIdCachedOpt;
+            if (slugModelCachedOpt != null) {
+                return slugModelCachedOpt;
             }
         }
-        Optional<String> projectIdOpt = Optional.ofNullable(slugSchema.fromItem(slugSchema.table()
-                        .getItem(new GetItemSpec().withPrimaryKey(slugSchema
-                                .primaryKey(Map.of("slug", slug))))))
-                .map(SlugModel::getProjectId);
-        slugCache.put(slug, projectIdOpt);
-        return projectIdOpt;
+        Optional<SlugModel> slugModelOpt = Optional.ofNullable(slugSchema.fromItem(slugSchema.table()
+                .getItem(new GetItemSpec()
+                        .withConsistentRead(!useCache)
+                        .withPrimaryKey(slugSchema
+                                .primaryKey(Map.of("slug", slug))))));
+        slugCache.put(slug, slugModelOpt);
+        return slugModelOpt;
+    }
+
+    private static boolean isResolving(SlugModel slugModel) {
+        return !isPast(slugModel.getResolveUntilEpochSec() != null
+                ? slugModel.getResolveUntilEpochSec()
+                : slugModel.getTtlInEpochSec());
+    }
+
+    private static boolean isPast(Long epochSec) {
+        return epochSec != null && epochSec <= Instant.now().getEpochSecond();
+    }
+
+    /**
+     * Slugs cannot contain a dot
+     */
+    private static boolean isCustomDomain(String slug) {
+        return slug.indexOf('.') != -1;
+    }
+
+    /**
+     * Prepares claiming a slug or custom domain for a project. Throws if the account is not entitled to it.
+     */
+    private Put claimSlug(String slug, String projectId, String accountId, boolean isSuperAdmin, String takenMessage) {
+        Optional<SlugModel> existingOpt = getSlugModel(slug, false);
+
+        ImmutableMap.Builder<String, String> nameMap = ImmutableMap.<String, String>builder()
+                .put("#partitionKey", slugSchema.partitionKeyName())
+                .put("#projectId", "projectId");
+        ImmutableMap.Builder<String, AttributeValue> valMap = ImmutableMap.<String, AttributeValue>builder()
+                .put(":projectId", new AttributeValue(projectId));
+        // Allow changing your mind and rollback slug if slug still exists part of migration
+        String condition = "attribute_not_exists(#partitionKey) OR #projectId = :projectId";
+
+        if (!existingOpt.map(SlugModel::getProjectId).filter(projectId::equals).isPresent()) {
+            if (existingOpt.isPresent()) {
+                SlugModel existing = existingOpt.get();
+                if (isResolving(existing) || !canTakeOver(existing, accountId, isSuperAdmin)) {
+                    throw new ApiException(Response.Status.CONFLICT, takenMessage);
+                }
+                condition += " OR (#projectId = :releasedProjectId AND #ttl = :releasedTtl)";
+                nameMap.put("#ttl", "ttlInEpochSec");
+                valMap.put(":releasedProjectId", new AttributeValue(existing.getProjectId()));
+                valMap.put(":releasedTtl", new AttributeValue().withN(existing.getTtlInEpochSec().toString()));
+            }
+            if (isCustomDomain(slug) && isDomainUsedByAnotherAccount(slug, accountId)) {
+                sanitizer.domainOwnership(slug, accountId, isSuperAdmin);
+            }
+        }
+
+        return new Put()
+                .withTableName(slugSchema.tableName())
+                .withItem(slugSchema.toAttrMap(new SlugModel(slug, projectId, null, null)))
+                .withConditionExpression(condition)
+                .withExpressionAttributeNames(nameMap.build())
+                .withExpressionAttributeValues(valMap.build());
+    }
+
+    private boolean canTakeOver(SlugModel released, String accountId, boolean isSuperAdmin) {
+        return isPast(released.getTtlInEpochSec())
+                || isSuperAdmin
+                || env.isSelfHostLike()
+                // Ownership of a custom domain can be proven instead
+                || isCustomDomain(released.getSlug())
+                || getProject(released.getProjectId(), false)
+                .map(Project::getAccountId)
+                .map(accountId::equals)
+                .orElse(true);
+    }
+
+    private boolean isDomainUsedByAnotherAccount(String domain, String accountId) {
+        Optional<ReleasedDomainModel> releasedDomainOpt = Optional.ofNullable(releasedDomainSchema.fromItem(releasedDomainSchema.table()
+                .getItem(new GetItemSpec()
+                        .withConsistentRead(true)
+                        .withPrimaryKey(releasedDomainSchema.primaryKey(Map.of("domain", domain))))));
+        if (releasedDomainOpt.isPresent()) {
+            return !releasedDomainOpt.get().getAccountId().equals(accountId);
+        }
+        // Domains released before we started keeping track have only their certificate's keypair left behind
+        return keypairSchema.table().getItem(new GetItemSpec()
+                .withPrimaryKey(keypairSchema.primaryKey(Map.of(
+                        "id", domain,
+                        "type", KeypairType.CERT)))) != null;
     }
 
     @Extern
@@ -178,6 +294,7 @@ public class DynamoProjectStore implements ProjectStore {
         }
         Optional<Project> projectOpt = Optional.ofNullable(projectSchema.fromItem(projectSchema.table()
                         .getItem(new GetItemSpec()
+                                .withConsistentRead(!useCache)
                                 .withPrimaryKey(projectSchema
                                         .primaryKey(Map.of("projectId", projectId))))))
                 .map(this::getProjectWithUpgrade);
@@ -261,42 +378,29 @@ public class DynamoProjectStore implements ProjectStore {
                 ImmutableSet.of(),
                 gson.toJson(versionedConfigAdmin.getConfig()),
                 PROJECT_VERSION_LATEST);
+        String takenMessage = "Project name, slug or domain already taken, please choose another.";
         try {
             ImmutableList.Builder<TransactWriteItem> transactionsBuilder = ImmutableList.<TransactWriteItem>builder()
-                    .add(new TransactWriteItem().withPut(new Put()
-                            .withTableName(slugSchema.tableName())
-                            .withItem(slugSchema.toAttrMap(new SlugModel(
-                                    subdomain,
-                                    projectId,
-                                    null)))
-                            .withConditionExpression("attribute_not_exists(#partitionKey)")
-                            .withExpressionAttributeNames(ImmutableMap.of("#partitionKey", slugSchema.partitionKeyName()))))
+                    .add(new TransactWriteItem().withPut(claimSlug(subdomain, projectId, accountId, false, takenMessage)))
                     .add(new TransactWriteItem().withPut(new Put()
                             .withTableName(projectSchema.tableName())
                             .withItem(projectSchema.toAttrMap(projectModel))
                             .withConditionExpression("attribute_not_exists(#partitionKey)")
                             .withExpressionAttributeNames(ImmutableMap.of("#partitionKey", projectSchema.partitionKeyName()))));
             domainOpt.ifPresent(domain -> transactionsBuilder
-                    .add(new TransactWriteItem().withPut(new Put()
-                            .withTableName(slugSchema.tableName())
-                            .withItem(slugSchema.toAttrMap(new SlugModel(
-                                    domain,
-                                    projectId,
-                                    null)))
-                            .withConditionExpression("attribute_not_exists(#partitionKey)")
-                            .withExpressionAttributeNames(ImmutableMap.of("#partitionKey", slugSchema.partitionKeyName())))));
+                    .add(new TransactWriteItem().withPut(claimSlug(domain, projectId, accountId, false, takenMessage))));
             dynamo.transactWriteItems(new TransactWriteItemsRequest().withTransactItems(
                     transactionsBuilder.build()));
         } catch (TransactionCanceledException ex) {
             if (ex.getCancellationReasons().stream().map(CancellationReason::getCode).anyMatch("ConditionalCheckFailed"::equals)) {
-                throw new ApiException(Response.Status.CONFLICT, "Project name, slug or domain already taken, please choose another.", ex);
+                throw new ApiException(Response.Status.CONFLICT, takenMessage, ex);
             }
             throw ex;
         }
         ProjectImpl project = new ProjectImpl(projectModel);
         projectCache.put(projectId, Optional.of(project));
-        slugCache.put(subdomain, Optional.of(projectId));
-        domainOpt.ifPresent(domain -> slugCache.put(domain, Optional.of(projectId)));
+        slugCache.invalidate(subdomain);
+        domainOpt.ifPresent(slugCache::invalidate);
         return project;
     }
 
@@ -305,122 +409,120 @@ public class DynamoProjectStore implements ProjectStore {
         Project project = getProject(projectId, false)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
 
-        ImmutableMap.Builder<String, String> slugsToChangeBuilder = ImmutableMap.builder();
+        if (previousVersionOpt.isPresent() && !previousVersionOpt.get().equals(project.getVersion())) {
+            throw new ApiException(Response.Status.CONFLICT, PROJECT_MODIFIED_MESSAGE);
+        }
+
+        Set<String> slugsToClaim = new LinkedHashSet<>();
+        Set<String> slugsToRelease = new LinkedHashSet<>();
 
         Optional<String> domainPreviousOpt = Optional.ofNullable(Strings.emptyToNull(project.getVersionedConfigAdmin().getConfig().getDomain()));
         Optional<String> domainOpt = Optional.ofNullable(Strings.emptyToNull(versionedConfigAdmin.getConfig().getDomain()));
         if (!domainOpt.equals(domainPreviousOpt)) {
             domainOpt.ifPresent(domain -> sanitizer.domain(domain, isSuperAdmin));
-            slugsToChangeBuilder.put(domainPreviousOpt.orElse(""), domainOpt.orElse(""));
+            domainOpt.ifPresent(slugsToClaim::add);
+            domainPreviousOpt.ifPresent(slugsToRelease::add);
         }
 
         String subdomainPrevious = project.getVersionedConfigAdmin().getConfig().getSlug();
         String subdomain = versionedConfigAdmin.getConfig().getSlug();
         if (!subdomain.equals(subdomainPrevious)) {
             sanitizer.subdomain(subdomain, isSuperAdmin);
-            slugsToChangeBuilder.put(subdomainPrevious, subdomain);
+            slugsToClaim.add(subdomain);
+            slugsToRelease.add(subdomainPrevious);
         }
 
-        ImmutableMap<String, String> slugsToChange = slugsToChangeBuilder.build();
+        slugsToRelease.remove(subdomain);
+        domainOpt.ifPresent(slugsToRelease::remove);
+        // Never write over a hostname that already belongs to another project
+        slugsToRelease.removeIf(slug -> getSlugModel(slug, false)
+                .filter(slugModel -> !projectId.equals(slugModel.getProjectId()))
+                .isPresent());
 
-        slugsToChange.forEach((slugFrom, slugTo) -> {
-            if (LogUtil.rateLimitAllowLog("projectStore-slugChange")) {
-                log.info("Project {} changing slug from '{}' to '{}'", projectId, slugFrom, slugTo);
-            }
-            if (Strings.isNullOrEmpty(slugTo)) {
-                return;
-            }
-            try {
-                slugSchema.table().putItem(new PutItemSpec()
-                        .withItem(slugSchema.toItem(new SlugModel(slugTo, projectId, null)))
-                        // Allow changing your mind and rollback slug if slug still exists part of migration
-                        .withConditionExpression("attribute_not_exists(#partitionKey) OR (attribute_exists(#partitionKey) AND #projectId = :projectId)")
-                        .withNameMap(Map.of(
-                                "#partitionKey", slugSchema.partitionKeyName(),
-                                "#projectId", "projectId"))
-                        .withValueMap(Map.of(
-                                ":projectId", projectId)));
-                slugCache.invalidate(slugTo);
-            } catch (ConditionalCheckFailedException ex) {
-                throw new ApiException(Response.Status.CONFLICT, "Slug is already taken, please choose another.", ex);
+        if ((!slugsToClaim.isEmpty() || !slugsToRelease.isEmpty()) && LogUtil.rateLimitAllowLog("projectStore-slugChange")) {
+            log.info("Project {} changing slug from '{}' to '{}'", projectId, slugsToRelease, slugsToClaim);
+        }
+
+        ImmutableList.Builder<TransactWriteItem> transactionsBuilder = ImmutableList.builder();
+        // Claims go first, cancellation reasons are matched by index below
+        slugsToClaim.forEach(slug -> transactionsBuilder.add(new TransactWriteItem()
+                .withPut(claimSlug(slug, projectId, project.getAccountId(), isSuperAdmin, SLUG_TAKEN_MESSAGE))));
+
+        HashMap<String, String> nameMap = Maps.newHashMap();
+        HashMap<String, Object> valMap = Maps.newHashMap();
+        List<String> setUpdates = Lists.newArrayList();
+        String conditionExpression = "attribute_exists(#partitionKey)";
+
+        nameMap.put("#partitionKey", projectSchema.partitionKeyName());
+
+        nameMap.put("#configJson", "configJson");
+        valMap.put(":configJson", gson.toJson(versionedConfigAdmin.getConfig()));
+        setUpdates.add("#configJson = :configJson");
+
+        nameMap.put("#version", "version");
+        valMap.put(":version", versionedConfigAdmin.getVersion());
+        setUpdates.add("#version = :version");
+
+        nameMap.put("#schemaVersion", "schemaVersion");
+        valMap.put(":schemaVersion", versionedConfigAdmin.getConfig().getSchemaVersion());
+        setUpdates.add("#schemaVersion = :schemaVersion");
+
+        // Slug changes are derived from the project as read above, so it must not have changed since
+        if (previousVersionOpt.isPresent() || !slugsToClaim.isEmpty() || !slugsToRelease.isEmpty()) {
+            valMap.put(":previousVersion", project.getVersion());
+            conditionExpression += " AND #version = :previousVersion";
+        }
+
+        String updateExpression = "SET " + String.join(", ", setUpdates);
+        log.trace("updateConfig with expression: {} {} {}", updateExpression, nameMap, valMap);
+
+        transactionsBuilder.add(new TransactWriteItem().withUpdate(new Update()
+                .withTableName(projectSchema.tableName())
+                .withKey(ItemUtils.toAttributeValueMap(projectSchema.primaryKey(Map.of(
+                        "projectId", projectId))))
+                .withExpressionAttributeNames(nameMap)
+                .withExpressionAttributeValues(ItemUtils.fromSimpleMap(valMap))
+                .withUpdateExpression(updateExpression)
+                .withConditionExpression(conditionExpression)));
+
+        Instant resolveUntil = Instant.now().plus(config.slugExpireAfterMigration());
+        slugsToRelease.forEach(slug -> {
+            transactionsBuilder.add(new TransactWriteItem().withPut(new Put()
+                    .withTableName(slugSchema.tableName())
+                    .withItem(slugSchema.toAttrMap(new SlugModel(
+                            slug,
+                            projectId,
+                            resolveUntil.plus(config.slugReserveAfterMigration()).getEpochSecond(),
+                            resolveUntil.getEpochSecond())))
+                    .withConditionExpression("attribute_not_exists(#partitionKey) OR #projectId = :projectId")
+                    .withExpressionAttributeNames(Map.of(
+                            "#partitionKey", slugSchema.partitionKeyName(),
+                            "#projectId", "projectId"))
+                    .withExpressionAttributeValues(Map.of(
+                            ":projectId", new AttributeValue(projectId)))));
+            if (isCustomDomain(slug)) {
+                transactionsBuilder.add(new TransactWriteItem().withPut(new Put()
+                        .withTableName(releasedDomainSchema.tableName())
+                        .withItem(releasedDomainSchema.toAttrMap(new ReleasedDomainModel(slug, project.getAccountId())))));
             }
         });
+
         try {
-            HashMap<String, String> nameMap = Maps.newHashMap();
-            HashMap<String, Object> valMap = Maps.newHashMap();
-            List<String> setUpdates = Lists.newArrayList();
-            Optional<String> conditionExpressionOpt = Optional.empty();
-
-            nameMap.put("#configJson", "configJson");
-            valMap.put(":configJson", gson.toJson(versionedConfigAdmin.getConfig()));
-            setUpdates.add("#configJson = :configJson");
-
-            nameMap.put("#version", "version");
-            valMap.put(":version", versionedConfigAdmin.getVersion());
-            setUpdates.add("#version = :version");
-
-            nameMap.put("#schemaVersion", "schemaVersion");
-            valMap.put(":schemaVersion", versionedConfigAdmin.getConfig().getSchemaVersion());
-            setUpdates.add("#schemaVersion = :schemaVersion");
-
-            if (previousVersionOpt.isPresent()) {
-                valMap.put(":previousVersion", previousVersionOpt.get());
-                conditionExpressionOpt = Optional.of("#version = :previousVersion");
+            dynamo.transactWriteItems(new TransactWriteItemsRequest().withTransactItems(transactionsBuilder.build()));
+        } catch (TransactionCanceledException ex) {
+            List<CancellationReason> reasons = ex.getCancellationReasons();
+            if (reasons.stream().limit(slugsToClaim.size()).map(CancellationReason::getCode).anyMatch("ConditionalCheckFailed"::equals)) {
+                throw new ApiException(Response.Status.CONFLICT, SLUG_TAKEN_MESSAGE, ex);
             }
-
-            String updateExpression = "SET " + String.join(", ", setUpdates);
-            log.trace("updateConfig with expression: {} {} {}", updateExpression, nameMap, valMap);
-
-            projectSchema.table().updateItem(new UpdateItemSpec()
-                    .withPrimaryKey(projectSchema.primaryKey(Map.of(
-                            "projectId", projectId)))
-                    .withNameMap(nameMap)
-                    .withValueMap(valMap)
-                    .withUpdateExpression(updateExpression)
-                    .withConditionExpression(conditionExpressionOpt.orElse(null)));
-        } catch (ConditionalCheckFailedException ex) {
-            slugsToChange.forEach((slugFrom, slugTo) -> {
-                if (Strings.isNullOrEmpty(slugTo)) {
-                    return;
-                }
-                // Undo creating slug just now
-                slugSchema.table()
-                        .deleteItem(new DeleteItemSpec()
-                                .withConditionExpression("attribute_exists(#partitionKey) AND #projectId = :projectId")
-                                .withNameMap(Map.of(
-                                        "#partitionKey", slugSchema.partitionKeyName(),
-                                        "#projectId", "projectId"))
-                                .withValueMap(Map.of(
-                                        ":projectId", projectId))
-                                .withPrimaryKey(slugSchema.primaryKey(ImmutableMap.of(
-                                        "slug", slugTo))));
-                slugCache.invalidate(slugTo);
-            });
-            throw new ApiException(Response.Status.CONFLICT, "Project was modified by someone else while you were editing. Cannot merge changes.", ex);
+            if (reasons.stream().map(CancellationReason::getCode).anyMatch(code -> "ConditionalCheckFailed".equals(code) || "TransactionConflict".equals(code))) {
+                throw new ApiException(Response.Status.CONFLICT, PROJECT_MODIFIED_MESSAGE, ex);
+            }
+            throw ex;
+        } finally {
+            slugCache.invalidateAll(slugsToClaim);
+            slugCache.invalidateAll(slugsToRelease);
+            projectCache.invalidate(projectId);
         }
-        slugsToChange.forEach((slugFrom, slugTo) -> {
-            if (Strings.isNullOrEmpty(slugFrom)) {
-                return;
-            }
-            try {
-                slugSchema.table()
-                        .putItem(new PutItemSpec()
-                                .withConditionExpression("attribute_exists(#partitionKey) AND #projectId = :projectId")
-                                .withNameMap(Map.of(
-                                        "#partitionKey", slugSchema.partitionKeyName(),
-                                        "#projectId", "projectId"))
-                                .withValueMap(Map.of(
-                                        ":projectId", projectId))
-                                .withItem(slugSchema.toItem(new SlugModel(
-                                        slugFrom,
-                                        projectId,
-                                        Instant.now().plus(config.slugExpireAfterMigration()).getEpochSecond()))));
-                slugCache.invalidate(slugFrom);
-            } catch (ConditionalCheckFailedException ex) {
-                log.warn("Updating slug, but previous slug '{}' already doesn't exist?, switching to '{}'", slugFrom, slugTo, ex);
-            }
-        });
-        projectCache.invalidate(projectId);
     }
 
     @Override
@@ -449,6 +551,25 @@ public class DynamoProjectStore implements ProjectStore {
     @Extern
     @Override
     public void deleteProject(String projectId) {
+        ImmutableSet<SlugModel> slugs = StreamSupport.stream(slugByProjectSchema.index().query(new QuerySpec()
+                                .withHashKey(slugByProjectSchema.partitionKey(Map.of(
+                                        "projectId", projectId)))
+                                .withRangeKeyCondition(new RangeKeyCondition(slugByProjectSchema.rangeKeyName())
+                                        .beginsWith(slugByProjectSchema.rangeValuePartial(Map.of()))))
+                        .pages()
+                        .spliterator(), false)
+                .flatMap(p -> StreamSupport.stream(p.spliterator(), false))
+                .map(slugByProjectSchema::fromItem)
+                .filter(slug -> projectId.equals(slug.getProjectId()))
+                .collect(ImmutableSet.toImmutableSet());
+
+        // Must precede deleting anything, a retry after a partial deletion no longer knows the owner
+        getProject(projectId, false).map(Project::getAccountId).ifPresent(accountId -> slugs.stream()
+                .map(SlugModel::getSlug)
+                .filter(DynamoProjectStore::isCustomDomain)
+                .forEach(domain -> releasedDomainSchema.table().putItem(new PutItemSpec()
+                        .withItem(releasedDomainSchema.toItem(new ReleasedDomainModel(domain, accountId))))));
+
         // Delete project
         projectSchema.table().deleteItem(new DeleteItemSpec()
                 .withPrimaryKey(projectSchema.primaryKey(ImmutableMap.of(
@@ -456,25 +577,15 @@ public class DynamoProjectStore implements ProjectStore {
         projectCache.invalidate(projectId);
 
         // Delete Slug
-        Iterables.partition(StreamSupport.stream(slugByProjectSchema.index().query(new QuerySpec()
-                                        .withHashKey(slugByProjectSchema.partitionKey(Map.of(
-                                                "projectId", projectId)))
-                                        .withRangeKeyCondition(new RangeKeyCondition(slugByProjectSchema.rangeKeyName())
-                                                .beginsWith(slugByProjectSchema.rangeValuePartial(Map.of()))))
-                                .pages()
-                                .spliterator(), false)
-                        .flatMap(p -> StreamSupport.stream(p.spliterator(), false))
-                        .map(slugByProjectSchema::fromItem)
-                        .filter(slug -> projectId.equals(slug.getProjectId()))
-                        .collect(ImmutableSet.toImmutableSet()), DYNAMO_WRITE_BATCH_MAX_SIZE)
+        Iterables.partition(slugs, DYNAMO_WRITE_BATCH_MAX_SIZE)
                 .forEach(slugsBatch -> {
-                    slugCache.invalidateAll(slugsBatch);
                     TableWriteItems tableWriteItems = new TableWriteItems(slugSchema.tableName());
                     slugsBatch.stream()
                             .map(slugModel -> slugSchema.primaryKey(Map.of(
                                     "slug", slugModel.getSlug())))
                             .forEach(tableWriteItems::addPrimaryKeyToDelete);
                     singleTable.retryUnprocessed(dynamoDoc.batchWriteItem(tableWriteItems));
+                    slugsBatch.stream().map(SlugModel::getSlug).forEach(slugCache::invalidate);
                 });
     }
 

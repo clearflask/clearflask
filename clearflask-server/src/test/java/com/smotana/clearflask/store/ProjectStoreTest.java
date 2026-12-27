@@ -6,11 +6,13 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
+import com.google.inject.Singleton;
 import com.google.inject.util.Modules;
 import com.kik.config.ice.ConfigSystem;
 import com.smotana.clearflask.api.model.ConfigAdmin;
 import com.smotana.clearflask.api.model.VersionedConfig;
 import com.smotana.clearflask.api.model.VersionedConfigAdmin;
+import com.smotana.clearflask.core.ServiceInjector;
 import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.ProjectStore.SearchEngine;
 import com.smotana.clearflask.store.dynamo.InMemoryDynamoDbProvider;
@@ -18,11 +20,14 @@ import com.smotana.clearflask.store.dynamo.SingleTableProvider;
 import com.smotana.clearflask.store.impl.DynamoProjectStore;
 import com.smotana.clearflask.testutil.AbstractTest;
 import com.smotana.clearflask.util.*;
+import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.security.Sanitizer;
+import io.dataspray.singletable.TableSchema;
 import io.dataspray.singletable.SingleTable;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.Test;
 
+import java.time.Duration;
 import java.util.Optional;
 
 import static org.junit.Assert.*;
@@ -37,6 +42,8 @@ public class ProjectStoreTest extends AbstractTest {
     private AccountStore accounts;
     @Inject
     private SingleTable singleTable;
+    @Inject
+    private DnsStubSanitizer sanitizer;
 
     @Override
     protected void configure() {
@@ -57,6 +64,7 @@ public class ProjectStoreTest extends AbstractTest {
         ).with(new AbstractModule() {
             @Override
             protected void configure() {
+                bind(Sanitizer.class).to(DnsStubSanitizer.class);
                 install(ConfigSystem.overrideModule(DynamoProjectStore.Config.class, om -> {
                     om.override(om.id().enableConfigCacheRead()).withValue(true);
                     om.override(om.id().enableSlugCacheRead()).withValue(true);
@@ -221,6 +229,197 @@ public class ProjectStoreTest extends AbstractTest {
             assertEquals(Optional.of("victim"), store.getProjectBySlug("victim.localhost:8080", useCache).map(Project::getProjectId));
             assertEquals(Optional.of("victim"), store.getProjectBySlug("victim", useCache).map(Project::getProjectId));
             assertEquals(Optional.empty(), store.getProjectBySlug("other.localhost:8080", useCache).map(Project::getProjectId));
+        }
+    }
+
+    @Test(timeout = 10_000L)
+    public void testStaleSaveKeepsHostnames() throws Exception {
+        store.createProject("account", "project", config("project", "foo", null, "v1"));
+        store.updateConfig("project", Optional.of("v1"), config("project", "bar", null, "v2"), false);
+        ProjectStore.SlugModel released = getSlugRow("foo");
+
+        assertConflict(() -> store.updateConfig("project", Optional.of("v1"), config("project", "bar", null, "v3"), false));
+        assertConflict(() -> store.updateConfig("project", Optional.of("v1"), config("project", "foo", null, "v3"), false));
+
+        assertResolves("project", "bar");
+        assertEquals(released, getSlugRow("foo"));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testConflictingHostnameLeavesNothingBehind() throws Exception {
+        store.createProject("other", "other", config("other", "taken", null, "v1"));
+        store.createProject("account", "project", config("project", "foo", null, "v1"));
+
+        assertConflict(() -> store.updateConfig("project", Optional.of("v1"), config("project", "taken", "feedback.example.com", "v2"), false));
+
+        assertNull(getSlugRow("feedback.example.com"));
+        assertResolves("project", "foo");
+        assertResolves("other", "taken");
+        assertEquals("v1", store.getProject("project", false).get().getVersion());
+    }
+
+    @Test(timeout = 10_000L)
+    public void testReleasedSlugStaysReserved() throws Exception {
+        store.createProject("account", "project", config("project", "foo", null, "v1"));
+        store.updateConfig("project", Optional.empty(), config("project", "bar", null, "v2"), false);
+        assertResolves("project", "foo");
+
+        ageSlugRow("foo", Duration.ofDays(2));
+        assertResolves(null, "foo");
+        assertConflict(() -> store.createProject("other", "other", config("other", "foo", null, "v1")));
+        store.createProject("other", "other", config("other", "other", null, "v1"));
+        assertConflict(() -> store.updateConfig("other", Optional.empty(), config("other", "foo", null, "v2"), false));
+
+        // The former project may take it back
+        store.updateConfig("project", Optional.empty(), config("project", "foo", null, "v3"), false);
+        assertResolves("project", "foo");
+
+        // So may another project of the same account
+        store.updateConfig("project", Optional.empty(), config("project", "bar", null, "v4"), false);
+        assertConflict(() -> store.createProject("account", "sibling", config("sibling", "foo", null, "v1")));
+        ageSlugRow("foo", Duration.ofDays(2));
+        store.createProject("account", "sibling", config("sibling", "foo", null, "v1"));
+        assertResolves("sibling", "foo");
+
+        // Free for anyone after the reservation
+        store.updateConfig("sibling", Optional.empty(), config("sibling", "baz", null, "v2"), false);
+        ageSlugRow("foo", Duration.ofDays(312));
+        store.updateConfig("other", Optional.empty(), config("other", "foo", null, "v2"), false);
+        assertResolves("other", "foo");
+    }
+
+    @Test(timeout = 10_000L)
+    public void testRevertingHostnamesClearsRelease() throws Exception {
+        store.createProject("account", "project", config("project", "foo", "feedback.example.com", "v1"));
+        store.updateConfig("project", Optional.of("v1"), config("project", "bar", "feedback2.example.com", "v2"), false);
+        store.updateConfig("project", Optional.of("v2"), config("project", "foo", "feedback.example.com", "v3"), false);
+        assertNull(getSlugRow("foo").getTtlInEpochSec());
+        assertNull(getSlugRow("feedback.example.com").getTtlInEpochSec());
+        assertNotNull(getSlugRow("bar").getTtlInEpochSec());
+    }
+
+    @Test(timeout = 10_000L)
+    public void testReleasedDomainNeedsProof() throws Exception {
+        String domain = "feedback.example.com";
+        store.createProject("account", "project", config("project", "foo", domain, "v1"));
+        store.deleteProject("project");
+        assertResolves(null, domain);
+
+        assertEquals(400, assertThrows(ApiException.class, () -> store.createProject("other", "other", config("other", "other", domain, "v1")))
+                .getStatus().getStatusCode());
+        store.createProject("other", "other", config("other", "other", null, "v1"));
+        assertThrows(ApiException.class, () -> store.updateConfig("other", Optional.empty(), config("other", "other", domain, "v2"), false));
+        sanitizer.txtRecords = ImmutableSet.of(Sanitizer.domainOwnershipValue(domain, "account"));
+        assertThrows(ApiException.class, () -> store.updateConfig("other", Optional.empty(), config("other", "other", domain, "v2"), false));
+        assertResolves(null, domain);
+
+        // Former account needs no proof
+        sanitizer.txtRecords = ImmutableSet.of();
+        store.createProject("account", "project2", config("project2", "foo", domain, "v1"));
+        assertResolves("project2", domain);
+
+        // Released by a change instead of a deletion
+        store.updateConfig("project2", Optional.empty(), config("project2", "foo", null, "v2"), false);
+        sanitizer.txtRecords = ImmutableSet.of(Sanitizer.domainOwnershipValue(domain, "other"));
+        assertConflict(() -> store.updateConfig("other", Optional.empty(), config("other", "other", domain, "v2"), false));
+        ageSlugRow(domain, Duration.ofDays(2));
+        sanitizer.txtRecords = ImmutableSet.of();
+        assertThrows(ApiException.class, () -> store.updateConfig("other", Optional.empty(), config("other", "other", domain, "v2"), false));
+        sanitizer.txtRecords = ImmutableSet.of(Sanitizer.domainOwnershipValue(domain, "other"));
+        store.updateConfig("other", Optional.empty(), config("other", "other", domain, "v2"), false);
+        assertResolves("other", domain);
+    }
+
+    @Test(timeout = 10_000L)
+    public void testDomainWithLeftoverKeypairNeedsProof() throws Exception {
+        String domain = "feedback.example.com";
+        TableSchema<CertStore.KeypairModel> keypairSchema = singleTable.parseTableSchema(CertStore.KeypairModel.class);
+        keypairSchema.table().putItem(keypairSchema.toItem(new CertStore.KeypairModel(domain, CertStore.KeypairModel.KeypairType.CERT, "pem")));
+
+        assertThrows(ApiException.class, () -> store.createProject("other", "other", config("other", "other", domain, "v1")));
+        store.createProject("other", "other", config("other", "other", "unused.example.com", "v1"));
+        assertResolves("other", "unused.example.com");
+    }
+
+    @Test(timeout = 10_000L)
+    public void testHostnameIsNormalizedOnLookup() throws Exception {
+        store.createProject("account", "victim", config("victim", "foo", "feedback.example.com", "v1"));
+        TableSchema<ProjectStore.SlugModel> slugSchema = singleTable.parseTableSchema(ProjectStore.SlugModel.class);
+        slugSchema.table().putItem(slugSchema.toItem(new ProjectStore.SlugModel("feedback.example.com.", "attacker", null, null)));
+        assertResolves("victim", "feedback.example.com.");
+        assertResolves("victim", "Feedback.Example.com");
+    }
+
+    @Test(timeout = 10_000L)
+    public void testSelfHostDomainUnderOwnDomain() throws Exception {
+        java.lang.reflect.Field storeEnv = DynamoProjectStore.class.getDeclaredField("env");
+        storeEnv.setAccessible(true);
+        storeEnv.set(store, ServiceInjector.Environment.PRODUCTION_SELF_HOST);
+        java.lang.reflect.Field sanitizerEnv = Sanitizer.class.getDeclaredField("env");
+        sanitizerEnv.setAccessible(true);
+        sanitizerEnv.set(sanitizer, ServiceInjector.Environment.PRODUCTION_SELF_HOST);
+
+        store.createProject("account", "first", config("first", "feedback", null, "v1"));
+        store.createProject("other", "second", config("second", "bar", "feedback.localhost:8080", "v1"));
+        assertResolves("second", "feedback.localhost:8080");
+        assertResolves("first", "feedback");
+        assertResolves("second", "bar.localhost:8080");
+
+        // Hostnames are not reserved and need no proof
+        store.updateConfig("second", Optional.empty(), config("second", "baz", null, "v2"), false);
+        ageSlugRow("bar", Duration.ofDays(2));
+        ageSlugRow("feedback.localhost:8080", Duration.ofDays(2));
+        assertResolves("first", "feedback.localhost:8080");
+        store.updateConfig("first", Optional.empty(), config("first", "bar", "feedback.localhost:8080", "v2"), false);
+        assertResolves("first", "bar");
+    }
+
+    private static VersionedConfigAdmin config(String projectId, String slug, String domain, String version) {
+        VersionedConfigAdmin config = ModelUtil.createEmptyConfig(projectId);
+        return config.toBuilder().version(version).config(config.getConfig().toBuilder()
+                .slug(slug).domain(domain).build()).build();
+    }
+
+    private void assertResolves(String projectId, String slug) {
+        for (boolean useCache : new boolean[]{true, false, true}) {
+            assertEquals(Optional.ofNullable(projectId), store.getProjectBySlug(slug, useCache).map(Project::getProjectId));
+        }
+    }
+
+    private static void assertConflict(org.junit.function.ThrowingRunnable runnable) {
+        assertEquals(409, assertThrows(ApiException.class, runnable).getStatus().getStatusCode());
+    }
+
+    private ProjectStore.SlugModel getSlugRow(String slug) {
+        TableSchema<ProjectStore.SlugModel> schema = singleTable.parseTableSchema(ProjectStore.SlugModel.class);
+        return schema.fromItem(schema.table().getItem(schema.primaryKey(java.util.Map.of("slug", slug))));
+    }
+
+    /**
+     * Shifts the release into the past and refreshes the cache
+     */
+    private void ageSlugRow(String slug, Duration age) {
+        TableSchema<ProjectStore.SlugModel> schema = singleTable.parseTableSchema(ProjectStore.SlugModel.class);
+        ProjectStore.SlugModel row = getSlugRow(slug);
+        schema.table().putItem(schema.toItem(row.toBuilder()
+                .ttlInEpochSec(row.getTtlInEpochSec() - age.toSeconds())
+                .resolveUntilEpochSec(row.getResolveUntilEpochSec() - age.toSeconds())
+                .build()));
+        store.getProjectBySlug(slug, false);
+    }
+
+    @Singleton
+    static class DnsStubSanitizer extends Sanitizer {
+        volatile ImmutableSet<String> txtRecords = ImmutableSet.of();
+
+        @Override
+        public void domain(String domain, boolean isSuperAdmin) {
+            // Avoid DNS lookup
+        }
+
+        @Override
+        protected ImmutableSet<String> lookupTxtRecords(String name) {
+            return "_clearflask.feedback.example.com".equals(name) ? txtRecords : ImmutableSet.of();
         }
     }
 }

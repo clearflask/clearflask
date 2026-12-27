@@ -50,7 +50,9 @@ public class SanitizerHostnameTest {
         create(Environment.PRODUCTION_AWS).domain("product.clearflask.com", true);
         create(Environment.PRODUCTION_SELF_HOST).domain("feedback.example.com", false);
         create(Environment.PRODUCTION_PLATFORM).domain("feedback.internal", false);
-        assertThrows(ApiException.class, () -> create(Environment.PRODUCTION_AWS).domain("Product.clearflask.com", true));
+        for (String domain : new String[]{"Product.clearflask.com", "product.clearflask.com.", "b\u00fccher.example.com", "victim\u3002clearflask.com"}) {
+            assertThrows(domain, ApiException.class, () -> create(Environment.PRODUCTION_AWS).domain(domain, true));
+        }
     }
 
     private Sanitizer create(Environment env) throws Exception {
