@@ -205,6 +205,67 @@ public class ProjectStoreTest extends AbstractTest {
         assertFalse(project.isStatusHidden("a", "missing"));
     }
 
+    @Test(timeout = 10_000L)
+    public void statusesWithSeparatorInIdAreNotMixedUp() throws Exception {
+        Category category = ModelUtil.createEmptyConfig("p").getConfig().getContent().getCategories().get(0);
+        Project project = store.createProject("account", "separator", withCategories("separator", "v1",
+                category.toBuilder().categoryId("a").workflow(new Workflow(null, ImmutableList.of(status("b:c", null)))).build(),
+                category.toBuilder().categoryId("a:b").workflow(new Workflow(null, ImmutableList.of(status("c", true)))).build()));
+        assertFalse(project.isStatusHidden("a", "b:c"));
+        assertTrue(project.isStatusHidden("a:b", "c"));
+    }
+
+    @Test(timeout = 10_000L)
+    public void postsStayHiddenAfterTheirStatusIsRemoved() throws Exception {
+        String projectId = "removedStatus";
+        Category category = ModelUtil.createEmptyConfig(projectId).getConfig().getContent().getCategories().get(0);
+        Category a = category.toBuilder().categoryId("a").workflow(new Workflow(null, ImmutableList.of(status("spam", true), status("old", null)))).build();
+        Category b = category.toBuilder().categoryId("b").workflow(new Workflow(null, ImmutableList.of(status("secret", true)))).build();
+        store.createProject("account", projectId, withCategories(projectId, "v1", a, b));
+
+        Category aWithout = a.toBuilder().workflow(new Workflow(null, ImmutableList.of(status("done", null)))).build();
+        store.updateConfig(projectId, Optional.of("v1"), withCategories(projectId, "v2", aWithout), false);
+        for (boolean useCache : new boolean[]{true, false}) {
+            Project project = store.getProject(projectId, useCache).get();
+            assertTrue(project.isStatusHidden("a", "spam"));
+            assertTrue(project.isStatusHidden("b", "secret"));
+            assertFalse(project.isStatusHidden("a", "old"));
+            assertEquals(ImmutableSet.of("spam", "secret"), project.getHiddenStatusIds());
+            // Leftover statuses do not fail
+            assertTrue(project.isVotingAllowed(VoteStore.VoteValue.Upvote, "a", Optional.of("spam")));
+        }
+
+        // Added back as visible
+        store.updateConfig(projectId, Optional.of("v2"), withCategories(projectId, "v3",
+                a.toBuilder().workflow(new Workflow(null, ImmutableList.of(status("spam", null)))).build()), false);
+        assertFalse(store.getProject(projectId, false).get().isStatusHidden("a", "spam"));
+        assertEquals(ImmutableSet.of("secret"), store.getProject(projectId, false).get().getHiddenStatusIds());
+    }
+
+    @Test(timeout = 10_000L)
+    public void entryStatusHasToExist() throws Exception {
+        String projectId = "entryStatus";
+        Category category = ModelUtil.createEmptyConfig(projectId).getConfig().getContent().getCategories().get(0).toBuilder().categoryId("a").build();
+        Category valid = category.toBuilder().workflow(new Workflow("new", ImmutableList.of(status("new", null)))).build();
+        Category broken = category.toBuilder().workflow(new Workflow("new", ImmutableList.of(status("done", null)))).build();
+        Project project = store.createProject("account", projectId, withCategories(projectId, "v1", valid));
+        assertEquals(Optional.of("new"), project.getEntryStatusId("a"));
+        assertStatus(400, () -> store.updateConfig(projectId, Optional.of("v1"), withCategories(projectId, "v2", broken), false));
+        assertStatus(400, () -> store.validateConfigUpdate(projectId, Optional.of("v1"), withCategories(projectId, "v2", broken).getConfig(), false, Optional.empty()));
+
+        // A project that is already broken can still be saved
+        Project stored = store.createProject("account", "stored", withCategories("stored", "v1", broken));
+        assertEquals(Optional.empty(), stored.getEntryStatusId("a"));
+        store.updateConfig("stored", Optional.of("v1"), withCategories("stored", "v2", broken), false);
+    }
+
+    private static VersionedConfigAdmin withCategories(String projectId, String version, Category... categories) {
+        ConfigAdmin config = ModelUtil.createEmptyConfig(projectId).getConfig();
+        return new VersionedConfigAdmin(config.toBuilder()
+                .content(config.getContent().toBuilder().categories(ImmutableList.copyOf(categories)).build())
+                .build(), version);
+    }
+
     private static IdeaStatus status(String statusId, Boolean disablePublicDisplay) {
         return new IdeaStatus(statusId, statusId, null, "#bbddaa", false, false, false, false, false, disablePublicDisplay);
     }
@@ -584,8 +645,8 @@ public class ProjectStoreTest extends AbstractTest {
         store.updateConfig("project", Optional.of("v1"), config("project", "bar", null, "v2"), false);
         ProjectStore.SlugModel released = getSlugRow("foo");
 
-        assertConflict(() -> store.updateConfig("project", Optional.of("v1"), config("project", "bar", null, "v3"), false));
-        assertConflict(() -> store.updateConfig("project", Optional.of("v1"), config("project", "foo", null, "v3"), false));
+        assertStatus(412, () -> store.updateConfig("project", Optional.of("v1"), config("project", "bar", null, "v3"), false));
+        assertStatus(412, () -> store.updateConfig("project", Optional.of("v1"), config("project", "foo", null, "v3"), false));
 
         assertResolves("project", "bar");
         assertEquals(released, getSlugRow("foo"));
@@ -649,7 +710,7 @@ public class ProjectStoreTest extends AbstractTest {
     public void refusedUpdateIsKnownBeforeSaving() throws Exception {
         store.createProject("account", "project", config("project", "foo", null, "v1"));
         store.createProject("other", "other", config("other", "bar", "feedback.example.com", "v1"));
-        assertConflict(() -> store.validateConfigUpdate("project", Optional.of("v0"), config("project", "foo", null, "v2").getConfig(), false, Optional.of("account")));
+        assertStatus(412, () -> store.validateConfigUpdate("project", Optional.of("v0"), config("project", "foo", null, "v2").getConfig(), false, Optional.of("account")));
         assertConflict(() -> store.validateConfigUpdate("project", Optional.of("v1"), config("project", "bar", null, "v2").getConfig(), false, Optional.of("account")));
         assertConflict(() -> store.validateConfigUpdate("project", Optional.empty(), config("project", "foo", "feedback.example.com", "v2").getConfig(), false, Optional.empty()));
 
@@ -660,6 +721,54 @@ public class ProjectStoreTest extends AbstractTest {
         assertResolves(null, "baz");
         store.updateConfig("project", Optional.of("v1"), config("project", "baz", null, "v2"), false);
         assertResolves("project", "baz");
+    }
+
+    @Test(timeout = 10_000L)
+    public void hostnameCannotBeChangedDuringDeletion() throws Exception {
+        store.createProject("account", "project", config("project", "foo", null, "v1"));
+        store.markProjectDeleting("project");
+        assertConflict(() -> store.updateConfig("project", Optional.empty(), config("project", "bar", null, "v2"), false));
+        assertNull(getSlugRow("bar"));
+    }
+
+    @Test(timeout = 10_000L)
+    public void hostnameOfMissingProjectIsFree() throws Exception {
+        TableSchema<ProjectStore.SlugModel> schema = singleTable.parseTableSchema(ProjectStore.SlugModel.class);
+        for (String slug : new String[]{"foo", "bar"}) {
+            schema.table().putItem(schema.toItem(ProjectStore.SlugModel.builder().slug(slug).projectId("missing").build()));
+        }
+        store.createProject("account", "project", config("project", "foo", null, "v1"));
+        assertResolves("project", "foo");
+        store.updateConfig("project", Optional.of("v1"), config("project", "bar", null, "v2"), false);
+        assertResolves("project", "bar");
+        assertNull(getSlugRow("bar").getTtlInEpochSec());
+    }
+
+    @Test(timeout = 10_000L)
+    public void getsMoreProjectsThanFitInOneRequest() throws Exception {
+        ImmutableSet.Builder<String> projectIds = ImmutableSet.builder();
+        for (int i = 0; i < 101; i++) {
+            store.createProject("account", "many" + i, config("many" + i, "many" + i, null, "v1"));
+            projectIds.add("many" + i);
+        }
+        assertEquals(101, store.getProjects(projectIds.build(), false).size());
+    }
+
+    @Test(timeout = 10_000L)
+    public void acceptingInvitationsIsLimited() throws Exception {
+        store.createProject("owner", "project", config("project", "foo", null, "v1"));
+        account("first", "first@example.com", 1);
+        account("second", "second@example.com", 2);
+        when(accounts.getAccount("first", false).get().getEmailVerified()).thenReturn(true);
+        when(accounts.getAccount("second", false).get().getEmailVerified()).thenReturn(true);
+        String first = store.createInvitation("project", "first@example.com", "Owner", "owner").getInvitationId();
+        String second = store.createInvitation("project", "second@example.com", "Owner", "owner").getInvitationId();
+        store.acceptInvitation(first, "first", Optional.of(2L));
+        assertStatus(400, () -> store.acceptInvitation(second, "second", Optional.of(2L)));
+        assertEquals(ImmutableSet.of("first"), store.getProject("project", false).get().getModel().getAdminsAccountIds());
+        // Still valid once there is room
+        store.acceptInvitation(second, "second", Optional.of(3L));
+        assertEquals(ImmutableSet.of("first", "second"), store.getProject("project", false).get().getModel().getAdminsAccountIds());
     }
 
     @Test(timeout = 10_000L)
@@ -929,7 +1038,11 @@ public class ProjectStoreTest extends AbstractTest {
     }
 
     private static void assertConflict(org.junit.function.ThrowingRunnable runnable) {
-        assertEquals(409, assertThrows(ApiException.class, runnable).getStatus().getStatusCode());
+        assertStatus(409, runnable);
+    }
+
+    private static void assertStatus(int status, org.junit.function.ThrowingRunnable runnable) {
+        assertEquals(status, assertThrows(ApiException.class, runnable).getStatus().getStatusCode());
     }
 
     private ProjectStore.SlugModel getSlugRow(String slug) {

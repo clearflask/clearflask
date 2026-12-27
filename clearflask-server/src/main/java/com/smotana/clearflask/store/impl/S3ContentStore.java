@@ -6,6 +6,7 @@ import com.amazonaws.HttpMethod;
 import com.amazonaws.auth.internal.SignerConstants;
 import com.amazonaws.services.s3.AmazonS3;
 import com.amazonaws.services.s3.Headers;
+import com.amazonaws.services.s3.model.AmazonS3Exception;
 import com.amazonaws.services.s3.model.DeleteObjectsRequest;
 import com.amazonaws.services.s3.model.ObjectListing;
 import com.amazonaws.services.s3.model.ObjectMetadata;
@@ -237,6 +238,21 @@ public class S3ContentStore extends ManagedService implements ContentStore {
             } finally {
                 client.close();
             }
+        }
+    }
+
+    @Override
+    public Optional<InputStream> read(ContentUrl contentUrl) {
+        if (!contentUrl.isValidName()) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.of(s3.getObject(config.bucketName(), contentUrl.getKey()).getObjectContent());
+        } catch (AmazonS3Exception ex) {
+            if (ex.getStatusCode() == Response.Status.NOT_FOUND.getStatusCode()) {
+                return Optional.empty();
+            }
+            throw ex;
         }
     }
 

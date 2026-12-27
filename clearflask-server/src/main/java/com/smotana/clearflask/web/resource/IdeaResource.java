@@ -145,10 +145,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                 null,
                 null,  // responseEdited
                 ideaCreate.getCategoryId(),
-                project.getCategory(ideaCreate.getCategoryId())
-                        .map(Category::getWorkflow)
-                        .map(Workflow::getEntryStatus)
-                        .orElse(null),
+                project.getEntryStatusId(ideaCreate.getCategoryId()).orElse(null),
                 ImmutableSet.copyOf(ideaCreate.getTagIds()),
                 0L,
                 0L,
@@ -284,10 +281,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                 Strings.isNullOrEmpty(ideaCreateAdmin.getResponse()) ? null : Instant.now(),
                 ideaCreateAdmin.getCategoryId(),
                 Optional.ofNullable(Strings.emptyToNull(ideaCreateAdmin.getStatusId()))
-                        .orElseGet(() -> project.getCategory(ideaCreateAdmin.getCategoryId())
-                                .map(Category::getWorkflow)
-                                .map(Workflow::getEntryStatus)
-                                .orElse(null)),
+                        .orElseGet(() -> project.getEntryStatusId(ideaCreateAdmin.getCategoryId()).orElse(null)),
                 ImmutableSet.copyOf(ideaCreateAdmin.getTagIds()),
                 0L,
                 0L,
@@ -524,6 +518,10 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                 ImmutableList.of(),
                 null);
 
+        if (ideaSearch.getFundedByMeAndActive() == Boolean.TRUE && userOpt.isEmpty()) {
+            return emptyResponse;
+        }
+
         // Similar posts reveal the contents of the post they are compared with
         if (!Strings.isNullOrEmpty(ideaSearch.getSimilarToIdeaId())
                 && !ideaStore.getIdea(projectId, ideaSearch.getSimilarToIdeaId())
@@ -597,6 +595,9 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     }
 
     private void sanitizeSearch(IdeaSearchAdmin ideaSearchAdmin) {
+        if (ideaSearchAdmin.getFundedByMeAndActive() == Boolean.TRUE) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Filter fundedByMeAndActive is only supported when searching as a user");
+        }
         sanitizer.searchText(ideaSearchAdmin.getSearchText());
         sanitizer.id(ideaSearchAdmin.getFilterAuthorId());
         sanitizer.id(ideaSearchAdmin.getSimilarToIdeaId());
@@ -954,6 +955,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     @Limit(requiredPermits = 100)
     @Override
     public void ideaSubscribeAdmin(String projectId, SubscriptionListenerIdea subscriptionListener) {
+        webhookService.assertEnabled();
         outboundUrlGuard.validate(subscriptionListener.getListenerUrl(), "Listener URL");
         projectStore.addWebhookListener(projectId, new ProjectStore.WebhookListener(
                 ResourceType.POST,

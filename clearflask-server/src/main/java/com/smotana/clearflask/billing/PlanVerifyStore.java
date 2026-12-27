@@ -28,6 +28,18 @@ public interface PlanVerifyStore {
 
     void verifyTeammateInviteMeetsPlanRestrictions(String planId, String accountId, boolean addOne) throws ApiException;
 
+    /**
+     * Throws if the account cannot join any project of the owner without exceeding the owner's teammate limit.
+     *
+     * @return Teammate limit including the owner, empty if unlimited
+     */
+    Optional<Long> verifyTeammateJoinMeetsPlanRestrictions(String planId, String ownerAccountId, String joiningAccountId) throws ApiException;
+
+    /**
+     * @return Maximum number of projects, empty if unlimited
+     */
+    Optional<Long> getProjectLimit(String planId, String accountId);
+
     void verifyProjectCountMeetsPlanRestrictions(String planId, String accountId, boolean addOne) throws ApiException;
 
     enum Action {

@@ -64,6 +64,7 @@ import com.smotana.clearflask.store.dynamo.DefaultDynamoDbProvider;
 import com.smotana.clearflask.util.OutboundUrlGuard;
 import com.smotana.clearflask.util.PasswordUtil;
 import com.smotana.clearflask.web.ApiException;
+import com.smotana.clearflask.web.util.WebhookService;
 import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.security.AuthCookie;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext.ExtendedPrincipal;
@@ -114,6 +115,8 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
 
     @Inject
     private OutboundUrlGuard outboundUrlGuard;
+    @Inject
+    private WebhookService webhookService;
     @Inject
     private Config config;
     @Inject
@@ -1000,6 +1003,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
     @Limit(requiredPermits = 100)
     @Override
     public void userSubscribeAdmin(String projectId, SubscriptionListenerUser subscriptionListener) {
+        webhookService.assertEnabled();
         outboundUrlGuard.validate(subscriptionListener.getListenerUrl(), "Listener URL");
         projectStore.addWebhookListener(projectId, new ProjectStore.WebhookListener(
                 ResourceType.USER,

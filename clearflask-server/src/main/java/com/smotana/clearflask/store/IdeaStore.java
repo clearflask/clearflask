@@ -395,6 +395,10 @@ public interface IdeaStore {
             return sanitizer.richHtml(sanitizer.limitStoredResponse(getResponse()), "idea", getIdeaId(), getProjectId(), false);
         }
 
+        public String getAdminNotesSanitized(Sanitizer sanitizer) {
+            return sanitizer.richHtml(getAdminNotes(), "idea", getIdeaId(), getProjectId(), false);
+        }
+
         public String getResponseAsText(Sanitizer sanitizer) {
             return sanitizer.richHtmlToPlaintext(sanitizer.limitStoredResponse(getResponse()));
         }

@@ -30,6 +30,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpRequest.BodyPublishers;
 import java.net.http.HttpResponse;
 import java.net.http.HttpResponse.BodyHandlers;
+import java.util.List;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -146,6 +147,17 @@ public class RequestBodyLimitFilterTest {
             assertEquals(body, 400, response.statusCode());
             assertTrue(response.body(), response.body().contains("Malformed JSON"));
             assertFalse(response.body(), response.body().contains("aaaa"));
+        }
+    }
+
+    @Test
+    public void missingBodyIsRefused() throws Exception {
+        for (HttpResponse<String> response : List.of(
+                post("json", "", false),
+                post("json", "null", false),
+                send(HttpRequest.newBuilder(uri("json")).POST(BodyPublishers.noBody())))) {
+            assertEquals(400, response.statusCode());
+            assertTrue(response.body(), response.body().contains("Request body is required"));
         }
     }
 

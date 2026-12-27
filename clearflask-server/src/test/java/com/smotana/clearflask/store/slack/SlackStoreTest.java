@@ -354,7 +354,7 @@ public class SlackStoreTest extends AbstractTest {
             schema.table().putItem(schema.toItem(SlackTeamMapping.builder()
                     .teamId(TEAM).accountId("account").projectId("a").updatedEpochMs(1L).build()));
             ProjectStore.ProjectModel skipped = new ProjectStore.ProjectModel("account", ImmutableSet.of(), "b", "version", 1L,
-                    ImmutableSet.of(), "{\"slack\":{\"teamId\":\"" + skippedTeam + "\"}}", 1L, null, null);
+                    ImmutableSet.of(), "{\"slack\":{\"teamId\":\"" + skippedTeam + "\"}}", 1L, null, null, null);
             doAnswer(invocation -> {
                 invocation.<Consumer<Project>>getArgument(0).accept(a);
                 invocation.<Consumer<ProjectStore.ProjectModel>>getArgument(1).accept(skipped);

@@ -15,9 +15,11 @@ import com.smotana.clearflask.util.DefaultServerSecret;
 import com.smotana.clearflask.util.ServerSecret;
 import com.smotana.clearflask.util.ServerSecretTest;
 import org.apache.lucene.search.TotalHits;
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.client.RestHighLevelClient;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.SearchHits;
@@ -89,6 +91,14 @@ public class ElasticUtilTest extends AbstractTest {
         assertEquals("[7]", search(Optional.of("[8]"), "votes"));
         assertEquals(1, request.getValue().source().searchAfter().length);
         assertNull(search(Optional.of("9990")));
+    }
+
+    @Test
+    public void recognizesExistingIndex() {
+        assertTrue(elasticUtil.isIndexAlreadyExistsException(new ElasticsearchStatusException(
+                "Elasticsearch exception [type=resource_already_exists_exception, reason=index [a] already exists]", RestStatus.BAD_REQUEST)));
+        assertFalse(elasticUtil.isIndexAlreadyExistsException(new ElasticsearchStatusException(
+                "Elasticsearch exception [type=invalid_index_name_exception, reason=bad]", RestStatus.BAD_REQUEST)));
     }
 
     private String search(Optional<String> cursorOpt, String... sortFields) {

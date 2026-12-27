@@ -113,6 +113,19 @@ public class LocalDiskContentStoreTest extends AbstractTest {
         assertEquals("Expired", 403, get(store.signUrl(PROJECT_ID, signedUrl).get()));
     }
 
+    @Test(timeout = 10_000L)
+    public void testRead() throws Exception {
+        try (InputStream content = store.read(upload()).get()) {
+            assertArrayEquals(new byte[]{1, 2, 3}, content.readAllBytes());
+        }
+        String prefix = "https://content.clearflask.selfhost/img/ugc/" + PROJECT_ID + "/";
+        for (String path : new String[]{
+                USER_ID + "/missing.jpeg", USER_ID + "/" + "a".repeat(300) + ".jpeg", "a".repeat(300) + "/a.jpeg",
+                "../a.jpeg", USER_ID + "/a\0.jpeg", USER_ID + "/a%2Fb.jpeg"}) {
+            assertEquals(path, Optional.empty(), store.read(store.parseContentUrl(prefix + path).get()));
+        }
+    }
+
     private ContentUrl upload() {
         return store.upload(PROJECT_ID, USER_ID, ContentType.JPEG, new ByteArrayInputStream(new byte[]{1, 2, 3}), 3, FILE_NAME);
     }

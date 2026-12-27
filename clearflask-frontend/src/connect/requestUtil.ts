@@ -25,14 +25,15 @@ export function asyncHandler(handler: (...args: Parameters<Handler>) => unknown)
  * Name to look up the certificate of a TLS client under, or undefined if there cannot be one. Letter case and a
  * trailing dot do not make it another host.
  */
-export function getCertName(servername: string, parentDomain: string = connectConfig.parentDomain): string | undefined {
+export function getCertName(servername: string, parentDomain: string = connectConfig.parentDomain, selfHost: boolean = isSelfHost()): string | undefined {
   if (servername.length > 254) return undefined;
   const name = servername.toLowerCase().replace(/\.+$/, '');
   // The parent domain's wildcard cert covers a single label (foo.clearflask.com),
   // so a deeper name (a.b.clearflask.com) can never be served — only subdomain
-  // scanners ask for those. Reject before involving the backend.
+  // scanners ask for those. Reject before involving the backend. Self-host installs
+  // get a cert per host instead and may use a deeper name as a custom domain.
   const parentSuffix = '.' + parentDomain;
-  if (name.endsWith(parentSuffix) && name.slice(0, -parentSuffix.length).includes('.')) return undefined;
+  if (!selfHost && name.endsWith(parentSuffix) && name.slice(0, -parentSuffix.length).includes('.')) return undefined;
   return name || undefined;
 }
 

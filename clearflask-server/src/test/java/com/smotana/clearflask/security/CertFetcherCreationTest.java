@@ -5,6 +5,7 @@ package com.smotana.clearflask.security;
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.Uninterruptibles;
 import com.smotana.clearflask.api.model.CertGetOrCreateResponse;
+import com.smotana.clearflask.core.ServiceInjector.Environment;
 import com.smotana.clearflask.store.CertStore;
 import com.smotana.clearflask.store.CertStore.CertModel;
 import com.smotana.clearflask.store.CertStore.KeypairModel;
@@ -39,6 +40,7 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -46,6 +48,7 @@ public class CertFetcherCreationTest {
 
     private final CertFetcherImpl.Config config = mock(CertFetcherImpl.Config.class);
     private final CertStore certStore = mock(CertStore.class);
+    private final ProjectStore projectStore = mock(ProjectStore.class);
     private final Project project = mock(Project.class);
     private final AtomicInteger attempts = new AtomicInteger();
     private final List<String> created = new CopyOnWriteArrayList<>();
@@ -74,7 +77,6 @@ public class CertFetcherCreationTest {
         when(configApp.domain()).thenReturn("clearflask.test");
         when(certStore.getCert(anyString(), anyBoolean())).thenReturn(Optional.empty());
         when(certStore.getKeypair(any(), anyString())).thenReturn(Optional.of(keypair));
-        ProjectStore projectStore = mock(ProjectStore.class);
         when(projectStore.getProjectBySlug(anyString(), anyBoolean())).thenReturn(Optional.of(project));
         when(project.getVersion()).thenReturn("v1");
 
@@ -95,6 +97,7 @@ public class CertFetcherCreationTest {
         inject("config", config);
         inject("configApp", configApp);
         inject("certStore", certStore);
+        inject("env", Environment.PRODUCTION_AWS);
         inject("projectStore", projectStore);
         fetcher.serviceStart();
     }
@@ -103,6 +106,35 @@ public class CertFetcherCreationTest {
     public void cleanup() throws Exception {
         requests.shutdownNow();
         fetcher.serviceStop();
+    }
+
+    @Test(timeout = 20_000L)
+    public void selfHostRequestsCertPerHost() throws Exception {
+        when(config.customDomainExpectedCnameTarget()).thenReturn("sni.clearflask.com");
+        inject("env", Environment.PRODUCTION_SELF_HOST);
+        blocked = new CountDownLatch(0);
+        when(projectStore.getProjectBySlug(anyString(), anyBoolean())).thenReturn(Optional.empty());
+        // Projects are found by their full hostname, which may be a custom domain under the installation's own
+        for (String host : new String[]{"feedback.clearflask.test", "roadmap.example.com", "feedback.eu.clearflask.test", "feedback.any.clearflask.test"}) {
+            when(projectStore.getProjectBySlug(eq(host), anyBoolean())).thenReturn(Optional.of(project));
+        }
+        when(project.getHostnameFromDomain()).thenReturn(Optional.of("feedback.eu.clearflask.test"));
+        List<String> expected = List.of("clearflask.test", "feedback.clearflask.test", "roadmap.example.com", "feedback.eu.clearflask.test");
+        for (String domain : expected) {
+            assertTrue(domain, fetcher.getOrCreateCertAndKeypair(domain).isPresent());
+        }
+        for (String domain : new String[]{"missing.clearflask.test", "feedback.any.clearflask.test", "missing.eu.clearflask.test"}) {
+            assertFalse(domain, fetcher.getOrCreateCertAndKeypair(domain).isPresent());
+        }
+        assertEquals(expected, created);
+
+        // Installations with their own wildcard keep using it
+        when(certStore.getCert(eq("*.clearflask.test"), anyBoolean())).thenReturn(Optional.of(cert("*.clearflask.test", Duration.ofDays(90))));
+        assertTrue(fetcher.getOrCreateCertAndKeypair("missing.clearflask.test").isPresent());
+        assertEquals(expected, created);
+        // It covers a single label only
+        assertTrue(fetcher.getOrCreateCertAndKeypair("feedback.eu.clearflask.test").isPresent());
+        assertEquals("feedback.eu.clearflask.test", created.get(created.size() - 1));
     }
 
     @Test(timeout = 20_000L)

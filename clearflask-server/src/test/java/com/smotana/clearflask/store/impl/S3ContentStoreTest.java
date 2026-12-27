@@ -3,6 +3,7 @@
 package com.smotana.clearflask.store.impl;
 
 import com.amazonaws.services.s3.AmazonS3;
+import com.amazonaws.services.s3.model.AmazonS3Exception;
 import com.google.common.collect.ImmutableList;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
@@ -22,15 +23,20 @@ import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.junit.Assert.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
 
 @Slf4j
 public class S3ContentStoreTest extends AbstractTest {
 
     @Inject
     private ContentStore store;
+    @Inject
+    private AmazonS3 s3;
 
     private final List<String> upstreamRequests = new CopyOnWriteArrayList<>();
     private HttpServer upstream;
@@ -87,6 +93,21 @@ public class S3ContentStoreTest extends AbstractTest {
             assertEquals("object " + unsafe, 404, proxy("my-project", "my-user", unsafe));
         }
         assertEquals(ImmutableList.of(), upstreamRequests);
+    }
+
+    @Test(timeout = 10_000L)
+    public void testReadMissing() throws Exception {
+        AmazonS3Exception missing = new AmazonS3Exception("missing");
+        missing.setStatusCode(404);
+        when(s3.getObject(anyString(), anyString())).thenThrow(missing);
+        String prefix = "http://127.0.0.1:" + upstream.getAddress().getPort() + "/img/ugc/my-project/";
+        assertEquals(Optional.empty(), store.read(store.parseContentUrl(prefix + "my-user/a.jpeg").get()));
+        verify(s3).getObject(anyString(), eq("img/ugc/my-project/my-user/a.jpeg"));
+
+        for (String path : new String[]{"my-user/" + "a".repeat(2000) + ".jpeg", "../a.jpeg"}) {
+            assertEquals(path, Optional.empty(), store.read(store.parseContentUrl(prefix + path).get()));
+        }
+        verifyNoMoreInteractions(s3);
     }
 
     private int proxy(String projectId, String userId, String object) {

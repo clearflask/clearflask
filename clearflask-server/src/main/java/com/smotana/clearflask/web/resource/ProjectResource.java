@@ -3,18 +3,19 @@
 package com.smotana.clearflask.web.resource;
 
 import com.amazonaws.services.dynamodbv2.model.ConditionalCheckFailedException;
-import com.github.rholder.retry.RetryException;
 import com.github.rholder.retry.RetryerBuilder;
 import com.github.rholder.retry.StopStrategies;
 import com.github.rholder.retry.WaitStrategies;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Charsets;
+import com.google.common.base.Splitter;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSetMultimap;
 import com.google.common.collect.Sets;
+import com.google.common.primitives.Longs;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.RateLimiter;
@@ -40,6 +41,7 @@ import com.smotana.clearflask.security.limiter.Limit;
 import com.smotana.clearflask.store.*;
 import com.smotana.clearflask.store.AccountStore.Account;
 import com.smotana.clearflask.store.CertStore.KeypairModel.KeypairType;
+import com.smotana.clearflask.store.ContentStore.ContentUrl;
 import com.smotana.clearflask.store.IdeaStore.IdeaModel;
 import com.smotana.clearflask.store.ProjectStore.InvitationModel;
 import com.smotana.clearflask.store.ProjectStore.Project;
@@ -59,9 +61,11 @@ import com.smotana.clearflask.util.DateUtil;
 import com.smotana.clearflask.util.Extern;
 import com.smotana.clearflask.util.JsonPathUtil;
 import com.smotana.clearflask.util.KeyedConcurrencyLimit;
+import com.smotana.clearflask.util.LogUtil;
 import com.smotana.clearflask.util.OutboundUrlGuard;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
+import com.smotana.clearflask.web.filter.ApiExceptionMapperFilter;
 import com.smotana.clearflask.web.security.AuthCookie;
 import com.smotana.clearflask.web.security.AuthenticationFilter;
 import com.smotana.clearflask.web.security.CookieHeader;
@@ -73,6 +77,8 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.csv.CSVFormat;
 import org.apache.commons.csv.CSVParser;
 import org.apache.commons.csv.CSVPrinter;
+import org.apache.commons.csv.CSVRecord;
+import org.apache.commons.io.input.BOMInputStream;
 import org.joda.time.DateTime;
 
 import javax.annotation.Nullable;
@@ -89,22 +95,27 @@ import javax.ws.rs.core.Response;
 import javax.ws.rs.core.StreamingOutput;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.OutputStreamWriter;
+import java.io.Writer;
 import java.text.ParseException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoUnit;
-import java.util.Arrays;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.Callable;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -158,7 +169,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         int exportMaxConcurrent();
 
         /** Total time to wait for the client to receive data, keeps slow downloads from blocking exports of others. */
-        @DefaultValue("PT10M")
+        @DefaultValue("PT30M")
         Duration exportMaxClientWait();
 
         /** Lifetime of the signed link that takes an account holder from the dashboard to their portal as moderator. */
@@ -169,6 +180,8 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         @DefaultValue("PT15S")
         Duration integrationRemovalTimeout();
     }
+
+    private static final Splitter IMPORT_LIST_SPLITTER = Splitter.on(',').trimResults().omitEmptyStrings();
 
     @Context
     private HttpHeaders headers;
@@ -326,7 +339,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         if (!projectOpt.isPresent()) {
             throw new ApiException(Response.Status.NOT_FOUND, "Project not found");
         }
-        return signImages(projectOpt.get().getVersionedConfigAdmin());
+        return toResponse(projectOpt.get().getVersionedConfigAdmin());
     }
 
     @RolesAllowed({Role.ADMINISTRATOR})
@@ -351,7 +364,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         ImmutableMap<String, ConfigAndBindAllResultByProjectId> byProjectId = projects.stream().collect(ImmutableMap.toImmutableMap(
                 Project::getProjectId,
                 project -> new ConfigAndBindAllResultByProjectId(
-                        signImages(project.getVersionedConfigAdmin()),
+                        toResponse(project.getVersionedConfigAdmin()),
                         AuthenticationFilter.authenticateUserCookie(userStore, authCookie, cookies, project.getProjectId())
                                 .map(UserStore.UserSession::getUserId)
                                 .flatMap(userId -> userStore.getUser(project.getProjectId(), userId))
@@ -398,6 +411,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         if (!isOwnerActive && !env.isSelfHostLike()) {
             throw new ForbiddenException();
         }
+        configAdmin = keepStoredSlackToken(project, configAdmin);
         String planId = isOwnerActive ? projectAccount.getPlanid() : SelfHostPlanStore.SELF_HOST_UNLIMITED_PLAN.getBasePlanId();
 
         validateOutboundUrls(Optional.of(project.getVersionedConfigAdmin().getConfig()), configAdmin);
@@ -409,7 +423,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         projectStore.validateConfigUpdate(projectId, versionLastOpt, configAdmin, isSuperAdmin, Optional.of(accountId));
 
         try {
-            planVerifyStore.verifyConfigMeetsPlanRestrictions(planId, accountId, configAdmin);
+            planVerifyStore.verifyConfigMeetsPlanRestrictions(planId, projectAccount.getAccountId(), configAdmin);
         } catch (RequiresUpgradeException ex) {
             if (!billing.tryAutoUpgradePlan(projectAccount, ex.getRequiredPlanId())) {
                 throw ex;
@@ -445,7 +459,31 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                 Optional.of(project.getVersionedConfigAdmin().getConfig()),
                 configAdmin);
 
-        return signImages(versionedConfigAdmin);
+        return toResponse(versionedConfigAdmin);
+    }
+
+    /**
+     * Projects that connected Slack in the past may have its token in their config. It is not shown to admins, so it has
+     * to be carried over until it is stored as a regular authorization.
+     */
+    private ConfigAdmin keepStoredSlackToken(Project project, ConfigAdmin configAdmin) {
+        Slack slack = configAdmin.getSlack();
+        if (slack == null) {
+            return configAdmin;
+        }
+        String accessToken = Optional.ofNullable(project.getVersionedConfigAdmin().getConfig().getSlack())
+                .filter(slackPrevious -> !Strings.isNullOrEmpty(slackPrevious.getAccessToken()))
+                .filter(slackPrevious -> slackPrevious.getTeamId() != null && slackPrevious.getTeamId().equals(slack.getTeamId()))
+                .filter(slackPrevious -> !slackStore.isAuthorizedForTeam(project, slackPrevious.getTeamId()))
+                .map(Slack::getAccessToken)
+                .orElse(null);
+        return withSlackToken(configAdmin, accessToken);
+    }
+
+    private static ConfigAdmin withSlackToken(ConfigAdmin configAdmin, @Nullable String accessToken) {
+        return configAdmin.getSlack() == null || Objects.equals(configAdmin.getSlack().getAccessToken(), accessToken)
+                ? configAdmin
+                : configAdmin.toBuilder().slack(configAdmin.getSlack().toBuilder().accessToken(accessToken).build()).build();
     }
 
     private VersionedConfig signImages(VersionedConfig versionedConfig) {
@@ -459,8 +497,9 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                 .build();
     }
 
-    private VersionedConfigAdmin signImages(VersionedConfigAdmin versionedConfigAdmin) {
-        ConfigAdmin configAdmin = versionedConfigAdmin.getConfig();
+    private VersionedConfigAdmin toResponse(VersionedConfigAdmin versionedConfigAdmin) {
+        // The token gives access to the workspace on its own and does not end with access to the project
+        ConfigAdmin configAdmin = withSlackToken(versionedConfigAdmin.getConfig(), null);
         return versionedConfigAdmin.toBuilder()
                 .config(configAdmin.toBuilder()
                         .logoUrl(sanitizer.signImageUrl(configAdmin.getProjectId(), configAdmin.getLogoUrl()))
@@ -715,7 +754,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         boolean isSuperAdmin = isSuperAdmin();
 
         String projectId = projectStore.genProjectId(configAdmin.getSlug());
-        configAdmin = configAdmin.toBuilder().projectId(projectId).build();
+        configAdmin = withSlackToken(configAdmin.toBuilder().projectId(projectId).build(), null);
 
         projectStore.validateConfig(configAdmin);
         sanitizer.subdomain(configAdmin.getSlug(), isSuperAdmin);
@@ -727,12 +766,14 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                 .flatMap(accountId -> accountStore.getAccount(accountId, true))
                 .get();
 
+        boolean isUpgraded = false;
         try {
             planVerifyStore.verifyActionMeetsPlanRestrictions(account.getPlanid(), account.getAccountId(), PlanVerifyStore.Action.CREATE_PROJECT);
         } catch (RequiresUpgradeException ex) {
             if (!billing.tryAutoUpgradePlan(account, ex.getRequiredPlanId())) {
                 throw ex;
             }
+            isUpgraded = true;
         }
 
         try {
@@ -741,34 +782,42 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
             if (!billing.tryAutoUpgradePlan(account, ex.getRequiredPlanId())) {
                 throw ex;
             }
+            isUpgraded = true;
         }
         planVerifyStore.verifyConfigChangeMeetsRestrictions(isSuperAdmin, Optional.empty(), configAdmin);
         slackStore.validateConfig(Optional.empty(), configAdmin);
 
-        gitHubStore.setupConfigGitHubIntegration(
-                account.getAccountId(),
-                Optional.empty(),
-                configAdmin);
-        gitLabStore.setupConfigGitLabIntegration(
-                account.getAccountId(),
-                Optional.empty(),
-                configAdmin);
-
         Project project = projectStore.createProject(account.getAccountId(), projectId, new VersionedConfigAdmin(configAdmin, "new"));
         try {
+            // Without its index, the first post would create one with guessed field types that searching fails on
             RetryerBuilder.<List<Void>>newBuilder()
-                    .withStopStrategy(StopStrategies.stopAfterDelay(3, TimeUnit.MINUTES))
-                    .withWaitStrategy(WaitStrategies.exponentialWait(50, 15, TimeUnit.SECONDS))
+                    .retryIfException()
+                    .withStopStrategy(StopStrategies.stopAfterDelay(30, TimeUnit.SECONDS))
+                    .withWaitStrategy(WaitStrategies.exponentialWait(50, 5, TimeUnit.SECONDS))
                     .build()
-                    .call(() -> {
-                        ListenableFuture<Void> commentIndexFuture = commentStore.createIndex(projectId);
-                        ListenableFuture<Void> userIndexFuture = userStore.createIndex(projectId);
-                        ListenableFuture<Void> ideaIndexFuture = ideaStore.createIndex(projectId);
-                        accountStore.addProject(account.getAccountId(), projectId);
-                        return Futures.allAsList(commentIndexFuture, userIndexFuture, ideaIndexFuture).get(1, TimeUnit.MINUTES);
-                    });
-        } catch (ExecutionException | RetryException ex) {
-            throw new ApiException(Response.Status.INTERNAL_SERVER_ERROR, "Failed to create project, please contact support", ex);
+                    .call(() -> Futures.allAsList(
+                                    commentStore.createIndex(projectId),
+                                    userStore.createIndex(projectId),
+                                    ideaStore.createIndex(projectId))
+                            .get(1, TimeUnit.MINUTES));
+            gitHubStore.setupConfigGitHubIntegration(
+                    account.getAccountId(),
+                    Optional.empty(),
+                    configAdmin);
+            gitLabStore.setupConfigGitLabIntegration(
+                    account.getAccountId(),
+                    Optional.empty(),
+                    configAdmin);
+            // Last, also checks the limit again in case more than one project is created at the same time
+            accountStore.addProject(account.getAccountId(), projectId, isUpgraded
+                    ? Optional.empty()
+                    : planVerifyStore.getProjectLimit(account.getPlanid(), account.getAccountId()));
+        } catch (Exception ex) {
+            undoCreateProject(project);
+            if (ex instanceof ApiException) {
+                throw (ApiException) ex;
+            }
+            throw new ApiException(Response.Status.INTERNAL_SERVER_ERROR, "Failed to create project, please try again or contact support", ex);
         }
 
         UserModel accountUser = userStore.accountCreateOrGet(projectId, account);
@@ -780,8 +829,21 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
 
         return new NewProjectResult(
                 projectId,
-                project.getVersionedConfigAdmin(),
+                toResponse(project.getVersionedConfigAdmin()),
                 accountUser.toUserMeWithBalance(project.getIntercomEmailToIdentityFun(), sanitizer));
+    }
+
+    /** Otherwise its slug would stay taken by a project nobody can see */
+    private void undoCreateProject(Project project) {
+        String projectId = project.getProjectId();
+        removeIntegrations(project);
+        bestEffortCleanup(projectId, "account reference", () -> accountStore.removeProject(project.getAccountId(), projectId));
+        bestEffortCleanup(projectId, "indexes", () -> {
+            userStore.deleteAllForProject(projectId);
+            ideaStore.deleteAllForProject(projectId);
+            commentStore.deleteAllForProject(projectId);
+        });
+        bestEffortCleanup(projectId, "project", () -> projectStore.deleteProject(projectId));
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN})
@@ -923,11 +985,12 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                 throw exportBusyException();
             }
             RateLimiter limiter = RateLimiter.create(config.exportRateLimitPerSecond());
-            try (ZipOutputStream zos = new ZipOutputStream(CsvUtil.limit(outputStream, config.exportMaxClientWait()))) {
-                CSVFormat format = CSVFormat.DEFAULT;
+            Map<String, ContentUrl> images = new LinkedHashMap<>();
+            try {
+                ZipOutputStream zos = new ZipOutputStream(CsvUtil.limit(outputStream, config.exportMaxClientWait()));
                 if (includePosts == Boolean.TRUE) {
                     zos.putNextEntry(new ZipEntry(getExportFileName(projectId, "posts", "csv")));
-                    CSVPrinter csvPrinter = new CSVPrinter(new OutputStreamWriter(zos), format.withHeader(
+                    CSVPrinter csvPrinter = newCsvPrinter(zos, 
                             "ideaId",
                             "authorUserId",
                             "created",
@@ -943,7 +1006,14 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                             "voteValue",
                             "votersCount",
                             "expressionsValue",
-                            "expressions"));
+                            "expressions",
+                            "mergedToPostId",
+                            "visibility",
+                            "adminNotes",
+                            "coverImg",
+                            "linkedToPostIds",
+                            "linkedGitHubUrl",
+                            "responseAuthorUserId");
                     ideaStore.exportAllForProject(projectId, idea -> {
                         try {
                             csvPrinter.printRecord(
@@ -951,8 +1021,8 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                                     idea.getAuthorUserId(),
                                     idea.getCreated(),
                                     CsvUtil.escapeFormula(idea.getTitle()),
-                                    CsvUtil.escapeFormula(idea.getDescriptionSanitized(sanitizer)),
-                                    CsvUtil.escapeFormula(idea.getResponseSanitized(sanitizer)),
+                                    CsvUtil.escapeFormula(exportImages(projectId, idea.getDescriptionSanitized(sanitizer), images)),
+                                    CsvUtil.escapeFormula(exportImages(projectId, idea.getResponseSanitized(sanitizer), images)),
                                     idea.getCategoryId(),
                                     idea.getStatusId(),
                                     String.join(",", idea.getTagIds()),
@@ -964,7 +1034,14 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                                     idea.getExpressionsValue(),
                                     idea.getExpressions() == null ? null : CsvUtil.escapeFormula(idea.getExpressions().entrySet().stream()
                                             .map(entry -> entry.getKey() + "=" + entry.getValue())
-                                            .collect(Collectors.joining(","))));
+                                            .collect(Collectors.joining(","))),
+                                    idea.getMergedToPostId(),
+                                    idea.getVisibility() == IdeaVisibility.PRIVATE ? "Private" : "Public",
+                                    CsvUtil.escapeFormula(exportImages(projectId, idea.getAdminNotesSanitized(sanitizer), images)),
+                                    CsvUtil.escapeFormula(exportCoverImg(projectId, idea.getCoverImg(), images)),
+                                    String.join(",", idea.getLinkedToPostIds()),
+                                    CsvUtil.escapeFormula(idea.getLinkedGitHubUrl()),
+                                    idea.getResponseAuthorUserId());
                         } catch (IOException ex) {
                             throw new RuntimeException(ex);
                         }
@@ -975,7 +1052,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                 }
                 if (includeUsers == Boolean.TRUE) {
                     zos.putNextEntry(new ZipEntry(getExportFileName(projectId, "users", "csv")));
-                    CSVPrinter csvPrinter = new CSVPrinter(new OutputStreamWriter(zos), format.withHeader(
+                    CSVPrinter csvPrinter = newCsvPrinter(zos, 
                             "userId",
                             "ssoGuid",
                             "isMod",
@@ -984,7 +1061,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                             "emailVerified",
                             "emailNotify",
                             "balance",
-                            "created"));
+                            "created");
                     userStore.exportAllForProject(projectId, user -> {
                         try {
                             csvPrinter.printRecord(
@@ -1007,7 +1084,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                 }
                 if (includeComments == Boolean.TRUE) {
                     zos.putNextEntry(new ZipEntry(getExportFileName(projectId, "comments", "csv")));
-                    CSVPrinter csvPrinter = new CSVPrinter(new OutputStreamWriter(zos), format.withHeader(
+                    CSVPrinter csvPrinter = newCsvPrinter(zos, 
                             "ideaId",
                             "commentId",
                             "parentCommentId",
@@ -1016,7 +1093,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                             "edited",
                             "content",
                             "upvotes",
-                            "downvotes"));
+                            "downvotes");
                     commentStore.exportAllForProject(projectId, comment -> {
                         try {
                             csvPrinter.printRecord(
@@ -1028,7 +1105,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                                     comment.getAuthorUserId(),
                                     comment.getCreated(),
                                     comment.getEdited(),
-                                    CsvUtil.escapeFormula(comment.getContentSanitized(sanitizer)),
+                                    CsvUtil.escapeFormula(exportImages(projectId, comment.getContentSanitized(sanitizer), images)),
                                     comment.getUpvotes(),
                                     comment.getDownvotes());
                         } catch (IOException ex) {
@@ -1039,10 +1116,73 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                     csvPrinter.flush();
                     zos.closeEntry();
                 }
+                List<String> unreadableImages = new ArrayList<>();
+                for (Map.Entry<String, ContentUrl> image : images.entrySet()) {
+                    limiter.acquire();
+                    Optional<InputStream> contentOpt;
+                    try {
+                        contentOpt = contentStore.read(image.getValue());
+                    } catch (Exception ex) {
+                        // Must not prevent everything else from being exported
+                        if (LogUtil.rateLimitAllowLog("export-image-unreadable")) {
+                            log.warn("Failed to read image {} for export of project {}", image.getValue().getKey(), projectId, ex);
+                        }
+                        unreadableImages.add(image.getKey());
+                        continue;
+                    }
+                    if (contentOpt.isEmpty()) {
+                        continue;
+                    }
+                    try (InputStream content = contentOpt.get()) {
+                        zos.putNextEntry(new ZipEntry(image.getKey()));
+                        content.transferTo(zos);
+                        zos.closeEntry();
+                    }
+                }
+                if (!unreadableImages.isEmpty()) {
+                    zos.putNextEntry(new ZipEntry("images-not-exported.txt"));
+                    zos.write(("These images could not be read, try to export again:\n"
+                            + String.join("\n", unreadableImages) + "\n").getBytes(StandardCharsets.UTF_8));
+                    zos.closeEntry();
+                }
+                // Only if everything was written, an incomplete file must not pass for a complete one
+                zos.close();
+            } catch (Throwable th) {
+                request.setAttribute(ApiExceptionMapperFilter.ABORT_RESPONSE_ATTRIBUTE, true);
+                throw th;
             } finally {
                 exportLimit.release(ownerAccountId);
             }
         };
+    }
+
+    private static CSVPrinter newCsvPrinter(OutputStream out, String... header) throws IOException {
+        Writer writer = new OutputStreamWriter(out, StandardCharsets.UTF_8);
+        // Byte order mark, otherwise Excel assumes a legacy encoding
+        writer.write('\uFEFF');
+        return new CSVPrinter(writer, CSVFormat.DEFAULT.withHeader(header));
+    }
+
+    /** Links to images expire, refer to a copy of them in the exported file instead. */
+    private String exportImages(String projectId, @Nullable String html, Map<String, ContentUrl> images) {
+        return sanitizer.replaceImages(projectId, html, contentUrl -> exportImage(contentUrl, images));
+    }
+
+    private String exportCoverImg(String projectId, @Nullable String coverImg, Map<String, ContentUrl> images) {
+        return Optional.ofNullable(Strings.emptyToNull(coverImg))
+                .flatMap(contentStore::parseContentUrl)
+                .filter(contentUrl -> projectId.equals(contentUrl.getProjectId()))
+                .map(contentUrl -> exportImage(contentUrl, images))
+                .orElse(coverImg);
+    }
+
+    private static String exportImage(ContentUrl contentUrl, Map<String, ContentUrl> images) {
+        if (!contentUrl.isValidName()) {
+            return contentUrl.getUrl();
+        }
+        String path = "images/" + contentUrl.getUserId() + "/" + contentUrl.getFileName();
+        images.putIfAbsent(path, contentUrl);
+        return path;
     }
 
     private static ApiException exportBusyException() {
@@ -1091,14 +1231,15 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         ImmutableSet<String> allStatusIds = categoryOpt.get().getWorkflow().getStatuses().stream()
                 .map(IdeaStatus::getStatusId)
                 .collect(ImmutableSet.toImmutableSet());
-        ImmutableMap<String, String> statusNameToId = categoryOpt.get().getWorkflow().getStatuses().stream().collect(ImmutableMap
-                .toImmutableMap(IdeaStatus::getName, IdeaStatus::getStatusId));
+        ImmutableSetMultimap<String, String> statusNameToIds = categoryOpt.get().getWorkflow().getStatuses().stream().collect(ImmutableSetMultimap
+                .toImmutableSetMultimap(status -> status.getName().trim(), IdeaStatus::getStatusId));
+        Optional<String> entryStatusIdOpt = projectOpt.get().getEntryStatusId(categoryId);
 
         ImmutableSet<String> allTagIds = categoryOpt.get().getTagging().getTags().stream()
                 .map(Tag::getTagId)
                 .collect(ImmutableSet.toImmutableSet());
-        ImmutableMap<String, String> tagNameToId = categoryOpt.get().getTagging().getTags().stream().collect(ImmutableMap
-                .toImmutableMap(Tag::getName, Tag::getTagId));
+        ImmutableSetMultimap<String, String> tagNameToIds = categoryOpt.get().getTagging().getTags().stream().collect(ImmutableSetMultimap
+                .toImmutableSetMultimap(tag -> tag.getName().trim(), Tag::getTagId));
 
         AtomicLong counter = new AtomicLong(0);
         AtomicReference<DateTimeFormatter> lastDateTimeFormatter = new AtomicReference<>();
@@ -1106,7 +1247,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         if (!importLimit.tryAcquire(ownerAccountId, config.importMaxConcurrent())) {
             throw new ApiException(Response.Status.TOO_MANY_REQUESTS, "Another import is in progress, please try again later");
         }
-        try (CSVParser csvFileParser = CSVParser.parse(CsvUtil.limit(body, config.importMaxBytes(), config.importMaxCells(), config.importMaxClientWait()), Charsets.UTF_8, format)) {
+        try (CSVParser csvFileParser = CSVParser.parse(new BOMInputStream(CsvUtil.limit(body, config.importMaxBytes(), config.importMaxCells(), config.importMaxClientWait())), Charsets.UTF_8, format)) {
             ideaStore.createIdeas(projectId, StreamSupport.stream(csvFileParser.spliterator(), false).map(record -> {
                 limiter.acquire();
                 long row = counter.incrementAndGet();
@@ -1124,54 +1265,46 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                     throw new ApiException(ex.getStatus(), "Row " + row + ": " + ex.getUserFacingMessageOpt().orElse("Invalid"), ex);
                 }
 
-                Optional<String> statusIdOpt = Optional.ofNullable(indexStatusId).map(Long::intValue).map(record::get);
+                Optional<String> statusIdOpt = getImportCell(record, indexStatusId);
                 if (statusIdOpt.isPresent() && !allStatusIds.contains(statusIdOpt.get())) {
                     throw new ApiException(Response.Status.BAD_REQUEST, "Status with ID not found: " + statusIdOpt.get());
                 }
-                if (!statusIdOpt.isPresent() && indexStatusName != null) {
-                    statusIdOpt = Optional.ofNullable(Strings.emptyToNull(record.get(indexStatusName.intValue()))).map(statusName -> {
-                        String statusId = statusNameToId.get(statusName);
-                        if (statusId == null) {
-                            throw new ApiException(Response.Status.BAD_REQUEST, "Status with name not found: " + statusName);
-                        }
-                        return statusId;
-                    });
+                if (!statusIdOpt.isPresent()) {
+                    statusIdOpt = getImportCell(record, indexStatusName)
+                            .map(statusName -> getImportIdByName("Status", statusNameToIds, statusName));
                 }
 
-                ImmutableSet<String> tagIds = Optional.ofNullable(indexTagIds).map(Long::intValue).map(record::get).stream()
-                        .flatMap(tagIdsStr -> {
-                            if (tagIdsStr.startsWith("[") && tagIdsStr.endsWith("]")) {
-                                tagIdsStr = tagIdsStr.substring(1, tagIdsStr.length() - 2);
-                            }
-                            return Arrays.stream(tagIdsStr.split(","));
-                        })
-                        .map(String::trim)
+                ImmutableSet<String> tagIds = getImportCell(record, indexTagIds).stream()
+                        .map(tagIdsStr -> tagIdsStr.startsWith("[") && tagIdsStr.endsWith("]")
+                                ? tagIdsStr.substring(1, tagIdsStr.length() - 1) : tagIdsStr)
+                        .flatMap(IMPORT_LIST_SPLITTER::splitToStream)
                         .collect(ImmutableSet.toImmutableSet());
                 for (String tagId : tagIds) {
                     if (!allTagIds.contains(tagId)) {
                         throw new ApiException(Response.Status.BAD_REQUEST, "Tag with ID not found: " + tagId);
                     }
                 }
-                if (tagIds.isEmpty() && indexTagNames != null) {
-                    tagIds = Optional.ofNullable(Strings.emptyToNull(record.get(indexTagNames.intValue())))
-                            .stream()
-                            .flatMap(tagIdsStr -> Arrays.stream(tagIdsStr.split(",")))
-                            .map(tagName -> {
-                                String tagId = tagNameToId.get(tagName);
-                                if (tagId == null) {
-                                    throw new ApiException(Response.Status.BAD_REQUEST, "Tag with name not found: " + tagName);
-                                }
-                                return tagId;
-                            })
+                if (tagIds.isEmpty()) {
+                    tagIds = getImportCell(record, indexTagNames).stream()
+                            .flatMap(IMPORT_LIST_SPLITTER::splitToStream)
+                            .map(tagName -> getImportIdByName("Tag", tagNameToIds, tagName))
                             .collect(ImmutableSet.toImmutableSet());
                 }
 
-                Optional<Long> voteValueOpt = Optional.ofNullable(indexVoteValue).map(Long::intValue).map(record::get).map(Long::valueOf);
+                Optional<Long> voteValueOpt = getImportCell(record, indexVoteValue)
+                        .map(voteValueStr -> Optional.ofNullable(Longs.tryParse(voteValueStr))
+                                .orElseThrow(() -> new ApiException(Response.Status.BAD_REQUEST, "Vote value is not a whole number: " + voteValueStr)));
 
-                Optional<Instant> createdOpt = Optional.ofNullable(indexDateTime)
-                        .map(Long::intValue)
-                        .map(record::get)
+                Optional<Instant> createdOpt = getImportCell(record, indexDateTime)
                         .map(dateTimeStr -> {
+                            // As exported, contains its own time zone
+                            if (dateTimeStr.contains("T")) {
+                                try {
+                                    return Instant.parse(dateTimeStr);
+                                } catch (DateTimeParseException ex) {
+                                    // Try the other formats
+                                }
+                            }
                             if (lastDateTimeFormatter.get() != null) {
                                 try {
                                     return dateUtil.parse(dateTimeStr, lastDateTimeFormatter.get())
@@ -1186,7 +1319,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                             try {
                                 return dateUtil.parse(dateTimeStr, dateTimeFormatter)
                                         .plus(tzOffInMin == null ? 0L : tzOffInMin, ChronoUnit.MINUTES);
-                            } catch (ParseException ex) {
+                            } catch (ParseException | DateTimeException ex) {
                                 throw new ApiException(Response.Status.BAD_REQUEST, "Cannot parse date/time " + dateTimeStr + " usig format " + dateTimeFormatter, ex);
                             }
                         });
@@ -1211,7 +1344,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                         null,
                         null,
                         categoryId,
-                        statusIdOpt.orElse(null),
+                        statusIdOpt.or(() -> entryStatusIdOpt).orElse(null),
                         tagIds,
                         0L,
                         0L,
@@ -1245,6 +1378,25 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         }
 
         return new ImportResponse("Successfully imported " + counter.get() + " item(s)", null);
+    }
+
+    /** Empty if the column is not mapped or the cell is blank */
+    private static Optional<String> getImportCell(CSVRecord record, @Nullable Long index) {
+        return Optional.ofNullable(index)
+                .filter(i -> i < record.size())
+                .map(i -> record.get(i.intValue()).trim())
+                .filter(cell -> !cell.isEmpty());
+    }
+
+    private static String getImportIdByName(String type, ImmutableSetMultimap<String, String> nameToIds, String name) {
+        ImmutableSet<String> ids = nameToIds.get(name);
+        if (ids.isEmpty()) {
+            throw new ApiException(Response.Status.BAD_REQUEST, type + " with name not found: " + name);
+        }
+        if (ids.size() > 1) {
+            throw new ApiException(Response.Status.BAD_REQUEST, type + " name '" + name + "' is used more than once, rename one of them or map IDs instead");
+        }
+        return ids.iterator().next();
     }
 
     private String getExportFileName(String projectId, String type, String extension) {

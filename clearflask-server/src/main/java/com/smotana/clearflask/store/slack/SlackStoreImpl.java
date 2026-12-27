@@ -902,9 +902,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                 null,
                 link.getCategoryId(),
                 Optional.ofNullable(Strings.emptyToNull(link.getInitialStatusId()))
-                        .or(() -> project.getCategory(link.getCategoryId())
-                                .map(Category::getWorkflow)
-                                .flatMap(workflow -> Optional.ofNullable(workflow.getEntryStatus())))
+                        .or(() -> project.getEntryStatusId(link.getCategoryId()))
                         .orElse(null),
                 link.getCreateWithTags() != null
                         ? ImmutableSet.copyOf(link.getCreateWithTags())

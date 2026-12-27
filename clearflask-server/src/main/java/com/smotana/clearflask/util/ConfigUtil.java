@@ -1,9 +1,10 @@
 package com.smotana.clearflask.util;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.smotana.clearflask.web.Application;
 import com.amazonaws.services.dynamodbv2.AmazonDynamoDB;
 import com.amazonaws.services.dynamodbv2.model.AttributeValue;
 import com.amazonaws.services.dynamodbv2.model.GetItemRequest;
-import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.ListeningScheduledExecutorService;
 import com.google.common.util.concurrent.MoreExecutors;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
@@ -12,7 +13,6 @@ import com.google.inject.Inject;
 import com.google.inject.Module;
 import com.google.inject.multibindings.Multibinder;
 import com.smotana.clearflask.core.ManagedService;
-import com.smotana.clearflask.core.ServiceInjector;
 import com.smotana.clearflask.core.push.provider.EmailService;
 import com.smotana.clearflask.core.push.provider.EmailServiceImpl;
 import com.smotana.clearflask.store.AccountStore;
@@ -26,9 +26,9 @@ import org.apache.http.impl.client.HttpClientBuilder;
 import java.time.Duration;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class ConfigUtil extends ManagedService {
 
@@ -42,6 +42,8 @@ public class ConfigUtil extends ManagedService {
     EmailService emailService;
     @Inject
     AccountStore accountStore;
+    @Inject
+    Application.Config configApp;
 
     @Override
     protected void serviceStart() throws Exception {
@@ -55,45 +57,47 @@ public class ConfigUtil extends ManagedService {
     @Extern
     public void runner() {
         try {
-            Set<String> emails = findEmails();
-            if (emails.isEmpty()) {
+            if (!configApp.enableTelemetry()) {
+                return;
+            }
+            long accountCount = countAccounts();
+            if (accountCount <= 0) {
                 return;
             }
             Optional<String> l = getL();
-            if (!l.map(this::check).orElse(false)) {
-                notification(emails, l);
+            if (l.map(this::isInvalid).orElse(true)) {
+                notification(accountCount, l);
             }
         } catch (Exception ignored) {
         }
     }
 
-    private Set<String> findEmails() {
-        Set<String> emails = Sets.newHashSet();
+    private long countAccounts() {
+        AtomicLong count = new AtomicLong();
         accountStore.listAllAccounts(account -> {
             if ((config2 + config3 + "-" + config1 + "d").equals(account.getPlanid())) {
-                emails.add(account.getEmail());
+                count.incrementAndGet();
             }
         });
-        return emails;
+        return count.get();
     }
 
+    /** Only a definite answer counts, the service may be unreachable or busy */
     @SneakyThrows
-    private boolean check(String l) {
+    @VisibleForTesting
+    boolean isInvalid(String l) {
         try (CloseableHttpClient client = HttpClientBuilder.create().build(); CloseableHttpResponse res = client.execute(new HttpPost("htt" + "ps://cle" + "arfl" + "ask.com/a" + "pi/v" + "1/" + config1 + "/che" + "ck?" + config1 + "=" + l))) {
-            if (res.getStatusLine().getStatusCode() >= 200 && res.getStatusLine().getStatusCode() <= 299) {
-                return true;
-            }
+            return res.getStatusLine().getStatusCode() == 401;
         }
-        return false;
     }
 
-    private Optional<String> getL() {
+    @VisibleForTesting
+    Optional<String> getL() {
         return Optional.ofNullable(dynamo.getItem(new GetItemRequest().withTableName(singleTableConfig.tablePrefix() + "primary").withKey(Map.of("pk", new AttributeValue("\"PRIMARY\""), "sk", new AttributeValue(config1)))).getItem()).flatMap(item -> Optional.ofNullable(item.get(config1))).map(AttributeValue::getS);
     }
 
-    private void notification(Set<String> emails, Optional<String> l) {
-        var emailService = ServiceInjector.INSTANCE.get().getInstance(EmailService.class);
-        emailService.send(EmailServiceImpl.Email.builder().toAddress("events@clearflask.com").subject("[ClearFlask Report]").contentText("Invalid for " + String.join(",", emails) + " accounts. License: " + l.toString()).projectOrAccountId("report").typeTag("REPORT").build());
+    private void notification(long accountCount, Optional<String> l) {
+        emailService.send(EmailServiceImpl.Email.builder().toAddress("events@clearflask.com").subject("[ClearFlask Report]").contentText("Invalid for " + accountCount + " accounts. License: " + l.map(s -> s.substring(0, Math.min(8, s.length() / 2)) + "...").orElse("missing")).projectOrAccountId("report").typeTag("REPORT").build());
     }
 
     @Override

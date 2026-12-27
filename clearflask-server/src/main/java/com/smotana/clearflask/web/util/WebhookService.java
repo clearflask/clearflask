@@ -8,10 +8,26 @@ import com.smotana.clearflask.api.model.VoteOption;
 import com.smotana.clearflask.store.CommentStore;
 import com.smotana.clearflask.store.IdeaStore;
 import com.smotana.clearflask.store.UserStore;
+import com.smotana.clearflask.web.ApiException;
 
+import javax.ws.rs.core.Response;
 import java.util.function.Supplier;
 
 public interface WebhookService {
+
+    /**
+     * Whether webhooks are sent at all on this installation.
+     */
+    boolean isEnabled();
+
+    /**
+     * Throws if a new listener would never be called.
+     */
+    default void assertEnabled() throws ApiException {
+        if (!isEnabled()) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Webhooks are disabled on this server");
+        }
+    }
 
     ListenableFuture<Void> eventUserNew(UserStore.UserModel user);
 

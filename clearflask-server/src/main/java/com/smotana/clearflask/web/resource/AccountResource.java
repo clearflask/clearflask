@@ -1328,7 +1328,13 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
 
         Account account = accountStore.getAccount(accountId, false)
                 .orElseThrow(() -> new ApiException(Response.Status.UNAUTHORIZED));
-        String projectId = projectStore.acceptInvitation(invitationId, accountId);
+        // Inviting checks the limit too, but several may have been invited at the same time
+        Optional<Long> teammatesMaxOpt = projectStore.getInvitation(invitationId)
+                .flatMap(invitation -> projectStore.getProject(invitation.getProjectId(), false))
+                .filter(project -> !project.isAdmin(accountId))
+                .flatMap(project -> accountStore.getAccount(project.getAccountId(), true))
+                .flatMap(owner -> planVerifyStore.verifyTeammateJoinMeetsPlanRestrictions(owner.getPlanid(), owner.getAccountId(), accountId));
+        String projectId = projectStore.acceptInvitation(invitationId, accountId, teammatesMaxOpt);
         // This is a critical time, if something happens here, admin may be partially added
         accountStore.addExternalProject(accountId, projectId);
         accountStore.clearPendingInvitation(accountId);

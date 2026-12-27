@@ -48,6 +48,12 @@ async function setup(overrides: Partial<RequestBodyLimits> = {}) {
       setTimeout(() => res.end('data: 2\n\n'), 600);
       return;
     }
+    if (req.url === '/cut') {
+      res.writeHead(200);
+      res.write('partial');
+      setTimeout(() => req.socket.destroy(), 100);
+      return;
+    }
     if (req.headers['x-denied']) {
       res.writeHead(401);
       res.end('denied');
@@ -402,6 +408,22 @@ function drip(port: number, path: string, start: string = '', headers: string = 
       res.on('end', () => resolve(text));
     }).on('error', reject));
     assert.strictEqual(res, 'data: 1\n\ndata: 2\n\n');
+    close();
+  });
+
+  await run('an incomplete response is passed on as such', async () => {
+    const { port, close } = await setup();
+    const result = await new Promise<string>((resolve, reject) => {
+      const timeout = setTimeout(() => resolve('open'), 2000);
+      const done = (state: string) => { clearTimeout(timeout); resolve(state); };
+      http.get({ port, host: '127.0.0.1', path: '/cut', agent: false }, res => {
+        res.on('data', () => { });
+        res.on('aborted', () => done('aborted'));
+        res.on('error', () => { });
+        res.on('end', () => done('end'));
+      }).on('error', reject);
+    });
+    assert.strictEqual(result, 'aborted');
     close();
   });
 

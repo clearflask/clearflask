@@ -46,13 +46,13 @@ import lombok.Value;
 import lombok.extern.slf4j.Slf4j;
 import org.elasticsearch.ElasticsearchException;
 
+import javax.annotation.Nullable;
 import javax.ws.rs.core.Response;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -64,6 +64,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
 
 import static com.smotana.clearflask.store.dynamo.DefaultDynamoDbProvider.DYNAMO_READ_BATCH_MAX_SIZE;
@@ -306,12 +307,13 @@ public class DynamoProjectStore implements ProjectStore {
      */
     private Put claimSlug(String slug, String projectId, String accountId, String callerAccountId, boolean isSuperAdmin, String takenMessage) {
         Optional<SlugModel> existingOpt = getSlugModel(slug, false);
+        boolean isOrphan = existingOpt.filter(existing -> isOrphan(existing, projectId)).isPresent();
 
         // When self-hosting, the installation's own hostname serves both the dashboard and the project claiming it
         if (env.isSelfHostLike() && !isSuperAdmin && slug.equals(getOwnDomain())
                 && !existingOpt.filter(DynamoProjectStore::isResolving).map(SlugModel::getProjectId).filter(projectId::equals).isPresent()
                 && !isOwnedByAccount(slug, callerAccountId) && !isInstallationOwner(callerAccountId)) {
-            if (existingOpt.filter(DynamoProjectStore::isResolving).isPresent()) {
+            if (!isOrphan && existingOpt.filter(DynamoProjectStore::isResolving).isPresent()) {
                 throw new ApiException(Response.Status.CONFLICT, takenMessage);
             }
             throw new ApiException(Response.Status.BAD_REQUEST, "'" + slug + "' is reserved for the administrator of this installation."
@@ -329,13 +331,17 @@ public class DynamoProjectStore implements ProjectStore {
         if (!existingOpt.map(SlugModel::getProjectId).filter(projectId::equals).isPresent()) {
             if (existingOpt.isPresent()) {
                 SlugModel existing = existingOpt.get();
-                if (isResolving(existing) || !canTakeOver(existing, accountId, isSuperAdmin)) {
+                if (!isOrphan && (isResolving(existing) || !canTakeOver(existing, accountId, isSuperAdmin))) {
                     throw new ApiException(Response.Status.CONFLICT, takenMessage);
                 }
-                condition += " OR (#projectId = :releasedProjectId AND #ttl = :releasedTtl)";
                 nameMap.put("#ttl", "ttlInEpochSec");
                 valMap.put(":releasedProjectId", new AttributeValue(existing.getProjectId()));
-                valMap.put(":releasedTtl", new AttributeValue().withN(existing.getTtlInEpochSec().toString()));
+                if (existing.getTtlInEpochSec() == null) {
+                    condition += " OR (#projectId = :releasedProjectId AND attribute_not_exists(#ttl))";
+                } else {
+                    condition += " OR (#projectId = :releasedProjectId AND #ttl = :releasedTtl)";
+                    valMap.put(":releasedTtl", new AttributeValue().withN(existing.getTtlInEpochSec().toString()));
+                }
             }
             if (isCustomDomain(slug) && isDomainUsedByAnotherAccount(slug, accountId)) {
                 sanitizer.domainOwnership(slug, accountId, isSuperAdmin);
@@ -344,7 +350,7 @@ public class DynamoProjectStore implements ProjectStore {
 
         // Taking back a reserved slug must not shorten its next reservation. On the other hand, a slug which was not
         // reserved starts over, otherwise names could be aged by taking them back in turns.
-        Long claimedEpochSec = existingOpt.isPresent() && isHeldOrReserved(existingOpt.get())
+        Long claimedEpochSec = existingOpt.isPresent() && !isOrphan && isHeldOrReserved(existingOpt.get())
                 ? existingOpt.get().getClaimedEpochSec()
                 : (Long) Instant.now().getEpochSecond();
 
@@ -380,6 +386,7 @@ public class DynamoProjectStore implements ProjectStore {
         boolean mayReplace = isSuperAdmin && !isCustomDomain(counterpart);
         if (!mayReplace && existingOpt.filter(DynamoProjectStore::isResolving)
                 .filter(existing -> !projectId.equals(existing.getProjectId()))
+                .filter(existing -> !isOrphan(existing, projectId))
                 .isPresent()
                 && !isOwnedByAccount(counterpart, callerAccountId)) {
             throw new ApiException(Response.Status.CONFLICT, takenMessage);
@@ -421,6 +428,16 @@ public class DynamoProjectStore implements ProjectStore {
         accountStore.listAllAccounts(account -> firstAccount.accumulateAndGet(account, (first, other) ->
                 first == null || other.getCreated().isBefore(first.getCreated()) ? other : first));
         return firstAccount.get() != null && firstAccount.get().getAccountId().equals(accountId);
+    }
+
+    /**
+     * Left behind by a project that was deleted while its hostname was being changed. A slug is only ever stored along
+     * with its project.
+     */
+    private boolean isOrphan(SlugModel slugModel, String claimingProjectId) {
+        return !claimingProjectId.equals(slugModel.getProjectId())
+                && slugModel.getTtlInEpochSec() == null
+                && getProject(slugModel.getProjectId(), false).isEmpty();
     }
 
     private static boolean isHeldOrReserved(SlugModel slugModel) {
@@ -482,12 +499,13 @@ public class DynamoProjectStore implements ProjectStore {
         if (projectIds.isEmpty()) {
             return ImmutableSet.of();
         }
-        ImmutableSet<Project> projects = singleTable.retryUnprocessed(dynamoDoc.batchGetItem(new BatchGetItemSpec()
+        ImmutableSet<Project> projects = Streams.stream(Iterables.partition(projectIds, DYNAMO_READ_BATCH_MAX_SIZE))
+                .flatMap(projectIdsBatch -> singleTable.retryUnprocessed(dynamoDoc.batchGetItem(new BatchGetItemSpec()
                         .withTableKeyAndAttributes(new TableKeysAndAttributes(projectSchema.tableName())
                                 .withConsistentRead(!useCache)
-                                .withPrimaryKeys(projectIds.stream()
+                                .withPrimaryKeys(projectIdsBatch.stream()
                                         .map(projectId -> projectSchema.primaryKey(Map.of("projectId", projectId)))
-                                        .toArray(PrimaryKey[]::new)))))
+                                        .toArray(PrimaryKey[]::new))))))
                 .map(projectSchema::fromItem)
                 .map(this::getProjectIfLoadable)
                 .flatMap(Optional::stream)
@@ -573,6 +591,7 @@ public class DynamoProjectStore implements ProjectStore {
                     configJson,
                     PROJECT_VERSION_LATEST,
                     null,
+                    null,
                     null));
         } catch (ApiException ex) {
             throw ex;
@@ -629,6 +648,7 @@ public class DynamoProjectStore implements ProjectStore {
                 gson.toJson(versionedConfigAdmin.getConfig()),
                 PROJECT_VERSION_LATEST,
                 null,
+                null,
                 null);
         String takenMessage = "Project name, slug or domain already taken, please choose another.";
         try {
@@ -663,6 +683,49 @@ public class DynamoProjectStore implements ProjectStore {
         Project project = getProject(projectId, false)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         prepareSlugChange(project, previousVersionOpt, configAdmin, isSuperAdmin, callerAccountIdOpt);
+        assertEntryStatusesExist(project.getVersionedConfigAdmin().getConfig(), configAdmin);
+    }
+
+    /**
+     * New posts would be assigned a status that does not exist. A reference that was already broken is let through.
+     */
+    private static void assertEntryStatusesExist(ConfigAdmin previous, ConfigAdmin configAdmin) {
+        Set<String> alreadyMissing = getCategoriesMissingEntryStatus(previous)
+                .map(Category::getCategoryId)
+                .collect(Collectors.toSet());
+        getCategoriesMissingEntryStatus(configAdmin)
+                .filter(category -> !alreadyMissing.contains(category.getCategoryId()))
+                .findFirst()
+                .ifPresent(category -> {
+                    throw new ApiException(Response.Status.BAD_REQUEST, "Default status of category '" + category.getName()
+                            + "' does not exist, please choose another one");
+                });
+    }
+
+    private static Stream<Category> getCategoriesMissingEntryStatus(ConfigAdmin configAdmin) {
+        return configAdmin.getContent().getCategories().stream()
+                .filter(category -> !Strings.isNullOrEmpty(category.getWorkflow().getEntryStatus()))
+                .filter(category -> category.getWorkflow().getStatuses().stream()
+                        .map(IdeaStatus::getStatusId)
+                        .noneMatch(category.getWorkflow().getEntryStatus()::equals));
+    }
+
+    private static ImmutableSet<String> getRemovedHiddenStatuses(ConfigAdmin previous, ConfigAdmin configAdmin) {
+        return Sets.difference(
+                getStatuses(previous, status -> status.getDisablePublicDisplay() == Boolean.TRUE),
+                getStatuses(configAdmin, status -> true)).immutableCopy();
+    }
+
+    private static ImmutableSet<String> getStatuses(ConfigAdmin configAdmin, Predicate<IdeaStatus> filter) {
+        return configAdmin.getContent().getCategories().stream()
+                .flatMap(category -> category.getWorkflow().getStatuses().stream()
+                        .filter(filter)
+                        .map(status -> packRemovedStatus(category.getCategoryId(), status.getStatusId())))
+                .collect(ImmutableSet.toImmutableSet());
+    }
+
+    private static String packRemovedStatus(String categoryId, String statusId) {
+        return StringSerdeUtil.mergeStrings(categoryId, statusId);
     }
 
     @Value
@@ -676,8 +739,11 @@ public class DynamoProjectStore implements ProjectStore {
      * Throws if the project was modified since the previous version or is not entitled to its new slug or custom domain.
      */
     private SlugChange prepareSlugChange(Project project, Optional<String> previousVersionOpt, ConfigAdmin configAdmin, boolean isSuperAdmin, Optional<String> callerAccountIdOpt) {
+        if (project.isDeleting()) {
+            throw new ApiException(Response.Status.CONFLICT, "Project is being deleted");
+        }
         if (previousVersionOpt.isPresent() && !previousVersionOpt.get().equals(project.getVersion())) {
-            throw new ApiException(Response.Status.CONFLICT, PROJECT_MODIFIED_MESSAGE);
+            throw new ApiException(Response.Status.PRECONDITION_FAILED, PROJECT_MODIFIED_MESSAGE);
         }
 
         Set<String> slugsToClaim = new LinkedHashSet<>();
@@ -719,6 +785,7 @@ public class DynamoProjectStore implements ProjectStore {
         Project project = getProject(projectId, false)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         SlugChange slugChange = prepareSlugChange(project, previousVersionOpt, versionedConfigAdmin.getConfig(), isSuperAdmin, callerAccountIdOpt);
+        assertEntryStatusesExist(project.getVersionedConfigAdmin().getConfig(), versionedConfigAdmin.getConfig());
         ImmutableSet<String> slugsToClaim = slugChange.getSlugsToClaim();
         ImmutableSet<String> slugsToRelease = slugChange.getSlugsToRelease();
         ImmutableList<TransactWriteItem> claims = slugChange.getClaims();
@@ -734,9 +801,11 @@ public class DynamoProjectStore implements ProjectStore {
         HashMap<String, String> nameMap = Maps.newHashMap();
         HashMap<String, Object> valMap = Maps.newHashMap();
         List<String> setUpdates = Lists.newArrayList();
-        String conditionExpression = "attribute_exists(#partitionKey)";
+        // A hostname claimed after its deletion has looked them up would be left behind
+        String conditionExpression = "attribute_exists(#partitionKey) AND attribute_not_exists(#deleting)";
 
         nameMap.put("#partitionKey", projectSchema.partitionKeyName());
+        nameMap.put("#deleting", "deleting");
 
         nameMap.put("#configJson", "configJson");
         valMap.put(":configJson", gson.toJson(versionedConfigAdmin.getConfig()));
@@ -763,6 +832,13 @@ public class DynamoProjectStore implements ProjectStore {
         }
 
         String updateExpression = "SET " + String.join(", ", setUpdates);
+        ImmutableSet<String> removedHiddenStatuses = getRemovedHiddenStatuses(
+                project.getVersionedConfigAdmin().getConfig(), versionedConfigAdmin.getConfig());
+        if (!removedHiddenStatuses.isEmpty()) {
+            nameMap.put("#removedHiddenStatuses", "removedHiddenStatuses");
+            valMap.put(":removedHiddenStatuses", projectSchema.toDynamoValue("removedHiddenStatuses", removedHiddenStatuses));
+            updateExpression += " ADD #removedHiddenStatuses :removedHiddenStatuses";
+        }
         log.trace("updateConfig with expression: {} {} {}", updateExpression, nameMap, valMap);
 
         transactionsBuilder.add(new TransactWriteItem().withUpdate(new Update()
@@ -809,7 +885,7 @@ public class DynamoProjectStore implements ProjectStore {
                 throw new ApiException(Response.Status.CONFLICT, SLUG_TAKEN_MESSAGE, ex);
             }
             if (reasons.stream().map(CancellationReason::getCode).anyMatch(code -> "ConditionalCheckFailed".equals(code) || "TransactionConflict".equals(code))) {
-                throw new ApiException(Response.Status.CONFLICT, PROJECT_MODIFIED_MESSAGE, ex);
+                throw new ApiException(Response.Status.PRECONDITION_FAILED, PROJECT_MODIFIED_MESSAGE, ex);
             }
             throw ex;
         } finally {
@@ -1002,7 +1078,7 @@ public class DynamoProjectStore implements ProjectStore {
     }
 
     @Override
-    public String acceptInvitation(String invitationId, String accepteeAccountId) {
+    public String acceptInvitation(String invitationId, String accepteeAccountId, Optional<Long> teammatesMaxOpt) {
         InvitationModel invitation = getInvitation(invitationId)
                 .filter(Predicate.not(InvitationModel::isAccepted))
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Invitation expired"));
@@ -1022,19 +1098,29 @@ public class DynamoProjectStore implements ProjectStore {
                 .equals(AdminEmailIdentity.canonical(acceptingAccount.getEmail()))) {
             throw new ApiException(Response.Status.FORBIDDEN, "Sign in with the invited email address");
         }
-        dynamo.transactWriteItems(new TransactWriteItemsRequest().withTransactItems(ImmutableList.<TransactWriteItem>builder()
+        String projectCondition = "attribute_exists(#partitionKey) AND #accountId <> :adminAccountId";
+        ImmutableMap.Builder<String, AttributeValue> projectValues = ImmutableMap.<String, AttributeValue>builder()
+                .put(":adminAccountId", projectSchema.toAttrValue("adminsAccountIds", ImmutableSet.of(accepteeAccountId)));
+        if (teammatesMaxOpt.isPresent()) {
+            // Several invitations may be accepted at the same time
+            projectCondition += " AND (attribute_not_exists(#adminsAccountIds) OR size(#adminsAccountIds) < :adminsMax OR contains(#adminsAccountIds, :adminId))";
+            // Owner is not among the admins
+            projectValues.put(":adminsMax", new AttributeValue().withN(Long.toString(teammatesMaxOpt.get() - 1)));
+            projectValues.put(":adminId", new AttributeValue(accepteeAccountId));
+        }
+        try {
+            dynamo.transactWriteItems(new TransactWriteItemsRequest().withTransactItems(ImmutableList.<TransactWriteItem>builder()
                 .add(new TransactWriteItem().withUpdate(new Update()
                         .withTableName(projectSchema.tableName())
                         .withKey(ItemUtils.toAttributeValueMap(projectSchema.primaryKey(Map.of(
                                 "projectId", invitation.getProjectId()))))
-                        .withConditionExpression("attribute_exists(#partitionKey) AND #accountId <> :adminAccountId")
+                        .withConditionExpression(projectCondition)
                         .withUpdateExpression("ADD #adminsAccountIds :adminAccountId")
                         .withExpressionAttributeNames(Map.of(
                                 "#partitionKey", projectSchema.partitionKeyName(),
                                 "#accountId", "accountId",
                                 "#adminsAccountIds", "adminsAccountIds"))
-                        .withExpressionAttributeValues(Map.of(
-                                ":adminAccountId", projectSchema.toAttrValue("adminsAccountIds", ImmutableSet.of(accepteeAccountId))))))
+                        .withExpressionAttributeValues(projectValues.build())))
                 .add(new TransactWriteItem().withUpdate(new Update()
                         .withTableName(invitationSchema.tableName())
                         .withKey(ItemUtils.toAttributeValueMap(invitationSchema.primaryKey(Map.of(
@@ -1051,6 +1137,15 @@ public class DynamoProjectStore implements ProjectStore {
                                 ":ttlInEpochSec", invitationSchema.toAttrValue("ttlInEpochSec",
                                         Instant.now().plus(config.invitationExpireAfterAccepted()).getEpochSecond())))))
                 .build()));
+        } catch (TransactionCanceledException ex) {
+            if (teammatesMaxOpt.isPresent()
+                    && getProject(invitation.getProjectId(), false)
+                    .filter(project -> project.getModel().getAdminsAccountIds().size() >= teammatesMaxOpt.get() - 1)
+                    .isPresent()) {
+                throw new ApiException(Response.Status.BAD_REQUEST, "This project has reached the teammate limit of its plan", ex);
+            }
+            throw ex;
+        }
         projectCache.invalidate(invitation.getProjectId());
         return invitation.getProjectId();
     }
@@ -1198,7 +1293,8 @@ public class DynamoProjectStore implements ProjectStore {
         private final VersionedConfigAdmin versionedConfigAdmin;
         private final ImmutableMap<String, ImmutableMap<String, Double>> categoryExpressionToWeight;
         private final ImmutableMap<String, Category> categories;
-        private final ImmutableMap<String, IdeaStatus> statuses;
+        /** By category id and status id */
+        private final ImmutableTable<String, String, IdeaStatus> statuses;
         private final Function<String, String> intercomEmailToIdentityFun;
         private final ImmutableMap<String, ImmutableSet<WebhookListener>> webhookEventToListeners;
 
@@ -1231,15 +1327,11 @@ public class DynamoProjectStore implements ProjectStore {
                             c -> c,
                             this::keepFirstDuplicate));
 
-            Map<String, IdeaStatus> statusesByKey = new LinkedHashMap<>();
+            com.google.common.collect.Table<String, String, IdeaStatus> statusesById = HashBasedTable.create();
             this.versionedConfig.getConfig().getContent().getCategories().forEach(category ->
                     category.getWorkflow().getStatuses().forEach(status ->
-                            statusesByKey.putIfAbsent(
-                                    getStatusLookupKey(
-                                            category.getCategoryId(),
-                                            status.getStatusId()),
-                                    status)));
-            this.statuses = ImmutableMap.copyOf(statusesByKey);
+                            statusesById.row(category.getCategoryId()).putIfAbsent(status.getStatusId(), status)));
+            this.statuses = ImmutableTable.copyOf(statusesById);
             this.intercomEmailToIdentityFun = Optional.ofNullable(Strings.emptyToNull(this.versionedConfigAdmin.getConfig().getIntercomIdentityVerificationSecret()))
                     .map(intercomUtil::getEmailToIdentityFun)
                     .orElse((email) -> null);
@@ -1333,7 +1425,18 @@ public class DynamoProjectStore implements ProjectStore {
 
         @Override
         public Optional<IdeaStatus> getStatus(String categoryId, String statusId) {
-            return Optional.ofNullable(this.statuses.get(getStatusLookupKey(categoryId, statusId)));
+            return Optional.ofNullable(this.statuses.get(categoryId, statusId));
+        }
+
+        @Override
+        public boolean isStatusHidden(String categoryId, @Nullable String statusId) {
+            if (Strings.isNullOrEmpty(statusId)) {
+                return false;
+            }
+            return getStatus(categoryId, statusId)
+                    .map(status -> status.getDisablePublicDisplay() == Boolean.TRUE)
+                    .orElseGet(() -> model.getRemovedHiddenStatuses() != null
+                            && model.getRemovedHiddenStatuses().contains(packRemovedStatus(categoryId, statusId)));
         }
 
         @Override
@@ -1343,6 +1446,11 @@ public class DynamoProjectStore implements ProjectStore {
                     .collect(Collectors.partitioningBy(
                             status -> status.getDisablePublicDisplay() == Boolean.TRUE,
                             Collectors.mapping(IdeaStatus::getStatusId, Collectors.toSet())));
+            Optional.ofNullable(model.getRemovedHiddenStatuses()).orElse(ImmutableSet.of()).stream()
+                    .map(StringSerdeUtil::unMergeString)
+                    // The status may be back
+                    .filter(categoryAndStatusId -> getStatus(categoryAndStatusId[0], categoryAndStatusId[1]).isEmpty())
+                    .forEach(categoryAndStatusId -> statusIdsByHidden.get(true).add(categoryAndStatusId[1]));
             return Sets.difference(statusIdsByHidden.get(true), statusIdsByHidden.get(false)).immutableCopy();
         }
 
@@ -1359,9 +1467,10 @@ public class DynamoProjectStore implements ProjectStore {
             }
 
             if (statusIdOpt.isPresent()) {
-                IdeaStatus status = getStatus(categoryId, statusIdOpt.get())
-                        .orElseThrow(() -> new ApiException(Response.Status.INTERNAL_SERVER_ERROR, "Cannot find status"));
-                if (status.getDisableVoting() == Boolean.TRUE) {
+                // The status may have been removed since
+                if (getStatus(categoryId, statusIdOpt.get())
+                        .filter(status -> status.getDisableVoting() == Boolean.TRUE)
+                        .isPresent()) {
                     return false;
                 }
             }
@@ -1380,9 +1489,10 @@ public class DynamoProjectStore implements ProjectStore {
             }
 
             if (statusIdOpt.isPresent()) {
-                IdeaStatus status = getStatus(categoryId, statusIdOpt.get())
-                        .orElseThrow(() -> new ApiException(Response.Status.INTERNAL_SERVER_ERROR, "Cannot find status"));
-                if (status.getDisableExpressions() == Boolean.TRUE) {
+                // The status may have been removed since
+                if (getStatus(categoryId, statusIdOpt.get())
+                        .filter(status -> status.getDisableExpressions() == Boolean.TRUE)
+                        .isPresent()) {
                     return false;
                 }
             }
@@ -1401,9 +1511,10 @@ public class DynamoProjectStore implements ProjectStore {
             }
 
             if (statusIdOpt.isPresent()) {
-                IdeaStatus status = getStatus(categoryId, statusIdOpt.get())
-                        .orElseThrow(() -> new ApiException(Response.Status.INTERNAL_SERVER_ERROR, "Cannot find status"));
-                if (status.getDisableFunding() == Boolean.TRUE) {
+                // The status may have been removed since
+                if (getStatus(categoryId, statusIdOpt.get())
+                        .filter(status -> status.getDisableFunding() == Boolean.TRUE)
+                        .isPresent()) {
                     return false;
                 }
             }
@@ -1510,12 +1621,7 @@ public class DynamoProjectStore implements ProjectStore {
                                 return Optional.empty();
                         }
                     });
-        }
-
-        private String getStatusLookupKey(String categoryId, String statusId) {
-            return categoryId + ":" + statusId;
-        }
-    }
+        }    }
 
     /**
      * One time operation to add AccountEmail's GSI 2 keys

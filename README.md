@@ -443,7 +443,9 @@ correctly pointing to your server, it is publicly accessible, and set the follow
 - `connect.config.json:forceRedirectHttpToHttps`: `true`
 - `config-selfhost.cfg:com.smotana.clearflask.web.security.AuthCookieImpl$Config.authCookieSecure`: `true`
 
-Once you load your site for the first time, a Certificate is auto-magically fetched for you.
+Once you load your site for the first time, a Certificate is auto-magically fetched for you. Your domain, each project
+under it and each custom domain get a certificate of their own once visited. Port 80 has to be reachable, Let's Encrypt
+uses it to verify that you own the domain.
 
 ##### Static certificate
 
@@ -500,6 +502,13 @@ Although discouraged, you can run ClearFlask over HTTP only. Ensure these settin
 - `connect.config.json:disableAutoFetchCertificate`: `true`
 - `connect.config.json:forceRedirectHttpToHttps`: `false`
 - `config-selfhost.cfg:com.smotana.clearflask.web.security.AuthCookieImpl$Config.authCookieSecure`: `false`
+
+#### Webhooks
+
+Webhooks are turned off by default and adding a listener using the API is refused. To turn them on, set the following
+property:
+
+- `config-selfhost.cfg:com.smotana.clearflask.web.util.WebhookServiceImpl$Config.enabled`: `true`
 
 #### Dashboard account
 
@@ -621,7 +630,9 @@ To disable any telemetry, set the following configuration property:
 
 `config-selfhost.cfg:com.smotana.clearflask.web.Application$Config.enableTelemetry`: `false`
 
-While enabled, the server reports its errors to ClearFlask. Emails sent by a self-hosted installation are never copied to
+While enabled, the server reports its errors to ClearFlask. If there is an account on the licensed self-hosted plan, it
+also checks the license with ClearFlask once a month. If the license is missing or not accepted, it sends an email to
+ClearFlask with the number of such accounts and the first characters of the license. Other emails sent by a self-hosted installation are never copied to
 ClearFlask. The dashboard and portal pages never load ClearFlask's own analytics or error reporting.
 
 Helm charts up to version 2.7.9 ignored `server.config.enableTelemetry`. If you set it to `false`, upgrade the chart for

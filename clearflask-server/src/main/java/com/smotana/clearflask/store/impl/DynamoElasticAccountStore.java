@@ -29,6 +29,7 @@ import com.kik.config.ice.ConfigSystem;
 import com.kik.config.ice.annotations.DefaultValue;
 import com.smotana.clearflask.api.model.AccountSearchSuperAdmin;
 import com.smotana.clearflask.api.model.SubscriptionStatus;
+import com.smotana.clearflask.billing.RequiresUpgradeException;
 import com.smotana.clearflask.core.ManagedService;
 import com.smotana.clearflask.store.AccountStore;
 import com.smotana.clearflask.store.IdeaStore;
@@ -743,16 +744,38 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
     @Extern
     @Override
     public AccountAndIndexingFuture addProject(String accountId, String projectId) {
-        Account account = accountSchema.fromItem(accountSchema.table().updateItem(new UpdateItemSpec()
-                        .withPrimaryKey(accountSchema.primaryKey(Map.of("accountId", accountId)))
-                        .withConditionExpression("attribute_exists(#partitionKey)")
-                        .withUpdateExpression("ADD #projectIds :projectId")
-                        .withNameMap(new NameMap()
-                                .with("#projectIds", "projectIds")
-                                .with("#partitionKey", accountSchema.partitionKeyName()))
-                        .withValueMap(new ValueMap().withStringSet(":projectId", projectId))
-                        .withReturnValues(ReturnValue.ALL_NEW))
-                .getItem());
+        return addProject(accountId, projectId, Optional.empty());
+    }
+
+    @Override
+    public AccountAndIndexingFuture addProject(String accountId, String projectId, Optional<Long> projectsMaxOpt) {
+        String condition = "attribute_exists(#partitionKey)";
+        ValueMap valueMap = new ValueMap().withStringSet(":projectId", projectId);
+        if (projectsMaxOpt.isPresent()) {
+            // More than one project may be created at the same time
+            condition += " AND (size(#projectIds) < :projectsMax OR contains(#projectIds, :id)"
+                    + (projectsMaxOpt.get() > 0L ? " OR attribute_not_exists(#projectIds))" : ")");
+            valueMap.withLong(":projectsMax", projectsMaxOpt.get())
+                    .withString(":id", projectId);
+        }
+        Account account;
+        try {
+            account = accountSchema.fromItem(accountSchema.table().updateItem(new UpdateItemSpec()
+                            .withPrimaryKey(accountSchema.primaryKey(Map.of("accountId", accountId)))
+                            .withConditionExpression(condition)
+                            .withUpdateExpression("ADD #projectIds :projectId")
+                            .withNameMap(new NameMap()
+                                    .with("#projectIds", "projectIds")
+                                    .with("#partitionKey", accountSchema.partitionKeyName()))
+                            .withValueMap(valueMap)
+                            .withReturnValues(ReturnValue.ALL_NEW))
+                    .getItem());
+        } catch (ConditionalCheckFailedException ex) {
+            if (projectsMaxOpt.isPresent() && getAccount(accountId, false).isPresent()) {
+                throw new RequiresUpgradeException("Your plan has reached project limit");
+            }
+            throw ex;
+        }
         accountCache.put(accountId, Optional.of(account));
 
         SettableFuture<Void> indexingFuture = SettableFuture.create();

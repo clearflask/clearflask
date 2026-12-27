@@ -22,6 +22,7 @@ import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.RemoteLicenseStore;
 import com.smotana.clearflask.util.LogUtil;
 import com.smotana.clearflask.web.ApiException;
+import lombok.Value;
 import lombok.extern.slf4j.Slf4j;
 
 import javax.ws.rs.core.Response;
@@ -330,6 +331,47 @@ public class CommonPlanVerifyStore implements PlanVerifyStore {
      */
     @Override
     public void verifyTeammateInviteMeetsPlanRestrictions(String planId, String accountId, boolean addOne) throws ApiException {
+        TeammateLimit teammateLimit = getTeammateLimit(planId, accountId);
+        Optional<Long> teammateLimitOpt = teammateLimit.getLimitOpt();
+        String requiredPlanId = teammateLimit.getRequiredPlanId();
+
+        if (teammateLimitOpt.isPresent()) {
+            if (teammateLimitOpt.get() <= 1L) {
+                if (addOne || getCurrentTeammateCount(accountId) > 1L) {
+                    throw new RequiresUpgradeException(requiredPlanId, "Your plan has reached the teammate limit");
+                }
+            } else {
+                if ((getCurrentTeammateCount(accountId) + (addOne ? 1 : 0)) > teammateLimitOpt.get()) {
+                    throw new RequiresUpgradeException(requiredPlanId, "Your plan has reached the teammate limit");
+                }
+            }
+        }
+    }
+
+    @Override
+    public Optional<Long> verifyTeammateJoinMeetsPlanRestrictions(String planId, String ownerAccountId, String joiningAccountId) throws ApiException {
+        Optional<Long> teammateLimitOpt = getTeammateLimit(planId, ownerAccountId).getLimitOpt();
+        if (teammateLimitOpt.isPresent()) {
+            // Pending invitations are not counted, otherwise having too many would prevent all of them from being accepted
+            Set<String> adminAccountIds = getCurrentAdminAccountIds(ownerAccountId);
+            adminAccountIds.add(joiningAccountId);
+            if (adminAccountIds.size() > teammateLimitOpt.get()) {
+                throw new ApiException(Response.Status.BAD_REQUEST, "This project has reached the teammate limit of its plan");
+            }
+        }
+        return teammateLimitOpt;
+    }
+
+    @Value
+    private static class TeammateLimit {
+        Optional<Long> limitOpt;
+        String requiredPlanId;
+    }
+
+    /**
+     * If changed, also change in UpgradeWrapper.tsx
+     */
+    private TeammateLimit getTeammateLimit(String planId, String accountId) {
         Optional<Long> teammateLimitOpt = Optional.empty();
         String requiredPlanId = "cloud-monthly2";
         switch (planStore.getBasePlanId(planId)) {
@@ -398,17 +440,23 @@ public class CommonPlanVerifyStore implements PlanVerifyStore {
                 .orElse(0L);
         teammateLimitOpt = teammateLimitOpt.map(planLimit -> planLimit + addonExtraTeammateCount);
 
-        if (teammateLimitOpt.isPresent()) {
-            if (teammateLimitOpt.get() <= 1L) {
-                if (addOne || getCurrentTeammateCount(accountId) > 1L) {
-                    throw new RequiresUpgradeException(requiredPlanId, "Your plan has reached the teammate limit");
-                }
-            } else {
-                if ((getCurrentTeammateCount(accountId) + (addOne ? 1 : 0)) > teammateLimitOpt.get()) {
-                    throw new RequiresUpgradeException(requiredPlanId, "Your plan has reached the teammate limit");
-                }
-            }
-        }
+        return new TeammateLimit(teammateLimitOpt, requiredPlanId);
+    }
+
+    private Set<String> getCurrentAdminAccountIds(String accountId) {
+        // Find all admins on all projects owned by this account
+        Set<String> adminAccountIds = Sets.newHashSet();
+        accountStore.getAccount(accountId, true)
+                .orElseThrow()
+                .getProjectIds()
+                .stream()
+                .map(projectId -> projectStore.getProject(projectId, true))
+                .flatMap(Optional::stream)
+                .flatMap(project -> project.getModel().getAdminsAccountIds().stream())
+                .forEach(adminAccountIds::add);
+        // Include the account itself
+        adminAccountIds.add(accountId);
+        return adminAccountIds;
     }
 
     private long getCurrentTeammateCount(String accountId) {
@@ -417,17 +465,8 @@ public class CommonPlanVerifyStore implements PlanVerifyStore {
                 .orElseThrow()
                 .getProjectIds();
 
-        // Find all admins on those projects
-        Set<String> adminAccountIds = Sets.newHashSet();
-        projectIds.stream()
-                .map(projectId -> projectStore.getProject(projectId, true))
-                .flatMap(Optional::stream)
-                .flatMap(project -> project.getModel().getAdminsAccountIds().stream())
-                .forEach(adminAccountIds::add);
-        // Include the account itself
-        adminAccountIds.add(accountId);
         // Count all unique (by id) admins
-        long adminCount = adminAccountIds.size();
+        long adminCount = getCurrentAdminAccountIds(accountId).size();
 
         // Find all unique (by email) invitations that are not yet accepted
         long pendingInvitationCount = projectIds.stream()
@@ -446,6 +485,21 @@ public class CommonPlanVerifyStore implements PlanVerifyStore {
      */
     @Override
     public void verifyProjectCountMeetsPlanRestrictions(String planId, String accountId, boolean addOne) throws ApiException {
+        Optional<Long> projectCountLimitOpt = getProjectLimit(planId, accountId);
+        if (projectCountLimitOpt.isPresent()) {
+            long projectCount = accountStore.getAccount(accountId, true).get()
+                    .getProjectIds().size();
+            if ((projectCount + (addOne ? 1 : 0)) > projectCountLimitOpt.get()) {
+                throw new RequiresUpgradeException("Your plan has reached project limit");
+            }
+        }
+    }
+
+    /**
+     * If changed, also change in UpgradeWrapper.tsx
+     */
+    @Override
+    public Optional<Long> getProjectLimit(String planId, String accountId) {
         Optional<Long> projectCountLimitOpt = Optional.empty();
 
         if (PlanStore.SELFHOST_SERVICE_PLANS.contains(planId)) {
@@ -481,13 +535,7 @@ public class CommonPlanVerifyStore implements PlanVerifyStore {
             projectCountLimitOpt = Optional.of(1L);
         }
 
-        if (projectCountLimitOpt.isPresent()) {
-            long projectCount = accountStore.getAccount(accountId, true).get()
-                    .getProjectIds().size();
-            if ((projectCount + (addOne ? 1 : 0)) > projectCountLimitOpt.get()) {
-                throw new RequiresUpgradeException("Your plan has reached project limit");
-            }
-        }
+        return projectCountLimitOpt;
     }
 
     public static Module module() {

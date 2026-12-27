@@ -24,6 +24,7 @@ import com.kik.config.ice.ConfigSystem;
 import com.kik.config.ice.annotations.DefaultValue;
 import com.smotana.clearflask.api.model.CertGetOrCreateResponse;
 import com.smotana.clearflask.core.ManagedService;
+import com.smotana.clearflask.core.ServiceInjector.Environment;
 import com.smotana.clearflask.store.CertStore;
 import com.smotana.clearflask.store.CertStore.CertModel;
 import com.smotana.clearflask.store.CertStore.ChallengeModel;
@@ -106,9 +107,10 @@ public class CertFetcherImpl extends ManagedService implements CertFetcher {
          * domain's DNS actually resolves to us (the same A record(s) this target resolves to). This
          * avoids hammering Let's Encrypt and spamming error logs for domains that were set up once
          * but later re-pointed elsewhere. Should match {@code Sanitizer.Config.sniDomain()}, the
-         * CNAME target customers are instructed to use. Leave empty to disable the check.
+         * CNAME target customers are instructed to use. Leave empty to disable the check. The default
+         * is not used when self-hosting, domains there resolve to the installation itself.
          */
-        @DefaultValue("sni.clearflask.com")
+        @DefaultValue(CLOUD_CNAME_TARGET)
         String customDomainExpectedCnameTarget();
 
         /** How long a request waits for a certificate that is being created, enough for an ordinary HTTP challenge */
@@ -127,6 +129,7 @@ public class CertFetcherImpl extends ManagedService implements CertFetcher {
         Duration failureBackoffMax();
     }
 
+    private static final String CLOUD_CNAME_TARGET = "sni.clearflask.com";
     private static final int CUSTOM_DOMAIN_THREADS = 4;
     private static final int CUSTOM_DOMAIN_QUEUE_SIZE = 100;
 
@@ -134,6 +137,8 @@ public class CertFetcherImpl extends ManagedService implements CertFetcher {
     private Config config;
     @Inject
     private Application.Config configApp;
+    @Inject
+    private Environment env;
     @Inject
     private Gson gson;
     @Inject
@@ -225,12 +230,31 @@ public class CertFetcherImpl extends ManagedService implements CertFetcher {
             if (configApp.domain().equals(domain)
                     || domain.endsWith("." + configApp.domain())) {
                 String subdomain = domain.substring(0, Math.max(0, domain.length() - configApp.domain().length() - 1));
-                if (subdomain.contains(".")) {
-                    // The wildcard covers a single label only
+                // The wildcard covers a single label only
+                boolean isMultiLabel = subdomain.contains(".");
+                String wildDomain = "*." + configApp.domain();
+                if (env.isSelfHostLike() && (isMultiLabel || !hasUnexpiredCert(wildDomain))) {
+                    // A wildcard needs a DNS challenge, which only our own DNS provider is supported for
+                    if (!configApp.domain().contains(".")) {
+                        return Optional.empty();
+                    }
+                    if (!subdomain.isEmpty()) {
+                        Optional<Project> projectOpt = projectStore.getProjectBySlug(domain, true)
+                                // Also found by the first label alone, which would allow any number of hosts per project
+                                .filter(project -> !isMultiLabel || project.getHostnameFromDomain().filter(domain::equalsIgnoreCase).isPresent());
+                        if (projectOpt.isEmpty()) {
+                            return Optional.empty();
+                        }
+                        configVersion = Strings.nullToEmpty(projectOpt.get().getVersion());
+                    }
+                    domainToRequest = domain;
+                    isCustomDomain = true;
+                } else if (isMultiLabel) {
                     return Optional.empty();
+                } else {
+                    domainToRequest = wildDomain;
+                    isCustomDomain = false;
                 }
-                domainToRequest = "*." + configApp.domain();
-                isCustomDomain = false;
             } else if (!domain.contains(".")) {
                 // Would find a project by its slug, but it is not a domain anyone can own
                 return Optional.empty();
@@ -285,6 +309,12 @@ public class CertFetcherImpl extends ManagedService implements CertFetcher {
             }
             return Optional.empty();
         }
+    }
+
+    private boolean hasUnexpiredCert(String domain) {
+        return certStore.getCert(domain, false)
+                .filter(cert -> Instant.now().isBefore(cert.getExpiresAt()))
+                .isPresent();
     }
 
     /**
@@ -385,7 +415,8 @@ public class CertFetcherImpl extends ManagedService implements CertFetcher {
     @VisibleForTesting
     boolean isCustomDomainPointingToUs(String domain) {
         String target = config.customDomainExpectedCnameTarget();
-        if (Strings.isNullOrEmpty(target)) {
+        if (Strings.isNullOrEmpty(target)
+                || (env.isSelfHostLike() && CLOUD_CNAME_TARGET.equals(target))) {
             // Check disabled
             return true;
         }

@@ -60,7 +60,7 @@ import Layout, { LayoutSize, Section } from '../common/Layout';
 import { MenuButton, MenuItems } from '../common/menus';
 import { TourDefinitionGuideState } from '../common/tour';
 import { isSelfHostLike, detectEnv, Environment, isProd } from '../common/util/detectEnv';
-import { getProjectLink, getProjectName } from '../common/util/projectUtil';
+import { getProjectLink, getProjectLoginLink, getProjectName } from '../common/util/projectUtil';
 import { createMutableRef, MutableRef } from '../common/util/refUtil';
 import { RedirectIso, redirectIso } from '../common/util/routerUtil';
 import { initialWidth } from '../common/util/screenUtil';
@@ -849,7 +849,8 @@ export class Dashboard extends Component<Props & ConnectProps & WithTranslation<
                         const portalWindow = windowIso.open('', '_blank');
                         ServerAdmin.get().dispatchAdmin()
                           .then(d => d.projectPortalLoginLinkAdmin({ projectId: activeProject!.projectId }))
-                          .then(result => result.url, () => projectLink)
+                          .then(result => getProjectLoginLink(result.url))
+                          .catch(() => projectLink)
                           .then(url => {
                             if (portalWindow) {
                               portalWindow.location.href = url;

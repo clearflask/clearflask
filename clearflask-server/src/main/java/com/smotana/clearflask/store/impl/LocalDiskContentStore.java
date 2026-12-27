@@ -30,6 +30,7 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.SimpleFileVisitor;
@@ -190,6 +191,19 @@ public class LocalDiskContentStore extends ManagedService implements ContentStor
                 .header(Headers.CONTENT_TYPE, contentTypeForFileName(object).getMediaType())
                 .header(Headers.CONTENT_LENGTH, length)
                 .build());
+    }
+
+    @Override
+    @SneakyThrows
+    public Optional<InputStream> read(ContentUrl contentUrl) {
+        if (!contentUrl.isValidName()) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.of(Files.newInputStream(resolveKeyToPath(contentUrl.getKey())));
+        } catch (NoSuchFileException ex) {
+            return Optional.empty();
+        }
     }
 
     @Override

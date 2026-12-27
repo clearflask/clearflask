@@ -384,7 +384,7 @@ class DataSettings extends Component<Props & ConnectProps & WithStyles<typeof st
           )}
         />
         <Section title='Export data'
-          description="Export this project's data in a CSV format. Useful if you'd like to analyze your data yourself or move to another provider. Text that a spreadsheet would run as a formula is prefixed with an apostrophe."
+          description="Export this project's data in a CSV format. Useful if you'd like to analyze your data yourself or move to another provider. Uploaded images are included as files. Text that a spreadsheet would run as a formula is prefixed with an apostrophe."
           preview={(
             <>
               <div className={this.props.classes.exportCheckboxes}>

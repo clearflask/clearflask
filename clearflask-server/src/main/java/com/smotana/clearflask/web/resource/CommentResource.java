@@ -343,6 +343,7 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
     @Limit(requiredPermits = 100)
     @Override
     public void commentSubscribeAdmin(String projectId, SubscriptionListenerComment subscriptionListener) {
+        webhookService.assertEnabled();
         outboundUrlGuard.validate(subscriptionListener.getListenerUrl(), "Listener URL");
         projectStore.addWebhookListener(projectId, new ProjectStore.WebhookListener(
                 ResourceType.COMMENT,
