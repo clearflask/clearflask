@@ -7,6 +7,7 @@ import com.amazonaws.services.simpleemailv2.model.*;
 import com.google.common.base.Charsets;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.inject.AbstractModule;
 import com.google.inject.Module;
 import com.google.inject.multibindings.Multibinder;
@@ -20,6 +21,7 @@ import com.smotana.clearflask.security.limiter.Limit;
 import com.smotana.clearflask.store.AccountStore;
 import com.smotana.clearflask.store.AccountStore.Account;
 import com.smotana.clearflask.util.IpUtil;
+import com.smotana.clearflask.util.LogUtil;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext;
@@ -53,6 +55,12 @@ public class SupportResource extends AbstractResource implements SupportApi {
      * If changed, also change in ContactPage.tsx
      */
     private static final String CONTACT_FIELD = "contact";
+    /**
+     * If changed, also change in ContactPage.tsx
+     */
+    private static final ImmutableSet<String> TYPES = ImmutableSet.of("demo", "sales", "support", "general");
+    private static final int MAX_FIELDS = 50;
+    private static final int MAX_LENGTH = 100_000;
 
     public interface Config {
         @DefaultValue("support")
@@ -82,6 +90,10 @@ public class SupportResource extends AbstractResource implements SupportApi {
     @Limit(requiredPermits = 100, challengeAfter = 10)
     @Override
     public void supportMessage(SupportMessage supportMessage) {
+        int length = getLength(supportMessage);
+        if (length > MAX_LENGTH || supportMessage.getContent().size() > MAX_FIELDS) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Message is too long, please shorten it");
+        }
         Optional<Account> accountOpt = getExtendedPrincipal()
                 .flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedAccountIdOpt)
                 .flatMap(accountId -> accountStore.getAccount(accountId, true));
@@ -98,7 +110,7 @@ public class SupportResource extends AbstractResource implements SupportApi {
                             .withToAddresses(config.supportEmailLocalPart() + "@" + configApp.domain()))
                     .withFromEmailAddress(fromEmailAddress)
                     .withReplyToAddresses()
-                    .withEmailTags(new MessageTag().withName("supportType").withValue(supportMessage.getContent().getOrDefault(TYPE_FIELD, "unknown")))
+                    .withEmailTags(new MessageTag().withName("supportType").withValue(getType(supportMessage)))
                     .withContent(new EmailContent().withSimple(new Message()
                             .withSubject(new Content()
                                     .withCharset(Charsets.UTF_8.name())
@@ -107,9 +119,23 @@ public class SupportResource extends AbstractResource implements SupportApi {
                                     .withCharset(Charsets.UTF_8.name())
                                     .withData(generateBody(supportMessage, accountOpt)))))));
         } catch (Exception ex) {
-            log.error("Failed to send support message {}", supportMessage, ex);
+            if (LogUtil.rateLimitAllowLog("support-message-failed")) {
+                log.error("Failed to send support message of {} characters", length, ex);
+            }
             throw new ApiException(Response.Status.INTERNAL_SERVER_ERROR, "Failed to send, please use support@clearflask.com", ex);
         }
+    }
+
+    private static int getLength(SupportMessage supportMessage) {
+        return supportMessage.getContent().entrySet().stream()
+                .mapToInt(pair -> Strings.nullToEmpty(pair.getKey()).length() + Strings.nullToEmpty(pair.getValue()).length())
+                .sum();
+    }
+
+    /** The email service only accepts certain characters in tags */
+    private static String getType(SupportMessage supportMessage) {
+        String type = Strings.nullToEmpty(supportMessage.getContent().get(TYPE_FIELD));
+        return TYPES.contains(type) ? type : "unknown";
     }
 
     private Optional<String> generateReplyTo(SupportMessage supportMessage) {
@@ -124,7 +150,7 @@ public class SupportResource extends AbstractResource implements SupportApi {
 
     private String generateSubject(SupportMessage supportMessage) {
         StringBuilder sb = new StringBuilder();
-        if (supportMessage.getContent().containsKey(TYPE_IMPORTANT)) {
+        if (Boolean.parseBoolean(supportMessage.getContent().get(TYPE_IMPORTANT))) {
             sb.append("[IMPORTANT]");
         }
         sb.append("ClearFlask support ticket #");

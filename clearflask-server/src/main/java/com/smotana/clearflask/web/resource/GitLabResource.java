@@ -152,7 +152,9 @@ public class GitLabResource {
     private void checkToken(String projectId, long gitlabProjectId) {
         String configuredSecret = config.webhookSecret();
         if (Strings.isNullOrEmpty(configuredSecret)) {
-            log.error("GitLab webhook secret is not configured. Please set a secure random secret in the configuration.");
+            if (LogUtil.rateLimitAllowLog("gitlab-resource-secret-missing")) {
+                log.error("GitLab webhook secret is not configured. Please set a secure random secret in the configuration.");
+            }
             throw new InternalServerErrorException("GitLab webhook secret not configured");
         }
 
