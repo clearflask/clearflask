@@ -201,10 +201,12 @@ public class PostVisibilityTest {
         IdeaResource resource = init(new IdeaResource());
         NotificationService notificationService = mock(NotificationService.class);
         inject(resource, "notificationService", notificationService);
-        for (Class<?> service : ImmutableList.of(GitHubStore.class, GitLabStore.class, JiraStore.class, SlackStore.class, WebhookService.class)) {
+        for (Class<?> service : ImmutableList.of(GitHubStore.class, GitLabStore.class, JiraStore.class, WebhookService.class)) {
             String name = service.getSimpleName();
             inject(resource, Character.toLowerCase(name.charAt(0)) + name.substring(1), mock(service));
         }
+        SlackStore slackStore = mock(SlackStore.class);
+        inject(resource, "slackStore", slackStore);
         when(projectStore.getProject(PROJECT_ID, true).get().getVersionedConfigAdmin()).thenReturn(mock(VersionedConfigAdmin.class));
         logIn(USER_ID, Role.PROJECT_ADMIN);
         when(ideaStore.updateIdea(any(), any(), any(IdeaUpdateAdmin.class), any()))
@@ -214,8 +216,12 @@ public class PostVisibilityTest {
         verifyNoInteractions(notificationService);
         resource.ideaUpdateAdmin(PROJECT_ID, "hidden", IdeaUpdateAdmin.builder().statusId(HIDDEN_STATUS_ID).response("response").build());
         verify(notificationService).onStatusOrResponseChanged(any(), any(), eq(false), eq(true), any());
+        verify(slackStore, never()).cfPostStatusChangedAsync(any(), any(), anyBoolean());
         resource.ideaUpdateAdmin(PROJECT_ID, "hidden", IdeaUpdateAdmin.builder().statusId(VISIBLE_STATUS_ID).build());
         verify(notificationService).onStatusOrResponseChanged(any(), any(), eq(true), eq(false), any());
+        verify(slackStore).cfPostStatusChangedAsync(any(), any(), eq(false));
+        resource.ideaUpdateAdmin(PROJECT_ID, "hidden", IdeaUpdateAdmin.builder().statusId(VISIBLE_STATUS_ID).suppressNotifications(true).build());
+        verify(slackStore).cfPostStatusChangedAsync(any(), any(), eq(true));
     }
 
     @Test

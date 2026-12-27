@@ -21,8 +21,11 @@ import com.slack.api.methods.response.conversations.ConversationsListResponse;
 import com.slack.api.methods.response.oauth.OAuthV2AccessResponse;
 import com.slack.api.methods.response.users.UsersConversationsResponse;
 import com.slack.api.model.Conversation;
+import com.slack.api.model.ResponseMetadata;
+import com.smotana.clearflask.api.model.Category;
 import com.smotana.clearflask.api.model.CommentUpdate;
 import com.smotana.clearflask.api.model.ConfigAdmin;
+import com.smotana.clearflask.api.model.IdeaStatus;
 import com.smotana.clearflask.api.model.IdeaUpdateAdmin;
 import com.smotana.clearflask.api.model.IdeaVisibility;
 import com.smotana.clearflask.api.model.Slack;
@@ -52,6 +55,7 @@ import com.smotana.clearflask.web.security.Sanitizer;
 import io.dataspray.singletable.TableSchema;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
 
 import javax.ws.rs.core.Response;
 import java.io.IOException;
@@ -96,6 +100,7 @@ public class SlackStoreTest extends AbstractTest {
 
     private final MethodsClient client = mock(MethodsClient.class);
     private String accountId = "account";
+    private String nextCursor;
 
     @Override
     protected void configure() {
@@ -300,12 +305,108 @@ public class SlackStoreTest extends AbstractTest {
     }
 
     @Test(timeout = 20_000L)
-    public void postDeletedOnPortalIsNotImportedAgain() throws Exception {
-        Project project = project(config("p", slack(TEAM)));
+    public void postDeletedBetweenDeliveriesIsNotImportedAgain() throws Exception {
         mockSlackUser();
         when(ideaStore.isImportedIdeaDeleted("p", "slack-" + CHANNEL + "-100-1")).thenReturn(true);
-        assertFalse(store.slackMessageCreated(project, event("U1", "100.1", null, "hello")).isPresent());
+        assertFalse(store.slackMessageCreated(project(config("p", slack(TEAM))), event("U1", "100.1", null, "hello")).isPresent());
         verify(ideaStore, never()).createIdeaAndUpvote(any());
+    }
+
+    @Test(timeout = 20_000L)
+    public void anotherWorkspaceTakesOverOnceItIsPublished() throws Exception {
+        connect("p", TEAM);
+        ConfigAdmin connected = config("p", slack(TEAM));
+        ConfigAdmin other = config("p", slack("T2"));
+        save(config("p", null), connected);
+
+        // Abandoned before publishing
+        connect("p", "T2");
+        assertProjects("p");
+        assertEquals(Optional.of("xoxb-" + TEAM), store.getAccessTokenForProject(project(connected)));
+        save(connected, connected);
+        assertEquals(Optional.of("xoxb-" + TEAM), store.getAccessTokenForProject(project(connected)));
+
+        // Published
+        save(connected, other);
+        assertEquals(Optional.of("xoxb-T2"), store.getAccessTokenForProject(project(other)));
+        assertTrue(store.isAuthorizedForTeam(project(other), "T2"));
+        assertEquals(Optional.empty(), store.getAccessTokenForProject(project(connected)));
+        assertRejected(other, connected);
+
+        // Reconnected, then published too late or after a disconnect
+        connect("p", TEAM);
+        TableSchema<SlackStore.SlackPendingAuth> schema = schema("pendingAuthSchema");
+        SlackStore.SlackPendingAuth pending = schema.fromItem(schema.table().getItem(schema.primaryKey(Map.of("projectId", "p"))));
+        schema.table().putItem(schema.toItem(pending.toBuilder()
+                .updatedEpochMs(Instant.now().minus(SlackStoreImpl.AUTH_LINK_EXPIRY.plusMinutes(1)).toEpochMilli()).build()));
+        assertRejected(other, connected);
+        assertTrue(store.isAuthorizedForTeam(project(other), "T2"));
+        connect("p", TEAM);
+        save(other, config("p", null));
+        assertRejected(config("p", null), connected);
+    }
+
+    @Test(timeout = 20_000L)
+    public void allPagesOfChannelsAreListed() throws Exception {
+        connect("p", TEAM);
+        existing(config("p", slack(TEAM)));
+        doAnswer(invocation -> {
+            RequestConfigurator<ConversationsListRequest.ConversationsListRequestBuilder> configurator = invocation.getArgument(0);
+            String cursor = configurator.configure(ConversationsListRequest.builder()).build().getCursor();
+            ConversationsListResponse response = new ConversationsListResponse();
+            response.setOk(!"3".equals(cursor));
+            response.setError("ratelimited");
+            response.setChannels(ImmutableList.of(conversation("C" + cursor, false)));
+            ResponseMetadata metadata = new ResponseMetadata();
+            metadata.setNextCursor(cursor == null ? "2" : "2".equals(cursor) ? nextCursor : "");
+            response.setResponseMetadata(metadata);
+            return response;
+        }).when(client).conversationsList(anyConfigurator(ConversationsListRequest.ConversationsListRequestBuilder.class));
+        assertEquals(ImmutableSet.of("Cnull", "C2"), availableChannels());
+
+        // What was listed is kept if the rest fails
+        nextCursor = "3";
+        assertEquals(ImmutableSet.of("Cnull", "C2"), availableChannels());
+        // Never ends
+        nextCursor = "2";
+        assertEquals(ImmutableSet.of("Cnull", "C2"), availableChannels());
+    }
+
+    @Test(timeout = 20_000L)
+    public void statusOfPostFromSlackIsSentAsReply() throws Exception {
+        Project project = project(config("p", slack(TEAM)));
+        IdeaStatus status = mock(IdeaStatus.class);
+        when(status.getStatusId()).thenReturn("done");
+        when(status.getName()).thenReturn("Done & dusted");
+        Category category = mock(Category.class, RETURNS_DEEP_STUBS);
+        when(category.getWorkflow().getStatuses()).thenReturn(ImmutableList.of(status));
+        when(project.getCategory(CATEGORY)).thenReturn(Optional.of(category));
+        String postId = "slack-" + CHANNEL + "-100-1";
+        mockSlackUser();
+        store.slackMessageCreated(project, event("U1", "100.1", null, "hello"));
+        mockPostMessage("100.2");
+
+        IdeaModel idea = idea(postId, null).toBuilder().statusId("done").build();
+        assertFalse(store.cfPostStatusChangedAsync(project, idea, true).get(5, TimeUnit.SECONDS).isPresent());
+        verify(client, never()).chatPostMessage(anyConfigurator(ChatPostMessageRequest.ChatPostMessageRequestBuilder.class));
+        assertEquals("100.1", store.cfPostStatusChangedAsync(project, idea, false).get(5, TimeUnit.SECONDS).get().getThreadTs());
+        verify(client, never()).chatUpdate(anyConfigurator(ChatUpdateRequest.ChatUpdateRequestBuilder.class));
+        ArgumentCaptor<RequestConfigurator<ChatPostMessageRequest.ChatPostMessageRequestBuilder>> request = ArgumentCaptor.forClass(RequestConfigurator.class);
+        verify(client).chatPostMessage(request.capture());
+        assertTrue(request.getValue().configure(ChatPostMessageRequest.builder()).build().getText().startsWith("Status changed to *Done &amp; dusted*\n"));
+
+        // Message of our own is edited, unless it was sent by another bot
+        IdeaModel portalIdea = idea("post", null).toBuilder().statusId("done").build();
+        store.cfPostCreatedAsync(project, portalIdea, user()).get(5, TimeUnit.SECONDS);
+        ChatUpdateResponse update = new ChatUpdateResponse();
+        update.setOk(true);
+        when(client.chatUpdate(anyConfigurator(ChatUpdateRequest.ChatUpdateRequestBuilder.class))).thenReturn(update);
+        assertNull(store.cfPostStatusChangedAsync(project, portalIdea, false).get(5, TimeUnit.SECONDS).get().getThreadTs());
+        assertNull(store.cfPostStatusChangedAsync(project, portalIdea, true).get(5, TimeUnit.SECONDS).get().getThreadTs());
+        update.setOk(false);
+        update.setError("cant_update_message");
+        assertFalse(store.cfPostStatusChangedAsync(project, portalIdea, true).get(5, TimeUnit.SECONDS).isPresent());
+        assertEquals("100.2", store.cfPostStatusChangedAsync(project, portalIdea, false).get(5, TimeUnit.SECONDS).get().getThreadTs());
     }
 
     @Test(timeout = 20_000L)
@@ -440,7 +541,7 @@ public class SlackStoreTest extends AbstractTest {
             Project project = project(config("p", slack(TEAM).toBuilder().channelLinks(links).build()));
             assertFalse(store.cfCommentCreatedAsync(project, idea, comment, user()).get().isPresent());
             assertFalse(store.cfCommentUpdatedAsync(project, idea, comment, user()).get().isPresent());
-            assertFalse(store.cfPostStatusChangedAsync(project, idea).get().isPresent());
+            assertFalse(store.cfPostStatusChangedAsync(project, idea, false).get().isPresent());
             assertFalse(store.cfResponseChangedAsync(project, idea).get().isPresent());
         }
         verifyNoInteractions(client);
@@ -566,7 +667,7 @@ public class SlackStoreTest extends AbstractTest {
         assertFalse(store.cfPostCreatedAsync(project, hidden.toBuilder().ideaId("post2").build(), user()).get().isPresent());
         assertFalse(store.cfCommentCreatedAsync(project, hidden, comment, user()).get().isPresent());
         assertFalse(store.cfCommentUpdatedAsync(project, hidden, comment, user()).get().isPresent());
-        assertFalse(store.cfPostStatusChangedAsync(project, hidden).get().isPresent());
+        assertFalse(store.cfPostStatusChangedAsync(project, hidden, false).get().isPresent());
         assertFalse(store.cfResponseChangedAsync(project, hidden).get().isPresent());
         verifyNoInteractions(client);
     }
@@ -585,7 +686,7 @@ public class SlackStoreTest extends AbstractTest {
         assertFalse(store.cfPostCreatedAsync(project, hidden.toBuilder().ideaId("post2").build(), user()).get().isPresent());
         assertFalse(store.cfCommentCreatedAsync(project, hidden, comment, user()).get().isPresent());
         assertFalse(store.cfCommentUpdatedAsync(project, hidden, comment, user()).get().isPresent());
-        assertFalse(store.cfPostStatusChangedAsync(project, hidden).get().isPresent());
+        assertFalse(store.cfPostStatusChangedAsync(project, hidden, false).get().isPresent());
         assertFalse(store.cfResponseChangedAsync(project, hidden).get().isPresent());
         verifyNoInteractions(client);
 

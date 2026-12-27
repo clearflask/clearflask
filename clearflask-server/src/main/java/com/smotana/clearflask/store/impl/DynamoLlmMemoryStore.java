@@ -121,6 +121,7 @@ public class DynamoLlmMemoryStore implements LlmMemoryStore {
      * Trims down messages to fit in memory.
      * <p/>
      * <ul>
+     *     <li>Evicts tool requests along with their results first, answers already include what was learned from them</li>
      *     <li>Ensures total count of tokens fits into maxTokens </li>
      *     <li>Removes orphaned {@link ToolExecutionResultMessage} messages</li>
      *     <li>Ensures only last {@link SystemMessage} is retained</li>
@@ -129,9 +130,11 @@ public class DynamoLlmMemoryStore implements LlmMemoryStore {
      */
     private ImmutableList<ChatMessage> ensureCapacity(ImmutableList<ChatMessage> messages, int maxTokens, Tokenizer tokenizer) {
 
+        messages = evictToolMessages(messages, maxTokens, tokenizer);
+
         ImmutableList.Builder<ChatMessage> trimmedMessagesBuilder = ImmutableList.builder();
         boolean evictOrphanedToolExecutionResultMessages = false;
-        long currentTokenCount = tokenizer.estimateTokenCountInMessages(messages);
+        long currentTokenCount = messages.stream().mapToLong(message -> estimateTokenCount(message, tokenizer)).sum();
         log.trace("Ensuring capacity for {} messages up to {} tokens, currently at {}", messages.size(), maxTokens, currentTokenCount);
 
         // Find and remove system messages first, retaining only the most recent one
@@ -146,7 +149,7 @@ public class DynamoLlmMemoryStore implements LlmMemoryStore {
                 } else {
                     // Evict all other system messages
                     // Remove tokens for these messages now so we have a chance to keep other messages later
-                    currentTokenCount -= tokenizer.estimateTokenCountInMessage(message);
+                    currentTokenCount -= estimateTokenCount(message, tokenizer);
                     removeSystemMessageCount++;
                 }
             }
@@ -157,7 +160,7 @@ public class DynamoLlmMemoryStore implements LlmMemoryStore {
             // Evict tool result messages if requested
             if (evictOrphanedToolExecutionResultMessages) {
                 if (message instanceof ToolExecutionResultMessage) {
-                    currentTokenCount -= tokenizer.estimateTokenCountInMessage(message);
+                    currentTokenCount -= estimateTokenCount(message, tokenizer);
                     log.trace("Evicting tool result message: {}", message.text());
                     continue; // Message evicted
                 } else {
@@ -186,7 +189,7 @@ public class DynamoLlmMemoryStore implements LlmMemoryStore {
 
             // Message evicted
             log.trace("Evicting message that doesn't fit: {}", message.text());
-            currentTokenCount -= tokenizer.estimateTokenCountInMessage(message);
+            currentTokenCount -= estimateTokenCount(message, tokenizer);
             // Some LLMs (e.g. OpenAI) prohibit ToolExecutionResultMessage(s) without corresponding AiMessage,
             // so we have to automatically evict orphan ToolExecutionResultMessage(s) if AiMessage was evicted
             if (message instanceof AiMessage && ((AiMessage) message).hasToolExecutionRequests()) {
@@ -195,6 +198,35 @@ public class DynamoLlmMemoryStore implements LlmMemoryStore {
         }
 
         return trimmedMessagesBuilder.build();
+    }
+
+    private ImmutableList<ChatMessage> evictToolMessages(ImmutableList<ChatMessage> messages, int maxTokens, Tokenizer tokenizer) {
+        long currentTokenCount = messages.stream().mapToLong(message -> estimateTokenCount(message, tokenizer)).sum();
+        ImmutableList.Builder<ChatMessage> messagesBuilder = ImmutableList.builder();
+        boolean isEvicting = false;
+        for (ChatMessage message : messages) {
+            // Results follow their request and share its fate
+            if (!(message instanceof ToolExecutionResultMessage)) {
+                isEvicting = currentTokenCount > maxTokens
+                        && message instanceof AiMessage
+                        && ((AiMessage) message).hasToolExecutionRequests();
+            }
+            if (isEvicting) {
+                currentTokenCount -= estimateTokenCount(message, tokenizer);
+            } else {
+                messagesBuilder.add(message);
+            }
+        }
+        return messagesBuilder.build();
+    }
+
+    private long estimateTokenCount(ChatMessage message, Tokenizer tokenizer) {
+        try {
+            return tokenizer.estimateTokenCountInMessage(message);
+        } catch (RuntimeException ex) {
+            // The model may request a tool with arguments that cannot be parsed
+            return tokenizer.estimateTokenCountInText(ChatMessageSerializer.messageToJson(message));
+        }
     }
 
     public static Module module() {

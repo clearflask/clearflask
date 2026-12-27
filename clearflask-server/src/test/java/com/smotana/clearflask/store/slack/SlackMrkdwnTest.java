@@ -48,8 +48,49 @@ public class SlackMrkdwnTest {
         assertEquals("", SlackMrkdwn.fromMarkdown(null));
     }
 
+    @Test
+    public void stylesAreConverted() {
+        assertEquals("*bold* and _it_ and u", convertHtml("<strong>bold</strong> and <em>it</em> and <u>u</u>"));
+        assertEquals("_*both*_ *b _i_ b*", convertHtml("<strong><em>both</em></strong> <strong>b <em>i</em> b</strong>"));
+        assertEquals("*H2*\n\n*H3*\n\n*H4*", convertHtml("<h2>H2</h2><h3>H3</h3><h4><strong>H4</strong></h4>"));
+        assertEquals("*L _h_*\n\n*h3*\n\n*h4*", convertHtml("<h2>L <em>h</em></h2><h3>h3</h3><h4>h4</h4>"));
+        assertEquals("*L _h_* and *b*", convertHtml("<strong>L <em>h</em></strong> and <strong>b</strong>"));
+        assertEquals("_i *b*_ and *b* _i_", convertHtml("<em>i <strong>b</strong></em> and <strong>b</strong><em>i</em>"));
+        assertEquals("_a*b*c_ _*a* b_ *_a_ b* 2 ** 3 **x", SlackMrkdwn.fromMarkdown("*a**b**c* ***a** b* ***a* b** 2 ** 3 **x"));
+        assertEquals("i++; j++;", convertHtml("<div>i++; j++;</div>"));
+    }
+
+    @Test
+    public void listsAreConverted() {
+        assertEquals("\u2022 one\n\u2022 two\n\u2022 three", convertHtml("<ul><li>one</li><li>two</li><li>three</li></ul>"));
+        assertEquals("\u2022 one _x_\n\u2022 _two_ *b*", convertHtml("<ul><li>one <em>x</em></li><li><em>two</em> <strong>b</strong></li></ul>"));
+        assertEquals("> \u2022 one\n> \u2022 two", convertHtml("<blockquote><ul><li>one</li><li>two</li></ul></blockquote>"));
+        assertEquals("1. one _x_\n2. 2 * 3", convertHtml("<ol><li>one <em>x</em></li><li>2 * 3</li></ol>"));
+        assertEquals("\u2022 a\n  \u2022 b\n\u2022 \n\u2022 d\n\n* x", convertHtml("<ul><li>a<ul><li>b</li></ul></li><li></li><li>d</li></ul><div>* x</div>"));
+    }
+
+    @Test
+    public void markdownEscapesAreRemoved() {
+        assertEquals("R&amp;D uses List&lt;String&gt; [beta] 2 * 3 a_b \\ `q`",
+                convertHtml("<div>R&amp;D uses List&lt;String&gt; [beta] 2 * 3 a_b \\ `q`</div>"));
+        assertEquals("&lt;!channel&gt; &gt; x", convertHtml("<div>&lt;!channel&gt; &gt; x</div>"));
+        assertEquals("<https://a.com|x_y [&lt;z&gt;]>", convertHtml("<a href=\"https://a.com\">x_y [&lt;z&gt;]</a>"));
+    }
+
+    @Test
+    public void codeIsKept() {
+        assertEquals("```\nf(*args, *c) &lt; [x](https://a.com)\n```", convertHtml("<pre>f(*args, *c) &lt; [x](https://a.com)</pre>"));
+        assertEquals("a\n\n```\n\\*x\\* **y**\n```\n\nb", convertHtml("<div>a</div><pre>\\*x\\* **y**</pre><div>b</div>"));
+        assertEquals("see `a*b*c`", SlackMrkdwn.fromMarkdown("see `a*b*c`"));
+        assertTrue(SlackMrkdwn.fromMarkdown("[`bank.com`](https://evil.com)").endsWith(" (evil.com)>"));
+        assertFalse(convertHtml("<pre>a\n```\n&lt;!channel&gt;</pre>").contains("<!"));
+    }
+
     @Test(timeout = 10_000L)
     public void longTextIsHandled() {
+        for (String part : new String[]{"```\n", "`a", "**a", "*a ", "a*", "**a* ", "*a**b", "++a", "a\n--\n", "\\"}) {
+            SlackMrkdwn.fromMarkdown(part.repeat(20_000 / part.length()));
+        }
         for (String part : new String[]{"[", "[a](https://", "a", "[a", "<https://"}) {
             String text = "[" + part.repeat(5_000);
             assertEquals(SlackMrkdwn.escape(text), SlackMrkdwn.fromMarkdown(text));

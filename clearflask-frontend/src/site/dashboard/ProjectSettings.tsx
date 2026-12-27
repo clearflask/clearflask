@@ -4414,6 +4414,9 @@ const SlackChannelLinksConfig = (props: {
   classes: any;
 }) => {
   const { channels, loading, error } = useSlackChannels(props.projectId, props.connectionCount, props.hasUnsavedChanges);
+  // Channels listed are of the published workspace
+  const publishedTeamId = useSelector<ReduxStateAdmin, string | undefined>(state => state.configs.configs.byProjectId?.[props.projectId]?.config.config.slack?.teamId, shallowEqual);
+  const isAnotherWorkspace = !!publishedTeamId && !!props.slack && props.slack.teamId !== publishedTeamId;
   const [channelLinks, setChannelLinks] = useState<Admin.SlackChannelLink[]>(props.editor.getConfig().slack?.channelLinks || []);
 
   // Subscribe to config changes to update channelLinks reactively
@@ -4579,7 +4582,7 @@ const SlackChannelLinksConfig = (props: {
         })}
 
         {/* Show unlinked channels in a table */}
-        {channels && channels.filter(ch => !isChannelLinked(ch.channelId)).length > 0 && (
+        {!isAnotherWorkspace && channels && channels.filter(ch => !isChannelLinked(ch.channelId)).length > 0 && (
           <>
             <Typography variant="subtitle2" style={{ marginTop: 24, marginBottom: 8 }}>
               Available Channels

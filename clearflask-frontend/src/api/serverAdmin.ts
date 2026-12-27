@@ -783,6 +783,8 @@ function reducerLlm(state: StateLlm = stateLlmDefault, action: AllActionsAdmin):
         },
       };
     case Admin.convoDetailsAdminActionStatus.Fulfilled:
+      const convoDetailsPrevious = state.byProjectId[action.meta.request.projectId]?.convoDetailsByConvoId?.[action.meta.request.convoId];
+      const convoMessageIds = new Set(action.payload.results.map(message => message.messageId));
       return {
         ...state,
         byProjectId: {
@@ -792,9 +794,16 @@ function reducerLlm(state: StateLlm = stateLlmDefault, action: AllActionsAdmin):
             convoDetailsByConvoId: {
               ...state.byProjectId[action.meta.request.projectId]?.convoDetailsByConvoId,
               [action.meta.request.convoId]: {
-                ...state.byProjectId[action.meta.request.projectId]?.convoDetailsByConvoId?.[action.meta.request.convoId],
+                ...convoDetailsPrevious,
                 status: Status.FULFILLED,
-                messages: action.payload.results.sort((l, r) => l.created.valueOf() - r.created.valueOf()),
+                messages: [
+                  ...action.payload.results,
+                  // Added while this was loading
+                  ...(convoDetailsPrevious?.messages || []).filter(message => !convoMessageIds.has(message.messageId)),
+                ].sort((l, r) => l.created.valueOf() - r.created.valueOf()),
+                upcomingMessageId: action.payload.pendingMessageId
+                  || (convoDetailsPrevious?.upcomingMessageId && !convoMessageIds.has(convoDetailsPrevious.upcomingMessageId)
+                    ? convoDetailsPrevious.upcomingMessageId : undefined),
               },
             },
           },
@@ -901,7 +910,8 @@ function reducerLlm(state: StateLlm = stateLlmDefault, action: AllActionsAdmin):
               [action.payload.convoId]: {
                 ...state.byProjectId[action.payload.projectId]?.convoDetailsByConvoId?.[action.payload.convoId],
                 messages: [
-                  ...(state.byProjectId[action.payload.projectId]?.convoDetailsByConvoId?.[action.payload.convoId]?.messages || []),
+                  ...(state.byProjectId[action.payload.projectId]?.convoDetailsByConvoId?.[action.payload.convoId]?.messages || [])
+                    .filter(message => message.messageId !== action.payload.message.messageId),
                   action.payload.message,
                 ],
                 upcomingMessageId: action.payload.message.messageId === state.byProjectId[action.payload.projectId]?.convoDetailsByConvoId?.[action.payload.convoId]?.upcomingMessageId

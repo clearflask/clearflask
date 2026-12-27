@@ -8,7 +8,8 @@ import java.util.Optional;
 public interface LlmAgentStore {
 
     /**
-     * Throws if a question cannot be asked at this time: AI is not enabled or the project owner is out of tokens.
+     * Throws if a question cannot be asked at this time: AI is not enabled, the project owner is out of tokens or has too
+     * many questions being answered.
      */
     void checkCanAsk(String projectId);
 
@@ -22,6 +23,11 @@ public interface LlmAgentStore {
             String convoId,
             String question,
             Optional<String> promptOverrideOpt);
+
+    /**
+     * Message ID of a response that is still being generated, if any.
+     */
+    Optional<String> getPendingMessageId(String projectId, String convoId);
 
     /**
      * Will asynchronously stream messages, otherwise will synchronously reply; always assume asynchronous.

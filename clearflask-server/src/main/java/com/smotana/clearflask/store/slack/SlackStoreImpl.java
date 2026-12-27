@@ -41,8 +41,10 @@ import com.slack.api.methods.response.users.UsersConversationsResponse;
 import com.slack.api.methods.response.users.UsersInfoResponse;
 import com.slack.api.model.Conversation;
 import com.slack.api.model.ConversationType;
+import com.slack.api.model.ResponseMetadata;
 import com.smotana.clearflask.api.model.Category;
 import com.smotana.clearflask.api.model.ConfigAdmin;
+import com.smotana.clearflask.api.model.IdeaStatus;
 import com.smotana.clearflask.api.model.SlackChannelLink;
 import com.smotana.clearflask.billing.Billing;
 import com.smotana.clearflask.core.ManagedService;
@@ -100,6 +102,9 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
     @VisibleForTesting
     static final Duration AUTH_LINK_EXPIRY = Duration.ofDays(1L);
     private static final int USER_CHANNELS_MAX_PAGES = 10;
+    /** Slack requires less than 1000 and may return fewer even if there are more */
+    private static final int CHANNELS_PAGE_SIZE = 999;
+    private static final int CHANNELS_MAX_PAGES = 10;
 
     public interface Config {
         @DefaultValue("true")
@@ -140,6 +145,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
     private TableSchema<SlackTeamMapping> teamMappingSchema;
     private TableSchema<SlackTeamProjectMapping> teamProjectMappingSchema;
     private TableSchema<SlackAuth> authSchema;
+    private TableSchema<SlackPendingAuth> pendingAuthSchema;
     private ListeningExecutorService executor;
     /** Projects whose legacy token recently failed verification, so that inbound events don't keep calling Slack. */
     private final Cache<String, Boolean> legacyTokenRejected = CacheBuilder.newBuilder()
@@ -162,6 +168,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         teamMappingSchema = singleTable.parseTableSchema(SlackTeamMapping.class);
         teamProjectMappingSchema = singleTable.parseTableSchema(SlackTeamProjectMapping.class);
         authSchema = singleTable.parseTableSchema(SlackAuth.class);
+        pendingAuthSchema = singleTable.parseTableSchema(SlackPendingAuth.class);
 
         executor = MoreExecutors.listeningDecorator(new ThreadPoolExecutor(
                 2, 100, 60L, TimeUnit.SECONDS, new SynchronousQueue<>(),
@@ -232,10 +239,13 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                     .authedUserId(oauthResponse.getAuthedUser() == null ? null : oauthResponse.getAuthedUser().getId())
                     .selectedChannelId(selectedChannelId)
                     .build();
-            authSchema.table().putItem(authSchema.toItem(auth));
-            // Drop any cached client built from a stale token.
-            if (slackClientProvider instanceof SlackClientProviderImpl) {
-                ((SlackClientProviderImpl) slackClientProvider).invalidateClient(projectId);
+            if (isConnectedToAnotherTeam(projectId, teamId)) {
+                pendingAuthSchema.table().putItem(pendingAuthSchema.toItem(new SlackPendingAuth(auth)));
+            } else {
+                authSchema.table().putItem(authSchema.toItem(auth));
+                deletePendingAuth(projectId);
+                // Drop any cached client built from a stale token.
+                invalidateClient(projectId);
             }
 
             // Get available channels using the access token
@@ -301,10 +311,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
      * someone else, so its own membership says nothing about what the project may see.
      */
     private List<SlackChannel> fetchChannels(MethodsClient client, Optional<SlackAuth> authOpt, Set<String> linkedChannelIds) throws IOException, SlackApiException {
-        ConversationsListResponse response = client.conversationsList(r -> r
-                .types(List.of(ConversationType.PUBLIC_CHANNEL, ConversationType.PRIVATE_CHANNEL))
-                .excludeArchived(true)
-                .limit(200));
+        ConversationsListResponse response = fetchChannelsPage(client, null);
 
         if (!response.isOk()) {
             log.error("Failed to list Slack channels: error={}, warning={}, needed={}",
@@ -328,11 +335,33 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                     "Failed to fetch Slack channels: " + response.getError());
         }
 
+        List<Conversation> conversations = new ArrayList<>(response.getChannels());
+        String cursor = getNextCursor(response.getResponseMetadata());
+        for (int page = 1; !Strings.isNullOrEmpty(cursor); page++) {
+            if (page >= CHANNELS_MAX_PAGES) {
+                log.warn("Too many Slack channels, listing only the first {}", conversations.size());
+                break;
+            }
+            ConversationsListResponse nextResponse;
+            try {
+                nextResponse = fetchChannelsPage(client, cursor);
+                if (!nextResponse.isOk()) {
+                    throw new IOException("Slack failed to list more channels: " + nextResponse.getError());
+                }
+            } catch (IOException | SlackApiException ex) {
+                // Most likely rate limited
+                log.warn("Failed to list all Slack channels, listing only the first {}", conversations.size(), ex);
+                break;
+            }
+            conversations.addAll(nextResponse.getChannels());
+            cursor = getNextCursor(nextResponse.getResponseMetadata());
+        }
+
         Predicate<Conversation> isKnownToProject = conv -> !conv.isPrivate()
                 || linkedChannelIds.contains(conv.getId())
                 || authOpt.filter(auth -> conv.getId().equals(auth.getSelectedChannelId())).isPresent();
         Set<String> privateChannelIds = ImmutableSet.of();
-        if (authOpt.isPresent() && !response.getChannels().stream().allMatch(isKnownToProject)) {
+        if (authOpt.isPresent() && !conversations.stream().allMatch(isKnownToProject)) {
             try {
                 privateChannelIds = fetchPrivateChannelIdsOfUser(client, authOpt.get());
             } catch (IOException | SlackApiException ex) {
@@ -341,7 +370,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         }
 
         List<SlackChannel> channels = new ArrayList<>();
-        for (Conversation conv : response.getChannels()) {
+        for (Conversation conv : conversations) {
             if (!isKnownToProject.test(conv) && !privateChannelIds.contains(conv.getId())) {
                 continue;
             }
@@ -352,6 +381,18 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                     conv.isMember()));
         }
         return channels;
+    }
+
+    private ConversationsListResponse fetchChannelsPage(MethodsClient client, String cursor) throws IOException, SlackApiException {
+        return client.conversationsList(r -> r
+                .types(List.of(ConversationType.PUBLIC_CHANNEL, ConversationType.PRIVATE_CHANNEL))
+                .excludeArchived(true)
+                .cursor(cursor)
+                .limit(CHANNELS_PAGE_SIZE));
+    }
+
+    private String getNextCursor(ResponseMetadata responseMetadata) {
+        return responseMetadata == null ? null : responseMetadata.getNextCursor();
     }
 
     /** Private channels that both the bot and whoever authorized it are members of. */
@@ -373,7 +414,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                 throw new IOException("Slack failed to list channels of a user: " + response.getError());
             }
             response.getChannels().stream().map(Conversation::getId).forEach(channelIdsBuilder::add);
-            cursor = response.getResponseMetadata() == null ? null : response.getResponseMetadata().getNextCursor();
+            cursor = getNextCursor(response.getResponseMetadata());
             if (Strings.isNullOrEmpty(cursor)) {
                 break;
             }
@@ -413,6 +454,19 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
     private Optional<SlackAuth> getAuth(String projectId) {
         return Optional.ofNullable(authSchema.fromItem(
                 authSchema.table().getItem(authSchema.primaryKey(Map.of("projectId", projectId)))));
+    }
+
+    private Optional<SlackPendingAuth> getPendingAuth(String projectId) {
+        return Optional.ofNullable(pendingAuthSchema.fromItem(
+                pendingAuthSchema.table().getItem(pendingAuthSchema.primaryKey(Map.of("projectId", projectId)))));
+    }
+
+    private boolean isConnectedToAnotherTeam(String projectId, String teamId) {
+        return projectStore.getProject(projectId, false)
+                .map(project -> project.getVersionedConfigAdmin().getConfig().getSlack())
+                .map(com.smotana.clearflask.api.model.Slack::getTeamId)
+                .filter(connectedTeamId -> !Strings.isNullOrEmpty(connectedTeamId) && !connectedTeamId.equals(teamId))
+                .isPresent();
     }
 
     @Override
@@ -584,14 +638,25 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
             validateNewChannels(teamId, authOpt, newChannelIds);
             return;
         }
+        Optional<SlackPendingAuth> pendingAuthOpt = getPendingAuth(configAdmin.getProjectId());
+        if (pendingAuthOpt.isPresent() && isAuthExpired(pendingAuthOpt.get().getUpdatedEpochMs())) {
+            deletePendingAuth(configAdmin.getProjectId());
+        } else if (pendingAuthOpt.filter(pendingAuth -> teamId.equals(pendingAuth.getTeamId())).isPresent()) {
+            validateNewChannels(teamId, pendingAuthOpt.map(SlackPendingAuth::toAuth), getLinkedChannelIds(configAdmin));
+            return;
+        }
         // An older authorization that is not in use was left behind by a disconnect or an unfinished setup
         if (authOpt.isPresent()
                 && !authOpt.get().getTeamId().equals(previousTeamId)
-                && Instant.ofEpochMilli(authOpt.get().getUpdatedEpochMs()).isBefore(Instant.now().minus(AUTH_LINK_EXPIRY))) {
+                && isAuthExpired(authOpt.get().getUpdatedEpochMs())) {
             deleteAuth(configAdmin.getProjectId());
             authOpt = Optional.empty();
         }
         validateNewChannels(teamId, authOpt, getLinkedChannelIds(configAdmin));
+    }
+
+    private boolean isAuthExpired(long updatedEpochMs) {
+        return Instant.ofEpochMilli(updatedEpochMs).isBefore(Instant.now().minus(AUTH_LINK_EXPIRY));
     }
 
     private void validateNewChannels(String teamId, Optional<SlackAuth> authOpt, Set<String> channelIds) {
@@ -636,12 +701,21 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                 .map(com.smotana.clearflask.api.model.Slack::getTeamId);
         String teamId = configAdmin.getSlack() == null ? null : configAdmin.getSlack().getTeamId();
 
+        if (!Strings.isNullOrEmpty(teamId)) {
+            getPendingAuth(projectId)
+                    .filter(pendingAuth -> teamId.equals(pendingAuth.getTeamId()))
+                    .ifPresent(pendingAuth -> {
+                        authSchema.table().putItem(authSchema.toItem(pendingAuth.toAuth()));
+                        deletePendingAuth(projectId);
+                    });
+        }
         if (configAdmin.getSlack() != null || configPrevious.map(ConfigAdmin::getSlack).isPresent()) {
             invalidateClient(projectId);
         }
         // The bot token is shared by all projects linked to the workspace, so it is only forgotten here, not revoked
         if (configAdmin.getSlack() == null && configPrevious.map(ConfigAdmin::getSlack).isPresent()) {
             deleteAuth(projectId);
+            deletePendingAuth(projectId);
         }
         previousTeamIdOpt
                 .filter(previousTeamId -> !previousTeamId.equals(teamId))
@@ -696,6 +770,10 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
 
     private void deleteAuth(String projectId) {
         authSchema.table().deleteItem(authSchema.primaryKey(Map.of("projectId", projectId)));
+    }
+
+    private void deletePendingAuth(String projectId) {
+        pendingAuthSchema.table().deleteItem(pendingAuthSchema.primaryKey(Map.of("projectId", projectId)));
     }
 
     private void invalidateClient(String projectId) {
@@ -802,6 +880,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         invalidateClient(projectId);
         Optional<SlackAuth> authOpt = getAuth(projectId);
         deleteAuth(projectId);
+        deletePendingAuth(projectId);
         Set<String> teamIds = Stream.concat(
                         authOpt.map(SlackAuth::getTeamId).stream(),
                         projectStore.getProject(projectId, false)
@@ -880,7 +959,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         UserModel user = getCfUserFromSlackUser(project.getProjectId(), event.getUserId());
 
         // Parse message: first line is title, rest is description
-        String[] parts = parseSlackMessage(event.getText());
+        String[] parts = SlackMessageText.toTitleAndDescription(event.getText());
         String title = parts[0];
         String description = parts[1];
 
@@ -1013,7 +1092,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                 user.getPicUrl(),
                 Instant.now(),
                 null,
-                markdownAndQuillUtil.markdownToQuill(project.getProjectId(), "slack-new-comment", commentId, slackMrkdwnToMarkdown(event.getText())),
+                markdownAndQuillUtil.markdownToQuill(project.getProjectId(), "slack-new-comment", commentId, SlackMessageText.toMarkdown(event.getText())),
                 0,
                 0)).map(Function.identity());
 
@@ -1038,7 +1117,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
             if (!isPostSyncedFromSlack(project, event, msgMappingOpt.get())) {
                 return;
             }
-            String[] parts = parseSlackMessage(event.getText());
+            String[] parts = SlackMessageText.toTitleAndDescription(event.getText());
             try {
                 ideaStore.updateIdea(project.getProjectId(), msgMappingOpt.get().getPostId(),
                         com.smotana.clearflask.api.model.IdeaUpdateAdmin.builder()
@@ -1069,7 +1148,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                                     .content(markdownAndQuillUtil.markdownToQuill(
                                             project.getProjectId(), "slack-edit-comment",
                                             commentMappingOpt.get().getCommentId(),
-                                            slackMrkdwnToMarkdown(event.getText())))
+                                            SlackMessageText.toMarkdown(event.getText())))
                                     .build());
                 } catch (Exception e) {
                     log.warn("Failed to update comment from Slack edit", e);
@@ -1450,7 +1529,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
     }
 
     @Override
-    public ListenableFuture<Optional<SlackMessageResult>> cfPostStatusChangedAsync(Project project, IdeaModel idea) {
+    public ListenableFuture<Optional<SlackMessageResult>> cfPostStatusChangedAsync(Project project, IdeaModel idea, boolean suppressNotifications) {
         if (!config.enabled()) {
             return Futures.immediateFuture(Optional.empty());
         }
@@ -1485,6 +1564,9 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         }
 
         SlackMessageMapping mapping = mappingOpt.get();
+        if (suppressNotifications && isPostOfSlackMessage(mapping)) {
+            return Futures.immediateFuture(Optional.empty());
+        }
 
         return submit(() -> {
             Optional<SlackClientProvider.SlackClientWithRateLimiter> clientOpt = slackClientProvider.getClient(project.getProjectId());
@@ -1495,6 +1577,11 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
             SlackClientProvider.SlackClientWithRateLimiter client = clientOpt.get();
             if (!client.getRateLimiter().tryAcquire()) {
                 return Optional.empty();
+            }
+
+            // Posts imported from Slack belong to a message of someone else, which cannot be edited
+            if (isPostOfSlackMessage(mapping)) {
+                return postStatusReply(project, idea, mapping, client);
             }
 
             // Get author info for the update message
@@ -1508,6 +1595,10 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                         .text(message));
 
                 if (!response.isOk()) {
+                    if ("cant_update_message".equals(response.getError())) {
+                        // Sent by a bot connected earlier
+                        return suppressNotifications ? Optional.empty() : postStatusReply(project, idea, mapping, client);
+                    }
                     log.warn("Failed to update Slack message for project {} post {}: {}",
                             project.getProjectId(), idea.getIdeaId(), response.getError());
                     return Optional.empty();
@@ -1530,6 +1621,40 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                 return Optional.empty();
             }
         });
+    }
+
+    private Optional<SlackMessageResult> postStatusReply(Project project, IdeaModel idea, SlackMessageMapping mapping,
+            SlackClientProvider.SlackClientWithRateLimiter client) {
+        Optional<String> statusNameOpt = getStatusName(project.getCategory(idea.getCategoryId()), idea);
+        if (statusNameOpt.isEmpty()) {
+            return Optional.empty();
+        }
+        String message = "Status changed to *" + SlackMrkdwn.escape(statusNameOpt.get()) + "*"
+                + "\n" + formatPostLink(project, idea);
+        try {
+            ChatPostMessageResponse response = client.getClient().chatPostMessage(r -> r
+                    .channel(mapping.getChannelId())
+                    .threadTs(mapping.getMessageTs())
+                    .text(message)
+                    .unfurlLinks(false)
+                    .unfurlMedia(false));
+
+            if (!response.isOk()) {
+                log.warn("Failed to post status to Slack for project {} post {}: {}",
+                        project.getProjectId(), idea.getIdeaId(), response.getError());
+                return Optional.empty();
+            }
+
+            return Optional.of(new SlackMessageResult(
+                    mapping.getChannelId(),
+                    response.getTs(),
+                    mapping.getMessageTs()));
+
+        } catch (IOException | SlackApiException e) {
+            log.warn("Error posting status to Slack for project {} post {}",
+                    project.getProjectId(), idea.getIdeaId(), e);
+            return Optional.empty();
+        }
     }
 
     @Override
@@ -1637,9 +1762,13 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
      * still has that sync turned on, may be changed by later edits and deletes of that message.
      */
     private boolean isPostSyncedFromSlack(Project project, SlackMessageEvent event, SlackMessageMapping mapping) {
-        return genDeterministicPostIdForSlackMessage(event.getChannelId(), event.getMessageTs()).equals(mapping.getPostId())
+        return isPostOfSlackMessage(mapping)
                 && isInboundSyncEnabled(project, event, SlackChannelLink::getSyncSlackToPosts)
                 && isPostVisible(project, mapping.getPostId());
+    }
+
+    private boolean isPostOfSlackMessage(SlackMessageMapping mapping) {
+        return genDeterministicPostIdForSlackMessage(mapping.getChannelId(), mapping.getMessageTs()).equals(mapping.getPostId());
     }
 
     private boolean isCommentSyncedFromSlack(Project project, SlackMessageEvent event, SlackCommentMapping mapping) {
@@ -1735,77 +1864,6 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         ));
     }
 
-    /**
-     * Parse a Slack message into title and description.
-     * First line (or first sentence) becomes title, rest becomes description.
-     */
-    private String[] parseSlackMessage(String text) {
-        if (Strings.isNullOrEmpty(text)) {
-            return new String[]{"Untitled", ""};
-        }
-
-        // Convert Slack mrkdwn to markdown first
-        String markdown = slackMrkdwnToMarkdown(text);
-
-        // Split by newline
-        int newlineIndex = markdown.indexOf('\n');
-        if (newlineIndex > 0 && newlineIndex < 200) {
-            String title = markdown.substring(0, newlineIndex).trim();
-            String description = markdown.substring(newlineIndex + 1).trim();
-            return new String[]{title, description};
-        }
-
-        // If no newline, use first sentence or first 100 chars
-        int periodIndex = markdown.indexOf(". ");
-        if (periodIndex > 0 && periodIndex < 200) {
-            String title = markdown.substring(0, periodIndex + 1).trim();
-            String description = markdown.substring(periodIndex + 2).trim();
-            return new String[]{title, description};
-        }
-
-        // Use entire text as title if short enough
-        if (markdown.length() <= 200) {
-            return new String[]{markdown, ""};
-        }
-
-        // Truncate for title
-        return new String[]{markdown.substring(0, 200) + "...", markdown};
-    }
-
-    /**
-     * Convert Slack mrkdwn format to standard Markdown.
-     */
-    private String slackMrkdwnToMarkdown(String mrkdwn) {
-        if (Strings.isNullOrEmpty(mrkdwn)) {
-            return "";
-        }
-
-        String result = mrkdwn;
-
-        // Convert bold: *text* → **text**
-        result = result.replaceAll("\\*([^*]+)\\*", "**$1**");
-
-        // Convert italic: _text_ → *text*
-        result = result.replaceAll("_([^_]+)_", "*$1*");
-
-        // Convert strikethrough: ~text~ → ~~text~~
-        result = result.replaceAll("~([^~]+)~", "~~$1~~");
-
-        // Convert links: <url|text> → [text](url)
-        result = result.replaceAll("<(https?://[^|>]+)\\|([^>]+)>", "[$2]($1)");
-
-        // Convert bare links: <url> → url
-        result = result.replaceAll("<(https?://[^>]+)>", "$1");
-
-        // Convert user mentions: <@U123> → @user
-        result = result.replaceAll("<@([A-Z0-9]+)>", "@$1");
-
-        // Convert channel mentions: <#C123|channel> → #channel
-        result = result.replaceAll("<#[A-Z0-9]+\\|([^>]+)>", "#$1");
-
-        return result;
-    }
-
     private String formatPostForSlack(Project project, IdeaModel idea, UserModel author) {
         StringBuilder sb = new StringBuilder();
 
@@ -1823,12 +1881,8 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         sb.append("📁 ");
         sb.append(SlackMrkdwn.escape(categoryOpt.map(Category::getName).orElse("Unknown")));
 
-        if (!Strings.isNullOrEmpty(idea.getStatusId())) {
-            categoryOpt.flatMap(cat -> cat.getWorkflow().getStatuses().stream()
-                            .filter(s -> idea.getStatusId().equals(s.getStatusId()))
-                            .findFirst())
-                    .ifPresent(status -> sb.append(" • ").append(SlackMrkdwn.escape(status.getName())));
-        }
+        getStatusName(categoryOpt, idea)
+                .ifPresent(statusName -> sb.append(" • ").append(SlackMrkdwn.escape(statusName)));
 
         // Author
         if (author != null) {
@@ -1836,14 +1890,27 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         }
 
         // Link to post
-        String postUrl = getPostUrl(project, idea.getIdeaId());
-        sb.append("\n<").append(postUrl).append("|View in ClearFlask>");
+        sb.append("\n").append(formatPostLink(project, idea));
 
         return sb.toString();
     }
 
     private String getPostUrl(Project project, String postId) {
         return "https://" + project.getHostname() + "/post/" + postId;
+    }
+
+    private String formatPostLink(Project project, IdeaModel idea) {
+        return "<" + getPostUrl(project, idea.getIdeaId()) + "|View in ClearFlask>";
+    }
+
+    private Optional<String> getStatusName(Optional<Category> categoryOpt, IdeaModel idea) {
+        if (Strings.isNullOrEmpty(idea.getStatusId())) {
+            return Optional.empty();
+        }
+        return categoryOpt.flatMap(category -> category.getWorkflow().getStatuses().stream()
+                        .filter(status -> idea.getStatusId().equals(status.getStatusId()))
+                        .findFirst())
+                .map(IdeaStatus::getName);
     }
 
     private String formatCommentForSlack(Project project, CommentModel comment, UserModel author) {

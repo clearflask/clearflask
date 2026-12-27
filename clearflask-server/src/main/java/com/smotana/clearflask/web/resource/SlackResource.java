@@ -152,7 +152,7 @@ public class SlackResource {
                     // Route to appropriate handler
                     switch (Strings.nullToEmpty(eventType)) {
                         case "message":
-                            handleMessageEvent(project, event, subtype);
+                            handleMessageEvent(project, event, subtype, teamId);
                             break;
                         default:
                             if (LogUtil.rateLimitAllowLog("slack-resource-uninteresting-event")) {
@@ -174,13 +174,13 @@ public class SlackResource {
         return Response.ok().build();
     }
 
-    private void handleMessageEvent(Project project, JsonObject event, String subtype) {
+    private void handleMessageEvent(Project project, JsonObject event, String subtype, String eventTeamId) {
         String channelId = event.has("channel") ? event.get("channel").getAsString() : null;
         String userId = getAuthorId(event);
         String messageTs = event.has("ts") ? event.get("ts").getAsString() : null;
         String threadTs = event.has("thread_ts") ? event.get("thread_ts").getAsString() : null;
         String text = event.has("text") ? event.get("text").getAsString() : null;
-        String teamId = event.has("team") ? event.get("team").getAsString() : null;
+        String teamId = event.has("team") ? event.get("team").getAsString() : eventTeamId;
 
         log.info("Slack message event received: project={}, channel={}, subtype={}, threadTs={}, messageTs={}",
             project.getProjectId(), channelId, subtype, threadTs, messageTs);
@@ -192,8 +192,12 @@ public class SlackResource {
         }
 
         // Handle different subtypes
-        if (subtype == null) {
-            // Regular new message
+        if (subtype == null || "file_share".equals(subtype) || "thread_broadcast".equals(subtype)) {
+            // Regular new message, possibly with files attached or a reply also sent to the channel
+            if ("file_share".equals(subtype) && Strings.nullToEmpty(text).isBlank()) {
+                log.debug("Ignoring files without a message in channel {}", channelId);
+                return;
+            }
             SlackMessageEvent msgEvent = new SlackMessageEvent(
                     teamId, channelId, userId, messageTs, threadTs, text, "message", null);
 
@@ -210,7 +214,12 @@ public class SlackResource {
         } else if ("message_changed".equals(subtype)) {
             // Message was edited
             JsonObject message = event.getAsJsonObject("message");
-            if (message != null) {
+            if (message != null && message.has("subtype") && "tombstone".equals(message.get("subtype").getAsString())) {
+                // Message with replies was deleted, Slack leaves a placeholder behind
+                handleMessageDeleted(project, event, teamId, channelId,
+                        message.has("ts") ? message.get("ts").getAsString() : messageTs,
+                        message.has("thread_ts") ? message.get("thread_ts").getAsString() : threadTs);
+            } else if (message != null) {
                 String editedTs = message.has("ts") ? message.get("ts").getAsString() : messageTs;
                 String editedText = message.has("text") ? message.get("text").getAsString() : text;
                 String editedThreadTs = message.has("thread_ts") ? message.get("thread_ts").getAsString() : threadTs;
@@ -222,14 +231,7 @@ public class SlackResource {
         } else if ("message_deleted".equals(subtype)) {
             // Message was deleted
             String deletedTs = event.has("deleted_ts") ? event.get("deleted_ts").getAsString() : messageTs;
-
-            // The outer event does not say who wrote the message nor which thread it was in
-            JsonObject previousMessage = event.has("previous_message") ? event.getAsJsonObject("previous_message") : new JsonObject();
-            String deletedThreadTs = previousMessage.has("thread_ts") ? previousMessage.get("thread_ts").getAsString() : threadTs;
-
-            SlackMessageEvent msgEvent = new SlackMessageEvent(
-                    teamId, channelId, getAuthorId(previousMessage), deletedTs, deletedThreadTs, null, "message_deleted", subtype);
-            slackStore.slackMessageDeleted(project, msgEvent);
+            handleMessageDeleted(project, event, teamId, channelId, deletedTs, threadTs);
         } else if ("bot_message".equals(subtype)) {
             // Bot message - ignore to prevent loops
             log.debug("Ignoring bot message in channel {}", channelId);
@@ -238,6 +240,16 @@ public class SlackResource {
                 log.debug("Ignoring message subtype: {}", subtype);
             }
         }
+    }
+
+    private void handleMessageDeleted(Project project, JsonObject event, String teamId, String channelId, String deletedTs, String threadTs) {
+        // The outer event does not say who wrote the message nor which thread it was in
+        JsonObject previousMessage = event.has("previous_message") ? event.getAsJsonObject("previous_message") : new JsonObject();
+        String deletedThreadTs = previousMessage.has("thread_ts") ? previousMessage.get("thread_ts").getAsString() : threadTs;
+
+        SlackMessageEvent msgEvent = new SlackMessageEvent(
+                teamId, channelId, getAuthorId(previousMessage), deletedTs, deletedThreadTs, null, "message_deleted", "message_deleted");
+        slackStore.slackMessageDeleted(project, msgEvent);
     }
 
     private String getAuthorId(JsonObject message) {

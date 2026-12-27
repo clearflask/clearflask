@@ -3,7 +3,7 @@
 import { createStyles, makeStyles, Theme } from '@material-ui/core/styles';
 import React, { useEffect, useRef } from 'react';
 import { Provider, shallowEqual, useSelector } from 'react-redux';
-import { ReduxState, Server, Status } from '../../api/server';
+import { ReduxState, Server } from '../../api/server';
 import * as Client from '../../api/client';
 import * as Admin from '../../api/admin';
 import UserWithAvatarDisplay from '../../common/UserWithAvatarDisplay';
@@ -45,7 +45,8 @@ const styles = (theme: Theme) => createStyles({
   },
   innerUser: {
     marginLeft: 'auto',
-    whiteSpace: 'pre',
+    whiteSpace: 'pre-wrap',
+    overflowWrap: 'anywhere',
   },
   innerSystem: {
     marginRight: 'auto',
@@ -74,7 +75,6 @@ export const DashboardTalkConvo = (props: {
 }) => {
   const projectId = props.server.getProjectId();
   const classes = useStyles();
-  const status = useSelector<ReduxStateAdmin, Status | undefined>(state => state.llm.byProjectId[projectId]?.convoDetailsByConvoId?.[props.convoId]?.status, shallowEqual);
   const messages = useSelector<ReduxStateAdmin, Admin.ConvoMessage[] | undefined>(state => state.llm.byProjectId[projectId]?.convoDetailsByConvoId?.[props.convoId]?.messages, shallowEqual);
   const [upcomingMessageStr, setUpcomingMessageStr] = React.useState<string>('');
   const upcomingMessageId = useSelector<ReduxStateAdmin, string | undefined>(state => state.llm.byProjectId[projectId]?.convoDetailsByConvoId?.[props.convoId]?.upcomingMessageId, shallowEqual);
@@ -84,17 +84,17 @@ export const DashboardTalkConvo = (props: {
   }, shallowEqual);
   const chatScrollRef = useChatScroll([messages?.length, upcomingMessageStr]);
 
+  // Also when selected again, an answer may have been stored or started elsewhere meanwhile
   useEffect(() => {
-    if (status !== undefined) {
-      return;
-    }
     props.server.dispatchAdmin().then(d => d.convoDetailsAdmin({
       projectId,
       convoId: props.convoId,
     }));
-  }, [projectId, props.convoId, props.server, status]);
+  }, [projectId, props.convoId, props.server]);
 
   useEffect(() => {
+    // Left behind by an answer that failed or that is of another conversation
+    setUpcomingMessageStr('');
     if (!upcomingMessageId) {
       return;
     }

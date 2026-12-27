@@ -103,6 +103,40 @@ public class SlackResourceTest {
         }
     }
 
+    @Test
+    public void deletedMessageWithRepliesIsDeleted() throws Exception {
+        Project project = project("p");
+        when(slackStore.getAuthorizedProjects(TEAM)).thenReturn(ImmutableList.of(project));
+        ArgumentCaptor<SlackMessageEvent> event = ArgumentCaptor.forClass(SlackMessageEvent.class);
+
+        send("{\"type\":\"message\",\"subtype\":\"message_changed\",\"channel\":\"C1\",\"ts\":\"9.9\""
+                + ",\"message\":{\"subtype\":\"tombstone\",\"user\":\"USLACKBOT\",\"ts\":\"1.1\",\"thread_ts\":\"1.1\",\"text\":\"This message was deleted.\"}"
+                + ",\"previous_message\":{\"user\":\"U1\",\"ts\":\"1.1\",\"thread_ts\":\"1.1\"}}");
+        verify(slackStore, never()).slackMessageEdited(any(), any());
+        verify(slackStore).slackMessageDeleted(eq(project), event.capture());
+        assertEquals("U1", event.getValue().getUserId());
+        assertEquals("1.1", event.getValue().getMessageTs());
+    }
+
+    @Test
+    public void messagesWithFilesAndBroadcastRepliesAreImported() throws Exception {
+        Project project = project("p");
+        when(slackStore.getAuthorizedProjects(TEAM)).thenReturn(ImmutableList.of(project));
+        ArgumentCaptor<SlackMessageEvent> event = ArgumentCaptor.forClass(SlackMessageEvent.class);
+
+        send("{\"type\":\"message\",\"subtype\":\"file_share\",\"channel\":\"C1\",\"user\":\"U1\",\"ts\":\"1.1\",\"text\":\"broken\",\"files\":[{}]}");
+        verify(slackStore).slackMessageCreated(eq(project), event.capture());
+        assertEquals("broken", event.getValue().getText());
+        assertEquals(TEAM, event.getValue().getTeamId());
+
+        send("{\"type\":\"message\",\"subtype\":\"file_share\",\"channel\":\"C1\",\"user\":\"U1\",\"ts\":\"1.2\",\"text\":\"\",\"files\":[{}]}");
+        verify(slackStore, times(1)).slackMessageCreated(any(), any());
+
+        send("{\"type\":\"message\",\"subtype\":\"thread_broadcast\",\"channel\":\"C1\",\"user\":\"U1\",\"ts\":\"1.3\",\"thread_ts\":\"1.1\",\"text\":\"me too\"}");
+        send("{\"type\":\"message\",\"subtype\":\"file_share\",\"channel\":\"C1\",\"user\":\"U1\",\"ts\":\"1.4\",\"thread_ts\":\"1.1\",\"text\":\"same\"}");
+        verify(slackStore, times(2)).slackReplyCreated(eq(project), any());
+    }
+
     private Project project(String projectId) {
         Project project = mock(Project.class);
         when(project.getProjectId()).thenReturn(projectId);
