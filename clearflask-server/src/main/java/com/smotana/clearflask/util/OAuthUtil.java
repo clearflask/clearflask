@@ -101,9 +101,7 @@ public class OAuthUtil {
                 return Optional.empty();
             }
 
-            HttpGet reqProfile = new HttpGet(userProfileUrl);
-            reqProfile.addHeader("Authorization", "Bearer " + oAuthAuthorizationResponse.getAccessToken());
-            reqProfile.setHeader("Accept", "application/json");
+            HttpGet reqProfile = createApiRequest(userProfileUrl, clientId, oAuthAuthorizationResponse.getAccessToken());
             String profileResponse;
             try (CloseableHttpResponse res = deadline.execute(client, reqProfile)) {
                 if (res.getStatusLine().getStatusCode() < 200
@@ -123,9 +121,7 @@ public class OAuthUtil {
 
             String emailResponse;
             if (emailUrlOpt.isPresent() && !emailUrlOpt.get().equals(userProfileUrl)) {
-                HttpGet reqEmail = new HttpGet(emailUrlOpt.get());
-                reqEmail.addHeader("Authorization", "Bearer " + oAuthAuthorizationResponse.getAccessToken());
-                reqEmail.setHeader("Accept", "application/json");
+                HttpGet reqEmail = createApiRequest(emailUrlOpt.get(), clientId, oAuthAuthorizationResponse.getAccessToken());
                 try (CloseableHttpResponse res = deadline.execute(client, reqEmail)) {
                     if (res.getStatusLine().getStatusCode() < 200
                             || res.getStatusLine().getStatusCode() > 299) {
@@ -175,6 +171,18 @@ public class OAuthUtil {
                     projectId, ex);
             return Optional.empty();
         }
+    }
+
+    @VisibleForTesting
+    static HttpGet createApiRequest(String url, String clientId, String accessToken) {
+        HttpGet request = new HttpGet(url);
+        request.addHeader("Authorization", "Bearer " + accessToken);
+        request.setHeader("Accept", "application/json");
+        // Twitch refuses requests that do not name the application the token was issued to
+        if ("api.twitch.tv".equalsIgnoreCase(request.getURI().getHost())) {
+            request.setHeader("Client-Id", clientId);
+        }
+        return request;
     }
 
     /**
