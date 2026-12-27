@@ -53,6 +53,7 @@ public class LangChainLlmAgentStoreTest {
     public void setup() throws Exception {
         when(config.openAiApiKey()).thenReturn("test-key");
         when(config.answerTimeout()).thenReturn(Duration.ofMinutes(5));
+        when(config.timeout()).thenReturn(Duration.ofMillis(10));
         when(config.maxStreamsPerAccount()).thenReturn(2);
         when(config.maxToolCallsPerRound()).thenReturn(3);
         when(config.maxTokensPerDayPerOwner()).thenReturn(100L);
@@ -159,6 +160,32 @@ public class LangChainLlmAgentStoreTest {
         AnswerSubscriber subscriber = subscribe(messageId);
         verify(subscriber, timeout(5000)).onClose();
         assertThrows(ApiException.class, () -> subscribe(messageId));
+    }
+
+    @Test(timeout = 10_000L)
+    public void errorAfterTimeoutIsStillStored() {
+        when(config.answerTimeout()).thenReturn(Duration.ofMillis(200));
+        String messageId = ask();
+        verify(subscribe(messageId), timeout(5000)).onClose();
+        handler().onError(new RuntimeException("expected"));
+        verify(history).putMessage(eq(messageId), eq("convo"), eq(AuthorTypeEnum.ALERT), any());
+    }
+
+    @Test
+    public void errorAfterStoredAnswerDoesNotReplaceIt() {
+        String messageId = ask();
+        doThrow(new RuntimeException("expected")).when(memory).add(any(), isA(AiMessage.class));
+        handler().onComplete(response(AiMessage.from("answer"), 1));
+        verify(history, never()).putMessage(eq(messageId), any(), eq(AuthorTypeEnum.ALERT), any());
+    }
+
+    @Test(timeout = 10_000L)
+    public void answerTimeoutFitsConfiguredModelTimeout() {
+        when(config.answerTimeout()).thenReturn(Duration.ofMillis(100));
+        when(config.timeout()).thenReturn(Duration.ofSeconds(1));
+        AnswerSubscriber subscriber = subscribe(ask());
+        verify(subscriber, after(1000).never()).onClose();
+        verify(subscriber, timeout(5000)).onClose();
     }
 
     @Test

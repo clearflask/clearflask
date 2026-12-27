@@ -84,7 +84,10 @@ public class LangChainLlmAgentStore implements LlmAgentStore {
 
         Observable<Duration> timeoutObservable();
 
-        /** Upper bound for producing an answer including tool calls; streams still waiting are closed. */
+        /**
+         * Upper bound for producing an answer including tool calls; streams still waiting are closed. Extended if
+         * needed to fit the model timeout of each generation.
+         */
         @DefaultValue("PT5M")
         Duration answerTimeout();
 
@@ -237,7 +240,7 @@ public class LangChainLlmAgentStore implements LlmAgentStore {
                     if (response.content().hasToolExecutionRequests()) {
 
                         // Recursion safeguard
-                        if (recursionCounter.getAndAdd(1) > Math.min(10, llmToolingStore.getTools().size())) {
+                        if (recursionCounter.getAndAdd(1) > getMaxRecursions()) {
                             if (LogUtil.rateLimitAllowLog("LangChainLlmAgentStore-recursion-limit")) {
                                 log.error("Recursion limit reached, stopping execution");
                             }
@@ -282,8 +285,7 @@ public class LangChainLlmAgentStore implements LlmAgentStore {
             }
 
             private void fail(String message) {
-                if (pendingAnswer.isDone()) {
-                    // Answer is already stored or timed out
+                if (pendingAnswer.isStored()) {
                     return;
                 }
                 try {
@@ -300,7 +302,7 @@ public class LangChainLlmAgentStore implements LlmAgentStore {
             }
         };
         try {
-            answerTimeoutExecutor.schedule(pendingAnswer::close, config.answerTimeout().toMillis(), TimeUnit.MILLISECONDS);
+            answerTimeoutExecutor.schedule(pendingAnswer::close, getAnswerTimeout().toMillis(), TimeUnit.MILLISECONDS);
             this.model.generate(messages, llmToolingStore.getTools(), handler);
         } catch (Exception ex) {
             pendingAnswer.close();
@@ -311,6 +313,16 @@ public class LangChainLlmAgentStore implements LlmAgentStore {
                 convoId,
                 questionMessageModel.toConvoMessage(),
                 responseMessageId);
+    }
+
+    private int getMaxRecursions() {
+        return Math.min(10, llmToolingStore.getTools().size());
+    }
+
+    private Duration getAnswerTimeout() {
+        // The first generation, one after each round of tools, and as much time as one more for the tools themselves
+        Duration generationsTimeout = config.timeout().multipliedBy(getMaxRecursions() + 3L);
+        return generationsTimeout.compareTo(config.answerTimeout()) > 0 ? generationsTimeout : config.answerTimeout();
     }
 
     private ToolExecutionResultMessage runTool(String projectId, ToolExecutionRequest toolExecutionRequest) {
@@ -361,8 +373,10 @@ public class LangChainLlmAgentStore implements LlmAgentStore {
         private final StringBuilder tokens = new StringBuilder();
         /** Account id by subscriber. Whoever removes the entry is responsible for closing the subscriber. */
         private final ConcurrentMap<AnswerSubscriber, String> subscribers = new ConcurrentHashMap<>();
-        @Getter
         private volatile boolean done = false;
+        /** Unlike done, not set when closed on timeout while the answer is still being generated. */
+        @Getter
+        private volatile boolean stored = false;
 
         /**
          * @return False if the answer is no longer pending
@@ -392,6 +406,7 @@ public class LangChainLlmAgentStore implements LlmAgentStore {
 
         /** Message must already be stored. */
         void complete(MessageModel messageModel) {
+            stored = true;
             synchronized (this) {
                 done = true;
                 subscribers.keySet().forEach(subscriber -> send(subscriber, () -> subscriber.onComplete(messageModel)));
