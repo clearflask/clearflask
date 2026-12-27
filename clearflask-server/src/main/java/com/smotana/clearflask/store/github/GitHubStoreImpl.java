@@ -138,6 +138,7 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
 
     private final JsonPath changesNameJsonPath = JsonPath.compile("changes.name");
     private final JsonPath changesBodyJsonPath = JsonPath.compile("changes.body");
+    private final JsonPath commentAppIdJsonPath = JsonPath.compile("comment.performed_via_github_app.id");
     private TableSchema<GitHubAuthorization> gitHubAuthorizationSchema;
     private ListeningExecutorService executor;
 
@@ -523,6 +524,10 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
         switch (ghIssueComment.getAction()) {
             case "created":
             case "edited":
+                if (isPostedByOurApp(payload)) {
+                    // Mirrored from ClearFlask, the original comment is already here
+                    return Optional.empty();
+                }
                 Optional<IdeaModel> ideaOpt = ideaStore.getIdea(project.getProjectId(), postId);
                 if (ideaOpt.isPresent()) {
                     UserModel user = getCfUserFromGhUser(project.getProjectId(), ghIssueComment.getComment().getUser());
@@ -859,6 +864,15 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                 throw th;
             }
         });
+    }
+
+    private boolean isPostedByOurApp(String payload) {
+        try {
+            Object appId = commentAppIdJsonPath.read(payload);
+            return appId != null && appId.toString().equals(gitHubClientProvider.getAppId());
+        } catch (PathNotFoundException ex) {
+            return false;
+        }
     }
 
     private <T> boolean jsonPathExists(JsonPath path, String payload) {

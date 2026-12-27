@@ -8,6 +8,8 @@ import org.kohsuke.github.GitHub;
 import java.io.IOException;
 
 public interface GitHubClientProvider {
+    String getAppId();
+
     GitHub getAppClient() throws IOException;
 
     GitHub getOauthClient(String accessToken) throws IOException;
