@@ -728,6 +728,10 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
             } else {
                 CompletionStageUtil.logFailure(completionStages);
             }
+            if (undo) {
+                // May be missing, posts used to be dropped from the index while merged
+                indexIdea(connectResponse.getIdea());
+            }
             // Also re-index parent idea in MySQL to update votes, expressions, funding
             indexIdea(SettableFuture.create(), connectResponse.getParentIdea(), connectResponse.getFundersMoved());
         }
