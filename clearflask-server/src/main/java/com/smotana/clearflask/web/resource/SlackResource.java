@@ -13,6 +13,8 @@ import com.google.inject.multibindings.Multibinder;
 import com.google.inject.name.Names;
 import com.kik.config.ice.ConfigSystem;
 import com.kik.config.ice.annotations.DefaultValue;
+import com.smotana.clearflask.core.push.LinkedToolNotifier;
+import com.smotana.clearflask.store.CommentStore.CommentAndIndexingFuture;
 import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.SlackStore;
 import com.smotana.clearflask.store.SlackStore.SlackMessageEvent;
@@ -33,6 +35,8 @@ import javax.ws.rs.core.MediaType;
 import javax.ws.rs.core.Response;
 import java.io.IOException;
 import java.util.List;
+import java.util.Optional;
+import java.util.regex.Pattern;
 
 /**
  * Handles incoming webhooks from Slack.
@@ -48,6 +52,8 @@ import java.util.List;
 public class SlackResource {
 
     public static final String EVENTS_WEBHOOK_PATH = "/webhook/slack/events";
+    /** Posts created from a Slack message */
+    private static final Pattern SLACK_POST_ID_PATTERN = Pattern.compile("slack-[A-Z0-9]+-\\d+-\\d+");
 
     // Slack request headers
     private static final String SLACK_SIGNATURE_HEADER = "X-Slack-Signature";
@@ -66,6 +72,8 @@ public class SlackResource {
     private Config config;
     @Inject
     private SlackStore slackStore;
+    @Inject
+    private LinkedToolNotifier linkedToolNotifier;
     @Inject
     private Gson gson;
 
@@ -189,7 +197,10 @@ public class SlackResource {
 
             if (threadTs != null && !threadTs.equals(messageTs)) {
                 // It's a thread reply
-                slackStore.slackReplyCreated(project, msgEvent);
+                Optional<CommentAndIndexingFuture<?>> replyOpt = slackStore.slackReplyCreated(project, msgEvent);
+                linkedToolNotifier.onCommentEvent(project, replyOpt, replyOpt
+                        .map(reply -> SLACK_POST_ID_PATTERN.matcher(reply.getCommentModel().getIdeaId()).matches())
+                        .orElse(false));
             } else {
                 // It's a new top-level message
                 slackStore.slackMessageCreated(project, msgEvent);

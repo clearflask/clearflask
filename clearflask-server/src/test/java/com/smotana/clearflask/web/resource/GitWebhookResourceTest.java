@@ -2,17 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.web.resource;
 
-import com.google.gson.ExclusionStrategy;
-import com.google.gson.FieldAttributes;
-import com.google.gson.Gson;
-import com.google.gson.GsonBuilder;
+import com.smotana.clearflask.core.push.LinkedToolNotifier;
 import com.smotana.clearflask.store.GitHubStore;
 import com.smotana.clearflask.store.GitLabStore;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.github.GitHubClientProvider;
 import com.smotana.clearflask.util.WebhookTokenUtil;
-import org.gitlab4j.api.models.AbstractUser;
 import org.junit.Before;
 import org.junit.Test;
 import org.kohsuke.github.GitHub;
@@ -28,6 +24,7 @@ import java.util.Optional;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
@@ -35,24 +32,13 @@ import static org.mockito.Mockito.*;
 public class GitWebhookResourceTest {
 
     private static final String SECRET = "secret";
-    // Both classes declare the same field, which plain Gson refuses
-    private static final Gson GSON = new GsonBuilder().setExclusionStrategies(new ExclusionStrategy() {
-        @Override
-        public boolean shouldSkipField(FieldAttributes field) {
-            return field.getDeclaringClass() == AbstractUser.class && field.getName().equals("state");
-        }
-
-        @Override
-        public boolean shouldSkipClass(Class<?> clazz) {
-            return false;
-        }
-    }).create();
 
     private final HttpServletRequest request = mock(HttpServletRequest.class);
     private final ProjectStore projectStore = mock(ProjectStore.class);
     private final Project project = mock(Project.class);
     private final GitHubStore gitHubStore = mock(GitHubStore.class);
     private final GitLabStore gitLabStore = mock(GitLabStore.class);
+    private final LinkedToolNotifier notifier = mock(LinkedToolNotifier.class);
 
     @Before
     public void setup() {
@@ -83,6 +69,32 @@ public class GitWebhookResourceTest {
         verify(gitHubStore).ghIssueEvent(eq(project), any());
         verify(gitHubStore).ghIssueCommentEvent(eq(project), any(), any());
         verify(gitHubStore).ghReleaseEvent(eq(project), any(), any());
+    }
+
+    @Test
+    public void onlyIssueStateAndCommentsNotify() throws Exception {
+        String token = GitLabResource.webhookToken(SECRET, "project", 1L);
+        gitHub("issues", "{\"action\":\"edited\",\"repository\":{\"id\":1},\"issue\":{}}");
+        gitLab("Issue Hook", token, "{\"project\":{\"id\":1},\"object_attributes\":{\"action\":\"update\"}}");
+        verifyNoInteractions(notifier);
+
+        gitHub("issues", "{\"action\":\"closed\",\"repository\":{\"id\":1},\"issue\":{}}");
+        gitLab("Issue Hook", token, "{\"user\":{\"id\":9,\"state\":\"active\"},\"project\":{\"id\":1},\"object_attributes\":{\"action\":\"close\"}}");
+        verify(notifier, times(2)).onStatusEvent(eq(project), any());
+        gitHub("issue_comment", "{\"repository\":{\"id\":1},\"issue\":{},\"comment\":{}}");
+        gitLab("Note Hook", token, "{\"project\":{\"id\":1}}");
+        verify(notifier, times(2)).onCommentEvent(eq(project), any(), eq(true));
+    }
+
+    @Test
+    public void gitHubEventBeforeIntegrationIsSavedKeepsWebhook() throws Exception {
+        when(projectStore.getProject("project", true)).thenReturn(Optional.of(mock(Project.class)));
+        gitHub("issues", "{\"action\":\"opened\",\"repository\":{\"id\":1},\"issue\":{}}");
+        verify(gitHubStore).ghIssueEvent(eq(project), any());
+
+        when(projectStore.getProject("project", false)).thenReturn(Optional.of(mock(Project.class)));
+        gitHub("ping", "{\"repository\":{\"id\":1}}");
+        verify(gitHubStore, never()).removeIntegrationWebhook(any(), anyLong(), anyLong());
     }
 
     @Test
@@ -126,6 +138,7 @@ public class GitWebhookResourceTest {
         inject(resource, "projectStore", projectStore);
         inject(resource, "gitHubStore", gitHubStore);
         inject(resource, "gitHubClientProvider", clientProvider);
+        inject(resource, "linkedToolNotifier", notifier);
         Mac mac = Mac.getInstance("HmacSHA256");
         mac.init(new SecretKeySpec(SECRET.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
         when(request.getHeader("X-Hub-Signature-256")).thenReturn("sha256=" + WebhookTokenUtil.toHex(mac.doFinal(payload.getBytes(StandardCharsets.UTF_8))));
@@ -143,10 +156,10 @@ public class GitWebhookResourceTest {
         inject(resource, "request", request);
         inject(resource, "projectStore", projectStore);
         inject(resource, "gitLabStore", gitLabStore);
-        inject(resource, "gson", GSON);
+        inject(resource, "linkedToolNotifier", notifier);
         when(request.getHeader("X-Gitlab-Token")).thenReturn(token);
         when(request.getHeader("X-Gitlab-Event")).thenReturn(event);
-        resource.webhook("project", 1L, payload);
+        resource.webhook("project", 1L, payload.replaceFirst("\\{", "{\"object_kind\":\"" + event.split(" ")[0].toLowerCase() + "\"" + (payload.equals("{}") ? "" : ",")));
     }
 
     private static void inject(Object target, String name, Object value) throws Exception {

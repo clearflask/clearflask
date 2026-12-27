@@ -14,6 +14,7 @@ import com.smotana.clearflask.api.model.IdeaVisibility;
 import com.smotana.clearflask.api.model.Jira;
 import com.smotana.clearflask.api.model.VersionedConfigAdmin;
 import com.smotana.clearflask.billing.Billing;
+import com.smotana.clearflask.core.push.LinkedToolNotifier;
 import com.smotana.clearflask.core.push.NotificationService;
 import com.smotana.clearflask.store.CommentStore;
 import com.smotana.clearflask.store.CommentStore.CommentModel;
@@ -139,6 +140,8 @@ public class JiraStoreTest extends AbstractTest {
         set("request", mock(HttpServletRequest.class));
         set("jiraStore", store);
         set("projectStore", projectStore);
+        set("ideaStore", ideaStore);
+        set("linkedToolNotifier", mock(LinkedToolNotifier.class));
         set("gson", gson);
     }
 
