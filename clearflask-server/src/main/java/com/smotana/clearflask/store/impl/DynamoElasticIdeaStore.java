@@ -693,7 +693,8 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
     public MergeResponse mergeIdeas(String projectId, String ideaId, String parentIdeaId, boolean undo, BiFunction<String, String, Double> categoryExpressionToWeightMapper) {
         ConnectResponse connectResponse = connectIdeas(projectId, ideaId, parentIdeaId, true, undo, categoryExpressionToWeightMapper);
 
-        // Update search index for merged idea (mergedToPostId field)
+        // Update search index for merged idea (mergedToPostId field, and visibility which may be changed by an undo)
+        String visibility = connectResponse.getIdea().getVisibility() == null ? null : connectResponse.getIdea().getVisibility().name();
         SettableFuture<Void> indexingFuture = SettableFuture.create();
         SearchEngine searchEngine = projectStore.getSearchEngineForProject(projectId);
         if (searchEngine.isWriteElastic()) {
@@ -701,6 +702,8 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
             updates.put("mergedToPostId", orNull(connectResponse.getIdea().getMergedToPostId()));
             if (!undo) {
                 updates.put("funderUserIds", ImmutableSet.of());
+            } else {
+                updates.put("visibility", orNull(visibility));
             }
             elastic.get().updateAsync(new UpdateRequest(elasticUtil.getIndexName(IDEA_INDEX, projectId), ideaId)
                             .doc(gson.toJson(updates.build()), XContentType.JSON)
@@ -715,6 +718,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
             List<CompletionStage<?>> completionStages = Lists.newArrayList();
             completionStages.add(mysql.get().update(JooqIdea.IDEA)
                     .set(JooqIdea.IDEA.MERGEDTOPOSTID, connectResponse.getIdea().getMergedToPostId())
+                    .set(JooqIdea.IDEA.VISIBILITY, visibility)
                     .where(JooqIdea.IDEA.PROJECTID.eq(projectId)
                             .and(JooqIdea.IDEA.POSTID.eq(ideaId)))
                     .executeAsync());
@@ -747,7 +751,8 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                 && parentIdeaId.equals(idea.getMergedToPostId())
                 && !ideaExistsConsistent(projectId, parentIdeaId)) {
             // Parent was deleted without releasing this post, there is nothing to move back
-            IdeaModel ideaReleased = releaseMergedIdea(projectId, ideaId, parentIdeaId, false);
+            // Unknown whether it was private, comments made since the merge are only revealed by an explicit choice
+            IdeaModel ideaReleased = releaseMergedIdea(projectId, ideaId, parentIdeaId, true);
             return new ConnectResponse(ideaReleased, ideaReleased, ImmutableSet.of());
         }
         if (idea == null || parentIdea == null) {
@@ -786,6 +791,10 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                 ideaExpressionBuilder.conditionFieldEquals("mergedToPostId", parentIdeaId);
                 ideaExpressionBuilder.remove("mergedToPostId");
                 ideaExpressionBuilder.remove("mergedToPostTime");
+                if (isHiddenFromPublic(parentIdea)) {
+                    // Comments made since the merge were written inside the parent
+                    ideaExpressionBuilder.set("visibility", IdeaVisibility.PRIVATE);
+                }
 
                 if (!Strings.isNullOrEmpty(parentIdea.getMergedToPostId())) {
                     throw new ApiException(Response.Status.BAD_REQUEST, "Cannot undo a merge from a post that's already merged");
@@ -925,78 +934,85 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                     .mapToLong(Long::longValue).sum();
             long fundedExpected = Optional.ofNullable(ideaMerged.getFunded()).orElse(0L);
             Set<String> votersFound = Sets.newHashSet();
-            Map<String, Integer> expressionsFound = Maps.newHashMap();
+            Map<String, ImmutableSet<String>> expressionsFound = Maps.newHashMap();
+            boolean isVoteMissing = true;
+            boolean isExpressionMissing = true;
+            boolean isFundMissing = true;
             for (int attempt = 1; ; attempt++) {
-                Optional<String> voteCursorOpt = Optional.empty();
-                do {
-                    VoteStore.ListResponse<VoteStore.VoteModel> voteModelListResponse = voteStore.voteListByTarget(projectId, ideaId, voteCursorOpt);
-                    voteCursorOpt = voteModelListResponse.getCursorOpt();
-                    for (VoteStore.VoteModel vote : voteModelListResponse.getItems()) {
-                        if (vote.getVote() == 0 || !votersFound.add(vote.getUserId())) {
-                            continue;
-                        }
-                        VoteValue prevVote = voteStore.vote(projectId, vote.getUserId(), parentIdeaId, VoteValue.fromValue(vote.getVote()));
-                        parentIdeaVoteDiff += vote.getVote() - prevVote.getValue();
-                        if (prevVote.getValue() == 0) {
-                            parentIdeaVotersDiff++;
-                            updateBloomAfterMerge(parentIdea, vote.getUserId(), userStore::userVoteUpdateBloom);
-                        }
-                    }
-                } while (voteCursorOpt.isPresent());
-
-                Optional<String> expressionCursorOpt = Optional.empty();
-                do {
-                    VoteStore.ListResponse<VoteStore.ExpressModel> expressModelListResponse = voteStore.expressListByTarget(projectId, ideaId, expressionCursorOpt);
-                    expressionCursorOpt = expressModelListResponse.getCursorOpt();
-                    for (VoteStore.ExpressModel express : expressModelListResponse.getItems()) {
-                        if (express.getExpressions().size() == 0) {
-                            continue;
-                        }
-                        expressionsFound.put(express.getUserId(), express.getExpressions().size());
-                        ImmutableSet<String> expressions = limitExpressionsToMove(projectId, express, parentIdeaId);
-                        if (expressions.isEmpty()) {
-                            continue;
-                        }
-                        ImmutableSet<String> prevExpressions = voteStore.expressMultiAdd(projectId, express.getUserId(), parentIdeaId, expressions);
-                        if (prevExpressions.isEmpty()) {
-                            updateBloomAfterMerge(parentIdea, express.getUserId(), userStore::userExpressUpdateBloom);
-                        }
-                        for (String expression : expressions) {
-                            if (prevExpressions.contains(expression)) {
+                if (isVoteMissing) {
+                    Optional<String> voteCursorOpt = Optional.empty();
+                    do {
+                        VoteStore.ListResponse<VoteStore.VoteModel> voteModelListResponse = voteStore.voteListByTarget(projectId, ideaId, voteCursorOpt);
+                        voteCursorOpt = voteModelListResponse.getCursorOpt();
+                        for (VoteStore.VoteModel vote : voteModelListResponse.getItems()) {
+                            if (vote.getVote() == 0 || !votersFound.add(vote.getUserId())) {
                                 continue;
                             }
-                            parentIdeaExpressionDiff.compute(expression, (e, oldValue) -> oldValue == null
-                                    ? 1L : (oldValue + 1L));
-                            parentIdeaExpressionValueDiff += categoryExpressionToWeightMapper.apply(parentIdea.getCategoryId(), expression);
+                            VoteValue prevVote = voteStore.vote(projectId, vote.getUserId(), parentIdeaId, VoteValue.fromValue(vote.getVote()));
+                            parentIdeaVoteDiff += vote.getVote() - prevVote.getValue();
+                            if (prevVote.getValue() == 0) {
+                                parentIdeaVotersDiff++;
+                                updateBloomAfterMerge(parentIdea, vote.getUserId(), userStore::userVoteUpdateBloom);
+                            }
                         }
-                    }
-                } while (expressionCursorOpt.isPresent());
+                    } while (voteCursorOpt.isPresent());
+                    isVoteMissing = votersFound.size() < votersExpected;
+                }
+                if (isExpressionMissing) {
+                    Optional<String> expressionCursorOpt = Optional.empty();
+                    do {
+                        VoteStore.ListResponse<VoteStore.ExpressModel> expressModelListResponse = voteStore.expressListByTarget(projectId, ideaId, expressionCursorOpt);
+                        expressionCursorOpt = expressModelListResponse.getCursorOpt();
+                        for (VoteStore.ExpressModel express : expressModelListResponse.getItems()) {
+                            if (express.getExpressions().size() == 0
+                                    || express.getExpressions().equals(expressionsFound.put(express.getUserId(), express.getExpressions()))) {
+                                continue;
+                            }
+                            ImmutableSet<String> expressions = limitExpressionsToMove(projectId, express, parentIdeaId);
+                            if (expressions.isEmpty()) {
+                                continue;
+                            }
+                            ImmutableSet<String> prevExpressions = voteStore.expressMultiAdd(projectId, express.getUserId(), parentIdeaId, expressions);
+                            if (prevExpressions.isEmpty()) {
+                                updateBloomAfterMerge(parentIdea, express.getUserId(), userStore::userExpressUpdateBloom);
+                            }
+                            for (String expression : expressions) {
+                                if (prevExpressions.contains(expression)) {
+                                    continue;
+                                }
+                                parentIdeaExpressionDiff.compute(expression, (e, oldValue) -> oldValue == null
+                                        ? 1L : (oldValue + 1L));
+                                parentIdeaExpressionValueDiff += categoryExpressionToWeightMapper.apply(parentIdea.getCategoryId(), expression);
+                            }
+                        }
+                    } while (expressionCursorOpt.isPresent());
+                    isExpressionMissing = expressionsFound.values().stream().mapToLong(Set::size).sum() < expressionsExpected;
+                }
+                if (isFundMissing) {
+                    Optional<String> fundCursorOpt = Optional.empty();
+                    do {
+                        // Future optimization: Instead of reading all then deleting all and upsert into parent idea,
+                        // Just skip the first reading and just delete all.
+                        VoteStore.ListResponse<VoteStore.FundModel> fundModelListResponse = voteStore.fundListByTarget(projectId, ideaId, fundCursorOpt);
+                        fundCursorOpt = fundModelListResponse.getCursorOpt();
+                        for (VoteStore.FundModel fund : fundModelListResponse.getItems()) {
+                            if (fund.getFundAmount() == 0L) {
+                                continue;
+                            }
+                            long fundAmountTransferred = voteStore.fundTransferBetweenTargets(projectId, fund.getUserId(), ideaId, parentIdeaId);
+                            parentIdeaFundDiff += fundAmountTransferred;
+                            if (fundAmountTransferred > 0L) {
+                                parentIdeaFundersDiff += 1;
+                                fundersMoved.add(fund.getUserId());
+                                updateBloomAfterMerge(parentIdea, fund.getUserId(), userStore::userFundUpdateBloom);
+                            }
+                        }
+                    } while (fundCursorOpt.isPresent());
+                    isFundMissing = parentIdeaFundDiff < fundedExpected;
+                }
 
-                Optional<String> fundCursorOpt = Optional.empty();
-                do {
-                    // Future optimization: Instead of reading all then deleting all and upsert into parent idea,
-                    // Just skip the first reading and just delete all.
-                    VoteStore.ListResponse<VoteStore.FundModel> fundModelListResponse = voteStore.fundListByTarget(projectId, ideaId, fundCursorOpt);
-                    fundCursorOpt = fundModelListResponse.getCursorOpt();
-                    for (VoteStore.FundModel fund : fundModelListResponse.getItems()) {
-                        if (fund.getFundAmount() == 0L) {
-                            continue;
-                        }
-                        long fundAmountTransferred = voteStore.fundTransferBetweenTargets(projectId, fund.getUserId(), ideaId, parentIdeaId);
-                        parentIdeaFundDiff += fundAmountTransferred;
-                        if (fundAmountTransferred > 0L) {
-                            parentIdeaFundersDiff += 1;
-                            fundersMoved.add(fund.getUserId());
-                            updateBloomAfterMerge(parentIdea, fund.getUserId(), userStore::userFundUpdateBloom);
-                        }
-                    }
-                } while (fundCursorOpt.isPresent());
-
-                boolean isAllFound = votersFound.size() >= votersExpected
-                        && expressionsFound.values().stream().mapToLong(Integer::longValue).sum() >= expressionsExpected
-                        && parentIdeaFundDiff >= fundedExpected;
                 // Counters may also be higher for good, funds are not moved back when a merge is undone
-                if (isAllFound || attempt >= MERGE_ATTEMPTS_MAX) {
+                if (!isVoteMissing && !isExpressionMissing && !isFundMissing || attempt >= MERGE_ATTEMPTS_MAX) {
                     break;
                 }
                 Uninterruptibles.sleepUninterruptibly(100L * attempt, TimeUnit.MILLISECONDS);
@@ -2589,15 +2605,19 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         refundFunds(projectId, ideaId, ideaOpt);
     }
 
+    private boolean isHiddenFromPublic(IdeaModel idea) {
+        return idea.getVisibility() == IdeaVisibility.PRIVATE
+                || projectStore.getProject(idea.getProjectId(), true)
+                .map(project -> project.isStatusHidden(idea.getCategoryId(), idea.getStatusId()))
+                .orElse(false);
+    }
+
     private void releaseMergedIdeas(IdeaModel parentIdea) {
         if (parentIdea.getMergedPostIds().isEmpty()) {
             return;
         }
         // A merged post is as private as its parent, including comments made since
-        boolean makePrivate = parentIdea.getVisibility() == IdeaVisibility.PRIVATE
-                || projectStore.getProject(parentIdea.getProjectId(), true)
-                .map(project -> project.isStatusHidden(parentIdea.getCategoryId(), parentIdea.getStatusId()))
-                .orElse(false);
+        boolean makePrivate = isHiddenFromPublic(parentIdea);
         parentIdea.getMergedPostIds().forEach(mergedPostId -> {
             try {
                 indexIdea(releaseMergedIdea(parentIdea.getProjectId(), mergedPostId, parentIdea.getIdeaId(), makePrivate));
