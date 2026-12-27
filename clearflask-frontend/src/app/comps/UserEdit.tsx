@@ -15,7 +15,7 @@ import { WithTranslation, withTranslation } from 'react-i18next';
 import { connect } from 'react-redux';
 import * as Admin from '../../api/admin';
 import * as Client from '../../api/client';
-import { ReduxState, Server, Status } from '../../api/server';
+import { ReduxState, Server } from '../../api/server';
 import ServerAdmin from '../../api/serverAdmin';
 import AvatarDisplay from '../../common/AvatarDisplay';
 import { DisplayUserName } from '../../common/UserDisplay';
@@ -25,6 +25,7 @@ import { saltHashPassword } from '../../common/util/auth';
 import { WithMediaQuery, withMediaQuery } from '../../common/util/MediaQuery';
 import { safeLinkUrl } from '../../common/util/safeUrl';
 import { truncateWithElipsis } from '../../common/util/stringUtil';
+import ErrorPage from '../ErrorPage';
 import LoadingPage from '../LoadingPage';
 import TimeAgoI18n from '../utils/TimeAgoI18n';
 import { PanelTitle } from './Panel';
@@ -143,7 +144,7 @@ interface ConnectProps {
 interface State {
   createdUserId?: string;
   userAdmin?: Admin.UserAdmin;
-  userAdminStatus?: Status;
+  userAdminError?: { userId: string, isNotFound: boolean };
   deleteDialogOpen?: boolean;
   displayName?: string;
   email?: string;
@@ -166,6 +167,8 @@ interface State {
 class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> & WithMediaQuery & WithStyles<typeof styles, true> & WithSnackbarProps, State> {
   state: State = {};
   userAdminFetchedForUserId: string | undefined;
+  /** Guards requests that add something each time they are sent */
+  isSubmitting = false;
 
   render() {
     const userId = this.props.userId || this.state.createdUserId;
@@ -196,22 +199,29 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
                 value={this.state.displayName || ''}
                 onChange={e => this.setState({ displayName: e.target.value })}
               />
-              <Button aria-label="Create" color='primary' style={{
+              <Button aria-label="Create" color='primary' disabled={this.isSubmitting} style={{
                 visibility:
                   !this.state.displayName ? 'hidden' : undefined
               }} onClick={async () => {
-                if (!this.state.displayName || !isModOrAdminLoggedIn) {
+                if (!this.state.displayName || !isModOrAdminLoggedIn || this.isSubmitting) {
                   return;
                 }
-                const newUserAdmin = await (await this.props.server.dispatchAdmin()).userCreateAdmin({
-                  projectId: this.props.server.getProjectId(),
-                  userCreateAdmin: { name: this.state.displayName },
-                });
-                this.setState({
-                  createdUserId: newUserAdmin.userId,
-                  userAdmin: newUserAdmin,
-                  displayName: undefined,
-                });
+                this.isSubmitting = true;
+                this.forceUpdate();
+                try {
+                  const newUserAdmin = await (await this.props.server.dispatchAdmin()).userCreateAdmin({
+                    projectId: this.props.server.getProjectId(),
+                    userCreateAdmin: { name: this.state.displayName },
+                  });
+                  this.setState({
+                    createdUserId: newUserAdmin.userId,
+                    userAdmin: newUserAdmin,
+                    displayName: undefined,
+                  });
+                } finally {
+                  this.isSubmitting = false;
+                  this.forceUpdate();
+                }
               }}>{this.props.t('save')}</Button>
             </Grid>
           </Grid>
@@ -260,14 +270,17 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
           }))
             .then(userAdmin => this.setState({
               userAdmin,
-              userAdminStatus: Status.FULFILLED,
+              userAdminError: undefined,
             }))
             .catch(e => this.setState({
-              userAdminStatus: Status.REJECTED,
+              userAdminError: { userId, isNotFound: e?.status === 404 },
             }));
         }
       }
 
+      if (this.state.userAdminError?.userId === userId && !isMe) {
+        return (<ErrorPage msg={this.state.userAdminError.isNotFound ? 'User not found' : 'Failed to load'} />);
+      }
       if (!user) {
         return (<LoadingPage />);
       }
@@ -507,33 +520,41 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
                             value={this.state.balanceDescription || ''}
                             onChange={e => this.setState({ balanceDescription: e.target.value })}
                           />
-                          <Button aria-label="Save" color='primary' style={{
+                          <Button aria-label="Save" color='primary' disabled={this.isSubmitting} style={{
                             visibility:
                               (this.state.balanceAdjustment || 0) === 0
                                 ? 'hidden' : undefined
                           }} onClick={async () => {
                             if (this.state.balanceAdjustment === undefined
                               || +this.state.balanceAdjustment === 0
-                              || !user) {
+                              || !user
+                              || this.isSubmitting) {
                               return;
                             }
-                            const dispatcher = await this.props.server.dispatchAdmin();
-                            const newUserAdmin = await dispatcher.userUpdateAdmin({
-                              projectId: this.props.server.getProjectId(),
-                              userId: userId!,
-                              userUpdateAdmin: {
-                                transactionCreate: {
-                                  amount: +this.state.balanceAdjustment,
-                                  summary: this.state.balanceDescription,
-                                }
-                              },
-                            });
-                            this.setState({
-                              userAdmin: newUserAdmin,
-                              transactionCreateOpen: false,
-                              balanceAdjustment: undefined,
-                              balanceDescription: undefined,
-                            });
+                            this.isSubmitting = true;
+                            this.forceUpdate();
+                            try {
+                              const dispatcher = await this.props.server.dispatchAdmin();
+                              const newUserAdmin = await dispatcher.userUpdateAdmin({
+                                projectId: this.props.server.getProjectId(),
+                                userId: userId!,
+                                userUpdateAdmin: {
+                                  transactionCreate: {
+                                    amount: +this.state.balanceAdjustment,
+                                    summary: this.state.balanceDescription,
+                                  }
+                                },
+                              });
+                              this.setState({
+                                userAdmin: newUserAdmin,
+                                transactionCreateOpen: false,
+                                balanceAdjustment: undefined,
+                                balanceDescription: undefined,
+                              });
+                            } finally {
+                              this.isSubmitting = false;
+                              this.forceUpdate();
+                            }
                           }}>Save</Button>
                         </div>
                       </Collapse>
@@ -636,7 +657,7 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
                   <DialogActions>
                     <Button onClick={() => this.setState({ deleteDialogOpen: false })}>Cancel</Button>
                     <Button style={{ color: this.props.theme.palette.error.main }} onClick={async () => {
-                      if (isModOrAdminLoggedIn) {
+                      if (isModOrAdminLoggedIn && !isMe) {
                         await (await this.props.server.dispatchAdmin()).userDeleteAdmin({
                           projectId: this.props.server.getProjectId(),
                           userId: userId!,
@@ -714,7 +735,7 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
     const isSubscribed = user?.categorySubscriptions?.includes(category.categoryId);
 
     if (!isMe) {
-      return user.browserPush ? this.props.t('subscribed') : this.props.t('not-subscribed');
+      return isSubscribed ? this.props.t('subscribed') : this.props.t('not-subscribed');
     }
 
     return (
@@ -929,7 +950,7 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
     }
 
     if (!isMe) {
-      return user.browserPush ? this.props.t('receiving') : this.props.t('not-receiving');
+      return user.email && user.emailNotify ? this.props.t('receiving') : this.props.t('not-receiving');
     }
 
     var enabled;
