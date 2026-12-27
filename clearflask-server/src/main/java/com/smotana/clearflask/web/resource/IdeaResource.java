@@ -684,12 +684,14 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         boolean hasTags = ideaUpdateAdmin.getTagIds() != null && !ideaUpdateAdmin.getTagIds().isEmpty();
+        boolean statusChanged = false;
         if (hasTags || !Strings.isNullOrEmpty(ideaUpdateAdmin.getStatusId())) {
             IdeaModel ideaPrevious = ideaStore.getIdea(projectId, ideaId)
                     .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Idea not found"));
             // Post may still have a status or tags that were since deleted from the project
-            if (!Strings.isNullOrEmpty(ideaUpdateAdmin.getStatusId())
-                    && !ideaUpdateAdmin.getStatusId().equals(ideaPrevious.getStatusId())) {
+            statusChanged = !Strings.isNullOrEmpty(ideaUpdateAdmin.getStatusId())
+                    && !ideaUpdateAdmin.getStatusId().equals(ideaPrevious.getStatusId());
+            if (statusChanged) {
                 assertStatusExists(project, ideaPrevious.getCategoryId(), ideaUpdateAdmin.getStatusId());
             }
             ImmutableList<String> tagIdsAdded = (hasTags ? ideaUpdateAdmin.getTagIds() : ImmutableList.<String>of()).stream()
@@ -706,20 +708,14 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                         .flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedUserSessionOpt)
                         .map(UserSession::getUserId))
                 .flatMap(userId -> userStore.getUser(projectId, userId));
-        boolean statusChanged = !Strings.isNullOrEmpty(ideaUpdateAdmin.getStatusId());
         boolean responseChanged = !Strings.isNullOrEmpty(ideaUpdateAdmin.getResponse());
-        boolean notifyStatusChanged = statusChanged
-                && ideaUpdateAdmin.getSuppressNotifications() != Boolean.TRUE
-                && !ideaStore.getIdea(projectId, ideaId)
-                .filter(ideaPrevious -> ideaUpdateAdmin.getStatusId().equals(ideaPrevious.getStatusId()))
-                .isPresent();
         IdeaModel idea = ideaStore.updateIdea(projectId, ideaId, ideaUpdateAdmin, authorUserOpt).getIdea();
         if (ideaUpdateAdmin.getSuppressNotifications() != Boolean.TRUE) {
-            if (notifyStatusChanged || responseChanged) {
+            if (statusChanged || responseChanged) {
                 notificationService.onStatusOrResponseChanged(
                         configAdmin,
                         idea,
-                        notifyStatusChanged,
+                        statusChanged,
                         responseChanged,
                         authorUserOpt);
             }
