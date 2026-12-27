@@ -556,8 +556,8 @@ public class AccountStoreIT extends AbstractIT {
             storeImpl.createIndexMysql();
             storeImpl.createIndexMysql();
 
-            mysqlUtil.createFunctionIfNotExists(MysqlCustomFunction.EXP_DECAY);
-            mysqlUtil.createFunctionIfNotExists(MysqlCustomFunction.EXP_DECAY);
+            mysqlUtil.createFunctionIfNotExists(MysqlCustomFunction.WILSON);
+            mysqlUtil.createFunctionIfNotExists(MysqlCustomFunction.WILSON);
 
             mysqlUtil.createIndexIfNotExists(mysql.get().createIndex().on(JooqIdea.IDEA, JooqIdea.IDEA.STATUSID));
             mysqlUtil.createIndexIfNotExists(mysql.get().createIndex().on(JooqIdea.IDEA, JooqIdea.IDEA.STATUSID));

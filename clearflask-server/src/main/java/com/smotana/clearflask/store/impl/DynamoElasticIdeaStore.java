@@ -46,7 +46,6 @@ import com.smotana.clearflask.store.elastic.ElasticScript;
 import com.smotana.clearflask.store.elastic.ElasticUtil;
 import com.smotana.clearflask.store.elastic.ElasticUtil.ConfigSearch;
 import com.smotana.clearflask.store.mysql.*;
-import com.smotana.clearflask.store.mysql.model.JooqRoutines;
 import com.smotana.clearflask.store.mysql.model.tables.JooqIdea;
 import com.smotana.clearflask.store.mysql.model.tables.JooqIdeaFunders;
 import com.smotana.clearflask.store.mysql.model.tables.JooqIdeaTags;
@@ -332,7 +331,6 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                         .references(JooqUser.USER, JooqUser.USER.PROJECTID, JooqUser.USER.USERID)
                         .onDeleteCascade())
                 .execute();
-        mysqlUtil.createFunctionIfNotExists(MysqlCustomFunction.EXP_DECAY);
     }
 
     @Extern
@@ -624,11 +622,22 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                 .set(JooqIdeaTags.IDEA_TAGS.TAGID, JooqIdeaTags.IDEA_TAGS.TAGID);
     }
 
+    /**
+     * If changed, also change in {@link ExpDecayScore} and exp-decay.painless.
+     * <p>
+     * Not a custom function: an existing one cannot be replaced, as the database user may not be allowed to. The one
+     * created by earlier versions, exp_decay, never adds up votes, because MySQL rounds a division of integers to four
+     * decimals.
+     */
+    private static Field<Double> trendScoreNextMysql(long timeInMillis) {
+        Field<Double> prevScore = DSL.coalesce(JooqIdea.IDEA.TRENDSCORE, DSL.inline(0d));
+        Field<Double> timeScore = DSL.inline((double) timeInMillis / EXP_DECAY_PERIOD_MILLIS);
+        return DSL.greatest(prevScore, timeScore)
+                .plus(DSL.ln(DSL.exp(DSL.abs(prevScore.minus(timeScore)).neg()).plus(DSL.inline(1d))).coerce(SQLDataType.DOUBLE));
+    }
+
     private static Field<Double> trendScoreNextMysql() {
-        return JooqRoutines.expDecay(
-                JooqIdea.IDEA.TRENDSCORE,
-                DSL.val(EXP_DECAY_PERIOD_MILLIS),
-                DSL.val(System.currentTimeMillis()));
+        return trendScoreNextMysql(System.currentTimeMillis());
     }
 
     private Query funderToMysqlInsert(String projectId, String ideaId, String userId) {

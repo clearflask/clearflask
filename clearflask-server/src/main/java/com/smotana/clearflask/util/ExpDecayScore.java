@@ -16,7 +16,7 @@ public class ExpDecayScore {
     }
 
     /**
-     * If changed, also change in exp-decay.painless and exp-decay.sql
+     * If changed, also change in exp-decay.painless and DynamoElasticIdeaStore.trendScoreNextMysql
      */
     public double updateScore(double prevScore, long timeInMillis) {
         double u = Math.max(prevScore, rate * timeInMillis);

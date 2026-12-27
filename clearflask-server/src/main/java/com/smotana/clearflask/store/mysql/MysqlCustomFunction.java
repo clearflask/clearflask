@@ -18,8 +18,7 @@ import static com.google.common.base.Preconditions.checkState;
 @Slf4j
 @Getter
 public enum MysqlCustomFunction {
-    WILSON("mysql/comment-vote-wilson.sql"),
-    EXP_DECAY("mysql/exp-decay.sql");
+    WILSON("mysql/comment-vote-wilson.sql");
 
     private final String name;
     private final String source;

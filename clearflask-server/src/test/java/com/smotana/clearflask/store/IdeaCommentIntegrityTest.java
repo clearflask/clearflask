@@ -803,7 +803,9 @@ public class IdeaCommentIntegrityTest extends AbstractTest {
         ideaStore.fundIdea(projectId, idea.getIdeaId(), "user1", 1L, "vote", "summary").getIndexingFuture().get();
         List<String> updates = sqlStatements.stream().filter(sql -> sql.contains("trendScore")).collect(Collectors.toList());
         assertEquals(updates.toString(), 5, updates.size());
-        updates.forEach(sql -> assertTrue(sql, sql.matches("(?s).*xp_?[dD]ecay`?\\(\\s*`idea`\\.`trendScore`.*")));
+        updates.forEach(sql -> assertTrue(sql, sql.matches("(?s).*greatest\\(\\s*coalesce\\(\\s*`idea`\\.`trendScore`.*")));
+        // The database user may not be allowed to create or replace functions
+        updates.forEach(sql -> assertFalse(sql, sql.contains("exp_decay")));
     }
 
     @Test(timeout = 30_000L)
