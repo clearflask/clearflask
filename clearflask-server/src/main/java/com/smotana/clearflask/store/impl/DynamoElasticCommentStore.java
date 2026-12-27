@@ -9,6 +9,7 @@ import com.amazonaws.services.dynamodbv2.document.spec.DeleteItemSpec;
 import com.amazonaws.services.dynamodbv2.document.spec.GetItemSpec;
 import com.amazonaws.services.dynamodbv2.document.spec.QuerySpec;
 import com.amazonaws.services.dynamodbv2.document.spec.UpdateItemSpec;
+import com.amazonaws.services.dynamodbv2.model.ConditionalCheckFailedException;
 import com.amazonaws.services.dynamodbv2.model.ReturnValue;
 import com.google.common.base.Strings;
 import com.google.common.collect.*;
@@ -424,13 +425,14 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
         if (commentIds.isEmpty()) {
             return ImmutableMap.of();
         }
-        return singleTable.retryUnprocessed(dynamoDoc.batchGetItem(new TableKeysAndAttributes(commentSchema.tableName())
-                        .withPrimaryKeys(commentIds.stream()
+        return StreamSupport.stream(Iterables.partition(ImmutableSet.copyOf(commentIds), DYNAMO_READ_BATCH_MAX_SIZE).spliterator(), false)
+                .flatMap(commentIdsBatch -> singleTable.retryUnprocessed(dynamoDoc.batchGetItem(new TableKeysAndAttributes(commentSchema.tableName())
+                        .withPrimaryKeys(commentIdsBatch.stream()
                                 .map(commentId -> commentSchema.primaryKey(ImmutableMap.of(
                                         "projectId", projectId,
                                         "ideaId", ideaId,
                                         "commentId", commentId)))
-                                .toArray(PrimaryKey[]::new))))
+                                .toArray(PrimaryKey[]::new)))))
                 .map(i -> commentSchema.fromItem(i))
                 .collect(ImmutableMap.toImmutableMap(
                         CommentModel::getCommentId,
@@ -748,17 +750,16 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
 
     @Override
     public CommentAndIndexingFuture<Void> updateComment(String projectId, String ideaId, String commentId, Instant updated, CommentUpdate commentUpdate) {
-        CommentModel comment = commentSchema.fromItem(commentSchema.table().updateItem(new UpdateItemSpec()
-                        .withPrimaryKey(commentSchema.primaryKey(Map.of(
-                                "projectId", projectId,
-                                "ideaId", ideaId,
-                                "commentId", commentId)))
-                        .withReturnValues(ReturnValue.ALL_NEW)
-                        .addAttributeUpdate(new AttributeUpdate("edited")
-                                .put(commentSchema.toDynamoValue("edited", updated)))
-                        .addAttributeUpdate(new AttributeUpdate("content")
-                                .put(commentSchema.toDynamoValue("content", commentUpdate.getContent()))))
-                .getItem());
+        CommentModel comment = updateExistingComment(new UpdateItemSpec()
+                .withPrimaryKey(commentSchema.primaryKey(Map.of(
+                        "projectId", projectId,
+                        "ideaId", ideaId,
+                        "commentId", commentId)))
+                .withReturnValues(ReturnValue.ALL_NEW)
+                .addAttributeUpdate(new AttributeUpdate("edited")
+                        .put(commentSchema.toDynamoValue("edited", updated)))
+                .addAttributeUpdate(new AttributeUpdate("content")
+                        .put(commentSchema.toDynamoValue("content", commentUpdate.getContent()))));
 
         SettableFuture<Void> indexingFuture = SettableFuture.create();
         SearchEngine searchEngine = projectStore.getSearchEngineForProject(projectId);
@@ -793,6 +794,14 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
 
     @Override
     public CommentAndIndexingFuture<Void> voteComment(String projectId, String ideaId, String commentId, String userId, VoteValue vote) {
+        // Votes on posts, comments and categories share the same key space,
+        // ensure this is a comment before changing the vote record.
+        CommentModel commentExisting = getComment(projectId, ideaId, commentId)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Comment not found"));
+        if (commentExisting.isDeleted() && vote != VoteValue.None) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Cannot vote on a deleted comment");
+        }
+
         VoteValue votePrev = voteStore.vote(projectId, userId, commentId, vote);
         if (vote == votePrev) {
             return new CommentAndIndexingFuture<>(getComment(projectId, ideaId, commentId).orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Comment not found")), Futures.immediateFuture(null));
@@ -830,14 +839,13 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
             default:
                 throw new RuntimeException("Unknown vote type: " + vote);
         }
-        CommentModel comment = commentSchema.fromItem(commentSchema.table().updateItem(new UpdateItemSpec()
-                        .withPrimaryKey(commentSchema.primaryKey(Map.of(
-                                "projectId", projectId,
-                                "ideaId", ideaId,
-                                "commentId", commentId)))
-                        .withReturnValues(ReturnValue.ALL_NEW)
-                        .withAttributeUpdate(attrUpdatesBuilder.build()))
-                .getItem());
+        CommentModel comment = updateExistingComment(new UpdateItemSpec()
+                .withPrimaryKey(commentSchema.primaryKey(Map.of(
+                        "projectId", projectId,
+                        "ideaId", ideaId,
+                        "commentId", commentId)))
+                .withReturnValues(ReturnValue.ALL_NEW)
+                .withAttributeUpdate(attrUpdatesBuilder.build()));
 
         if (!userId.equals(comment.getAuthorUserId())) {
             userStore.userCommentVoteUpdateBloom(projectId, userId, commentId);
@@ -879,6 +887,16 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
         }
 
         return new CommentAndIndexingFuture<>(comment, indexingFuture);
+    }
+
+    private CommentModel updateExistingComment(UpdateItemSpec updateItemSpec) {
+        try {
+            return commentSchema.fromItem(commentSchema.table().updateItem(updateItemSpec
+                            .withExpected(new Expected(commentSchema.partitionKeyName()).exists()))
+                    .getItem());
+        } catch (ConditionalCheckFailedException ex) {
+            throw new ApiException(Response.Status.NOT_FOUND, "Comment not found", ex);
+        }
     }
 
     @Extern
@@ -987,17 +1005,14 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
                                 .pages()
                                 .spliterator(), false)
                         .flatMap(p -> StreamSupport.stream(p.spliterator(), false))
-                        .map(commentSchema::fromItem)
-                        .map(CommentModel::getCommentId)
+                        // Rows are not parsed as there may be some with missing properties
+                        .map(item -> new PrimaryKey(
+                                commentSchema.partitionKeyName(), item.get(commentSchema.partitionKeyName()),
+                                commentSchema.rangeKeyName(), item.get(commentSchema.rangeKeyName())))
                         .collect(ImmutableSet.toImmutableSet()), DYNAMO_WRITE_BATCH_MAX_SIZE)
-                .forEach(commentIdsBatch -> {
+                .forEach(primaryKeysBatch -> {
                     TableWriteItems tableWriteItems = new TableWriteItems(commentSchema.tableName());
-                    commentIdsBatch.stream()
-                            .map(commentId -> commentSchema.primaryKey(Map.of(
-                                    "ideaId", ideaId,
-                                    "projectId", projectId,
-                                    "commentId", commentId)))
-                            .forEach(tableWriteItems::addPrimaryKeyToDelete);
+                    primaryKeysBatch.forEach(tableWriteItems::addPrimaryKeyToDelete);
                     singleTable.retryUnprocessed(dynamoDoc.batchWriteItem(tableWriteItems));
                 });
 

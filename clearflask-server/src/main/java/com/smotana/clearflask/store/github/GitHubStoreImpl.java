@@ -550,6 +550,10 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                     // Need to extract it ourselves here
                     boolean bodyChanged = jsonPathExists(changesBodyJsonPath, payload);
                     if (bodyChanged) {
+                        if (commentStore.getComment(project.getProjectId(), postId, commentId).isEmpty()) {
+                            // Issue comment was probably created before integration was setup and doesn't exist
+                            break;
+                        }
                         commentStore.updateComment(project.getProjectId(), postId, commentId, ghIssueComment.getComment().getUpdatedAt().toInstant(), CommentUpdate.builder()
                                 .content(markdownAndQuillUtil.markdownToQuill(project.getProjectId(), "gh-comment", commentId, ghIssueComment.getComment().getBody())).build());
                     }
