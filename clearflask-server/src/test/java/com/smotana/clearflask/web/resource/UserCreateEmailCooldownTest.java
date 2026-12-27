@@ -16,6 +16,7 @@ import com.smotana.clearflask.store.TokenVerifyStore;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.security.Sanitizer;
+import com.smotana.clearflask.web.security.SignupEmailChallenge;
 import com.smotana.clearflask.web.security.UserBindUtil;
 import org.junit.Before;
 import org.junit.Test;
@@ -25,12 +26,15 @@ import java.lang.reflect.Field;
 import java.util.Optional;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -42,6 +46,7 @@ public class UserCreateEmailCooldownTest {
     private final UserStore userStore = mock(UserStore.class);
     private final TokenVerifyStore tokenVerifyStore = mock(TokenVerifyStore.class);
     private final NotificationService notificationService = mock(NotificationService.class);
+    private final SignupEmailChallenge signupEmailChallenge = mock(SignupEmailChallenge.class);
     private final UserResource resource = new UserResource();
 
     @Before
@@ -62,6 +67,7 @@ public class UserCreateEmailCooldownTest {
         when(userBindUtil.tryAdmit(any())).thenReturn(true);
         inject("userBindUtil", userBindUtil);
         inject("antiSpam", mock(AntiSpam.class));
+        inject("signupEmailChallenge", signupEmailChallenge);
         inject("projectStore", projectStore);
         inject("userStore", userStore);
         inject("tokenVerifyStore", tokenVerifyStore);
@@ -136,6 +142,23 @@ public class UserCreateEmailCooldownTest {
     public void challengeAppearsOnlyAfterRepeatedSignups() throws Exception {
         Limit limit = UserResource.class.getMethod("userCreate", String.class, UserCreate.class).getAnnotation(Limit.class);
         assertTrue(limit.challengeAfter() >= 10);
+    }
+
+    @Test
+    public void knownUsersNeedNoChallengeForTheProjectsSignups() {
+        when(tokenVerifyStore.tryAcquireVerificationEmail(any(), any(), any())).thenReturn(true);
+        doThrow(new ApiException(Response.Status.TOO_MANY_REQUESTS)).when(signupEmailChallenge).require(any(), eq("project"));
+        UserCreate request = UserCreate.builder().email(EMAIL).build();
+        assertThrows(ApiException.class, () -> resource.userCreate("project", request));
+
+        UserStore.UserModel user = mock(UserStore.UserModel.class);
+        when(userStore.getUserByIdentifier(any(), any(), any())).thenReturn(Optional.of(user));
+        assertThrows(ApiException.class, () -> resource.userCreate("project", request));
+        verify(tokenVerifyStore, never()).tryAcquireVerificationEmail(any(), any(), any());
+
+        when(user.hasProvenEmail()).thenReturn(true);
+        assertEquals(true, resource.userCreate("project", request).getRequiresEmailLogin());
+        verify(notificationService).onEmailLogin(any(), eq(user), any());
     }
 
     @Test

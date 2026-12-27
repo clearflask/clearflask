@@ -72,15 +72,21 @@ import java.util.concurrent.TimeUnit;
 public class EmailServiceImpl extends ManagedService implements EmailService {
 
     private static final Duration STARTUP_PRECHARGE = Duration.ofMinutes(10);
+    /** Part of a project's portal signup emails that can be requested without solving a challenge */
+    private static final double UNCHALLENGED_SIGNUP_SHARE = 0.5;
     /** Emails with free text written by the project's admins */
     private static final Set<String> PROJECT_AUTHORED_TYPES = ImmutableSet.of("POST_CREATED", "CREDIT_CHANGE");
 
     /** Kinds of email that each have the whole rate limit for themselves */
     @VisibleForTesting
     enum Allowance {
-        ADMIN_SECURITY("ADMIN_EMAIL_VERIFICATION", "ADMIN_FORGOT_PASSWORD"),
+        /** Signing up sends these, which anyone can do for any address, so nothing else may depend on this allowance */
+        ADMIN_VERIFICATION("ADMIN_EMAIL_VERIFICATION"),
+        ADMIN_RECOVERY("ADMIN_FORGOT_PASSWORD"),
         /** Anyone can request these for any address, so nothing else may depend on this allowance */
-        PORTAL_LOGIN("EMAIL_VERIFY"),
+        PORTAL_SIGNUP("EMAIL_VERIFY"),
+        /** Only sent to existing users */
+        PORTAL_LOGIN("EMAIL_LOGIN"),
         PORTAL_RECOVERY("FORGOT_PASSWORD"),
         OTHER;
 
@@ -115,8 +121,8 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
         String emailDisplayName();
 
         /**
-         * Applies separately to admin security emails, portal login emails, portal password resets and all other emails, so
-         * that none of them can use up the allowance of another.
+         * Applies separately to admin verification emails, admin password resets, portal signup emails, portal login
+         * emails, portal password resets and all other emails, so that none of them can use up the allowance of another.
          */
         @DefaultValue("0.1")
         double rateLimitPerSecond();
@@ -147,7 +153,7 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
 
         /**
          * Portal login and signup emails a single recipient may receive per hour across all projects, on top of
-         * recipientProjectLoginHourlyLimit; zero to disable both limits.
+         * recipientProjectLoginHourlyLimit; zero to disable both limits. Applies separately to portal password resets.
          */
         @DefaultValue("10")
         int recipientLoginHourlyLimit();
@@ -217,6 +223,7 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
     private volatile ImmutableMap<Allowance, RateLimiter> rateLimiters;
     private final Cache<String, RateLimiter> projectRateLimiters = createRateLimiterCache();
     private final Cache<String, RateLimiter> keyedRateLimiters = createRateLimiterCache();
+    private final Cache<String, RateLimiter> unchallengedSignupRateLimiters = createRateLimiterCache();
     private volatile Duration projectPrecharge;
     private volatile Stopwatch sinceProjectPrecharge;
     private final ThreadPoolExecutor smtpExecutor = createSmtpExecutor();
@@ -250,9 +257,11 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
         projectPrecharge = precharged;
         sinceProjectPrecharge = Stopwatch.createStarted();
         projectRateLimiters.invalidateAll();
+        unchallengedSignupRateLimiters.invalidateAll();
     }
 
     private void setProjectRate(double permitsPerSecond) {
+        unchallengedSignupRateLimiters.invalidateAll();
         // Scales what each project has left, starting over would give a project more than the whole allowance has left
         if (permitsPerSecond > 0) {
             projectRateLimiters.asMap().values().forEach(rateLimiter -> rateLimiter.setRate(permitsPerSecond));
@@ -292,11 +301,14 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
     private boolean tryAcquire(Email email) {
         Allowance allowance = Allowance.of(email.getTypeTag());
         RateLimiter rateLimiter = rateLimiters.get(allowance);
-        if (allowance == Allowance.ADMIN_SECURITY) {
+        if (allowance == Allowance.ADMIN_VERIFICATION || allowance == Allowance.ADMIN_RECOVERY) {
             return rateLimiter.tryAcquire();
         }
 
-        if (allowance == Allowance.PORTAL_LOGIN && !tryAcquireRecipient(email)) {
+        if ((allowance == Allowance.PORTAL_SIGNUP || allowance == Allowance.PORTAL_LOGIN) && !tryAcquireRecipient(email, "")) {
+            return false;
+        }
+        if (allowance == Allowance.PORTAL_RECOVERY && !tryAcquireRecipient(email, "recovery-")) {
             return false;
         }
         int broadcastLimit = config.projectBroadcastDailyLimit();
@@ -313,7 +325,7 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
         return rateLimiter.tryAcquire();
     }
 
-    private boolean tryAcquireRecipient(Email email) {
+    private boolean tryAcquireRecipient(Email email, String keyPrefix) {
         int recipientLimit = config.recipientLoginHourlyLimit();
         if (recipientLimit <= 0) {
             return true;
@@ -322,8 +334,8 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
         int recipientProjectLimit = config.recipientProjectLoginHourlyLimit();
         // Checked first, so that requests made on other projects cannot withhold these
         return (recipientProjectLimit > 0
-                && tryAcquireKeyed("recipientProject-" + email.getProjectOrAccountId() + "-" + recipient, recipientProjectLimit / 3600d, Duration.ofHours(1)))
-                || tryAcquireKeyed("recipient-" + recipient, recipientLimit / 3600d, Duration.ofHours(1));
+                && tryAcquireKeyed(keyPrefix + "recipientProject-" + email.getProjectOrAccountId() + "-" + recipient, recipientProjectLimit / 3600d, Duration.ofHours(1)))
+                || tryAcquireKeyed(keyPrefix + "recipient-" + recipient, recipientLimit / 3600d, Duration.ofHours(1));
     }
 
     /**
@@ -347,6 +359,16 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
         } catch (ExecutionException ex) {
             throw new RuntimeException(ex);
         }
+    }
+
+    @Override
+    public boolean tryAcquireUnchallengedSignup(String projectId) {
+        if (!config.enabled()) {
+            return true;
+        }
+        double projectShare = env.isSelfHostLike() || config.projectRateLimitShare() <= 0 ? 1 : config.projectRateLimitShare();
+        return tryAcquire(unchallengedSignupRateLimiters, projectId, config.rateLimitPerSecond() * projectShare * UNCHALLENGED_SIGNUP_SHARE,
+                config.rateLimitCapacity(), availableProjectPrecharge());
     }
 
     @Override

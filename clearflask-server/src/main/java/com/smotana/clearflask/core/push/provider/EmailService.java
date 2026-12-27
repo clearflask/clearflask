@@ -12,6 +12,13 @@ public interface EmailService {
 
     void send(Email email);
 
+    /**
+     * Counts a request for a portal signup email.
+     *
+     * @return False once the project used up the part of its allowance that is available without solving a challenge
+     */
+    default boolean tryAcquireUnchallengedSignup(String projectId) { return true; }
+
     default boolean isEnabled() { return true; }
 
     @Value

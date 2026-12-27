@@ -26,6 +26,7 @@ import org.junit.Before;
 import org.junit.Test;
 import org.mockito.Mockito;
 
+import javax.servlet.http.HttpServletRequest;
 import javax.ws.rs.POST;
 import javax.ws.rs.Path;
 import javax.ws.rs.PathParam;
@@ -167,6 +168,22 @@ public class TieredWebLimiterTest extends AbstractTest {
             request.header(TieredWebLimiter.SOLUTION_HEADER, solution);
         }
         return applicationHandler.apply(request).get().getStatus();
+    }
+
+    @Test(timeout = 10_000L)
+    public void solutionIsRequiredOutsideOfAnEndpointsOwnLimit() {
+        HttpServletRequest request = Mockito.mock(HttpServletRequest.class);
+        WebApplicationException ex = org.junit.Assert.assertThrows(WebApplicationException.class, () -> limiter.requireSolution(request, "127.0.0.1", "target"));
+        assertEquals(429, ex.getResponse().getStatus());
+        org.junit.Assert.assertNotNull(ex.getResponse().getHeaderString(TieredWebLimiter.CHALLENGE_HEADER));
+        Mockito.when(request.getHeader(TieredWebLimiter.SOLUTION_HEADER)).thenReturn("true");
+        limiter.requireSolution(request, "127.0.0.1", "target");
+        Mockito.verify(request).setAttribute(TieredWebLimiter.SOLVED_PROPERTY, Boolean.TRUE);
+
+        // Already verified for the endpoint's own limit, the provider would refuse it a second time
+        HttpServletRequest solved = Mockito.mock(HttpServletRequest.class);
+        Mockito.when(solved.getAttribute(TieredWebLimiter.SOLVED_PROPERTY)).thenReturn(true);
+        limiter.requireSolution(solved, "127.0.0.1", "target");
     }
 
     @Test(timeout = 10_000L)

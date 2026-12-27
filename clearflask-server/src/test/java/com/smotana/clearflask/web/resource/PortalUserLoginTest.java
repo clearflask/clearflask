@@ -32,6 +32,7 @@ import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.security.AuthCookie;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext;
 import com.smotana.clearflask.web.security.Sanitizer;
+import com.smotana.clearflask.web.security.SignupEmailChallenge;
 import com.smotana.clearflask.web.security.UserBindUtil;
 import org.junit.Before;
 import org.junit.Test;
@@ -82,7 +83,6 @@ public class PortalUserLoginTest {
         when(userStore.confirmEmail(any(), eq(EMAIL))).thenAnswer(call -> Optional.of(call.getArgument(0)));
         when(tokenVerifyStore.createToken(any())).thenReturn(mock(TokenVerifyStore.Token.class));
         when(tokenVerifyStore.useToken("code", "loginViaEmail", PROJECT_ID, EMAIL)).thenReturn(true);
-        when(tokenVerifyStore.tryAcquireRecoveryEmail(EMAIL)).thenReturn(true);
         when(tokenVerifyStore.tryAcquireVerificationEmail(any(), any(), any())).thenReturn(true);
         resource.sanitizer = mock(Sanitizer.class);
         UserBindUtil userBindUtil = mock(UserBindUtil.class);
@@ -99,6 +99,7 @@ public class PortalUserLoginTest {
         inject("config", config);
         inject("authCookie", mock(AuthCookie.class));
         inject("antiSpam", mock(AntiSpam.class));
+        inject("signupEmailChallenge", mock(SignupEmailChallenge.class));
     }
 
     @Test
@@ -128,6 +129,7 @@ public class PortalUserLoginTest {
         assertLoginAllowed(null, "code");
         resource.forgotPassword(PROJECT_ID, new ForgotPassword(EMAIL));
         verify(notificationService).onForgotPassword(any(), eq(moderator));
+        verify(tokenVerifyStore, never()).tryAcquireRecoveryEmail(any());
         assertEquals(true, resource.userCreate(PROJECT_ID, UserCreate.builder().email(EMAIL).build()).getRequiresEmailLogin());
     }
 
@@ -172,7 +174,7 @@ public class PortalUserLoginTest {
         assertEquals(Response.Status.BAD_REQUEST, assertUpdateRefused(newEmail, "wrong"));
         verify(userStore, never()).updateUser(any(), any(), any(), anyBoolean());
 
-        when(tokenVerifyStore.tryAcquireRecoveryEmail(newEmail)).thenReturn(true, false);
+        when(tokenVerifyStore.tryAcquireVerificationEmail("userUpdateEmailVerify", PROJECT_ID, newEmail)).thenReturn(true, false);
         updateEmail(newEmail, null);
         updateEmail(newEmail, null);
         verify(notificationService, times(1)).onEmailVerify(any(), eq(newEmail), any());

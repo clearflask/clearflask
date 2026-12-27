@@ -20,11 +20,14 @@ public interface TokenVerifyStore {
 
     boolean useToken(String tokenStr, String... targetIdParts);
 
-    /** Reserves the next password recovery email for this recipient across server instances. */
+    /**
+     * Reserves the next dashboard account password recovery email for this recipient across server instances. Nothing
+     * that is requested on a project may use this, it would hold back recovery of the account.
+     */
     boolean tryAcquireRecoveryEmail(String recipient);
 
     /**
-     * Reserves the next login or signup email for this recipient across server instances. Kept separate per purpose and
+     * Reserves the next portal login, signup or password recovery email for this recipient across server instances. Kept separate per purpose and
      * project so that requests on one project cannot hold back emails of another. Spellings of an address that differ in
      * case share a reservation, so tokens sent this way have to be bound to the lower-case address.
      */

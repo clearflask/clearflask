@@ -275,6 +275,7 @@ public class UserBindUtilTest {
         inject(resource, "notificationService", notificationService);
         inject(resource, "tokenVerifyStore", tokenVerifyStore);
         inject(resource, "antiSpam", mock(AntiSpam.class));
+        inject(resource, "signupEmailChallenge", mock(SignupEmailChallenge.class));
         inject(resource, "sanitizer", mock(Sanitizer.class));
         UserCreate create = UserCreate.builder().email("author@example.com").build();
 

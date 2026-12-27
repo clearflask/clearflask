@@ -69,6 +69,7 @@ import com.smotana.clearflask.web.security.AuthCookie;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext.ExtendedPrincipal;
 import com.smotana.clearflask.web.security.ProjectAccess;
 import com.smotana.clearflask.web.security.Role;
+import com.smotana.clearflask.web.security.SignupEmailChallenge;
 import com.smotana.clearflask.web.security.UserBindUtil;
 import lombok.extern.slf4j.Slf4j;
 
@@ -141,6 +142,8 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
     private UserBindUtil userBindUtil;
     @Inject
     private AntiSpam antiSpam;
+    @Inject
+    private SignupEmailChallenge signupEmailChallenge;
 
     @PermitAll
     @Limit(requiredPermits = 100, challengeAfter = 3)
@@ -166,7 +169,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             return;
         }
 
-        if (Strings.isNullOrEmpty(user.getEmail()) || !tokenVerifyStore.tryAcquireRecoveryEmail(user.getEmail())) {
+        if (Strings.isNullOrEmpty(user.getEmail()) || !tokenVerifyStore.tryAcquireVerificationEmail("userForgotPassword", projectId, user.getEmail())) {
             return;
         }
 
@@ -227,6 +230,10 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             Optional<UserModel> existingUserOpt = userStore.getUserByIdentifier(projectId, UserStore.IdentifierType.EMAIL, userCreate.getEmail());
             // Otherwise respond below as if the email was unknown
             if (existingUserOpt.isPresent() && isEmailLoginAllowed(project, existingUserOpt.get())) {
+                if (!existingUserOpt.get().hasProvenEmail()) {
+                    // Made up addresses can also belong to existing users if signing up does not need a code
+                    signupEmailChallenge.require(request, projectId);
+                }
                 // Otherwise the email sent moments ago is still valid
                 if (tokenVerifyStore.tryAcquireVerificationEmail("loginViaEmail", projectId, userCreate.getEmail())) {
                     TokenVerifyStore.Token token = tokenVerifyStore.createToken("loginViaEmail", projectId, emailTokenTarget);
@@ -269,6 +276,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
 
             if (assertDomainAllowed(emailSignup, userCreate.getEmail())) {
                 if (Strings.isNullOrEmpty(userCreate.getEmailVerification())) {
+                    signupEmailChallenge.require(request, projectId);
                     // Otherwise the email sent moments ago is still valid
                     if (tokenVerifyStore.tryAcquireVerificationEmail("userCreateEmailVerify", projectId, userCreate.getEmail())) {
                         TokenVerifyStore.Token token = tokenVerifyStore.createToken("userCreateEmailVerify", projectId, emailTokenTarget);
@@ -717,8 +725,8 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
                 if (userStore.getUserByIdentifier(projectId, UserStore.IdentifierType.EMAIL, userUpdate.getEmail()).isPresent()) {
                     throw new ApiException(Response.Status.CONFLICT, "User with your sign in details already exists, please choose another.");
                 }
-                // Shares the limit with other emails anybody can request for an address they do not own
-                if (tokenVerifyStore.tryAcquireRecoveryEmail(userUpdate.getEmail())) {
+                signupEmailChallenge.require(request, projectId);
+                if (tokenVerifyStore.tryAcquireVerificationEmail("userUpdateEmailVerify", projectId, userUpdate.getEmail())) {
                     TokenVerifyStore.Token token = tokenVerifyStore.createToken(emailUpdateTargetId(projectId, userId, userUpdate.getEmail()));
                     notificationService.onEmailVerify(
                             project.getVersionedConfigAdmin().getConfig(),
