@@ -10,6 +10,7 @@ import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Sets;
 import com.google.common.io.BaseEncoding;
 import com.google.common.net.InetAddresses;
 import com.google.common.primitives.Longs;
@@ -972,7 +973,11 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                 .flatMap(ExtendedPrincipal::getAuthenticatedAccountIdOpt)
                 .get();
 
-        return jiraStore.getProjectsForUser(accountId, code);
+        AvailableJiraProjects projects = jiraStore.getProjectsForUser(accountId, code);
+        // May be authorizing again as projects that are already linked stopped synchronizing
+        accountStore.getAccount(accountId, true).ifPresent(account -> jiraStore.renewWebhooksAsync(
+                Sets.union(account.getProjectIds(), account.getExternalProjectIds()).immutableCopy()));
+        return projects;
     }
 
     @RolesAllowed({Role.ADMINISTRATOR_ACTIVE})

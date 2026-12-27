@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.store;
 
+import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.smotana.clearflask.api.model.AvailableJiraProjects;
 import com.smotana.clearflask.api.model.ConfigAdmin;
@@ -84,6 +85,11 @@ public interface JiraStore {
      * @param jiraProjectKey Jira project key
      */
     void removeIntegrationWebhook(String projectId, String cloudId, String jiraProjectKey);
+
+    /**
+     * Restores or extends webhooks of the given projects where needed. Projects not linked with Jira are ignored.
+     */
+    void renewWebhooksAsync(ImmutableSet<String> projectIds);
 
     // ==================== Jira → ClearFlask (webhook handlers) ====================
 
@@ -174,8 +180,9 @@ public interface JiraStore {
         @NonNull String issueKey;
         @NonNull String issueId;
         String summary;
-        String description;  // ADF format JSON
+        String description;  // JSON, either in ADF format or a string. JSON null if it was removed.
         String status;
+        ImmutableSet<String> changedFields;  // Set if updated, null if the payload does not tell
         String issueType;
         String priority;
         String reporterAccountId;
@@ -186,12 +193,12 @@ public interface JiraStore {
     }
 
     @Value
-    @Builder
+    @Builder(toBuilder = true)
     class JiraCommentEvent {
         @NonNull String webhookEvent;  // comment_created, comment_updated, comment_deleted
         @NonNull String issueKey;
         @NonNull String commentId;
-        String body;  // ADF format JSON
+        String body;  // JSON, either in ADF format or a string
         String authorAccountId;
         String authorDisplayName;
         String authorEmail;
@@ -224,8 +231,12 @@ public interface JiraStore {
 
         String refreshToken;  // Nullable - not provided when offline_access scope is not requested
 
+        /** When the row is dropped, which is later than when the access token expires as it holds the refresh token. */
         @NonNull
         long ttlInEpochSec;
+
+        /** Null for authorizations stored before this was tracked. */
+        Long accessTokenExpiryEpochSec;
     }
 
     @Value
@@ -259,5 +270,8 @@ public interface JiraStore {
          * Jira drops the webhook on its own.
          */
         Long ttlInEpochSec;
+
+        /** When Jira drops the webhook unless it is extended, null for webhooks registered before this was tracked. */
+        Long expiryEpochSec;
     }
 }

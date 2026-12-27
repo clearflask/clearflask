@@ -18,22 +18,28 @@ import com.smotana.clearflask.store.jira.JiraClientProvider.JiraApiClient;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraClient;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraWebhookRegistration;
 import com.smotana.clearflask.store.jira.JiraClientProvider.OAuthTokens;
+import com.smotana.clearflask.store.jira.JiraClientProvider.RegisterWebhookRequest;
 import com.smotana.clearflask.testutil.AbstractTest;
+import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.resource.JiraResource;
 import io.dataspray.singletable.SingleTable;
 import io.dataspray.singletable.TableSchema;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.Assert.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.*;
 
 public class JiraWebhookRemovalTest extends AbstractTest {
@@ -67,6 +73,7 @@ public class JiraWebhookRemovalTest extends AbstractTest {
 
         JiraStoreImpl.Config storeConfig = mock(JiraStoreImpl.Config.class);
         when(storeConfig.enabled()).thenReturn(true);
+        when(storeConfig.authExpiry()).thenReturn(Duration.ofDays(90));
         when(config.getProjectId()).thenReturn("project");
         Jira jiraConfig = mock(Jira.class);
         when(jiraConfig.getCloudId()).thenReturn("cloud");
@@ -74,6 +81,7 @@ public class JiraWebhookRemovalTest extends AbstractTest {
         when(config.getJira()).thenReturn(jiraConfig);
         when(configWithoutJira.getProjectId()).thenReturn("project");
         ProjectStore.Project project = mock(ProjectStore.Project.class);
+        when(project.getProjectId()).thenReturn("project");
         when(project.getAccountId()).thenReturn("account");
         ProjectStore.ProjectModel projectModel = mock(ProjectStore.ProjectModel.class);
         when(projectModel.getAdminsAccountIds()).thenReturn(ImmutableSet.of("teammate"));
@@ -97,7 +105,7 @@ public class JiraWebhookRemovalTest extends AbstractTest {
         inject("jiraWebhookSchema", webhookSchema);
         inject("jiraAuthorizationSchema", authorizationSchema);
 
-        webhookSchema.table().putItem(webhookSchema.toItem(new JiraWebhook("project", "cloud", "123", "KEY", true, null, null)));
+        webhookSchema.table().putItem(webhookSchema.toItem(new JiraWebhook("project", "cloud", "123", "KEY", true, null, null, expiry(Duration.ofDays(29)))));
         authorize("account", "refresh", 3600);
     }
 
@@ -109,7 +117,7 @@ public class JiraWebhookRemovalTest extends AbstractTest {
 
     @Test(timeout = 30_000L)
     public void failedRemovalIsRetriedOnNextEvent() throws Exception {
-        // Access token expired while the authorization is still stored, without a refresh token as we do not ask for one
+        // Access token expired while the authorization is still stored, without a refresh token
         authorize("account", null, 3600);
         doThrow(new IOException("expected")).when(client).deleteWebhook(any());
         store.setupConfigJiraIntegration("account", Optional.of(config), configWithoutJira);
@@ -141,7 +149,9 @@ public class JiraWebhookRemovalTest extends AbstractTest {
         store.setupConfigJiraIntegration("account", Optional.of(configWithoutJira), config);
 
         verify(client, times(2)).deleteWebhook("123");
-        assertEquals(new JiraWebhook("project", "cloud", "456", "KEY", true, "account", null), getWebhook().get());
+        JiraWebhook webhook = getWebhook().get();
+        assertEquals(new JiraWebhook("project", "cloud", "456", "KEY", true, "account", null, webhook.getExpiryEpochSec()), webhook);
+        assertTrue(webhook.getExpiryEpochSec() > expiry(Duration.ofDays(29)));
     }
 
     @Test(timeout = 30_000L)
@@ -204,6 +214,73 @@ public class JiraWebhookRemovalTest extends AbstractTest {
         verifyNoInteractions(client);
     }
 
+    @Test(timeout = 30_000L)
+    public void failedRegistrationIsReported() throws Exception {
+        webhookSchema.table().deleteItem(webhookSchema.primaryKey(Map.of("projectId", "project", "cloudId", "cloud")));
+        when(client.registerWebhook(any())).thenThrow(new IOException("expected"));
+        assertThrows(ApiException.class, () -> store.setupConfigJiraIntegration("account", Optional.of(configWithoutJira), config));
+        // Unrelated change
+        store.setupConfigJiraIntegration("account", Optional.of(config), config);
+        assertTrue(getWebhook().isEmpty());
+
+        reset(client);
+        when(client.registerWebhook(any())).thenReturn(registration("456"));
+        store.setupConfigJiraIntegration("account", Optional.of(config), config);
+        assertEquals("456", getWebhook().get().getWebhookId());
+        ArgumentCaptor<RegisterWebhookRequest> request = ArgumentCaptor.forClass(RegisterWebhookRequest.class);
+        verify(client).registerWebhook(request.capture());
+        assertEquals(ImmutableList.of("project = \"KEY\""), request.getValue().getFilters());
+    }
+
+    @Test(timeout = 30_000L)
+    public void webhookIsRenewedBeforeItExpires() throws Exception {
+        ProjectStore.Project project = projects.getProject("project", false).get();
+        when(projects.listProjects(any(), anyInt(), anyBoolean())).thenReturn(
+                new ProjectStore.ListResponse(ImmutableList.of(project), Optional.empty()));
+        store.renewWebhooks();
+        verifyNoInteractions(client);
+
+        putWebhook(true, "account", expiry(Duration.ofDays(10)));
+        store.renewWebhooks();
+        verify(client).refreshWebhook("123");
+        assertTrue(getWebhook().get().getExpiryEpochSec() > expiry(Duration.ofDays(29)));
+        verify(client, never()).registerWebhook(any());
+
+        // Dropped by Jira or not known when it will be
+        when(client.registerWebhook(any())).thenReturn(registration("456"));
+        for (Long expiry : new Long[]{expiry(Duration.ofDays(-1)), null}) {
+            putWebhook(true, "account", expiry);
+            store.renewWebhooks();
+            assertEquals("456", getWebhook().get().getWebhookId());
+        }
+        verify(client, times(1)).refreshWebhook(any());
+    }
+
+    @Test(timeout = 30_000L)
+    public void refreshedTokensAreStoredForAllSites() throws Exception {
+        authorize("account", "refresh", 60);
+        authorizationSchema.table().putItem(authorizationSchema.toItem(new JiraAuthorization("account", "cloud2", "access", "refresh", expiry(Duration.ofDays(1)), 1L)));
+        authorizationSchema.table().putItem(authorizationSchema.toItem(new JiraAuthorization("account", "cloud3", "access3", "refresh3", expiry(Duration.ofDays(1)), 1L)));
+        when(clientProvider.refreshAccessToken("refresh")).thenReturn(OAuthTokens.builder()
+                .accessToken("fresh").refreshToken("refresh2").expiresIn(3600).build());
+        store.removeIntegrationWebhook("project", "cloud", null);
+
+        assertEquals("refresh2", getAuthorization("cloud").getRefreshToken());
+        assertEquals("refresh2", getAuthorization("cloud2").getRefreshToken());
+        assertEquals("fresh", getAuthorization("cloud2").getAccessToken());
+        assertTrue(getAuthorization("cloud").getTtlInEpochSec() > expiry(Duration.ofDays(89)));
+        assertEquals("refresh3", getAuthorization("cloud3").getRefreshToken());
+    }
+
+    private JiraAuthorization getAuthorization(String cloudId) {
+        return authorizationSchema.fromItem(authorizationSchema.table().getItem(
+                authorizationSchema.primaryKey(Map.of("accountId", "account", "cloudId", cloudId))));
+    }
+
+    private long expiry(Duration fromNow) {
+        return Instant.now().plus(fromNow).getEpochSecond();
+    }
+
     private void assertWebhookRemoved() throws Exception {
         verify(client).deleteWebhook("123");
         assertTrue(getWebhook().isEmpty());
@@ -215,7 +292,11 @@ public class JiraWebhookRemovalTest extends AbstractTest {
     }
 
     private void putWebhook(Boolean hasToken, String accountId) {
-        webhookSchema.table().putItem(webhookSchema.toItem(new JiraWebhook("project", "cloud", "123", "KEY", hasToken, accountId, null)));
+        putWebhook(hasToken, accountId, expiry(Duration.ofDays(29)));
+    }
+
+    private void putWebhook(Boolean hasToken, String accountId, Long expiry) {
+        webhookSchema.table().putItem(webhookSchema.toItem(new JiraWebhook("project", "cloud", "123", "KEY", hasToken, accountId, null, expiry)));
     }
 
     private JiraWebhookRegistration registration(String id) {
@@ -224,7 +305,7 @@ public class JiraWebhookRemovalTest extends AbstractTest {
 
     private void authorize(String accountId, String refreshToken, long expiresInSec) {
         authorizationSchema.table().putItem(authorizationSchema.toItem(new JiraAuthorization(
-                accountId, "cloud", "access", refreshToken, Instant.now().getEpochSecond() + expiresInSec)));
+                accountId, "cloud", "access", refreshToken, Instant.now().getEpochSecond() + expiresInSec, Instant.now().getEpochSecond() + expiresInSec)));
     }
 
     private void inject(String name, Object value) throws Exception {

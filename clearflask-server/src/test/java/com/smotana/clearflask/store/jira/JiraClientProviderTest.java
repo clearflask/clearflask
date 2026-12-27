@@ -12,6 +12,7 @@ import com.google.gson.JsonObject;
 import com.google.inject.Inject;
 import com.smotana.clearflask.store.jira.JiraClientProvider.CreateIssueRequest;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraApiClient;
+import com.smotana.clearflask.store.jira.JiraClientProvider.JiraForbiddenException;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraItemInfo;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraUnauthorizedException;
 import com.smotana.clearflask.store.jira.JiraClientProvider.RegisterWebhookRequest;
@@ -20,6 +21,7 @@ import com.smotana.clearflask.security.limiter.rate.RateLimiter;
 import org.apache.http.HttpEntityEnclosingRequest;
 import org.apache.http.HttpVersion;
 import org.apache.http.client.methods.CloseableHttpResponse;
+import org.apache.http.client.methods.HttpGet;
 import org.apache.http.client.methods.HttpPost;
 import org.apache.http.client.methods.HttpUriRequest;
 import org.apache.http.entity.StringEntity;
@@ -114,7 +116,7 @@ public class JiraClientProviderTest extends AbstractTest {
     public void unusableAuthorizationIsRecognized() throws Exception {
         for (int status : new int[]{401, 403}) {
             respond(status, "{}");
-            assertThrows(JiraUnauthorizedException.class, () -> client.getIssueInfo("CF-1"));
+            assertEquals(status == 403, assertThrows(JiraUnauthorizedException.class, () -> client.getIssueInfo("CF-1")) instanceof JiraForbiddenException);
         }
         for (int status : new int[]{404, 429, 500}) {
             respond(status, "{}");
@@ -132,6 +134,32 @@ public class JiraClientProviderTest extends AbstractTest {
         assertEquals("DELETE", request.getValue().getMethod());
         assertTrue(request.getValue().getURI().getPath().endsWith("/cloud/rest/api/3/webhook"));
         assertEquals("{\"webhookIds\":[123]}", EntityUtils.toString(((HttpEntityEnclosingRequest) request.getValue()).getEntity()));
+    }
+
+    @Test(timeout = 20_000L)
+    public void createdIssueIsReturnedIfItCannotBeRead() throws Exception {
+        respond("{\"id\":\"1\",\"key\":\"CF-1\",\"self\":\"self\"}");
+        CloseableHttpResponse unavailable = mock(CloseableHttpResponse.class);
+        when(unavailable.getStatusLine()).thenReturn(new BasicStatusLine(HttpVersion.HTTP_1_1, 401, "status"));
+        when(unavailable.getEntity()).thenReturn(new StringEntity("{}"));
+        doReturn(unavailable).when(httpClient).execute(any(HttpGet.class));
+        assertEquals("CF-1", client.createIssue(CreateIssueRequest.builder().projectKey("CF").issueTypeId("1").summary("s").originProjectId("p").build()).getKey());
+    }
+
+    @Test(timeout = 20_000L)
+    public void contentIsReadAsDocument() throws Exception {
+        respond("{\"id\":\"1\",\"body\":{\"type\":\"doc\"}}");
+        assertEquals("{\"type\":\"doc\"}", client.getCommentInfo("CF-1", "1").getContent());
+        respond("{\"key\":\"CF-1\",\"fields\":{\"description\":{\"type\":\"doc\"}}}");
+        assertEquals("{\"type\":\"doc\"}", client.getIssueInfo("CF-1").getContent());
+    }
+
+    @Test(timeout = 20_000L)
+    public void rejectedRefreshTokenIsRecognized() throws Exception {
+        respond(403, "{\"error\":\"invalid_grant\"}");
+        assertThrows(JiraUnauthorizedException.class, () -> provider.refreshAccessToken("refresh"));
+        respond(500, "{}");
+        assertFalse(assertThrows(IOException.class, () -> provider.refreshAccessToken("refresh")) instanceof JiraUnauthorizedException);
     }
 
     private void respond(String body) throws Exception {
