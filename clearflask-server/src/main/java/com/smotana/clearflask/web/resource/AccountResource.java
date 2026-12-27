@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.web.resource;
 
+import com.amazonaws.services.dynamodbv2.model.ConditionalCheckFailedException;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -1099,6 +1101,10 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
             invoiceId = UUID.fromString(invoiceIdStr);
         } catch (IllegalArgumentException ex) {
             throw new ApiException(Response.Status.BAD_REQUEST, "Invalid invoice number", ex);
+
+        if (!project.getModel().getAdminsAccountIds().contains(ownerOld.getAccountId())) {
+            projectResource.removePortalModerator(project.getProjectId(), ownerOld.getAccountId());
+        }
         }
         boolean isSuperAdmin = getExtendedPrincipal()
                 .flatMap(ExtendedPrincipal::getAuthenticatedSuperAccountIdOpt)
@@ -1195,7 +1201,13 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
 
     private void deleteAccount(Account account) {
         account.getProjectIds().forEach(projectId -> projectResource.projectDeleteAdmin(account, projectId));
-        account.getExternalProjectIds().forEach(projectId -> projectStore.removeAdmin(projectId, account.getAccountId()));
+        account.getExternalProjectIds().forEach(projectId -> {
+            try {
+                projectResource.removeTeammate(projectId, account.getAccountId());
+            } catch (ConditionalCheckFailedException ex) {
+                log.warn("Project {} of teammate {} no longer exists, nothing to remove", projectId, account.getAccountId(), ex);
+            }
+        });
         // Billing needs the account record to look up the customer and subscriptions.
         billing.closeAccount(account.getAccountId());
         accountStore.deleteAccount(account.getAccountId());

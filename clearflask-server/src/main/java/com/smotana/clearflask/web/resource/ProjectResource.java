@@ -461,21 +461,40 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
             if (accountId.equals(project.getAccountId())) {
                 throw new ApiException(Response.Status.BAD_REQUEST, "The project owner cannot be removed");
             }
-            projectStore.removeAdmin(projectId, accountId);
-            // This is a critical time, if something happens here, there will be inconsistent state in ownership
-            accountStore.removeExternalProject(accountId, projectId);
-            // The teammate's auto-created portal user is a moderator; strip that and end its sessions, otherwise the
-            // removed teammate keeps moderating through the portal
-            userStore.getUserByIdentifier(projectId, UserStore.IdentifierType.GUID, accountId)
-                    .filter(user -> user.getIsMod() == Boolean.TRUE)
-                    .ifPresent(user -> {
-                        userStore.updateUser(projectId, user.getUserId(), UserUpdateAdmin.builder().isMod(false).build());
-                        userStore.revokeSessions(projectId, user.getUserId(), Optional.empty());
-                    });
+            removeTeammate(projectId, accountId);
         }
         if (!Strings.isNullOrEmpty(invitationId)) {
             projectStore.revokeInvitation(projectId, invitationId);
         }
+    }
+
+    /** Ends all access a teammate has to the project, both through the dashboard and the portal. */
+    public void removeTeammate(String projectId, String accountId) {
+        projectStore.removeAdmin(projectId, accountId);
+        // This is a critical time, if something happens here, there will be inconsistent state in ownership
+        removePortalModerator(projectId, accountId);
+        // Last, so that deleting the account again after a failure still finds this project
+        accountStore.removeExternalProject(accountId, projectId);
+    }
+
+    /**
+     * An account's auto-created portal user is a moderator; strip that and end its sessions, otherwise an account that
+     * lost access to the project keeps moderating through the portal.
+     */
+    public void removePortalModerator(String projectId, String accountId) {
+        Optional<UserModel> userOpt;
+        try {
+            userOpt = userStore.getUserByIdentifier(projectId, UserStore.IdentifierType.GUID, accountId);
+        } catch (IllegalStateException ex) {
+            // The user was deleted but its identifier was left behind, there is nobody to demote
+            log.warn("No portal user behind identifier of account {} in project {}", accountId, projectId, ex);
+            return;
+        }
+        userOpt.filter(user -> user.getIsMod() == Boolean.TRUE)
+                .ifPresent(user -> {
+                    userStore.updateUser(projectId, user.getUserId(), UserUpdateAdmin.builder().isMod(false).build());
+                    userStore.revokeSessions(projectId, user.getUserId(), Optional.empty());
+                });
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN})
