@@ -24,7 +24,7 @@ import httpx from './httpx';
 import reactRenderer, {replaceParentDomain} from './renderer';
 import ServerConnect from './serverConnect';
 import sniCallback from './sniCallback';
-import {onClientError} from './cookies';
+import {headerLimitOptions, onClientError} from './cookies';
 import {connectTokenHeader, createApiProxy} from './apiProxy';
 import {getRequestBodyLimits} from './requestBody';
 import requestGuard from './requestGuard';
@@ -334,10 +334,11 @@ if (!connectConfig.disableAutoFetchCertificate) {
     serverHttpListener.use(serverApp);
 
     // Http
-    const serverHttp = http.createServer(serverHttpListener);
+    const serverHttp = http.createServer(headerLimitOptions, serverHttpListener);
 
     // Https
     const serverHttps = https.createServer({
+      ...headerLimitOptions,
       SNICallback: sniCallback,
       // No browser renegotiates, and it has been a way to crash the process.
       secureOptions: constants.SSL_OP_NO_RENEGOTIATION,
@@ -422,7 +423,7 @@ if (!connectConfig.disableAutoFetchCertificate) {
     console.log(`Worker started #${cluster.isWorker ? cluster.worker.id : 'test'}`);
   }
 } else {
-  createApp(createConnectApiProxy()).listen(9080, "0.0.0.0", function () {
+  http.createServer(headerLimitOptions, createApp(createConnectApiProxy())).listen(9080, "0.0.0.0", function () {
     console.info(`App on 9080 (${process.env.ENV})`);
   });
 }

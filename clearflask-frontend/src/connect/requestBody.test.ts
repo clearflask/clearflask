@@ -8,7 +8,7 @@ import path from 'path';
 import { Writable } from 'stream';
 import vm from 'vm';
 import { createApiProxy } from './apiProxy';
-import { onClientError } from './cookies';
+import { headerLimitOptions, onClientError } from './cookies';
 import httpx from './httpx';
 import { getClientKey } from './banlist';
 import { getRequestBodyLimits, RequestBodyLimits } from './requestBody';
@@ -85,7 +85,7 @@ async function setup(overrides: Partial<RequestBodyLimits> = {}) {
     tmpDir,
     ...overrides,
   });
-  const httpServer = http.createServer(proxy.web);
+  const httpServer = http.createServer(headerLimitOptions, proxy.web);
   httpServer.on('upgrade', proxy.ws);
   const server = httpx.createServer(httpServer, https.createServer(proxy.web));
   const port = await listen(server);
@@ -440,6 +440,16 @@ function drip(port: number, path: string, start: string = '', headers: string = 
     assert.strictEqual(await received(`cf_usr_auth_a=${big}; cf_usr_auth_b=${big}; __Host-cf_act_auth=1`),
       `__Host-cf_act_auth=1; cf_usr_auth_a=${big}`);
     assert.strictEqual(await received('x=1'), undefined);
+    // More than Node accepts by default
+    const planted = ['a', 'b', 'c', 'd', 'e'].map(name => `${name}=${big}`).join('; ');
+    assert.strictEqual(await received(`${planted}; __Host-cf_act_auth=1`), '__Host-cf_act_auth=1');
+    // An account with many projects that signed in again last
+    for (const prefix of ['__Host-', '']) {
+      const projects = Array.from({ length: 100 }, (_, i) => `${prefix}cf_usr_auth_project-${i}-${'b'.repeat(18)}=${'c'.repeat(32)}`);
+      const forwarded = (await received([...projects, `${prefix}cf_sup_auth=1`, `${prefix}cf_act_auth=2`].join('; ')))!.split('; ');
+      assert.deepStrictEqual(forwarded.slice(0, 3), [`${prefix}cf_sup_auth=1`, `${prefix}cf_act_auth=2`, projects[0]]);
+      assert.ok(forwarded.length > 60);
+    }
     // Only spaces and tabs are not part of a name
     assert.strictEqual(await received('\u00a0__Host-cf_act_auth=1'), undefined);
     close();
@@ -447,7 +457,7 @@ function drip(port: number, path: string, start: string = '', headers: string = 
 
   await run('a page on our domain with too many cookies can recover', async () => {
     const request = async (servername: string, parentDomain = 'clearflask.com') => {
-      const server = http.createServer((req, res) => res.end('ok'));
+      const server = http.createServer(headerLimitOptions, (req, res) => res.end('ok'));
       server.on('connection', socket => { (socket as any).servername = servername; socket.on('error', () => { }); });
       server.on('clientError', (err, socket) => onClientError(err, socket as any, { parentDomain }));
       const port = await listen(server);
@@ -469,18 +479,20 @@ function drip(port: number, path: string, start: string = '', headers: string = 
 
     const jar = { x: 'a'.repeat(9000), y: '1' } as { [name: string]: string };
     let reloads = 0;
+    const messages: string[] = [];
     const runScript = () => vm.runInNewContext(page.match(/<script>([^]*)<\/script>/)![1], {
       document: {
         get cookie() { return Object.entries(jar).map(([name, value]) => `${name}=${value}`).join('; '); },
-        set cookie(cookie: string) { if (/; Max-Age=0; Domain=clearflask.com; Path=\/dashboard$/.test(cookie)) delete jar[cookie.split('=')[0]]; },
+        set cookie(cookie: string) { if (/; Max-Age=0; Domain=clearflask.com; Path=\/api; Secure; SameSite=None$/.test(cookie)) delete jar[cookie.split('=')[0]]; },
       },
-      location: { pathname: '/dashboard', reload: () => reloads++ },
+      window: { parent: { postMessage: message => messages.push(message) } },
+      location: { pathname: '/api/v1/project', reload: () => reloads++ },
     });
     runScript();
-    assert.deepStrictEqual([jar, reloads], [{}, 1]);
+    assert.deepStrictEqual([jar, reloads, messages], [{}, 1, ['cf-cookies-cleared']]);
     jar.z = '1';
     runScript();
-    assert.deepStrictEqual([jar, reloads], [{ z: '1' }, 1]);
+    assert.deepStrictEqual([jar, reloads, messages.length], [{ z: '1' }, 1, 1]);
 
     assert.strictEqual(await request('feedback.customer.com'), '');
     assert.strictEqual(await request('example.com', 'example.com'), '');
