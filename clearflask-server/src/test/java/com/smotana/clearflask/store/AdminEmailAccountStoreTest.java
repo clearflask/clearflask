@@ -120,6 +120,13 @@ public class AdminEmailAccountStoreTest extends AbstractTest {
         store.updateApiKey("owner", "new-key");
         assertEquals("owner", store.getAccountByApiKey("new-key").orElseThrow().getAccountId());
     }
+    @Test public void removedKeyNoLongerResolves() {
+        seedWithKey("owner", true);
+        assertNull(store.removeApiKey("owner").getApiKey());
+        assertNull(store.getAccount("owner", false).orElseThrow().getApiKey());
+        assertFalse(store.getAccountByApiKey("key-owner").isPresent());
+        assertNull(store.removeApiKey("owner").getApiKey());
+    }
     @Test public void verifyingUnverifiedEmailWithoutKeySucceeds() {
         seed("owner", "owner@example.com", false);
         assertEquals(Boolean.TRUE, store.verifyEmail("owner", "owner@example.com").getEmailVerified());

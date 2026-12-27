@@ -149,6 +149,29 @@ public class DynamoCouponStore extends ManagedService implements CouponStore {
         }
     }
 
+    @Override
+    public void release(CouponModel coupon, String accountId) {
+        ExpressionBuilder expressionBuilder = couponSchema.expressionBuilder();
+        expressionBuilder
+                .conditionExists()
+                .condition(expressionBuilder.fieldMapping("redeemedAccountId") + " = " + expressionBuilder.valueMapping("redeemedAccountId", accountId))
+                .remove("redeemedAccountId");
+        if (coupon.getTtlInEpochSec() != null) {
+            expressionBuilder.set("ttlInEpochSec", coupon.getTtlInEpochSec());
+        }
+        Expression expression = expressionBuilder.build();
+        try {
+            couponSchema.table().updateItem(new UpdateItemSpec()
+                    .withPrimaryKey(couponSchema.primaryKey(Map.of("couponId", coupon.getCouponId())))
+                    .withConditionExpression(expression.conditionExpression().orElse(null))
+                    .withUpdateExpression(expression.updateExpression().orElse(null))
+                    .withNameMap(expression.nameMap().orElse(null))
+                    .withValueMap(expression.valMap().orElse(null)));
+        } catch (ConditionalCheckFailedException ex) {
+            log.warn("Coupon {} is not redeemed by account {}, cannot release", coupon.getCouponId(), accountId);
+        }
+    }
+
     private String randomCouponId() {
         return RandomStringUtils.random(16, 0, COUPON_CHAR_BANK.length(), true, true, COUPON_CHAR_BANK.toCharArray(), new SecureRandom());
     }

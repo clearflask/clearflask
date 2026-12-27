@@ -31,6 +31,13 @@ public interface CouponStore {
      */
     Optional<CouponModel> redeemFirst(String couponId, String accountId);
 
+    /**
+     * Undo a redemption for an account that was not created after all.
+     *
+     * @param coupon as it was before it was redeemed
+     */
+    void release(CouponModel coupon, String accountId);
+
     @Value
     @Builder(toBuilder = true)
     @AllArgsConstructor

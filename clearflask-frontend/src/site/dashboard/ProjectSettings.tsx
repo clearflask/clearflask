@@ -4963,6 +4963,7 @@ export const ProjectSettingsAdvancedEnter = (props: {}) => {
 
 export const ProjectSettingsApi = () => {
   const classes = useStyles();
+  const [isRemoving, setIsRemoving] = useState<boolean>(false);
   const account = useSelector<ReduxStateAdmin, Admin.AccountAdmin | undefined>(state => state.account.account.account, shallowEqual);
   return (
     <ProjectSettingsBase title="Developer API"
@@ -4990,7 +4991,19 @@ export const ProjectSettingsApi = () => {
               accountUpdateAdmin: { apiKey: newApiKey },
             }))}
             helperText="Resetting a token invalidates previous token"
-          /></Grid>
+          />
+            {!!account?.apiKey && (
+              <SubmitButton
+                isSubmitting={isRemoving}
+                onClick={() => {
+                  setIsRemoving(true);
+                  ServerAdmin.get().dispatchAdmin().then(d => d.accountUpdateAdmin({
+                    accountUpdateAdmin: { apiKey: '' },
+                  })).catch(() => undefined).then(() => setIsRemoving(false));
+                }}
+              >Remove token</SubmitButton>
+            )}
+          </Grid>
         </Grid>
         <Grid container alignItems="baseline" className={classes.item}>
           <Grid item xs={12} sm={4}><Typography>Account ID</Typography></Grid>

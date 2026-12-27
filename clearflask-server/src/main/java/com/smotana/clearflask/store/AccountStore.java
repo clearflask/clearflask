@@ -101,6 +101,8 @@ public interface AccountStore {
 
     Account updateApiKey(String accountId, String apiKey);
 
+    Account removeApiKey(String accountId);
+
     /** Also drops an API key set while the email was unverified, since someone else may have set it. */
     Account verifyEmail(String accountId, String expectedEmail);
 

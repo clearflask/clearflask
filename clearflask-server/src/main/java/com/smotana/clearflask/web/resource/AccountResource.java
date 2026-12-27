@@ -627,15 +627,6 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
 
         String accountId = accountStore.genAccountId(name);
 
-        // Accept coupon
-        Optional<CouponModel> redeemedCouponOpt = Optional.empty();
-        if (couponIdOpt.isPresent()) {
-            redeemedCouponOpt = couponStore.redeem(couponIdOpt.get(), accountId);
-            if (redeemedCouponOpt.isEmpty()) {
-                throw new ApiException(Response.Status.BAD_REQUEST, "Coupon is expired, please contact support");
-            }
-        }
-
         // Validate the intended identity now, but grant no project access until mailbox proof.
         invitationIdOpt.ifPresent(invitationId -> {
             ProjectStore.InvitationModel invitation = projectStore.getInvitation(invitationId)
@@ -646,6 +637,20 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                 throw new ApiException(Response.Status.FORBIDDEN, "Sign up with the invited email address.");
             }
         });
+        // Accept coupon, after everything that may refuse the signup
+        Optional<CouponModel> couponOpt = Optional.empty();
+        Optional<CouponModel> redeemedCouponOpt = Optional.empty();
+        if (couponIdOpt.isPresent()) {
+            if (!accountStore.isEmailAvailable(email)) {
+                throw new ApiException(Response.Status.CONFLICT, "Email already in use, please sign in or reset your password.");
+            }
+            couponOpt = couponStore.check(couponIdOpt.get());
+            redeemedCouponOpt = couponOpt.flatMap(coupon -> couponStore.redeem(coupon.getCouponId(), accountId));
+            if (redeemedCouponOpt.isEmpty()) {
+                throw new ApiException(Response.Status.BAD_REQUEST, "Coupon is expired, please contact support");
+            }
+        }
+
         ImmutableSet<String> externalProjectIds = ImmutableSet.of();
         boolean isTeammate = invitationIdOpt.isPresent();
 
@@ -695,7 +700,13 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                 null).toBuilder().emailVerified(false)
                 .emailVerificationRequiredAtSignup(adminEmailVerification.mode() == com.smotana.clearflask.web.security.AdminEmailVerification.Mode.mandatory)
                 .pendingInvitationId(invitationIdOpt.orElse(null)).build();
-        account = accountStore.createAccount(account).getAccount();
+        try {
+            account = accountStore.createAccount(account).getAccount();
+        } catch (ApiException ex) {
+            // Refused. After any other failure the account may exist, so the coupon stays redeemed.
+            couponOpt.ifPresent(coupon -> couponStore.release(coupon, accountId));
+            throw ex;
+        }
         log.info("REGISTRATION_CREATED accountId={} ip={}", account.getAccountId(), IpUtil.getRemoteIp(request, env));
 
         // Create customer in KillBill asynchronously because:
@@ -752,6 +763,8 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                 }
             }
             account = accountStore.updateApiKey(account.getAccountId(), accountUpdateAdmin.getApiKey());
+        } else if (accountUpdateAdmin.getApiKey() != null && !Strings.isNullOrEmpty(account.getApiKey())) {
+            account = accountStore.removeApiKey(account.getAccountId());
         }
         if (!Strings.isNullOrEmpty(accountUpdateAdmin.getPassword())) {
             String passwordHashed = passwordUtil.saltHashPassword(PasswordUtil.Type.ACCOUNT, accountUpdateAdmin.getPassword(), account.getEmail());
@@ -1227,6 +1240,9 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
     }
 
     private void deleteAccount(Account account) {
+        // First, as a failure to cancel the subscription has to leave the account intact to be tried again.
+        // Needs the account record to look up the customer.
+        billing.closeAccount(account.getAccountId());
         account.getProjectIds().forEach(projectId -> projectResource.projectDeleteAdmin(account, projectId));
         account.getExternalProjectIds().forEach(projectId -> {
             try {
@@ -1235,8 +1251,6 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                 log.warn("Project {} of teammate {} no longer exists, nothing to remove", projectId, account.getAccountId(), ex);
             }
         });
-        // Billing needs the account record to look up the customer and subscriptions.
-        billing.closeAccount(account.getAccountId());
         accountStore.deleteAccount(account.getAccountId());
     }
 
