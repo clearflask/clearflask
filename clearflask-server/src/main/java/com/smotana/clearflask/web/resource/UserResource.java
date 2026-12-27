@@ -3,6 +3,7 @@
 package com.smotana.clearflask.web.resource;
 
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableCollection;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -42,6 +43,7 @@ import com.smotana.clearflask.api.model.UserUpdateAdmin;
 import com.smotana.clearflask.billing.Billing;
 import com.smotana.clearflask.core.push.NotificationService;
 import com.smotana.clearflask.security.limiter.Limit;
+import com.smotana.clearflask.store.NotificationStore;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.ProjectStore.WebhookListener.ResourceType;
@@ -101,6 +103,8 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
     private Config config;
     @Inject
     private UserStore userStore;
+    @Inject
+    private NotificationStore notificationStore;
     @Inject
     private VoteStore voteStore;
     @Inject
@@ -394,7 +398,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
     @Override
     public void userDelete(String projectId, String userId) {
         assertUserIsSelf(userId);
-        userStore.deleteUsers(projectId, ImmutableList.of(userId));
+        deleteUsers(projectId, ImmutableList.of(userId));
     }
 
     @RolesAllowed({Role.PROJECT_ANON})
@@ -410,7 +414,19 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
     @Limit(requiredPermits = 1)
     @Override
     public void userDeleteAdmin(String projectId, String userId) {
-        userStore.deleteUsers(projectId, ImmutableList.of(userId));
+        deleteUsers(projectId, ImmutableList.of(userId));
+    }
+
+    private void deleteUsers(String projectId, ImmutableCollection<String> userIds) {
+        userStore.deleteUsers(projectId, userIds);
+        userIds.forEach(userId -> {
+            try {
+                notificationStore.notificationClearAll(projectId, userId);
+            } catch (Exception ex) {
+                // Non-fatal, notifications also expire on their own
+                log.warn("Failed to clear notifications of deleted user {} in project {}", userId, projectId, ex);
+            }
+        });
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE})
@@ -427,7 +443,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
                     true,
                     searchResponse == null ? Optional.empty() : searchResponse.getCursorOpt(),
                     Optional.empty());
-            userStore.deleteUsers(projectId, searchResponse.getUserIds());
+            deleteUsers(projectId, searchResponse.getUserIds());
         } while (!searchResponse.getCursorOpt().isPresent());
     }
 
