@@ -33,6 +33,8 @@ export interface ConnectConfig {
   trustForwardedHost?: boolean;
   // OAuth client IDs for integrations
   gitlabClientId?: string;
+  // Only for self-hosted GitLab, same as oauthInstanceUrl in the server config
+  gitlabInstanceUrl?: string;
   jiraClientId?: string;
   slackClientId?: string;
 }

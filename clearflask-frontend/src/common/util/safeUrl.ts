@@ -27,3 +27,15 @@ export const websiteUrl = (website?: string): string | undefined => {
   if (!trimmed) return undefined;
   return trimmed.match(/^https?:\/\//i) ? trimmed : `https://${trimmed}`;
 };
+
+/** Domain without anything that is commonly entered around it, such as a protocol, a path or a leading @ */
+export const toDomain = (value?: string): string => (value || '').trim().toLowerCase()
+  .replace(/^[a-z]+:\/\//, '')
+  .replace(/[/?#].*$/, '')
+  .replace(/^.*@/, '')
+  .replace(/:\d*$/, '');
+
+export const toDomains = (values: string[]): string[] => [...new Set(values.map(toDomain))].filter(domain => !!domain);
+
+/** Domain that email addresses of the project website likely use */
+export const websiteEmailDomain = (website?: string): string => toDomain(website).replace(/^www\./, '');

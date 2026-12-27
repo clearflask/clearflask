@@ -14,6 +14,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSetMultimap;
+import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.google.common.primitives.Longs;
 import com.google.common.util.concurrent.Futures;
@@ -32,6 +33,7 @@ import com.smotana.clearflask.api.ProjectAdminApi;
 import com.smotana.clearflask.api.ProjectApi;
 import com.smotana.clearflask.api.model.*;
 import com.smotana.clearflask.billing.Billing;
+import com.smotana.clearflask.billing.PlanConstants;
 import com.smotana.clearflask.billing.PlanStore;
 import com.smotana.clearflask.billing.PlanVerifyStore;
 import com.smotana.clearflask.billing.RequiresUpgradeException;
@@ -50,7 +52,6 @@ import com.smotana.clearflask.store.ProjectStore.SearchEngine;
 import com.smotana.clearflask.store.UserStore.UserModel;
 import com.smotana.clearflask.store.elastic.DefaultElasticSearchProvider;
 import com.smotana.clearflask.store.elastic.ElasticUtil;
-import com.smotana.clearflask.store.gitlab.GitLabStoreImpl;
 import com.smotana.clearflask.store.impl.DynamoElasticAccountStore;
 import com.smotana.clearflask.store.impl.DynamoElasticCommentStore;
 import com.smotana.clearflask.store.impl.DynamoElasticIdeaStore;
@@ -191,6 +192,11 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
     }
 
     private static final Splitter IMPORT_LIST_SPLITTER = Splitter.on(',').trimResults().omitEmptyStrings();
+
+    private static final ImmutableSet<String> ADDONS_VISIBLE_TO_TEAMMATES = ImmutableSet.of(
+            PlanConstants.ADDON_WHITELABEL,
+            PlanConstants.ADDON_PRIVATE_PROJECTS,
+            PlanConstants.ADDON_EXTRA_TEAMMATE);
 
     @Context
     private HttpHeaders headers;
@@ -405,10 +411,34 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                             toResponse(project.getVersionedConfigAdmin()),
                             user.toUserMeWithBalance(project.getIntercomEmailToIdentityFun(), sanitizer),
                             account.getExternalProjectIds().contains(project.getProjectId()),
-                            isSignInPending ? true : null);
+                            isSignInPending ? true : null,
+                            getOwnerPlan(account, project));
                 }));
 
         return new ConfigAndBindAllResult(byProjectId);
+    }
+
+    @VisibleForTesting
+    @Nullable
+    ProjectOwnerPlan getOwnerPlan(Account account, Project project) {
+        if (account.getAccountId().equals(project.getAccountId())) {
+            return null;
+        }
+        return accountStore.getAccount(project.getAccountId(), true)
+                .map(owner -> new ProjectOwnerPlan(
+                        planStore.getBasePlanId(getConfigPlanId(owner)),
+                        owner.getStatus(),
+                        ImmutableMap.copyOf(Maps.filterKeys(
+                                Optional.<Map<String, String>>ofNullable(owner.getAddons()).orElse(Map.of()),
+                                ADDONS_VISIBLE_TO_TEAMMATES::contains))))
+                .orElse(null);
+    }
+
+    /** On self-host, moving off a lapsed license requires turning the licensed features off first */
+    private String getConfigPlanId(Account owner) {
+        return env.isSelfHostLike() && !Billing.SUBSCRIPTION_STATUS_ACTIVE_ENUMS.contains(owner.getStatus())
+                ? SelfHostPlanStore.SELF_HOST_UNLIMITED_PLAN.getBasePlanId()
+                : owner.getPlanid();
     }
 
     /** Not PROJECT_ADMIN_ACTIVE since an inactive owner has limited access, see below */
@@ -433,14 +463,13 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         Project project = projectStore.getProject(projectId, false)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
 
-        // On self-host, moving off a lapsed license requires turning the licensed features off first
         Account projectAccount = accountStore.getAccount(project.getAccountId(), true).get();
         boolean isOwnerActive = Billing.SUBSCRIPTION_STATUS_ACTIVE_ENUMS.contains(projectAccount.getStatus());
         if (!isOwnerActive && !env.isSelfHostLike()) {
             throw new ForbiddenException();
         }
         configAdmin = keepStoredSlackToken(project, configAdmin);
-        String planId = isOwnerActive ? projectAccount.getPlanid() : SelfHostPlanStore.SELF_HOST_UNLIMITED_PLAN.getBasePlanId();
+        String planId = getConfigPlanId(projectAccount);
 
         validateOutboundUrls(Optional.of(project.getVersionedConfigAdmin().getConfig()), configAdmin);
         validateBrowserUrls(Optional.of(project.getVersionedConfigAdmin().getConfig()), configAdmin);
@@ -962,7 +991,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         project.getGitLabIntegration().ifPresent(gitLab -> removals.add(Executors.callable(() -> bestEffortCleanup(projectId, "GitLab integration",
                 () -> gitLabStore.removeIntegrationWebhook(
                         projectId,
-                        Strings.isNullOrEmpty(gitLab.getGitlabInstanceUrl()) ? GitLabStoreImpl.DEFAULT_GITLAB_URL : gitLab.getGitlabInstanceUrl(),
+                        gitLab.getGitlabInstanceUrl(),
                         gitLab.getProjectId())))));
         if (projectConfig.getJira() != null) {
             removals.add(Executors.callable(() -> bestEffortCleanup(projectId, "Jira integration", () -> jiraStore.removeIntegrationConfig(projectId))));

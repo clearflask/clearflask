@@ -36,7 +36,9 @@ import Templater, { CreateTemplateV2Options, CreateTemplateV2Result, createTempl
 import UpgradeWrapper, { ProjectMaxCount, TeammatePlanId } from '../../common/config/settings/UpgradeWrapper';
 import { TourDefinitionGuideState } from '../../common/tour';
 import { isSelfHostLike, Environment, detectEnv } from '../../common/util/detectEnv';
+import { websiteEmailDomain } from '../../common/util/safeUrl';
 import { trackingBlock } from '../../common/util/trackingDelay';
+import randomUuid from '../../common/util/uuid';
 import windowIso from '../../common/windowIso';
 import Logo from '../Logo';
 import { AddonExtraProject } from './BillingPage';
@@ -197,6 +199,7 @@ interface State extends CreateTemplateV2Options {
   infoSkipWebsite?: boolean;
 }
 class CreatePage extends Component<Props & ConnectProps & WithTranslation<'site'> & RouteComponentProps & WithStyles<typeof styles, true>, State> {
+  readonly fallbackSlug = `portal-${randomUuid().substring(0, 6)}`;
 
   constructor(props) {
     super(props);
@@ -254,7 +257,7 @@ class CreatePage extends Component<Props & ConnectProps & WithTranslation<'site'
             title='Upgrade plan'
             description={(
               <>
-                To create a new project on your account, we will go ahead and start your trial period now.
+                To create a new project on your account, choose a plan first. Your trial period starts once you do.
                 <p>If you wish to create a project on another account and get accesss, contact the owner of that account.</p>
               </>
             )}
@@ -265,9 +268,10 @@ class CreatePage extends Component<Props & ConnectProps & WithTranslation<'site'
                 variant='contained'
                 disableElevation
                 color='primary'
-                onClick={() => this.setState({ step: 'feature-select' })}
+                component={Link}
+                to='/dashboard/settings/account/billing'
               >
-                Got it
+                Choose plan
               </Button>
             )]}
           />
@@ -508,7 +512,7 @@ class CreatePage extends Component<Props & ConnectProps & WithTranslation<'site'
                         name = nameMatch[2]?.toLowerCase();
                         if (name) {
                           name = name.charAt(0).toUpperCase() + name.slice(1);
-                          slug = this.nameToSlug(name);
+                          slug = this.getDefaultSlug(name);
                         }
                       }
                       const logoMatch = e.target.value.match(/^(https?:\/\/)?([^/]+).*$/);
@@ -534,7 +538,7 @@ class CreatePage extends Component<Props & ConnectProps & WithTranslation<'site'
                     disabled={!!this.state.isSubmitting}
                     value={this.state.infoName || ''}
                     onChange={e => {
-                      const slug = this.nameToSlug(e.target.value);
+                      const slug = this.getDefaultSlug(e.target.value);
                       this.setState({
                         infoName: e.target.value,
                         ...(!!slug ? { infoSlug: slug } : {}),
@@ -623,13 +627,7 @@ class CreatePage extends Component<Props & ConnectProps & WithTranslation<'site'
           />
         );
       case 'invite':
-        var domain = 'example.com';
-        if (this.state.infoWebsite) {
-          try {
-            const { hostname } = new URL(this.state.infoWebsite);
-            domain = hostname;
-          } catch (e) { }
-        }
+        const domain = websiteEmailDomain(this.state.infoWebsite) || 'example.com';
         return (
           <CreateLayout
             key='complete'
@@ -695,7 +693,12 @@ class CreatePage extends Component<Props & ConnectProps & WithTranslation<'site'
   }
 
   async goHome() {
-    this.props.history.push('/dashboard');
+    if (this.state.createdProjectId) {
+      // Leaves this page, hence not called before teammates could be invited
+      this.props.projectCreated(this.state.createdProjectId);
+    } else {
+      this.props.history.push('/dashboard');
+    }
   }
 
   async onInvite() {
@@ -706,10 +709,14 @@ class CreatePage extends Component<Props & ConnectProps & WithTranslation<'site'
     for (const email of this.state.invites) {
       if (!email) continue;
       tourSetGuideState('invite-teammates', TourDefinitionGuideState.Completed);
-      await d.projectAdminsInviteAdmin({
-        projectId: this.state.createdProjectId,
-        email,
-      })
+      try {
+        await d.projectAdminsInviteAdmin({
+          projectId: this.state.createdProjectId,
+          email,
+        });
+      } catch (e) {
+        // Shown by the API layer, invite the others
+      }
     }
   }
 
@@ -726,11 +733,16 @@ class CreatePage extends Component<Props & ConnectProps & WithTranslation<'site'
         step: 'invite',
         createdProjectId: newProject.projectId,
       });
-      this.props.projectCreated(newProject.projectId);
     } catch (e) {
       this.setState({ isSubmitting: false });
       return;
     }
+  }
+
+  /** Name written in another script has nothing to make a slug out of, but the project still needs one */
+  getDefaultSlug(name: string): string | undefined {
+    return this.nameToSlug(name)
+      || (name.trim() ? (this.state.infoSlug || this.fallbackSlug) : undefined);
   }
 
   nameToSlug(name: string): string | undefined {

@@ -20,7 +20,7 @@ import UserSelection from '../../../site/dashboard/UserSelection';
 import { Orientation, contentScrollApplyStyles } from '../../ContentScroll';
 import SubmitButton from '../../SubmitButton';
 import { csvPreviewLines } from '../../util/csvUtil';
-import { getTimezoneOffsetInMin } from '../../util/dateUtil';
+import { getMinutesToUtc, getTimezoneOffsetInMin } from '../../util/dateUtil';
 import { downloadBlobFile } from '../../util/fileUtil';
 import { getProjectName } from '../../util/projectUtil';
 
@@ -106,7 +106,7 @@ interface State {
   importIndexTagNames?: number;
   importIndexVoteValue?: number;
   importIndexDateTime?: number;
-  tzOffInMin?: number;
+  tzOffInMin?: string;
   exportIsSubmitting?: boolean;
   exportIncludePosts?: boolean;
   exportIncludeUsers?: boolean;
@@ -323,7 +323,7 @@ class DataSettings extends Component<Props & ConnectProps & WithStyles<typeof st
                         ? Intl?.DateTimeFormat?.()?.resolvedOptions?.()?.timeZone
                         : undefined}
                       value={this.state.tzOffInMin !== undefined ? this.state.tzOffInMin : getTimezoneOffsetInMin()}
-                      onChange={e => this.setState({ tzOffInMin: parseInt(e.target.value) || 0 })}
+                      onChange={e => this.setState({ tzOffInMin: e.target.value })}
                     />
                   </div>
                 </Provider>
@@ -348,7 +348,7 @@ class DataSettings extends Component<Props & ConnectProps & WithStyles<typeof st
                       indexTagNames: this.state.importIndexTagNames,
                       indexVoteValue: this.state.importIndexVoteValue,
                       indexDateTime: this.state.importIndexDateTime,
-                      tzOffInMin: this.state.tzOffInMin,
+                      tzOffInMin: getMinutesToUtc(this.state.tzOffInMin),
                       body: this.state.importFile!.file,
                     })
                       .then(result => {

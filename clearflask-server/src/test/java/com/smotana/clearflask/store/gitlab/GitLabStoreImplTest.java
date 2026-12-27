@@ -6,6 +6,8 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListeningExecutorService;
 import com.google.gson.Gson;
+import com.smotana.clearflask.api.model.GitLabStatusSync;
+import com.smotana.clearflask.api.model.IdeaStatus;
 import com.smotana.clearflask.api.model.IdeaUpdateAdmin;
 import com.smotana.clearflask.api.model.IdeaVisibility;
 import com.smotana.clearflask.store.CommentStore;
@@ -117,7 +119,8 @@ public class GitLabStoreImplTest {
 
     @Test
     public void statusIsKeptWhenIssueFollowsIt() throws Exception {
-        com.smotana.clearflask.api.model.GitLabStatusSync statusSync = mock(com.smotana.clearflask.api.model.GitLabStatusSync.class);
+        GitLabStatusSync statusSync = mock(GitLabStatusSync.class);
+        when(project.getStatus(any(), any())).thenReturn(Optional.of(mock(IdeaStatus.class)));
         when(statusSync.getOpenStatus()).thenReturn("open");
         when(statusSync.getClosedStatus()).thenReturn("closed");
         when(statusSync.getClosedStatuses()).thenReturn(ImmutableList.of("completed"));
@@ -172,7 +175,7 @@ public class GitLabStoreImplTest {
         verifyNoInteractions(executor);
 
         // The issue still follows the status
-        when(project.getGitLabIntegration().get().getStatusSync()).thenReturn(mock(com.smotana.clearflask.api.model.GitLabStatusSync.class));
+        when(project.getGitLabIntegration().get().getStatusSync()).thenReturn(mock(GitLabStatusSync.class));
         store.cfStatusAndOrResponseChangedAsync(project, post, true, false);
         verify(executor).submit(any(Callable.class));
     }
@@ -199,12 +202,35 @@ public class GitLabStoreImplTest {
         verify(ideaStore, times(2)).createIdeaAndUpvote(any());
     }
 
+    @Test
+    public void closedIssueOnlySetsStatusOfPostCategory() throws Exception {
+        GitLabStatusSync statusSync = mock(GitLabStatusSync.class);
+        when(statusSync.getClosedStatus()).thenReturn("closed");
+        when(statusSync.getOpenStatus()).thenReturn("open");
+        when(project.getGitLabIntegration().get().getStatusSync()).thenReturn(statusSync);
+        when(project.getStatus("current", "closed")).thenReturn(Optional.of(mock(IdeaStatus.class)));
+        when(ideaStore.updateIdea(any(), any(), any(IdeaUpdateAdmin.class), any())).thenReturn(new IdeaStore.IdeaAndIndexingFuture(MockModelUtil.getRandomIdea(), Futures.immediateFuture(null)));
+
+        when(ideaStore.getIdea("project", POST_ID)).thenReturn(Optional.of(MockModelUtil.getRandomIdea().toBuilder().categoryId("previous").build()));
+        issueEvent("close");
+        issueEvent("reopen");
+        verify(ideaStore, never()).updateIdea(any(), any(), any(IdeaUpdateAdmin.class), any());
+
+        when(ideaStore.getIdea("project", POST_ID)).thenReturn(Optional.of(MockModelUtil.getRandomIdea().toBuilder().categoryId("current").build()));
+        issueEvent("close");
+        verify(ideaStore).updateIdea("project", POST_ID, IdeaUpdateAdmin.builder().statusId("closed").build(), Optional.empty());
+    }
+
     private void openIssueAndCreateRelease() throws Exception {
-        store.glIssueEvent(project, new JacksonJson().unmarshal(IssueEvent.class, "{\"object_kind\":\"issue\",\"project\":{\"id\":1},"
-                + "\"user\":{\"id\":9,\"name\":\"author\"},"
-                + "\"object_attributes\":{\"id\":70,\"iid\":7,\"title\":\"title\",\"description\":\"text\",\"action\":\"open\"}}"));
+        issueEvent("open");
         store.glReleaseEvent(project, new JacksonJson().unmarshal(ReleaseEvent.class, "{\"object_kind\":\"release\",\"id\":3,\"project\":{\"id\":1},"
                 + "\"name\":\"v1\",\"description\":\"text\",\"action\":\"create\"}"));
+    }
+
+    private void issueEvent(String action) throws Exception {
+        store.glIssueEvent(project, new JacksonJson().unmarshal(IssueEvent.class, "{\"object_kind\":\"issue\",\"project\":{\"id\":1},"
+                + "\"user\":{\"id\":9,\"name\":\"author\"},"
+                + "\"object_attributes\":{\"id\":70,\"iid\":7,\"title\":\"title\",\"description\":\"text\",\"action\":\"" + action + "\"}}"));
     }
 
     private void note(String email) throws Exception {

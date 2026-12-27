@@ -481,12 +481,8 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                         null,
                         null,
                         integration.getCreateWithCategoryId(),
-                        Optional.ofNullable(Strings.emptyToNull(integration.getInitialStatusId()))
-                                .or(() -> project.getEntryStatusId(integration.getCreateWithCategoryId()))
-                                .orElse(null),
-                        integration.getCreateWithTags() != null
-                                ? ImmutableSet.copyOf(integration.getCreateWithTags())
-                                : ImmutableSet.of(),
+                        ImportedIdeaDefaults.statusId(project, integration.getCreateWithCategoryId(), integration.getInitialStatusId()).orElse(null),
+                        ImportedIdeaDefaults.tagIds(project, integration.getCreateWithCategoryId(), integration.getCreateWithTags()),
                         0L,
                         0L,
                         null,
@@ -516,7 +512,10 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                                 : GitHubStatusSync::getClosedStatus);
                 if (switchToStatusOpt.isPresent()) {
                     Optional<IdeaModel> ideaOpt = ideaStore.getIdea(project.getProjectId(), ideaId);
-                    if (ideaOpt.isPresent() && !switchToStatusOpt.get().equals(ideaOpt.get().getStatusId())) {
+                    if (ideaOpt.isPresent()
+                            && !switchToStatusOpt.get().equals(ideaOpt.get().getStatusId())
+                            // Post may be in another category than the one configured now
+                            && project.getStatus(ideaOpt.get().getCategoryId(), switchToStatusOpt.get()).isPresent()) {
                         return Optional.of(ideaStore.updateIdea(project.getProjectId(), ideaId, IdeaUpdateAdmin.builder()
                                 .statusId(switchToStatusOpt.get())
                                 .build(), Optional.empty()));

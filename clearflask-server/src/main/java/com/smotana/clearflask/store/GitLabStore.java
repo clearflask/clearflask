@@ -22,6 +22,7 @@ import org.gitlab4j.api.webhook.IssueEvent;
 import org.gitlab4j.api.webhook.NoteEvent;
 import org.gitlab4j.api.webhook.ReleaseEvent;
 
+import javax.annotation.Nullable;
 import java.util.Optional;
 
 import static io.dataspray.singletable.TableType.Primary;
@@ -51,7 +52,7 @@ public interface GitLabStore {
     /**
      * Remove GitLab webhook from a project.
      */
-    void removeIntegrationWebhook(String projectId, String gitlabInstanceUrl, long gitlabProjectId);
+    void removeIntegrationWebhook(String projectId, @Nullable String gitlabInstanceUrl, long gitlabProjectId);
 
     /**
      * Handle GitLab issue event from webhook.

@@ -3,11 +3,15 @@
 package com.smotana.clearflask.web.resource;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.smotana.clearflask.api.model.ConfigAdmin;
+import com.smotana.clearflask.api.model.ProjectOwnerPlan;
 import com.smotana.clearflask.api.model.Slack;
 import com.smotana.clearflask.api.model.SubscriptionStatus;
 import com.smotana.clearflask.api.model.VersionedConfigAdmin;
 import com.smotana.clearflask.billing.Billing;
+import com.smotana.clearflask.billing.PlanConstants;
+import com.smotana.clearflask.billing.PlanStore;
 import com.smotana.clearflask.billing.PlanVerifyStore;
 import com.smotana.clearflask.billing.RequiresUpgradeException;
 import com.smotana.clearflask.core.ServiceInjector.Environment;
@@ -101,6 +105,28 @@ public class LapsedLicenseConfigTest {
         resource.configSetAdmin(PROJECT_ID, CONFIG, null);
         verify(planVerify).verifyConfigMeetsPlanRestrictions("selfhost-licensed", "owner", CONFIG);
         verify(projects).updateConfig(any(), any(), any(), anyBoolean(), any());
+    }
+
+    @Test
+    public void teammateIsToldPlanOfOwner() throws Exception {
+        PlanStore plans = mock(PlanStore.class);
+        when(plans.getBasePlanId(any())).thenAnswer(invocation -> invocation.getArgument(0));
+        inject("planStore", plans);
+        ProjectStore.Project project = projects.getProject(PROJECT_ID, true).get();
+        AccountStore.Account teammate = mock(AccountStore.Account.class);
+        when(teammate.getAccountId()).thenReturn("teammate");
+        when(owner.getAccountId()).thenReturn("owner");
+        when(owner.getStatus()).thenReturn(SubscriptionStatus.ACTIVE);
+        when(owner.getAddons()).thenReturn(ImmutableMap.of(PlanConstants.ADDON_WHITELABEL, "true", "other", "private"));
+
+        inject("env", Environment.PRODUCTION_AWS);
+        assertEquals(new ProjectOwnerPlan("selfhost-licensed", SubscriptionStatus.ACTIVE, ImmutableMap.of(PlanConstants.ADDON_WHITELABEL, "true")),
+                resource.getOwnerPlan(teammate, project));
+        assertNull(resource.getOwnerPlan(owner, project));
+
+        inject("env", Environment.PRODUCTION_SELF_HOST);
+        when(owner.getStatus()).thenReturn(SubscriptionStatus.BLOCKED);
+        assertEquals("self-host", resource.getOwnerPlan(teammate, project).getBasePlanId());
     }
 
     @Test

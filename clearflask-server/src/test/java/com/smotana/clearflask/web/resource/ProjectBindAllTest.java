@@ -51,6 +51,7 @@ public class ProjectBindAllTest {
 
         ImmutableSet<String> projectIds = IntStream.range(0, PROJECT_COUNT).mapToObj(i -> "p" + i).collect(ImmutableSet.toImmutableSet());
         AccountStore.Account account = mock(AccountStore.Account.class);
+        when(account.getAccountId()).thenReturn("account");
         when(account.getProjectIds()).thenReturn(projectIds);
         when(account.getExternalProjectIds()).thenReturn(ImmutableSet.of());
         AccountStore accountStore = mock(AccountStore.class);
@@ -60,6 +61,7 @@ public class ProjectBindAllTest {
         ImmutableSet<ProjectStore.Project> projects = projectIds.stream().map(projectId -> {
             ProjectStore.Project project = mock(ProjectStore.Project.class);
             when(project.getProjectId()).thenReturn(projectId);
+            when(project.getAccountId()).thenReturn("account");
             when(project.getVersionedConfigAdmin()).thenReturn(config);
             return project;
         }).collect(ImmutableSet.toImmutableSet());

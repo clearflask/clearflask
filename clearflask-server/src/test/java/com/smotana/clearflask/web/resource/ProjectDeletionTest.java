@@ -169,7 +169,7 @@ public class ProjectDeletionTest {
         resource.projectDeleteAdmin(PROJECT_ID);
 
         InOrder order = inOrder(gitLab, projectStore, llm);
-        order.verify(gitLab).removeIntegrationWebhook("project", "https://gitlab.com", 3L);
+        order.verify(gitLab).removeIntegrationWebhook("project", null, 3L);
         order.verify(llm).deleteForProject("project");
         order.verify(projectStore).deleteProject("project");
         verify(gitHub).removeIntegrationWebhook("project", 1L, 2L);

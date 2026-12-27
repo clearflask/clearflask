@@ -30,3 +30,26 @@ export const STRIPE_BILLED_PLAN_IDS: ReadonlySet<string> = new Set([
 
 export const isStripeBilledPlan = (planId: string | undefined): boolean =>
   !!planId && STRIPE_BILLED_PLAN_IDS.has(planId);
+
+/**
+ * Plans that are never charged for. Mirrors NoOpBilling.NOOP_BILLED_PLAN_IDS on the backend, except 'flat-yearly' which
+ * is also sold through Stripe with a per-customer price.
+ */
+const FREE_PLAN_IDS: ReadonlySet<string> = new Set([
+  'starter-unlimited',
+  'standard-unlimited',
+  'standard2-unlimited',
+  'cloud-free',
+  'teammate-unlimited',
+  'pro-lifetime',
+  'lifetime-lifetime',
+  'lifetime2-lifetime',
+  'pitchground-a-lifetime',
+  'pitchground-b-lifetime',
+  'pitchground-c-lifetime',
+  'pitchground-d-lifetime',
+  'pitchground-e-lifetime',
+]);
+
+export const isFreePlan = (planId: string | undefined, isStripeBilled: boolean): boolean =>
+  !!planId && (FREE_PLAN_IDS.has(planId) || (planId === 'flat-yearly' && !isStripeBilled));

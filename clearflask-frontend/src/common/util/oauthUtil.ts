@@ -13,6 +13,7 @@ const OAUTH_CSRF_SESSIONSTORAGE_KEY_PREFIX = 'oauth-state';
 // OAuth config injected by server at runtime
 interface OAuthConfig {
   gitlabClientId?: string;
+  gitlabInstanceUrl?: string;
   jiraClientId?: string;
   slackClientId?: string;
 }
@@ -33,16 +34,21 @@ const GitHubAppProvider = {
   authorizeUrl: 'https://github.com/login/oauth/authorize',
 };
 
-// GitLab OAuth provider for gitlab.com
-// For self-hosted GitLab, the authorizeUrl needs to be constructed dynamically
-// NOTE: This client ID must match the backend GitLab OAuth configuration
-const GitLabProvider: OAuthProvider = {
+/** GitLab instance and client ID this installation is configured with, if any */
+export const getGitLabConfig = (): { instanceUrl?: string, clientId?: string } => ({
+  instanceUrl: getOAuthConfig().gitlabInstanceUrl || undefined,
+  clientId: getOAuthConfig().gitlabClientId || undefined,
+});
+
+// GitLab OAuth provider for the configured instance, gitlab.com by default
+// NOTE: Client ID and instance must match the backend GitLab OAuth configuration
+const getGitLabProvider = (): OAuthProvider => ({
   clientId: isProd()
-    ? (getOAuthConfig().gitlabClientId || 'gitlab-client-id')
+    ? (getGitLabConfig().clientId || 'gitlab-client-id')
     : 'gitlab-client-id',
-  authorizeUrl: 'https://gitlab.com/oauth/authorize',
+  authorizeUrl: `${(getGitLabConfig().instanceUrl || 'https://gitlab.com').replace(/\/+$/, '')}/oauth/authorize`,
   scope: 'api read_user',
-};
+});
 
 // Jira OAuth provider for Atlassian
 // NOTE: This client ID must match the backend Jira OAuth configuration
@@ -79,6 +85,7 @@ export interface OAuthState {
   cid: string;
   accountType: string;
   extraData?: string;
+  projectId?: string;
 }
 export interface OAuthProvider {
   clientId: string;
@@ -90,6 +97,26 @@ export interface OAuthFlowProps {
   // Set unique if you have multiple account types (ie portal, dashboard)
   accountType: string;
   redirectPath: string;
+  // Set if authorizing on behalf of a project, the result is not accepted for another project
+  projectId?: string;
+}
+
+const getOAuthStateFromUrl = (): Partial<OAuthState> | undefined => {
+  if (windowIso.isSsr) return undefined;
+  const oauthStateStr = new URL(windowIso.location.href).searchParams.get(OAUTH_STATE_PARAM_NAME);
+  if (!oauthStateStr) return undefined;
+  try {
+    const oauthState = JSON.parse(oauthStateStr);
+    return oauthState && typeof oauthState === 'object' ? oauthState : undefined;
+  } catch (e) {
+    return undefined;
+  }
+}
+
+/** Project that an authorization, which we are just returning from, was started for */
+export const getOAuthProjectIdFromUrl = (): string | undefined => {
+  const projectId = getOAuthStateFromUrl()?.projectId;
+  return typeof projectId === 'string' ? projectId : undefined;
 }
 export class OAuthFlow {
   props: OAuthFlowProps;
@@ -142,10 +169,10 @@ export class OAuthFlow {
   }
 
   /**
-   * Open GitLab OAuth authorization for gitlab.com
+   * Open GitLab OAuth authorization for the configured instance, gitlab.com by default
    */
   openForGitLab() {
-    this.open(GitLabProvider, 'self');
+    this.open(getGitLabProvider(), 'self', getGitLabConfig().instanceUrl);
   }
 
   /**
@@ -207,11 +234,21 @@ export class OAuthFlow {
       cid: provider.clientId,
       accountType: this.props.accountType,
       extraData,
+      ...(this.props.projectId ? { projectId: this.props.projectId } : {}),
     };
     const oauthStateStr = encodeURIComponent(JSON.stringify(oauthState));
     // Use sessionStorage for CSRF tokens (more secure, per-tab isolation)
     sessionStorage.setItem(`${OAUTH_CSRF_SESSIONSTORAGE_KEY_PREFIX}-${provider.clientId}`, oauthCsrfToken);
     return oauthStateStr;
+  }
+
+  /** Whether the project was switched since, such as in another tab, or is no longer accessible */
+  isResultForAnotherProject(): boolean {
+    const oauthState = getOAuthStateFromUrl();
+    return !!this.props.projectId
+      && oauthState?.accountType === this.props.accountType
+      && !!oauthState.projectId
+      && oauthState.projectId !== this.props.projectId;
   }
 
   checkResult(): OAuthToken | undefined {
@@ -247,6 +284,7 @@ export class OAuthFlow {
       console.log("Account type mismatch", oauthState.accountType, this.props.accountType)
       return undefined;
     }
+    if (this.isResultForAnotherProject()) return undefined;
 
     const storageKey = `${OAUTH_CSRF_SESSIONSTORAGE_KEY_PREFIX}-${oauthState.cid}`;
     const oauthCsrfExpected = sessionStorage.getItem(storageKey);

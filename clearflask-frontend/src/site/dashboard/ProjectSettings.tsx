@@ -112,14 +112,17 @@ import { notEmpty } from '../../common/util/arrayUtil';
 import { Bag } from '../../common/util/bag';
 import debounce, { SearchTypeDebounceTime } from '../../common/util/debounce';
 import { isSelfHostLike, detectEnv, Environment } from '../../common/util/detectEnv';
-import { OAUTH_CODE_PARAM_NAME, OAuthFlow } from '../../common/util/oauthUtil';
+import { getGitLabConfig, OAUTH_CODE_PARAM_NAME, OAuthFlow } from '../../common/util/oauthUtil';
 import { getEmbedPath, getProjectLink } from '../../common/util/projectUtil';
+import { toDomain, toDomains, websiteEmailDomain } from '../../common/util/safeUrl';
 import randomUuid from '../../common/util/uuid';
 import windowIso from '../../common/windowIso';
 import { getProject, Project } from '../DemoApp';
 import Demo from '../landing/Demo';
 import OnboardingDemo from '../landing/OnboardingDemo';
 import PostSelection from './PostSelection';
+import { inviteModerators } from './inviteModerators';
+import { getJiraCategoryStatuses, refreshJiraStatusSync } from './jiraStatusMap';
 import { applySlackWorkspace, newSlackChannelLink } from './slackChannelLink';
 import { useSlackChannels } from './useSlackChannels';
 
@@ -895,11 +898,11 @@ export const ProjectSettingsInstallStatusPreview = (props: {
   config: Required<PostStatusConfig>;
 }) => {
   const classes = useStyles();
-  const projectId = useSelector<ReduxState, string | undefined>(state => state.conf.conf?.projectId, shallowEqual);
-  if (!projectId || !props.postId) {
+  const config = useSelector<ReduxState, Admin.Config | undefined>(state => state.conf.conf, shallowEqual);
+  if (!config || !props.postId) {
     return null;
   }
-  const src = getPostStatusIframeSrc(props.postId, projectId, props.config);
+  const src = getPostStatusIframeSrc(props.postId, config, props.config);
   const html = `<iframe
   src='${src}'
   frameBorder=0
@@ -961,8 +964,8 @@ export const ProjectSettingsInstallStatusConfig = (props: {
       onChange={value => onChange('fontFamily', value)}
       options={[
         { label: 'Default', value: '' },
-        { label: 'Times', value: 'courier' },
-        { label: 'Courier', value: 'times' },
+        { label: 'Times', value: 'times' },
+        { label: 'Courier', value: 'courier' },
         { label: 'Arial', value: 'arial' },
       ]}
     />
@@ -1204,7 +1207,7 @@ export const ProjectSettingsDomain = (props: {
       <TourAnchor anchorId="settings-domain-dns-info" placement="bottom">
         <Typography variant="body1" component="div">Ensure your DNS settings are configured with your domain set
           to
-          CNAME sni.clearflask.com</Typography>
+          CNAME {isSelfHostLike() ? windowIso.parentDomain : 'sni.clearflask.com'}</Typography>
         {!isSelfHostLike() && (
           <Typography variant="caption" component="div">NOTE: First request to a custom domain always bypasses
             our
@@ -1249,6 +1252,8 @@ export const ProjectSettingsUsersOnboardingDemo = (props: {
     var unsubscribe;
     projectRef.current = getProject(
       templater => setOnboarding(templater.editor),
+      undefined,
+      { suppressSetTitle: true, demoSsoOauthRedirect: true },
     ).then(project => {
       unsubscribe = props.editor.subscribe(() => setOnboarding(project.editor));
       return project;
@@ -1302,18 +1307,18 @@ const ProjectSettingsUsersOnboardingInternal = (props: {
   const sso = useSelector<ReduxState, Admin.SsoSignup | undefined>(state => state.conf.conf?.users.onboarding.notificationMethods.sso, shallowEqual);
   const oauthNum = useSelector<ReduxState, number>(state => state.conf.conf?.users.onboarding.notificationMethods.oauth?.length || 0, shallowEqual);
   const website = useSelector<ReduxState, string | undefined>(state => state.conf.conf?.website, shallowEqual);
-  const websiteWithoutProtocol = website?.replace(/^https?:\/\/(www\.)?/, '');
+  const websiteDomain = websiteEmailDomain(website);
   const ssoSecretKeyProp = props.editor.getProperty(['ssoSecretKey']) as ConfigEditor.StringProperty;
   const [ssoSecretKey, setSsoSecretKey] = useState<string | undefined>(ssoSecretKeyProp.value);
   useEffect(() => props.editor.subscribe(() => setSsoSecretKey((props.editor.getProperty(['ssoSecretKey']) as ConfigEditor.StringProperty).value)), [props.editor]);
   const allowedDomainsProp = props.editor.getProperty(['users', 'onboarding', 'notificationMethods', 'email', 'allowedDomains']) as ConfigEditor.ArrayProperty;
-  const [allowedDomains, setAllowedDomains] = useDebounceProp<string[]>(
+  const [allowedDomains, setAllowedDomains, setShownAllowedDomains] = useDebounceProp<string[]>(
     !!email?.allowedDomains?.length
       ? email.allowedDomains
-      : (!!websiteWithoutProtocol ? [websiteWithoutProtocol, ''] : ['']),
+      : (!!websiteDomain ? [websiteDomain, ''] : ['']),
     newAllowedDomains => {
       if (!allowedDomainsProp.value) allowedDomainsProp.set(true);
-      allowedDomainsProp.setRaw(newAllowedDomains.filter(newAllowedDomain => !!newAllowedDomain));
+      allowedDomainsProp.setRaw(toDomains(newAllowedDomains));
     },
   );
 
@@ -1324,6 +1329,7 @@ const ProjectSettingsUsersOnboardingInternal = (props: {
     setInviteMods = props.setInviteMods! as any;
     inviteMods = props.inviteMods!;
   }
+  const invalidDomains = email?.allowedDomains?.filter(allowedDomain => allowedDomain.toLowerCase() !== toDomain(allowedDomain)) || [];
   const inviteModsLabels = inviteMods.map(email => ({ label: email, value: email }));
 
   const checkboxLabel = (primary: string, secondary: string): React.ReactNode => (
@@ -1501,7 +1507,7 @@ const ProjectSettingsUsersOnboardingInternal = (props: {
                           mode: Admin.EmailSignupModeEnum.SignupAndLogin,
                           password: Admin.EmailSignupPasswordEnum.None,
                           verification: Admin.EmailSignupVerificationEnum.None,
-                          allowedDomains: allowedDomains.filter(allowedDomain => !!allowedDomain),
+                          allowedDomains: toDomains(allowedDomains),
                         }) : undefined);
                       next();
                       tourSetGuideState('onboarding', TourDefinitionGuideState.Completed);
@@ -1509,6 +1515,25 @@ const ProjectSettingsUsersOnboardingInternal = (props: {
                   />
                 )}
               />
+              <Collapse in={email?.allowedDomains?.length === 0}>
+                <Message
+                  severity="warning"
+                  message="Enter at least one domain, nobody can use email to sign in otherwise."
+                />
+              </Collapse>
+              <Collapse mountOnEnter in={!!invalidDomains.length}>
+                <Message
+                  severity="warning"
+                  message={`Nobody can use email to sign in with ${invalidDomains.map(invalidDomain => `"${invalidDomain}"`).join(', ')}. Only enter the domain, such as company.com.`}
+                  action={(
+                    <Button onClick={() => {
+                      const correctedDomains = toDomains(email?.allowedDomains || []);
+                      allowedDomainsProp.setRaw(correctedDomains);
+                      setShownAllowedDomains([...correctedDomains, '']);
+                    }}>Correct</Button>
+                  )}
+                />
+              </Collapse>
               <div className={classNames(classes.usersOnboardOption, classes.usersInlineTextField)}>
                 <Typography variant="body1" component="span">Invite moderators by email</Typography>
                 <div style={{ display: 'flex', width: '100%', alignItems: 'center' }}>
@@ -1525,7 +1550,7 @@ const ProjectSettingsUsersOnboardingInternal = (props: {
                     showTags
                     limitTags={1}
                     isMulti
-                    placeholder={`joe@${websiteWithoutProtocol || 'xyz.com'}`}
+                    placeholder={`joe@${websiteDomain || 'xyz.com'}`}
                     value={inviteModsLabels}
                     options={inviteModsLabels}
                     onValueCreate={email => setInviteMods([...inviteMods, email])}
@@ -1539,21 +1564,7 @@ const ProjectSettingsUsersOnboardingInternal = (props: {
                       isSubmitting={inviteModsSubmitting}
                       onClick={async () => {
                         setInviteModsSubmitting(true);
-                        const d = await props.server.dispatchAdmin();
-                        const inviteModsRemaining = new Set(inviteMods);
-                        try {
-                          for (const mod of inviteMods) {
-                            d.userCreateAdmin({
-                              projectId: props.server.getProjectId(),
-                              userCreateAdmin: {
-                                email: mod,
-                              },
-                            });
-                            inviteModsRemaining.delete(mod);
-                          }
-                        } catch (e) {
-                        }
-                        setInviteMods([...inviteModsRemaining]);
+                        setInviteMods(await inviteModerators(props.server, inviteMods));
                         setInviteModsSubmitting(false);
                       }}
                     >Send</SubmitButton>
@@ -1746,12 +1757,11 @@ const OauthPrefilled: {
   LinkedIn: {
     authorizeUrl: 'https://www.linkedin.com/oauth/v2/authorization',
     tokenUrl: 'https://www.linkedin.com/oauth/v2/accessToken',
-    scope: 'r_liteprofile r_emailaddress',
-    userProfileUrl: 'https://api.linkedin.com/v2/me',
-    guidJsonPath: 'id',
-    nameJsonPath: 'firstName',
-    emailUrl: 'https://api.linkedin.com/v2/emailAddress?q=members&projection=(elements*(handle~))',
-    emailJsonPath: '$.[\'handle~\'].emailAddress',
+    scope: 'openid profile email',
+    userProfileUrl: 'https://api.linkedin.com/v2/userinfo',
+    guidJsonPath: 'sub',
+    nameJsonPath: 'name',
+    emailJsonPath: 'email',
     icon: 'LinkedIn',
   },
 };
@@ -2170,6 +2180,7 @@ export const ProjectSettingsLanding = (props: {
                       <div className={classes.feedbackAccordionContainer}>
                         {props.editor.getConfig().layout.pages[landing.pageAndIndex.index]?.landing?.links.map((link, linkIndex) => (
                           <ProjectSettingsLandingLink
+                            key={props.editor.getProperty(['layout', 'pages', landing.pageAndIndex.index, 'landing', 'links', linkIndex]).key}
                             server={props.server}
                             editor={props.editor}
                             templater={templater}
@@ -2232,19 +2243,18 @@ export const ProjectSettingsLandingLink = (props: {
   const urlProp = (props.editor.getProperty(['layout', 'pages', props.landing.pageAndIndex.index, 'landing', 'links', props.linkIndex, 'url']) as ConfigEditor.StringProperty);
   const linkToPageIdProp = (props.editor.getProperty(['layout', 'pages', props.landing.pageAndIndex.index, 'landing', 'links', props.linkIndex, 'linkToPageId']) as ConfigEditor.LinkProperty);
   const iconProp = (props.editor.getProperty(['layout', 'pages', props.landing.pageAndIndex.index, 'landing', 'links', props.linkIndex, 'icon']) as ConfigEditor.StringProperty);
-  const [link, setLink] = useDebounceProp<Pick<Admin.LandingLink, 'url' | 'linkToPageId' | 'icon'>>(
-    props.link,
-    link => {
-      urlProp.set(link.url);
-      linkToPageIdProp.set(link.linkToPageId);
-      iconProp.set(link.icon || undefined);
-    });
-  const [linkType, setLinkType] = useState<'page' | 'url' | 'email'>(!!link.url
-    ? (link.url.startsWith('mailto://') ? 'email' : 'url')
+  const [url, setUrl] = useDebounceProp<string | undefined>(props.link.url, url => urlProp.set(url));
+  const setLink = (link: Pick<Admin.LandingLink, 'url' | 'linkToPageId' | 'icon'>) => {
+    setUrl(link.url);
+    urlProp.set(link.url);
+    linkToPageIdProp.set(link.linkToPageId);
+    iconProp.set(link.icon);
+  };
+  const [linkType, setLinkType] = useState<'page' | 'url' | 'email'>(!!url
+    ? (url.startsWith('mailto://') ? 'email' : 'url')
     : 'page');
   return (
     <MyAccordion
-      key={props.link.linkToPageId || props.link.url}
       TransitionProps={{ unmountOnExit: true }}
       expanded={props.expanded}
       onChange={() => props.onExpandedChange()}
@@ -2290,7 +2300,7 @@ export const ProjectSettingsLandingLink = (props: {
                 case 'email':
                   setLink({
                     icon: 'AlternateEmail',
-                    url: props.editor.getConfig().website ? `mailto://support@${props.editor.getConfig().website!.replace(/^https?:\/\//, '')}` : '',
+                    url: props.editor.getConfig().website ? `mailto://support@${websiteEmailDomain(props.editor.getConfig().website)}` : '',
                   });
                   setLinkType('email');
                   break;
@@ -2332,11 +2342,9 @@ export const ProjectSettingsLandingLink = (props: {
           <TextField
             size="small"
             variant="outlined"
-            value={linkType === 'url' ? link.url : link.url?.replace(/^mailto:\/\//, '')}
+            value={(linkType === 'url' ? url : url?.replace(/^mailto:\/\//, '')) || ''}
             placeholder={linkType === 'url' ? 'https://' : 'support@example.com'}
-            onChange={e => setLink({
-              url: linkType === 'url' ? e.target.value || '' : `mailto://${e.target.value || ''}`,
-            })}
+            onChange={e => setUrl(linkType === 'url' ? e.target.value || '' : `mailto://${e.target.value || ''}`)}
             InputProps={{
               style: {
                 maxWidth: 164,
@@ -3354,6 +3362,7 @@ export const ProjectSettingsGitHub = (props: {
   const oauthFlow = new OAuthFlow({
     accountType: 'github-integration',
     redirectPath: '/dashboard/settings/project/github',
+    projectId: props.project.projectId,
   });
   const oauthResult = oauthFlow.checkResult();
   if (oauthResult) {
@@ -3380,6 +3389,7 @@ export const ProjectSettingsGitHub = (props: {
   return (
     <ProjectSettingsBase title="GitHub Integration"
                          description="Mirror GitHub Issues and Releases into ClearFlask. Resolve issues from ClearFlask and mirror into GitHub.">
+      <OAuthProjectMismatch oauthFlow={oauthFlow} />
       <UpgradeWrapper
         accountBasePlanId={accountBasePlanId}
         accountAddons={accountAddons}
@@ -3584,9 +3594,11 @@ export const ProjectSettingsGitLab = (props: {
   const theme = useTheme();
   const [projects, setProjects] = useState<Array<{ projectId: number; projectPath: string; name: string }> | undefined>();
   const [isLoadingProjects, setIsLoadingProjects] = useState<boolean>(false);
+  const [authorizedInstanceUrl, setAuthorizedInstanceUrl] = useState<string | undefined>();
   const [selfHostedUrl, setSelfHostedUrl] = useState<string>('');
-  const [selfHostedClientId, setSelfHostedClientId] = useState<string>('');
-  const [showSelfHosted, setShowSelfHosted] = useState<boolean>(false);
+  const [selfHostedClientId, setSelfHostedClientId] = useState<string>(isSelfHostLike() && getGitLabConfig().clientId || '');
+  // Unless configured, Install button leads to gitlab.com
+  const [showSelfHosted, setShowSelfHosted] = useState<boolean>(isSelfHostLike() && !getGitLabConfig().instanceUrl);
 
   const accountBasePlanId = useSelector<ReduxStateAdmin, string | undefined>(state => state.account.account.account?.basePlanId, shallowEqual);
   const accountAddons = useSelector<ReduxStateAdmin, {
@@ -3632,6 +3644,7 @@ export const ProjectSettingsGitLab = (props: {
   const oauthFlow = new OAuthFlow({
     accountType: 'gitlab-integration',
     redirectPath: '/dashboard/settings/project/gitlab',
+    projectId: props.project.projectId,
   });
 
   // Handle OAuth callback once on mount
@@ -3639,6 +3652,7 @@ export const ProjectSettingsGitLab = (props: {
     const oauthResult = oauthFlow.checkResult();
     if (oauthResult) {
       // extraData contains the GitLab instance URL for self-hosted instances
+      setAuthorizedInstanceUrl(oauthResult.extraData);
       getProjects(oauthResult.code, oauthResult.extraData);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -3647,6 +3661,7 @@ export const ProjectSettingsGitLab = (props: {
   return (
     <ProjectSettingsBase title="GitLab Integration"
                          description="Mirror GitLab Issues and Releases into ClearFlask. Resolve issues from ClearFlask and mirror into GitLab.">
+      <OAuthProjectMismatch oauthFlow={oauthFlow} />
       <div style={{ marginTop: 16 }}>
         <Message
           message="Beta: This integration is actively being tested and may not work properly in all scenarios. Please report any issues to our support team."
@@ -3725,16 +3740,19 @@ export const ProjectSettingsGitLab = (props: {
                     onClick={() => detectEnv() === Environment.DEVELOPMENT_FRONTEND ? getProjects('my-code') : oauthFlow.openForGitLab()}
                   >Install</Button>
                 </p>
-                <p>
-                  <MuiLink
-                    href="#"
-                    onClick={(e) => { e.preventDefault(); setShowSelfHosted(!showSelfHosted); }}
-                  >
-                    <Typography component="span" variant="caption" color="primary">
-                      {showSelfHosted ? 'Hide self-hosted options' : 'Using self-hosted GitLab?'}
-                    </Typography>
-                  </MuiLink>
-                </p>
+                {/* Elsewhere the server only accepts gitlab.com */}
+                {isSelfHostLike() && (
+                  <p>
+                    <MuiLink
+                      href="#"
+                      onClick={(e) => { e.preventDefault(); setShowSelfHosted(!showSelfHosted); }}
+                    >
+                      <Typography component="span" variant="caption" color="primary">
+                        {showSelfHosted ? 'Hide self-hosted options' : 'Using self-hosted GitLab?'}
+                      </Typography>
+                    </MuiLink>
+                  </p>
+                )}
                 <Collapse in={showSelfHosted}>
                   <div style={{ marginTop: 16 }}>
                     <TextField
@@ -3848,11 +3866,9 @@ export const ProjectSettingsGitLab = (props: {
                                           .set(project.projectId);
                                         (props.editor.getProperty(['gitlab', 'projectPath']) as ConfigEditor.StringProperty)
                                           .set(project.projectPath);
-                                        // Store the GitLab instance URL if using self-hosted
-                                        if (selfHostedUrl) {
-                                          (props.editor.getProperty(['gitlab', 'gitlabInstanceUrl']) as ConfigEditor.StringProperty)
-                                            .set(selfHostedUrl);
-                                        }
+                                        // The GitLab instance URL if using self-hosted
+                                        (props.editor.getProperty(['gitlab', 'gitlabInstanceUrl']) as ConfigEditor.StringProperty)
+                                          .set(authorizedInstanceUrl);
                                       }}
                                     >
                                       {selected ? 'Linked' : 'Link'}
@@ -3880,6 +3896,15 @@ export const ProjectSettingsGitLab = (props: {
   );
 };
 
+const OAuthProjectMismatch = (props: { oauthFlow: OAuthFlow }) => !props.oauthFlow.isResultForAnotherProject() ? null : (
+  <p>
+    <Message
+      message="Authorization was started for another project and was not used. Switch to that project or authorize again."
+      severity="warning"
+    />
+  </p>
+);
+
 const JiraStatusSyncConfig = (props: {
   server: Server;
   editor: ConfigEditor.Editor;
@@ -3899,42 +3924,26 @@ const JiraStatusSyncConfig = (props: {
     });
   }, [props.editor]);
 
-  // Get ClearFlask statuses from the linked category
-  const cfStatuses = React.useMemo(() => {
-    const statuses: Array<{ statusId: string; name: string; color?: string }> = [];
-    if (props.jira?.createWithCategoryId) {
-      const category = props.editor.getConfig().content.categories.find(c => c.categoryId === props.jira!.createWithCategoryId);
-      if (category?.workflow?.statuses) {
-        statuses.push(...category.workflow.statuses);
-      }
-    }
-    return statuses;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [props.jira, props.editor, renderKey]);
+  // ClearFlask statuses from the linked category
+  const cfStatuses = getJiraCategoryStatuses(props.editor.getConfig());
 
-  const autoSuggestMappings = React.useCallback((jiraStatusList: Array<{ id: string; name: string }>) => {
-    if (!cfStatuses.length || !jiraStatusList.length) return;
+  // Leave out statuses of a previously linked category and suggest mappings if there are none
+  const refreshMappings = React.useCallback((jiraStatusList?: Array<{ name: string }>) => {
+    const config = props.editor.getConfig();
+    const statusSync = config.jira?.statusSync;
+    if (!statusSync) return;
+    const newStatusSync = refreshJiraStatusSync(statusSync, getJiraCategoryStatuses(config), jiraStatusList);
+    if (newStatusSync === statusSync) return;
+    (props.editor.getProperty(['jira', 'statusSync']) as ConfigEditor.ObjectProperty).setRaw(Admin.JiraStatusSyncToJSON(newStatusSync));
+  }, [props.editor]);
 
-    const statusMap: { [key: string]: string } = {};
-
-    // Simple name matching (case-insensitive, partial match)
-    cfStatuses.forEach(cfStatus => {
-      const cfNameLower = cfStatus.name.toLowerCase();
-      const matchingJiraStatus = jiraStatusList.find(jStatus =>
-        jStatus.name && (
-          jStatus.name.toLowerCase().includes(cfNameLower) ||
-          cfNameLower.includes(jStatus.name.toLowerCase())
-        )
-      );
-      if (matchingJiraStatus && matchingJiraStatus.name) {
-        statusMap[cfStatus.statusId] = matchingJiraStatus.name;
-      }
-    });
-
-    // Set the map - initialize with statusMap directly to avoid empty object
-    const statusSyncProp = props.editor.getProperty(['jira', 'statusSync']);
-    statusSyncProp.set({ statusMap });
-  }, [cfStatuses, props.editor]);
+  const categoryId = props.editor.getConfig().jira?.createWithCategoryId;
+  const previousCategoryIdRef = useRef(categoryId);
+  useEffect(() => {
+    if (previousCategoryIdRef.current === categoryId) return;
+    previousCategoryIdRef.current = categoryId;
+    refreshMappings(jiraStatuses);
+  }, [categoryId, jiraStatuses, refreshMappings]);
 
   // Fetch Jira statuses when enabled
   useEffect(() => {
@@ -3957,24 +3966,21 @@ const JiraStatusSyncConfig = (props: {
         setJiraStatuses(uniqueStatuses);
         setLoading(false);
 
-        // Auto-suggest mappings if map is empty
-        const currentStatusSync = props.editor.getConfig().jira?.statusSync;
-        if (!currentStatusSync?.statusMap || Object.keys(currentStatusSync.statusMap).length === 0) {
-          autoSuggestMappings(uniqueStatuses);
-        }
+        refreshMappings(uniqueStatuses);
       })
       .catch(err => {
         setError(err.message || 'Failed to fetch Jira statuses');
         setLoading(false);
       });
-  }, [enabled, props.jira, jiraStatuses, props.editor, autoSuggestMappings]);
+  }, [enabled, props.jira, jiraStatuses, refreshMappings]);
 
   const handleToggle = (newEnabled: boolean) => {
     setEnabled(newEnabled);
-    const statusSyncProp = props.editor.getProperty(['jira', 'statusSync']);
+    const statusSyncProp = props.editor.getProperty(['jira', 'statusSync']) as ConfigEditor.ObjectProperty;
     if (newEnabled) {
       // Initialize with empty statusMap object so it can be modified later
-      statusSyncProp.set({ statusMap: {} });
+      statusSyncProp.setRaw({ statusMap: {} });
+      jiraStatuses && refreshMappings(jiraStatuses);
     } else {
       statusSyncProp.set(undefined);
     }
@@ -4207,6 +4213,7 @@ export const ProjectSettingsJira = (props: {
   const oauthFlow = new OAuthFlow({
     accountType: 'jira-integration',
     redirectPath: '/dashboard/settings/project/jira',
+    projectId: props.project.projectId,
   });
 
   // Handle OAuth callback once on mount
@@ -4221,6 +4228,7 @@ export const ProjectSettingsJira = (props: {
   return (
     <ProjectSettingsBase title="Jira Integration"
                          description="Synchronize Jira issues with ClearFlask. Create and update issues from ClearFlask and mirror status changes.">
+      <OAuthProjectMismatch oauthFlow={oauthFlow} />
       <div style={{ marginTop: 16 }}>
         <Message
           message="Beta: This integration is actively being tested and may not work properly in all scenarios. Please report any issues to our support team."
@@ -4461,7 +4469,11 @@ const SlackChannelLinksConfig = (props: {
                     fullWidth
                     value={link.categoryId || ''}
                     onChange={(e) => {
+                      if (e.target.value === link.categoryId) return;
                       (props.editor.getProperty(['slack', 'channelLinks', index, 'categoryId']) as ConfigEditor.StringProperty).set(e.target.value as string);
+                      // Belong to the previous category
+                      (props.editor.getProperty(['slack', 'channelLinks', index, 'initialStatusId']) as ConfigEditor.LinkProperty).set(undefined);
+                      (props.editor.getProperty(['slack', 'channelLinks', index, 'createWithTags']) as ConfigEditor.LinkMultiProperty).set(new Set());
                     }}
                     displayEmpty
                   >
@@ -4674,6 +4686,7 @@ export const ProjectSettingsSlack = (props: {
   const oauthFlow = new OAuthFlow({
     accountType: 'slack-integration',
     redirectPath: '/dashboard/settings/project/slack',
+    projectId: props.project.projectId,
   });
   const oauthResult = oauthFlow.checkResult();
   if (oauthResult) {
@@ -4683,6 +4696,7 @@ export const ProjectSettingsSlack = (props: {
   return (
     <ProjectSettingsBase title="Slack Integration"
                          description="Connect Slack channels to ClearFlask categories. Receive notifications in Slack when posts are created or updated.">
+      <OAuthProjectMismatch oauthFlow={oauthFlow} />
       <div style={{ marginTop: 16 }}>
         <Message
           message="Beta: This integration is actively being tested and may not work properly in all scenarios. Please report any issues to our support team."
@@ -4962,25 +4976,30 @@ export const ProjectSettingsApi = () => {
               accountUpdateAdmin: { apiKey: newApiKey },
             }))}
             helperText="Resetting a token invalidates previous token"
-          />
-            {!!account?.apiKey && (
-              <SubmitButton
-                isSubmitting={isRemoving}
-                onClick={() => {
-                  setIsRemoving(true);
-                  ServerAdmin.get().dispatchAdmin().then(d => d.accountUpdateAdmin({
-                    accountUpdateAdmin: { apiKey: '' },
-                  })).catch(() => undefined).then(() => setIsRemoving(false));
-                }}
-              >Remove token</SubmitButton>
-            )}
-          </Grid>
-        </Grid>
-        <Grid container alignItems="baseline" className={classes.item}>
-          <Grid item xs={12} sm={4}><Typography>Account ID</Typography></Grid>
-          <Grid item xs={12} sm={8}>{account?.accountId}</Grid>
+          /></Grid>
         </Grid>
       </UpgradeWrapper>
+      {/* Tokens can be revoked on any plan */}
+      {!!account?.apiKey && (
+        <Grid container className={classes.item}>
+          <Grid item xs={false} sm={4} />
+          <Grid item xs={12} sm={8}>
+            <SubmitButton
+              isSubmitting={isRemoving}
+              onClick={() => {
+                setIsRemoving(true);
+                ServerAdmin.get().dispatchAdmin().then(d => d.accountUpdateAdmin({
+                  accountUpdateAdmin: { apiKey: '' },
+                })).catch(() => undefined).then(() => setIsRemoving(false));
+              }}
+            >Remove token</SubmitButton>
+          </Grid>
+        </Grid>
+      )}
+      <Grid container alignItems="baseline" className={classes.item}>
+        <Grid item xs={12} sm={4}><Typography>Account ID</Typography></Grid>
+        <Grid item xs={12} sm={8}>{account?.accountId}</Grid>
+      </Grid>
     </ProjectSettingsBase>
   );
 };

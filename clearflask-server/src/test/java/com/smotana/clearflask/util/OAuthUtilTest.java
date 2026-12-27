@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.util;
 
+import org.apache.http.client.methods.HttpGet;
 import org.junit.Test;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 public class OAuthUtilTest {
@@ -23,6 +26,14 @@ public class OAuthUtilTest {
                 "{\"email\":\"a@example.com\",\"confirmed_at\":\"2020-01-01T00:00:00Z\"}"));
         assertTrue(OAuthUtil.isEmailVerified("https://api.twitch.tv/helix/users", "data[0].email",
                 "{\"data\":[{\"email\":\"a@example.com\"}]}"));
+    }
+
+    @Test
+    public void onlyTwitchIsToldTheClientId() {
+        HttpGet twitch = OAuthUtil.createApiRequest("https://api.twitch.tv/helix/users", "client", "token");
+        assertEquals("client", twitch.getFirstHeader("Client-Id").getValue());
+        assertEquals("Bearer token", twitch.getFirstHeader("Authorization").getValue());
+        assertNull(OAuthUtil.createApiRequest("https://sso.example.com/me", "client", "token").getFirstHeader("Client-Id"));
     }
 
     @Test
