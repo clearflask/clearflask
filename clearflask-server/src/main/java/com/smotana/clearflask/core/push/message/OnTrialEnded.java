@@ -68,7 +68,9 @@ public class OnTrialEnded {
 
     public Email email(Account account, String link, boolean hasPaymentMethod) {
 
-        String subject = config.subjectTemplateTrialEnded();
+        String subject = hasPaymentMethod
+                ? config.subjectTemplateBillingStarts()
+                : config.subjectTemplateTrialEnded();
         String contentHtml = hasPaymentMethod
                 ? config.contentTemplateBillingStartsHtml()
                 : config.contentTemplateTrialEndedHtml();

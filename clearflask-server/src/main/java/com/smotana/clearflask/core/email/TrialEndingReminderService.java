@@ -23,7 +23,6 @@ import com.smotana.clearflask.util.Extern;
 import com.smotana.clearflask.web.Application;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
-import org.joda.time.DateTimeZone;
 import org.killbill.billing.catalog.api.PhaseType;
 import org.killbill.billing.client.model.gen.EventSubscription;
 import org.killbill.billing.client.model.gen.Subscription;
@@ -31,6 +30,7 @@ import org.killbill.billing.entitlement.api.SubscriptionEventType;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
@@ -167,10 +167,10 @@ public class TrialEndingReminderService extends ManagedService {
                 .orElseGet(() -> Optional.ofNullable(subscription.getChargedThroughDate())
                         .orElseGet(subscription::getStartDate)
                         .plusDays(14));
-        Instant trialEnd = Instant.ofEpochMilli(trialEndLocalDate
-                .toDateTimeAtStartOfDay(DateTimeZone.UTC)
-                .toInstant()
-                .getMillis());
+        // Same zone as the email uses to print the date
+        Instant trialEnd = LocalDate.of(trialEndLocalDate.getYear(), trialEndLocalDate.getMonthOfYear(), trialEndLocalDate.getDayOfMonth())
+                .atStartOfDay(ZoneId.of(configApp.zoneId()))
+                .toInstant();
 
         int sendDaysBeforeEnd = config.sendDaysBeforeEnd();
         if (Instant.now().plus(sendDaysBeforeEnd, ChronoUnit.DAYS).isBefore(trialEnd)) {

@@ -21,6 +21,7 @@ import com.smotana.clearflask.testutil.FakeStripe.Request;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
 import com.stripe.Stripe;
+import com.stripe.exception.StripeException;
 import com.stripe.model.Event;
 import com.stripe.net.ApiResource;
 import com.stripe.net.Webhook;
@@ -37,6 +38,7 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.HashSet;
 import java.util.List;
@@ -58,6 +60,7 @@ public class StripeBillingFlowTest {
     private final NotificationService notifications = mock(NotificationService.class);
     private final ClearFlaskCreditSync creditSync = mock(ClearFlaskCreditSync.class);
     private final WebhookEventDedupStore dedupStore = mock(WebhookEventDedupStore.class);
+    private final PlanVerifyStore planVerifyStore = mock(PlanVerifyStore.class);
     private final StripeBilling stripeBilling = new StripeBilling();
     private final BillingRouter router = new BillingRouter();
     private final StripeWebhookResource webhook = new StripeWebhookResource();
@@ -78,6 +81,8 @@ public class StripeBillingFlowTest {
                 .thenAnswer(i -> update(i.getArgument(0), a -> a.toBuilder().status(i.getArgument(1)).build()));
         when(accountStore.setStripeCustomerId(anyString(), any())).thenAnswer(i -> update(i.getArgument(0), a -> a.toBuilder()
                 .stripeCustomerId(i.<Optional<String>>getArgument(1).orElse(null)).build()).getAccount());
+        when(accountStore.setTrialReminderSent(anyString()))
+                .thenAnswer(i -> update(i.getArgument(0), a -> a.toBuilder().trialEndingReminderSent(true).build()).getAccount());
 
         StripeBilling.Config stripeConfig = mock(StripeBilling.Config.class);
         when(stripeConfig.defaultTrialDays()).thenReturn(14L);
@@ -88,13 +93,15 @@ public class StripeBillingFlowTest {
         inject(stripeBilling, "configApp", configApp);
         inject(stripeBilling, "accountStore", accountStore);
         inject(stripeBilling, "notificationService", notifications);
-        inject(stripeBilling, "planVerifyStore", mock(PlanVerifyStore.class));
+        inject(stripeBilling, "planVerifyStore", planVerifyStore);
         java.lang.reflect.Method start = StripeBilling.class.getDeclaredMethod("serviceStart");
         start.setAccessible(true);
         start.invoke(stripeBilling);
 
         NoOpBilling noOpBilling = new NoOpBilling();
         inject(noOpBilling, "accountStore", accountStore);
+        inject(noOpBilling, "planVerifyStore", planVerifyStore);
+        inject(noOpBilling, "stripeConfig", stripeConfig);
 
         BillingRouter.Config routerConfig = mock(BillingRouter.Config.class);
         when(routerConfig.useStripeForNewSignups()).thenReturn(true);
@@ -562,6 +569,144 @@ public class StripeBillingFlowTest {
         assertBalance("0", "450");
         router.creditAdjustment("acct", -600L, "charge");
         assertBalance("150", "0");
+    }
+
+    @Test(timeout = 30_000L)
+    public void trialEndingReminderIsOnlySentOnceAndToTrials() throws Exception {
+        addAccount("cloud-monthly2", ACTIVETRIAL, "cus_1");
+        JsonObject sub = stripe.addSubscription("sub_1", "cus_1", "acct", "cloud-monthly2", "trialing", 1);
+        sub.addProperty("trial_end", 1893456000L);
+
+        sub.addProperty("cancel_at_period_end", true);
+        assertEquals(200, deliver("customer.subscription.trial_will_end", sub));
+        sub.addProperty("cancel_at_period_end", false);
+        sub.getAsJsonObject("metadata").addProperty(StripeBilling.META_MIGRATED_FROM_KILLBILL, "true");
+        assertEquals(200, deliver("customer.subscription.trial_will_end", sub));
+        sub.getAsJsonObject("metadata").remove(StripeBilling.META_MIGRATED_FROM_KILLBILL);
+        addAccount("cloud-monthly2", ACTIVE, "cus_1");
+        assertEquals(200, deliver("customer.subscription.trial_will_end", sub));
+        verify(notifications, never()).onTrialEnding(any(), any());
+
+        addAccount("cloud-monthly2", ACTIVETRIAL, "cus_1");
+        assertEquals(200, deliver("customer.subscription.trial_will_end", sub));
+        assertEquals(200, deliver("customer.subscription.trial_will_end", sub));
+        verify(notifications).onTrialEnding(any(), eq(Instant.ofEpochSecond(1893456000L)));
+    }
+
+    @Test(timeout = 30_000L)
+    public void trialEndedEmailAnnouncesBillingOnlyIfItStarts() throws Exception {
+        when(accountStore.shouldSendTrialEndedNotification(anyString(), anyString())).thenReturn(true);
+        stripe.setPaymentMethod("cus_1", "pm_1");
+        addAccount("cloud-monthly2", ACTIVETRIAL, "cus_1");
+        JsonObject sub = stripe.addSubscription("sub_1", "cus_1", "acct", "cloud-monthly2", "canceled", 1);
+        assertEquals(200, deliver("customer.subscription.deleted", sub));
+        verify(notifications).onTrialEnded(any(), eq(false));
+
+        addAccount("cloud-monthly2", ACTIVETRIAL, "cus_1");
+        sub.addProperty("status", "active");
+        assertEquals(200, deliver("customer.subscription.updated", sub));
+        verify(notifications).onTrialEnded(any(), eq(true));
+    }
+
+    @Test(timeout = 30_000L)
+    public void failedPaymentReportsConfirmationAndCents() throws Exception {
+        addAccount("cloud-monthly2", ACTIVE, "cus_1");
+        String invoice = "{\"id\":\"in_1\",\"object\":\"invoice\",\"customer\":\"cus_1\",\"status\":\"open\",\"amount_due\":999,"
+                + "\"payment_intent\":\"pi_1\",\"hosted_invoice_url\":\"https://invoice.example/in_1\"}";
+        stripe.paymentIntentStatuses.put("pi_1", "requires_action");
+        assertEquals(200, webhook.process(event("invoice.payment_failed", invoice)).getStatus());
+        verify(notifications).onPaymentFailed("acct", "acct@example.com", 9.99, true, true, Optional.of("https://invoice.example/in_1"));
+
+        stripe.setPaymentMethod("cus_1", "pm_1");
+        stripe.paymentIntentStatuses.put("pi_1", "requires_payment_method");
+        assertEquals(200, webhook.process(event("invoice.payment_failed", invoice)).getStatus());
+        stripe.failOn = "GET /v1/payment_intents/";
+        assertEquals(200, webhook.process(event("invoice.payment_failed", invoice)).getStatus());
+        verify(notifications, times(2)).onPaymentFailed("acct", "acct@example.com", 9.99, false, true, Optional.of("https://invoice.example/in_1"));
+    }
+
+    @Test(timeout = 30_000L)
+    public void trialContinuesUntilFailedSignupIsRetried() throws Exception {
+        signedUp(Duration.ofDays(1));
+        stripe.failOn = "POST /v1/customers";
+        assertThrows(StripeException.class, () -> stripeBilling.retrySignup(accounts.get("acct")));
+        openBillingPage();
+        assertAccount("cloud-monthly2", ACTIVETRIAL);
+
+        // Customer was created, but not its subscription
+        accounts.computeIfPresent("acct", (id, a) -> a.toBuilder().stripeCustomerId("cus_1").build());
+        stripe.failOn = null;
+        openBillingPage();
+        assertAccount("cloud-monthly2", ACTIVETRIAL);
+
+        assertTrue(stripeBilling.retrySignup(accounts.get("acct")));
+        assertEquals("14", stripe.requests("POST", "/v1/subscriptions").get(0).getParams().get("trial_period_days"));
+        assertFalse(stripeBilling.retrySignup(accounts.get("acct")));
+        openBillingPage();
+        assertAccount("cloud-monthly2", ACTIVETRIAL);
+        assertEquals(1, stripe.subscriptions.size());
+    }
+
+    @Test(timeout = 30_000L)
+    public void onlyRecentSignupsAreRetried() throws Exception {
+        signedUp(Duration.ofMinutes(1));
+        assertFalse(stripeBilling.retrySignup(accounts.get("acct")));
+        signedUp(Duration.ofDays(15));
+        assertFalse(stripeBilling.retrySignup(accounts.get("acct")));
+        openBillingPage();
+        assertAccount("cloud-monthly2", NOPAYMENTMETHOD);
+
+        signedUp(Duration.ofDays(1));
+        accounts.computeIfPresent("acct", (id, a) -> a.toBuilder().stripeCustomerId("cus_1").build());
+        stripe.setPaymentMethod("cus_1", "pm_1");
+        assertFalse(stripeBilling.retrySignup(accounts.get("acct")));
+        assertTrue(stripe.requests("POST", "/v1/").isEmpty());
+    }
+
+    private void signedUp(Duration ago) {
+        addAccount("cloud-monthly2", ACTIVETRIAL, null);
+        accounts.computeIfPresent("acct", (id, a) -> a.toBuilder().created(Instant.now().minus(ago)).build());
+    }
+
+    @Test(timeout = 30_000L)
+    public void failedOverdueCancellationIsReportedAndForgottenOnRecovery() throws Exception {
+        addAccount("cloud-monthly2", NOPAYMENTMETHOD, "cus_1");
+        JsonObject sub = stripe.addSubscription("sub_1", "cus_1", "acct", "cloud-monthly2", "paused", 1);
+        stripe.failOn = "DELETE /v1/subscriptions/";
+        assertThrows(ApiException.class, () -> stripeBilling.cancelForOverdue(accounts.get("acct")));
+        assertEquals(200, deliver("customer.subscription.updated", sub));
+        assertTrue(sub.getAsJsonObject("metadata").has(StripeBilling.META_OVERDUE_CANCELLED));
+        assertAccount("cloud-monthly2", NOPAYMENTMETHOD);
+
+        stripe.failOn = null;
+        sub.addProperty("status", "active");
+        assertEquals(200, deliver("customer.subscription.updated", sub));
+        assertFalse(sub.getAsJsonObject("metadata").has(StripeBilling.META_OVERDUE_CANCELLED));
+        sub.addProperty("status", "canceled");
+        assertEquals(200, deliver("customer.subscription.deleted", sub));
+        assertAccount("cloud-monthly2", CANCELLED);
+    }
+
+    @Test(timeout = 30_000L)
+    public void planWithoutBillingRecoversFromStoredTrialAndLimit() throws Exception {
+        for (String planId : new String[]{"lifetime-lifetime", "lifetime2-lifetime"}) {
+            assertTrue(PlanStore.PLANS_WITHOUT_TRIAL.contains(planId));
+            addAccount(planId, ACTIVETRIAL, null);
+            openBillingPage();
+            assertAccount(planId, ACTIVE);
+
+            addAccount("cloud-monthly2", ACTIVETRIAL, null);
+            router.changePlan("acct", planId, Optional.empty());
+            assertAccount(planId, ACTIVE);
+        }
+
+        when(planVerifyStore.isAccountExceedsPostLimit("cloud-free", "acct")).thenReturn(true);
+        addAccount("cloud-free", LIMITED, null);
+        openBillingPage();
+        assertAccount("cloud-free", LIMITED);
+        when(planVerifyStore.isAccountExceedsPostLimit("cloud-free", "acct")).thenReturn(false);
+        openBillingPage();
+        assertAccount("cloud-free", ACTIVE);
     }
 
     private void assertBalance(String owed, String credit) {

@@ -15,6 +15,8 @@ import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.web.Application;
 import lombok.extern.slf4j.Slf4j;
 
+import java.util.Locale;
+
 import static com.google.common.base.Preconditions.checkArgument;
 
 @Slf4j
@@ -47,7 +49,7 @@ public class OnPaymentFailed {
     @Inject
     private EmailTemplates emailTemplates;
 
-    public Email email(String link, String accountId, String accountEmail, long amount, boolean requiresAction, boolean hasPaymentMethod) {
+    public Email email(String link, String accountId, String accountEmail, double amount, boolean requiresAction, boolean hasPaymentMethod) {
         checkArgument(!Strings.isNullOrEmpty(accountEmail));
 
         String subject = config.subjectTemplate();
@@ -60,14 +62,16 @@ public class OnPaymentFailed {
             content += config.generalFailure();
         }
 
+        String amountStr = String.format(Locale.ROOT, "%.2f", amount);
+        String buttonText = hasPaymentMethod && requiresAction ? "Confirm payment" : "Billing";
         String templateHtml = emailTemplates.render(emailTemplates.getNotificationNoUnsubTemplateHtml().replace("__CONTENT__", content), ImmutableMap.<String, String>builder()
-                .put("__AMOUNT__", Long.toString(amount))
-                .put("__BUTTON_TEXT__", "Billing")
+                .put("__AMOUNT__", amountStr)
+                .put("__BUTTON_TEXT__", buttonText)
                 .put("__BUTTON_URL__", link)
                 .build());
         String templateText = emailTemplates.render(emailTemplates.getNotificationNoUnsubTemplateText().replace("__CONTENT__", content), ImmutableMap.<String, String>builder()
-                .put("__AMOUNT__", Long.toString(amount))
-                .put("__BUTTON_TEXT__", "Billing")
+                .put("__AMOUNT__", amountStr)
+                .put("__BUTTON_TEXT__", buttonText)
                 .put("__BUTTON_URL__", link)
                 .build());
 

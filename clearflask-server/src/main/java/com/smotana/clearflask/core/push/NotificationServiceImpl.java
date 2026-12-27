@@ -527,7 +527,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
     }
 
     @Override
-    public void onPaymentFailed(String accountId, String accountEmail, long amount, boolean requiresAction, boolean hasPaymentMethod) {
+    public void onPaymentFailed(String accountId, String accountEmail, double amount, boolean requiresAction, boolean hasPaymentMethod, Optional<String> confirmUrlOpt) {
         if (!config.enabled()) {
             log.debug("Not enabled, skipping");
             return;
@@ -537,7 +537,8 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             return;
         }
         submit(() -> {
-            String link = "https://" + configApp.domain() + "/dashboard/billing";
+            String link = confirmUrlOpt.filter(url -> requiresAction)
+                    .orElseGet(() -> "https://" + configApp.domain() + "/dashboard/billing");
             checkState(!Strings.isNullOrEmpty(accountEmail));
 
             try {
