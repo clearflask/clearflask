@@ -9,9 +9,13 @@ import com.google.inject.Inject;
 import com.google.inject.Module;
 import com.google.inject.Singleton;
 import com.smotana.clearflask.web.security.Sanitizer;
+import com.vladsch.flexmark.ast.RefNode;
+import com.vladsch.flexmark.ast.Reference;
 import com.vladsch.flexmark.html.HtmlRenderer;
 import com.vladsch.flexmark.html2md.converter.FlexmarkHtmlConverter;
 import com.vladsch.flexmark.parser.Parser;
+import com.vladsch.flexmark.util.ast.Document;
+import com.vladsch.flexmark.util.ast.Node;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.regex.Matcher;
@@ -31,9 +35,13 @@ public class MarkdownAndQuillUtil {
      * quadratically and eventually overflows the stack.
      */
     private static final int MAX_NESTED_BLOCKS = 20;
+    /** Spaced dividers such as "- - -" are not nested. Only these characters end a line in Markdown. */
+    private static final String NOT_DIVIDER = "(?![ \\t]*+([-*])(?:[ \\t]*+\\1){2,}+[ \\t]*+(?:[\\r\\n]|\\z))";
     private static final Pattern TOO_MANY_NESTED_BLOCKS = Pattern.compile(
-            "^(?:[ \\t]*+(?:>|(?:[-*+]|\\d{1,9}+[.)])(?=[ \\t]))){" + (MAX_NESTED_BLOCKS + 1) + "}",
+            "^(?:" + NOT_DIVIDER + "[ \\t]*+(?:>|(?:[-*+]|\\d{1,9}+[.)])(?=[ \\t]))){" + (MAX_NESTED_BLOCKS + 1) + "}",
             Pattern.MULTILINE);
+    /** Every use of a link reference repeats the whole definition in the output */
+    private static final int MAX_REFERENCED_LENGTH = 100_000;
 
     @Inject
     private Sanitizer sanitizer;
@@ -67,12 +75,29 @@ public class MarkdownAndQuillUtil {
     private String markdownToHtml(String markdown) {
         if (!TOO_MANY_NESTED_BLOCKS.matcher(markdown).find()) {
             try {
-                return renderer.render(parser.parse(markdown));
+                Document document = parser.parse(markdown);
+                if (getReferencedLength(document) <= MAX_REFERENCED_LENGTH) {
+                    return renderer.render(document);
+                }
+                log.info("Markdown repeats link references too many times, falling back to plain text");
             } catch (RuntimeException | StackOverflowError ex) {
                 log.info("Failed to parse markdown, falling back to plain text: {}", ex.getClass().getSimpleName());
             }
         }
         return "<p>" + HtmlEscapers.htmlEscaper().escape(markdown).replaceAll("\r\n?|\n", "<br>") + "</p>";
+    }
+
+    private long getReferencedLength(Document document) {
+        long length = 0;
+        for (Node node : document.getDescendants()) {
+            if (node instanceof RefNode) {
+                Reference reference = ((RefNode) node).getReferenceNode(document);
+                if (reference != null) {
+                    length += reference.getUrl().length() + reference.getTitle().length();
+                }
+            }
+        }
+        return length;
     }
 
     public String quillToMarkdown(String html) {

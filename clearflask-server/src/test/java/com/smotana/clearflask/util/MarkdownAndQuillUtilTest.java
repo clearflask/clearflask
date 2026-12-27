@@ -923,6 +923,15 @@ public class MarkdownAndQuillUtilTest extends AbstractTest {
                 "<a ".repeat(20_000),
                 "`".repeat(65_000),
                 "[a]: b\n".repeat(140_000),
+                "[a]: http://x/" + "y".repeat(5_000) + "\n\n" + "[a] ".repeat(1_200),
+                "[a]: http://x/" + "y".repeat(15_000) + "\n\n" + "[a] ".repeat(3_700),
+                "[a]: http://x/ '" + "y".repeat(15_000) + "'\n\n" + "![a] ".repeat(2_900),
+                "- ".repeat(5_000) + "\u2028a",
+                "- ".repeat(5_000) + "\u0085a",
+                "- a\n" + "        " + "- ".repeat(5_000),
+                "- a\n\n" + "      " + "- ".repeat(5_000) + "\n",
+                "* ".repeat(5_000) + "\n" + "* ".repeat(5_000) + "a",
+                "1. " + "-\t".repeat(5_000),
                 IntStream.range(0, 400).mapToObj(i -> " ".repeat(i * 2) + "- a\n").collect(Collectors.joining()),
         }) {
             for (int maxLength : new int[]{(int) Sanitizer.CONTENT_MAX_LENGTH, MarkdownAndQuillUtil.RELEASE_MAX_LENGTH}) {
@@ -931,6 +940,7 @@ public class MarkdownAndQuillUtilTest extends AbstractTest {
                 long tookMs = (System.nanoTime() - start) / 1_000_000;
                 log.info("Took {}ms for {} max {} html {}", tookMs, markdown.substring(0, 6), maxLength, html.length());
                 assertTrue("Took " + tookMs + "ms: " + markdown.substring(0, 6), tookMs < 3_000);
+                assertTrue(markdown.substring(0, 6) + " html " + html.length(), html.length() < 1_000_000);
             }
         }
     }
@@ -958,6 +968,22 @@ public class MarkdownAndQuillUtilTest extends AbstractTest {
         assertFalse(html, html.contains("<li>"));
         // Dividers are not nesting
         assertTrue(markdownAndQuillUtil.markdownToQuill("project-1", "test", "test", "a\n\n" + "-".repeat(200) + "\n\n- b").contains("<li>"));
+        for (String divider : new String[]{"- ".repeat(25), "* ".repeat(25), "  " + "-  ".repeat(25) + "-", "> " + "- ".repeat(25), "```\n" + "- ".repeat(25) + "\n```"}) {
+            for (String newline : new String[]{"\n", "\r\n"}) {
+                String withDivider = markdownAndQuillUtil.markdownToQuill("project-1", "test", "test",
+                        "hello **b**" + newline + newline + divider + newline + newline + "- c");
+                assertTrue(withDivider, withDivider.contains("<strong>b</strong>"));
+                assertTrue(withDivider, withDivider.contains("<li>"));
+            }
+        }
         assertTrue(markdownAndQuillUtil.markdownToQuill("project-1", "test", "test", "- a\n  - b\n    - c\n").contains("<li>"));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testLinkReferences() throws Exception {
+        String url = "https://example.com/" + "y".repeat(80);
+        String html = markdownAndQuillUtil.markdownToQuill("project-1", "test", "test", "[a]: " + url + "\n\n" + "[a] ".repeat(500));
+        // Plain text would keep the brackets
+        assertFalse(html, html.contains("["));
     }
 }
