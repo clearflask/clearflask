@@ -22,11 +22,13 @@ import rx.Observable;
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.container.ContainerRequestContext;
 import javax.ws.rs.core.MediaType;
+import javax.ws.rs.core.PathSegment;
 import javax.ws.rs.core.Response;
 import java.time.Duration;
 import java.util.Comparator;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 @Slf4j
@@ -179,7 +181,7 @@ public class TieredWebLimiter implements Limiter {
         // Challenge
         if (limit.challengeAfter() >= 0) {
             // Append request context to targe to make attempts resource independent
-            String challengeTarget = target + "-" + requestContext.getUriInfo().getPath() + "-" + requestContext.getMethod();
+            String challengeTarget = target + "-" + getChallengeResource(requestContext, limit) + "-" + requestContext.getMethod();
             Optional<String> solutionOpt = Optional.ofNullable(Strings.emptyToNull(requestContext.getHeaderString(SOLUTION_HEADER)));
             Optional<String> newChallengeOpt = challengeLimiter.process(limit.challengeAfter(), remoteIp, challengeTarget, solutionOpt);
             if (newChallengeOpt.isPresent()) {
@@ -192,6 +194,18 @@ public class TieredWebLimiter implements Limiter {
                                 .build());
             }
         }
+    }
+
+    private String getChallengeResource(ContainerRequestContext requestContext, Limit limit) {
+        if (!Strings.isNullOrEmpty(limit.challengeKey())) {
+            return limit.challengeKey();
+        }
+        // Matrix parameters and empty segments do not affect routing, but UriInfo.getPath retains them,
+        // which would give each variation of the same resource its own counter.
+        return requestContext.getUriInfo().getPathSegments().stream()
+                .map(PathSegment::getPath)
+                .filter(segment -> !segment.isEmpty())
+                .collect(Collectors.joining("/"));
     }
 
     public static Module module() {

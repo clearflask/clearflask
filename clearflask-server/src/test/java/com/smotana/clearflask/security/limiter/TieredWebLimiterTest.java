@@ -205,7 +205,41 @@ public class TieredWebLimiterTest extends AbstractTest {
         }
     }
 
+    @Test(timeout = 10_000L)
+    public void pathVariationsOfSameResourceShareChallengeCounter() {
+        Limit limit = createLimit(Optional.empty(), Optional.of(2));
+        limiter.filter(createRequestContext("api/v1/project/p/thing", Optional.empty()), limit, "127.0.0.1", "127.0.0.1");
+        limiter.filter(createRequestContext("api/v1/project/p;x=1/thing", Optional.empty()), limit, "127.0.0.1", "127.0.0.1");
+        assertChallenged(createRequestContext("api/v1/project/p/thing;x=2/", Optional.empty()), limit);
+        // Other resources keep their own counter
+        limiter.filter(createRequestContext("api/v1/project/p/other", Optional.empty()), limit, "127.0.0.1", "127.0.0.1");
+    }
+
+    @Test(timeout = 10_000L)
+    public void challengeKeyIsSharedAcrossPaths() {
+        Limit limit = createLimit(Optional.empty(), Optional.of(2), "talk");
+        limiter.filter(createRequestContext("convo/new/message", Optional.empty()), limit, "127.0.0.1", "127.0.0.1");
+        limiter.filter(createRequestContext("convo/New/message", Optional.empty()), limit, "127.0.0.1", "127.0.0.1");
+        assertChallenged(createRequestContext("convo/some-id/message", Optional.empty()), limit);
+    }
+
+    @Test(timeout = 10_000L)
+    public void talkMessagesShareOneChallengeCounter() throws Exception {
+        Limit limit = java.util.Arrays.stream(com.smotana.clearflask.web.resource.LlmResource.class.getMethods())
+                .filter(method -> method.getName().equals("messageCreateAdmin") && method.isAnnotationPresent(Limit.class))
+                .findAny().orElseThrow()
+                .getAnnotation(Limit.class);
+        for (int i = 0; i < limit.challengeAfter(); i++) {
+            limiter.challenge(createRequestContext("convo/" + i + "/message", Optional.empty()), limit, "127.0.0.1", "127.0.0.1");
+        }
+        assertChallenged(createRequestContext("convo/another/message", Optional.empty()), limit);
+    }
+
     private Limit createLimit(Optional<Integer> requiredPermitsOpt, Optional<Integer> challengeAfterOpt) {
+        return createLimit(requiredPermitsOpt, challengeAfterOpt, "");
+    }
+
+    private Limit createLimit(Optional<Integer> requiredPermitsOpt, Optional<Integer> challengeAfterOpt, String challengeKey) {
         return new Limit() {
             @Override
             public Class<? extends Annotation> annotationType() {
@@ -221,14 +255,26 @@ public class TieredWebLimiterTest extends AbstractTest {
             public int challengeAfter() {
                 return challengeAfterOpt.orElse(-1);
             }
+
+            @Override
+            public String challengeKey() {
+                return challengeKey;
+            }
         };
     }
 
     private ContainerRequestContext createRequestContext(Optional<String> solutionOpt) {
+        return createRequestContext("/path/to/resource", solutionOpt);
+    }
+
+    private ContainerRequestContext createRequestContext(String path, Optional<String> solutionOpt) {
         UriInfo uriInfo = Mockito.mock(UriInfo.class);
         Mockito.when(uriInfo
                         .getPath())
-                .thenReturn("/path/to/resource");
+                .thenReturn(path);
+        Mockito.when(uriInfo
+                        .getPathSegments())
+                .thenReturn(org.glassfish.jersey.uri.UriComponent.decodePath(path, true));
         ContainerRequestContext contextMock = Mockito.mock(ContainerRequestContext.class);
         Mockito.when(contextMock
                         .getHeaderString(TieredWebLimiter.SOLUTION_HEADER))

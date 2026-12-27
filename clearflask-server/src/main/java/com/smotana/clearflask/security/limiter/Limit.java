@@ -39,4 +39,10 @@ public @interface Limit {
      * Will be reset after a configured period of inactivity.
      */
     int challengeAfter() default -1;
+
+    /**
+     * Counts attempts under this name instead of the request path. Use when the caller can obtain or make up
+     * any number of paths for the same action, for example when an id in the path is created on demand.
+     */
+    String challengeKey() default "";
 }
