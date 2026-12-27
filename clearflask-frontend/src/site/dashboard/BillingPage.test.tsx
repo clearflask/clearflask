@@ -9,6 +9,7 @@ import { createStore } from 'redux';
 import * as Admin from '../../api/admin';
 import { Status } from '../../api/server';
 import ServerAdmin from '../../api/serverAdmin';
+import { tourSetGuideState } from '../../common/ClearFlaskTourProvider';
 import BillingPage from './BillingPage';
 
 jest.mock('../../api/server', () => ({
@@ -64,13 +65,16 @@ const render = (subscriptionStatus: Admin.SubscriptionStatus, billing: object = 
       },
     },
   };
+  const store = createStore((current: any = state, action: any) => action.type === 'set' ? action.state : current);
   act(() => {
     ReactDOM.render(
-      <Provider store={createStore(() => state)}>
+      <Provider store={store}>
         <MemoryRouter><BillingPage stripePromise={Promise.resolve(null)} /></MemoryRouter>
       </Provider>, container);
   });
+  return { state, set: (next: any) => act(() => { store.dispatch({ type: 'set', state: next }); }) };
 };
+const sleep = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 5)); });
 
 beforeEach(() => {
   mockIsSelfHostLike.mockReturnValue(false);
@@ -178,4 +182,37 @@ test('balance is only overdue if there is a payment issue', () => {
   expect(container.textContent).not.toContain('Overdue');
   render(Admin.SubscriptionStatus.ActivePaymentRetry, { accountReceivable: 16 });
   expect(container.textContent).toContain('Overdue:$16');
+});
+
+describe('billing cleared while the page is open', () => {
+  test('is loaded again once', async () => {
+    const { state, set } = render(Admin.SubscriptionStatus.NoPaymentMethod);
+    set({ account: { ...state.account, billing: {} } });
+    await sleep();
+    expect(dispatcher.accountBillingAdmin).toHaveBeenCalledTimes(1);
+  });
+  test('is left to an update that already loads it', async () => {
+    const { state, set } = render(Admin.SubscriptionStatus.Active);
+    set({ account: { ...state.account, billing: {} } });
+    set({ account: { ...state.account, billing: { status: Status.PENDING } } });
+    await sleep();
+    expect(dispatcher.accountBillingAdmin).not.toHaveBeenCalled();
+  });
+  test('is not loaded after signing out', async () => {
+    const { set } = render(Admin.SubscriptionStatus.Active);
+    set({ account: { account: {}, billing: {} } });
+    await sleep();
+    expect(dispatcher.accountBillingAdmin).not.toHaveBeenCalled();
+  });
+});
+
+test('payment guide is completed once a payment method is on file', () => {
+  (tourSetGuideState as jest.Mock).mockClear();
+  render(Admin.SubscriptionStatus.ActiveTrial);
+  expect(tourSetGuideState).not.toHaveBeenCalled();
+  const { state, set } = render(Admin.SubscriptionStatus.ActiveTrial);
+  const billing = { ...state.account.billing.billing, payment: { brand: 'visa', last4: '4242', expiryMonth: 1, expiryYear: 2030 } };
+  set({ account: { ...state.account, billing: { status: Status.FULFILLED, billing } } });
+  set({ account: { ...state.account, billing: { status: Status.FULFILLED, billing: { ...billing } } } });
+  expect((tourSetGuideState as jest.Mock).mock.calls.map(([guideId]) => guideId)).toEqual(['add-payment']);
 });

@@ -8,10 +8,23 @@ import ServerAdmin, { ReduxStateAdmin } from '../api/serverAdmin';
 import { ChangelogInstance } from './config/template/changelog';
 import { FeedbackInstance } from './config/template/feedback';
 import { RoadmapInstance } from './config/template/roadmap';
+import { TeammatePlanId } from './config/settings/UpgradeWrapper';
 import { TourDefinitionGuideState, TourProvider } from './tour';
+import { isSelfHostLike } from './util/detectEnv';
 
 const getGuideState = (guideId: string, account?: Admin.AccountAdmin): TourDefinitionGuideState => {
   return (account?.attrs?.[getGuideAttrId(guideId)] || TourDefinitionGuideState.Available) as TourDefinitionGuideState;
+}
+const getPaymentGuideState = (account?: Admin.AccountAdmin, hasPayment?: boolean): TourDefinitionGuideState => {
+  if (hasPayment) return TourDefinitionGuideState.Completed;
+  switch (account?.subscriptionStatus) {
+    case Admin.SubscriptionStatus.Active:
+    case Admin.SubscriptionStatus.ActivePaymentRetry:
+    case Admin.SubscriptionStatus.ActiveNoRenewal:
+      return TourDefinitionGuideState.Completed;
+    default:
+      return getGuideState('add-payment', account);
+  }
 }
 const getGuideAttrId = (guideId: string): string => {
   return `guide-state-${guideId}`;
@@ -38,6 +51,7 @@ const ClearFlaskTourProvider = (props: {
 }) => {
   const { t } = useTranslation('site');
   const account = useSelector<ReduxStateAdmin, Admin.AccountAdmin | undefined>(state => state.account.account.account, shallowEqual);
+  const hasPayment = useSelector<ReduxStateAdmin, boolean>(state => !!state.account.billing.billing?.payment);
   return (
     <TourProvider
       tour={{
@@ -245,11 +259,8 @@ const ClearFlaskTourProvider = (props: {
             },
             onComplete: { openPath: '/dashboard' },
           },
-          'add-payment': {
-            // TODO the state should really be taken from billing
-            // But at the moment it's not simple and this is good enough for now.
-            state: getGuideState('add-payment', account),
-            disableSkip: true,
+          ...(isSelfHostLike() || account?.basePlanId === TeammatePlanId ? {} : { 'add-payment': {
+            state: getPaymentGuideState(account, hasPayment),
             title: t('add-a-payment-card'),
             steps: {
               'review-plan': {
@@ -263,18 +274,9 @@ const ClearFlaskTourProvider = (props: {
                 scrollTo: true,
                 anchorId: 'settings-add-payment-open',
               },
-              'add-payment-popup': {
-                title: t('type-in-your-credit-card-information'),
-                anchorId: 'settings-add-payment-popup',
-              },
-              'payment-review': {
-                title: t('success'), description: t('thank-you-for-supporting-us'),
-                showButtonNext: true,
-                anchorId: 'settings-credit-card',
-              },
             },
             onComplete: { openPath: '/dashboard' },
-          },
+          } }),
         },
         groups: [
           { title: t('how-to-manage-feedback-roadmap-and-changelog'), guideIds: ['feedback-page', 'roadmap-page', 'changelog-page'] },
