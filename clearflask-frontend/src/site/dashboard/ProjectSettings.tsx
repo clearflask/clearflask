@@ -505,6 +505,8 @@ export const ProjectSettingsTeammatesList = (props: {
             remove their
             contributions nor any project users/mods they may have created and may still have access
             to.</DialogContentText>
+          <DialogContentText>If this project uses Single Sign-On or an API key, replace the secret key as well since your
+            teammate may still know it.</DialogContentText>
         </DialogContent>
         <DialogActions>
           <Button onClick={() => setConfirmDeleteTeammate(undefined)}

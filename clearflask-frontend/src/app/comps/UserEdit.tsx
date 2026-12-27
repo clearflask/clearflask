@@ -630,8 +630,8 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
                   <DialogTitle>Delete account?</DialogTitle>
                   <DialogContent>
                     <DialogContentText>{isMe
-                      ? 'By deleting your account, you will be signed out of your account and your account will be permanently deleted including all of your data.'
-                      : 'Are you sure you want to permanently delete this user?'}</DialogContentText>
+                      ? 'By deleting your account, you will be signed out of your account and your account will be permanently deleted along with your votes. Your posts and comments will remain without your name.'
+                      : 'Are you sure you want to permanently delete this user along with their votes? Their posts and comments will remain without their name.'}</DialogContentText>
                   </DialogContent>
                   <DialogActions>
                     <Button onClick={() => this.setState({ deleteDialogOpen: false })}>Cancel</Button>
