@@ -19,6 +19,7 @@ import com.smotana.clearflask.store.AccountStore;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.util.ServerSecret;
+import com.smotana.clearflask.web.util.ProjectAdminIds;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext.ExtendedPrincipal;
 import com.smotana.clearflask.web.security.Sanitizer;
@@ -128,7 +129,7 @@ public class AccountDeletionTest {
         }
         ServerSecret secret = mock(ServerSecret.class);
         when(secret.mac(any())).thenAnswer(call -> "id" + call.getArgument(0).hashCode());
-        inject(resource, "serverSecret", secret);
+        inject(resource, "projectAdminIds", new ProjectAdminIds(secret));
         inject(resource, "projectStore", projectStore);
         inject(resource, "accountStore", accounts);
         inject(resource, "userStore", mock(UserStore.class));

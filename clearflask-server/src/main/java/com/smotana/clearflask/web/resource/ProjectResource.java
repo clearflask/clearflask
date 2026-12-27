@@ -25,7 +25,6 @@ import com.google.inject.AbstractModule;
 import com.google.inject.Injector;
 import com.google.inject.Module;
 import com.google.inject.multibindings.Multibinder;
-import com.google.inject.name.Named;
 import com.google.inject.name.Names;
 import com.kik.config.ice.ConfigSystem;
 import com.kik.config.ice.annotations.DefaultValue;
@@ -66,7 +65,6 @@ import com.smotana.clearflask.util.JsonPathUtil;
 import com.smotana.clearflask.util.KeyedConcurrencyLimit;
 import com.smotana.clearflask.util.LogUtil;
 import com.smotana.clearflask.util.OutboundUrlGuard;
-import com.smotana.clearflask.util.ServerSecret;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.filter.ApiExceptionMapperFilter;
@@ -77,6 +75,7 @@ import com.smotana.clearflask.web.security.ProjectAccess;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext.ExtendedPrincipal;
 import com.smotana.clearflask.web.security.Role;
 import com.smotana.clearflask.web.security.UserBindUtil;
+import com.smotana.clearflask.web.util.ProjectAdminIds;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.csv.CSVFormat;
 import org.apache.commons.csv.CSVParser;
@@ -202,8 +201,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
     @Context
     private HttpHeaders headers;
     @Inject
-    @Named("cursor")
-    private ServerSecret serverSecret;
+    private ProjectAdminIds projectAdminIds;
     @Inject
     private OutboundUrlGuard outboundUrlGuard;
     @Inject
@@ -708,7 +706,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                 .map(accountId -> accountStore.getAccount(accountId, true))
                 .filter(Optional::isPresent)
                 .map(Optional::get)
-                .map(account -> account.toProjectAdmin(getProjectAdminId(projectId, account.getAccountId()), account.getAccountId().equals(project.getAccountId())
+                .map(account -> account.toProjectAdmin(projectAdminIds.get(projectId, account.getAccountId()), account.getAccountId().equals(project.getAccountId())
                         ? ProjectAdmin.RoleEnum.OWNER : ProjectAdmin.RoleEnum.ADMIN))
                 .collect(ImmutableList.toImmutableList());
         ImmutableList<InvitationAdmin> invitations = projectStore.getInvitations(projectId).stream()
@@ -726,7 +724,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
             Project project = projectStore.getProject(projectId, false)
                     .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
             String adminAccountId = Stream.concat(Stream.of(project.getAccountId()), project.getModel().getAdminsAccountIds().stream())
-                    .filter(id -> getProjectAdminId(projectId, id).equals(accountId))
+                    .filter(id -> projectAdminIds.get(projectId, id).equals(accountId))
                     .findAny()
                     .orElse(accountId);
             if (adminAccountId.equals(project.getAccountId())) {
@@ -737,11 +735,6 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         if (!Strings.isNullOrEmpty(invitationId)) {
             projectStore.revokeInvitation(projectId, invitationId);
         }
-    }
-
-    /** Identifies an admin to the other admins, as an account id is also the license key of that account. */
-    private String getProjectAdminId(String projectId, String accountId) {
-        return serverSecret.mac("project-admin/" + projectId + "/" + accountId);
     }
 
     /** Ends all access a teammate has to the project, both through the dashboard and the portal. */
