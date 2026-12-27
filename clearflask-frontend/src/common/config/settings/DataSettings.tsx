@@ -135,6 +135,7 @@ class DataSettings extends Component<Props & ConnectProps & WithStyles<typeof st
           description={(
             <>
               Import posts into this project from another provider by uploading a Comma-Separated Value (CSV) file and then choose a mapping of your columns.
+              A file can be up to 10MB with at most 10,000 posts. Titles are limited to 100 characters and descriptions to 10,000 characters.
               <p>
                 <Button
                   onClick={e => downloadBlobFile('clearflask-import-template.csv',
@@ -383,7 +384,7 @@ class DataSettings extends Component<Props & ConnectProps & WithStyles<typeof st
           )}
         />
         <Section title='Export data'
-          description="Export this project's data in a CSV format. Useful if you'd like to analyze your data yourself or move to another provider."
+          description="Export this project's data in a CSV format. Useful if you'd like to analyze your data yourself or move to another provider. Text that a spreadsheet would run as a formula is prefixed with an apostrophe."
           preview={(
             <>
               <div className={this.props.classes.exportCheckboxes}>
