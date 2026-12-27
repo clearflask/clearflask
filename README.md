@@ -347,8 +347,13 @@ precedence over values in the file. This is useful on platforms without persiste
 | `CLEARFLASK_EXTRA_PROPS` | Newline-separated `full.property.key=value` lines for any other setting |
 
 The `clearflask-connect` container supports: `CLEARFLASK_CONNECT_TOKEN`, `CLEARFLASK_DOMAIN`,
-`CLEARFLASK_API_BASE_PATH`, `CLEARFLASK_LISTEN_PORT`, `CLEARFLASK_DISABLE_AUTO_FETCH_CERTIFICATE`
-and `CLEARFLASK_FORCE_REDIRECT_HTTPS`, overriding `connect.config.json`.
+`CLEARFLASK_API_BASE_PATH`, `CLEARFLASK_LISTEN_PORT`, `CLEARFLASK_DISABLE_AUTO_FETCH_CERTIFICATE`,
+`CLEARFLASK_FORCE_REDIRECT_HTTPS` and `CLEARFLASK_TRUST_FORWARDED_HOST`, overriding `connect.config.json`.
+
+Connect serves the project named by the `Host` header, so a reverse proxy should pass it through unchanged. If yours
+replaces it and sends the original in `X-Forwarded-Host`, set `CLEARFLASK_TRUST_FORWARDED_HOST=true`. When unset, the
+forwarded header is only used with the HTTPS redirect enabled and a `Host` outside of your `CLEARFLASK_DOMAIN`. If you
+serve custom domains through a CDN or another shared cache, set it to `false`.
 
 #### Email
 

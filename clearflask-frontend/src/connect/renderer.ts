@@ -9,11 +9,11 @@ import he from 'he';
 import { i18n, Resource } from 'i18next';
 import path from 'path';
 import { resetServerContext } from 'react-beautiful-dnd';
-import { StaticRouterContext } from 'react-router';
 import { htmlDataCreate } from '../common/util/htmlData';
-import { StoresState, StoresStateSerializable } from '../common/windowIso';
+import { SsrRequestContext, StoresState, StoresStateSerializable } from '../common/windowIso';
 import { renderIndexSsr } from '../index-ssr';
 import connectConfig from './config';
+import { getHostname } from './requestUtil';
 
 export interface RenderResult {
   faviconUrl?: string;
@@ -91,8 +91,9 @@ var rendersInFlight = 0;
 
 export default function render(): Handler {
   return async (req, res, next) => {
+    const hostname = getHostname(req.headers);
     if (rendersInFlight >= MAX_CONCURRENT_RENDERS) {
-      console.warn(`Render capacity exceeded (${rendersInFlight} in flight), falling back to CSR for ${req.hostname}${req.path}`);
+      console.warn(`Render capacity exceeded (${rendersInFlight} in flight), falling back to CSR for ${hostname}${req.path}`);
       res.status(503);
       res.header('Cache-Control', 'public, max-age=10');
       res.header('Retry-After', '2');
@@ -101,10 +102,10 @@ export default function render(): Handler {
     }
     rendersInFlight++;
     try {
-      const staticRouterContext: StaticRouterContext = {};
+      const staticRouterContext: SsrRequestContext['staticRouterContext'] = {};
       const storesState: StoresState = {};
       const port = req.app.settings.port;
-      const requestedUrl = `${req.protocol}://${req.hostname}${(!port || port == 80 || port == 443) ? '' : (':' + port)}${req.path}`;
+      const requestedUrl = `${req.protocol}://${hostname || 'localhost'}${(!port || port == 80 || port == 443) ? '' : (':' + port)}${req.path}`;
       const awaitPromises: Array<Promise<any>> = [];
 
       // From i18next-http-middleware
@@ -168,6 +169,7 @@ export default function render(): Handler {
       }, 10000));
       await Promise.race([timeoutPromise, renderPromise]);
       isFinished = true;
+      res.locals.projectNotFound = !!staticRouterContext.projectNotFound;
 
       if (!renderResult) {
         // Timeout with no render finished, fallback to client-side rendering
@@ -182,6 +184,7 @@ export default function render(): Handler {
       if (staticRouterContext.url) {
         res.writeHead(staticRouterContext.statusCode || 302, {
           Location: staticRouterContext.url,
+          'Cache-Control': 'no-store',
         });
         res.end();
         return;
