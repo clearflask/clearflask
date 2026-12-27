@@ -148,13 +148,13 @@ function drip(port: number, path: string, start: string = '', headers: string = 
     const slowFiles = [UPLOAD, IMPORT].map(path => drip(port, path, 'a'.repeat(5000), '', 400000));
     await sleep(250);
     [...slow, ...slowFiles].forEach(s => assert.strictEqual(s.closed, false));
-    await sleep(400);
+    await sleep(550);
     slow.forEach(s => {
       assert.ok(s.response.startsWith('HTTP/1.1 408'), s.response);
       assert.strictEqual(s.closed, true);
     });
     slowFiles.forEach(s => assert.strictEqual(s.closed, false));
-    await sleep(1200);
+    await sleep(1100);
     slowFiles.forEach(s => {
       assert.ok(s.response.startsWith('HTTP/1.1 408'), s.response);
       assert.strictEqual(s.closed, true);

@@ -165,15 +165,20 @@ export function createRequestBodyReceiver(overrides: Partial<RequestBodyLimits> 
     const refuse = (status: number, userFacingMessage: string) => {
       stopReceiving();
       release();
-      // An answer does not end the request while its body is still arriving.
-      // Leave the client a moment to read the answer before hanging up.
-      if (!req.complete) {
-        const hangUp = setTimeout(() => !req.complete && req.destroy(), limits.refusedTimeoutMs);
-        req.once('close', () => clearTimeout(hangUp));
+      const answer = Buffer.from(JSON.stringify({ userFacingMessage }));
+      res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': answer.length });
+      if (req.complete) {
+        res.end(answer);
+        return;
       }
+      // Closing the connection while the body is still arriving can discard the
+      // answer before the client reads it, and ending the response may close
+      // it. Leave the client a moment, but no longer than that.
+      res.write(answer);
+      const hangUp = setTimeout(() => req.destroy(), limits.refusedTimeoutMs);
+      res.once('close', () => clearTimeout(hangUp));
+      req.once('end', () => res.end());
       req.resume();
-      res.writeHead(status, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ userFacingMessage }));
     };
 
     const writeToFile = (chunk: Buffer) => {
@@ -271,7 +276,6 @@ export function createRequestBodyReceiver(overrides: Partial<RequestBodyLimits> 
       return;
     }
     timer = setTimeout(() => {
-      res.once('finish', () => req.destroy());
       refuse(408, 'Request took too long to send, please try again');
     }, isFile ? limits.fileTimeoutMs : limits.timeoutMs);
     res.once('close', onClose);
