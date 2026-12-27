@@ -71,7 +71,7 @@ export default function EmailVerificationPage() {
 
   const cooldown = Math.max(0, Math.ceil((account?.emailVerificationResendAfter || 0) - now / 1000));
   const wrongAccount = !!account && !!token && token.split(':')[0] !== account.accountId;
-  const verified = !!account?.emailVerified;
+  const verified = !!account?.emailVerified && !wrongAccount;
   const resend = async () => {
     if (inFlight.current) return;
     inFlight.current = true;
@@ -94,6 +94,11 @@ export default function EmailVerificationPage() {
     } catch (_) { setError('This link is invalid or expired. You can request a fresh verification email below.'); }
     finally { inFlight.current = false; setBusy(false); }
   };
+  const signOut = async () => {
+    await (await ServerAdmin.get().dispatchAdmin()).accountLogoutAdmin();
+    history.push('/login', { ADMIN_LOGIN_REDIRECT_TO: '/verify-email' });
+    ServerAdmin.get().reloadForAccountChange();
+  };
   const continueTo = invitationId ? `/invitation/${encodeURIComponent(invitationId)}` : '/dashboard';
 
   return <div className={classes.page}>
@@ -101,16 +106,17 @@ export default function EmailVerificationPage() {
       <Typography variant="h5" className={classes.brand}>ClearFlask</Typography>
       <Paper elevation={1} className={classes.card}>
         {verified ? <CheckCircleOutline className={`${classes.icon} ${classes.success}`} /> : <EmailOutlined className={classes.icon} />}
-        <Typography variant="h4" gutterBottom>{verified ? 'Email verified' : 'Verify your email'}</Typography>
+        <Typography variant="h4" gutterBottom>{verified ? 'Email verified' : wrongAccount ? 'This link is for another account' : 'Verify your email'}</Typography>
         <Typography color="textSecondary">
           {verified ? 'Your email address is confirmed. You’re ready to continue.'
+            : wrongAccount ? 'You are signed in to a different account:'
             : account ? 'Confirm your email address to protect your ClearFlask admin account.'
               : 'Sign in to the account that requested this verification email.'}
         </Typography>
         {account && <Typography className={classes.address}>{account.email}</Typography>}
         {status === Status.PENDING && <CircularProgress size={24} />}
         {error && <Alert severity="error">{error}</Alert>}
-        {wrongAccount && <Alert severity="warning">This link belongs to another account. Sign out, then sign in to the account that requested it.</Alert>}
+        {wrongAccount && <Alert severity="warning">This link belongs to another account. Sign out, then sign in to the account that requested it to verify its email address.</Alert>}
         {!verified && account && !wrongAccount && <Alert severity={account.emailVerificationSent || sent ? 'info' : 'warning'}>
           {sent ? 'A fresh verification email is on its way. Check your inbox and spam folder.'
             : token ? 'You’re signed in. Confirm below to verify this email address.'
@@ -119,17 +125,16 @@ export default function EmailVerificationPage() {
         </Alert>}
         <div className={classes.actions}>
           {verified ? <Button variant="contained" color="primary" component={Link} to={continueTo}>Continue{invitationId ? ' to invitation' : ' to ClearFlask'}</Button>
-            : account ? <>
+            : wrongAccount && account?.emailVerified ? <>
+              <Button variant="contained" color="primary" disabled={busy} onClick={signOut}>Sign out and continue</Button>
+              <Button component={Link} to={continueTo}>Stay signed in</Button>
+            </> : account ? <>
               {!!token && !wrongAccount && <Button variant="contained" color="primary" disabled={busy} onClick={confirm}>Verify email address</Button>}
               <Button variant={token ? 'outlined' : 'contained'} color="primary" disabled={busy || cooldown > 0} onClick={resend}>
                 {busy ? 'Please wait…' : cooldown > 0 ? `Resend available in ${cooldown}s` : account.emailVerificationSent || sent ? 'Resend verification email' : 'Send verification email'}
               </Button>
               {!account.emailVerificationRequired && !invitationId && <Button component={Link} to="/dashboard">Continue without verifying</Button>}
-              <Button disabled={busy} onClick={async () => {
-                await (await ServerAdmin.get().dispatchAdmin()).accountLogoutAdmin();
-                history.push('/login', { ADMIN_LOGIN_REDIRECT_TO: '/verify-email' });
-                ServerAdmin.get().reloadForAccountChange();
-              }}>Sign out</Button>
+              <Button disabled={busy} onClick={signOut}>Sign out</Button>
             </> : <Button variant="contained" color="primary" component={Link} to={{ pathname: '/login', state: { ADMIN_LOGIN_REDIRECT_TO: '/verify-email' } }}>Sign in to continue</Button>}
         </div>
         <Typography variant="body2" className={classes.note}>
