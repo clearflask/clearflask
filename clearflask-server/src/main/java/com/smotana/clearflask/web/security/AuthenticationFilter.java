@@ -3,6 +3,7 @@
 package com.smotana.clearflask.web.security;
 
 import com.google.common.base.Strings;
+import com.google.common.base.Suppliers;
 import com.google.inject.AbstractModule;
 import com.google.inject.Module;
 import com.kik.config.ice.ConfigSystem;
@@ -14,6 +15,7 @@ import com.smotana.clearflask.store.*;
 import com.smotana.clearflask.store.AccountStore.Account;
 import com.smotana.clearflask.store.AccountStore.AccountSession;
 import com.smotana.clearflask.store.ProjectStore.Project;
+import com.smotana.clearflask.store.UserStore.UserModel;
 import com.smotana.clearflask.store.UserStore.UserSession;
 import com.smotana.clearflask.util.IpUtil;
 import com.smotana.clearflask.web.resource.AccountResource;
@@ -33,6 +35,7 @@ import javax.ws.rs.ext.Provider;
 import java.io.IOException;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 @Slf4j
@@ -135,6 +138,10 @@ public class AuthenticationFilter implements ContainerRequestFilter {
                                 .map(Project::getProjectId)))
                 .flatMap(projectId -> authenticateUser(projectId, requestContext));
 
+        // Sessions can outlive their user, several roles are checked per request
+        Supplier<Optional<UserModel>> sessionUser = Suppliers.memoize(() -> authenticatedUserSessionOpt
+                .flatMap(session -> userStore.getUser(session.getProjectId(), session.getUserId())));
+
         return ExtendedSecurityContext.create(
                 IpUtil.getRemoteIp(request, env),
                 authenticatedAccountIdOpt,
@@ -142,7 +149,7 @@ public class AuthenticationFilter implements ContainerRequestFilter {
                 authenticatedUserSessionOpt,
                 accountSessionOpt,
                 superAccountSessionOpt,
-                role -> hasRole(role, authenticatedAccountIdOpt, authenticatedSuperAccountIdOpt, authenticatedUserSessionOpt, requestContext),
+                role -> hasRole(role, authenticatedAccountIdOpt, authenticatedSuperAccountIdOpt, authenticatedUserSessionOpt, sessionUser, requestContext),
                 requestContext);
     }
 
@@ -195,9 +202,9 @@ public class AuthenticationFilter implements ContainerRequestFilter {
         return userStore.getSession(sessionId);
     }
 
-    private boolean hasRole(String role, Optional<String> authenticatedAccountIdOpt, Optional<String> authenticatedSuperAccountIdOpt, Optional<UserSession> authenticatedUserSessionOpt, ContainerRequestContext requestContext) {
+    private boolean hasRole(String role, Optional<String> authenticatedAccountIdOpt, Optional<String> authenticatedSuperAccountIdOpt, Optional<UserSession> authenticatedUserSessionOpt, Supplier<Optional<UserModel>> sessionUser, ContainerRequestContext requestContext) {
 
-        boolean hasRole = hasRoleInternal(role, authenticatedAccountIdOpt, authenticatedSuperAccountIdOpt, authenticatedUserSessionOpt, requestContext);
+        boolean hasRole = hasRoleInternal(role, authenticatedAccountIdOpt, authenticatedSuperAccountIdOpt, authenticatedUserSessionOpt, sessionUser, requestContext);
         if (hasRole) {
             log.debug("User does have role {}", role);
         } else {
@@ -206,7 +213,7 @@ public class AuthenticationFilter implements ContainerRequestFilter {
         return hasRole;
     }
 
-    private boolean hasRoleInternal(String role, Optional<String> authenticatedAccountIdOpt, Optional<String> authenticatedSuperAccountIdOpt, Optional<UserSession> authenticatedUserSessionOpt, ContainerRequestContext requestContext) {
+    private boolean hasRoleInternal(String role, Optional<String> authenticatedAccountIdOpt, Optional<String> authenticatedSuperAccountIdOpt, Optional<UserSession> authenticatedUserSessionOpt, Supplier<Optional<UserModel>> sessionUser, ContainerRequestContext requestContext) {
         Optional<String> pathParamProjectIdOpt = getPathParameter(requestContext, "projectId");
 
         log.trace("hasRole role {} accountId {} superAccountIdOpt {} userIdOpt {} userProjectIdOpt {} projectIdParam {}",
@@ -320,21 +327,18 @@ public class AuthenticationFilter implements ContainerRequestFilter {
                             role, requestContext.getUriInfo().getRequestUri());
                     return false;
                 }
-                if (authenticatedUserSessionOpt.isPresent() && authenticatedUserSessionOpt.get().getProjectId().equals(pathParamProjectIdOpt.get())) {
-                    return true;
-                }
                 projectOpt = projectStore.getProject(pathParamProjectIdOpt.get(), true);
-                if (!projectOpt.isPresent()) {
-                    log.trace("Role {} missing project", role);
-                    return false;
-                }
-                Onboarding.VisibilityEnum visibility = projectOpt.get()
+                if (projectOpt.isPresent() && Onboarding.VisibilityEnum.PUBLIC.equals(projectOpt.get()
                         .getVersionedConfigAdmin()
                         .getConfig()
                         .getUsers()
                         .getOnboarding()
-                        .getVisibility();
-                return Onboarding.VisibilityEnum.PUBLIC.equals(visibility);
+                        .getVisibility())) {
+                    return true;
+                }
+                return authenticatedUserSessionOpt.isPresent()
+                        && authenticatedUserSessionOpt.get().getProjectId().equals(pathParamProjectIdOpt.get())
+                        && sessionUser.get().isPresent();
             case Role.PROJECT_MODERATOR:
             case Role.PROJECT_MODERATOR_ACTIVE:
                 if (!authenticatedUserSessionOpt.isPresent()) {
@@ -353,7 +357,7 @@ public class AuthenticationFilter implements ContainerRequestFilter {
                 // Check the user record rather than the isMod snapshot taken when the session was created: a
                 // demoted moderator or removed teammate would otherwise keep moderator rights for the life of the
                 // session (up to 300 days, auto-renewed).
-                boolean isMod = userStore.getUser(authenticatedUserSessionOpt.get().getProjectId(), authenticatedUserSessionOpt.get().getUserId())
+                boolean isMod = sessionUser.get()
                         .map(UserStore.UserModel::getIsMod)
                         .orElse(Boolean.FALSE) == Boolean.TRUE;
                 if (!isMod) {
@@ -380,7 +384,8 @@ public class AuthenticationFilter implements ContainerRequestFilter {
                 return true;
             case Role.PROJECT_USER:
                 return authenticatedUserSessionOpt.isPresent() && pathParamProjectIdOpt.isPresent()
-                        && authenticatedUserSessionOpt.get().getProjectId().equals(pathParamProjectIdOpt.get());
+                        && authenticatedUserSessionOpt.get().getProjectId().equals(pathParamProjectIdOpt.get())
+                        && sessionUser.get().isPresent();
             case Role.IDEA_OWNER:
                 pathParamIdeaIdOpt = getPathParameter(requestContext, "ideaId");
                 if (!authenticatedUserSessionOpt.isPresent() || !pathParamIdeaIdOpt.isPresent()) {
@@ -388,7 +393,7 @@ public class AuthenticationFilter implements ContainerRequestFilter {
                     return false;
                 }
                 Optional<IdeaStore.IdeaModel> idea = ideaStore.getIdea(authenticatedUserSessionOpt.get().getProjectId(), pathParamIdeaIdOpt.get());
-                return idea.isPresent() && idea.get().getAuthorUserId().equals(authenticatedUserSessionOpt.get().getUserId());
+                return idea.isPresent() && sessionUser.get().isPresent() && idea.get().getAuthorUserId().equals(authenticatedUserSessionOpt.get().getUserId());
             case Role.COMMENT_OWNER:
                 pathParamIdeaIdOpt = getPathParameter(requestContext, "ideaId");
                 pathParamCommentIdOpt = getPathParameter(requestContext, "commentId");
@@ -405,7 +410,7 @@ public class AuthenticationFilter implements ContainerRequestFilter {
                     return false;
                 }
                 Optional<CommentStore.CommentModel> comment = commentStore.getComment(authenticatedUserSessionOpt.get().getProjectId(), pathParamIdeaIdOpt.get(), pathParamCommentIdOpt.get());
-                return comment.isPresent() && comment.get().getAuthorUserId().equals(authenticatedUserSessionOpt.get().getUserId());
+                return comment.isPresent() && sessionUser.get().isPresent() && comment.get().getAuthorUserId().equals(authenticatedUserSessionOpt.get().getUserId());
             default:
                 log.warn("Unknown role {}", role);
                 return false;
