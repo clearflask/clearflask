@@ -915,6 +915,26 @@ public class UserEmailLinkTest extends AbstractTest {
         assertEquals(Optional.empty(), store.revokeUnprovenAccess(sso("guid", "sso@example.com", null).get()));
     }
 
+    /** Whoever signed in through such a provider may have used an email of someone else */
+    @Test(timeout = 20_000L)
+    public void confirmingEmailEndsSignInThroughProviderThatDoesNotVerifyIt() {
+        mockSources(false, 1);
+        UserModel member = oauth("graph.microsoft.com", "member", EMAIL, false);
+        store.confirmEmail(member, EMAIL);
+        for (int i = 0; i < 2; i++) {
+            ApiException ex = assertThrows(ApiException.class, () -> oauth("graph.microsoft.com", "member", EMAIL, false));
+            assertEquals(Response.Status.CONFLICT, ex.getStatus());
+            assertTrue(ex.getMessage(), ex.getMessage().contains("sign in using your email instead"));
+        }
+        // The user is kept and signs in by email from then on
+        assertTrue(reload(member).hasProvenEmail());
+        assertFalse(reload(member).hasSingleSignOn());
+
+        // A provider that verifies the email links again
+        assertEquals(member.getUserId(), oauth("api.github.com", "member", EMAIL, true).getUserId());
+        assertEquals(member.getUserId(), oauth("api.github.com", "member", EMAIL, false).getUserId());
+    }
+
     @Test(timeout = 20_000L)
     public void importMatchesModeratorOnlyIfAllowed() {
         UserModel moderator = createUser(true);

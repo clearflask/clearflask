@@ -2258,7 +2258,8 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
 
     /**
      * Whoever holds the identity that created the user could otherwise sign in again. A legitimate one links again by
-     * email.
+     * email if its source vouches for the email. Otherwise it cannot be told apart and the owner has to keep signing in
+     * by email.
      */
     private List<TransactWriteItem> revokeUnprovenIdentity(UserModel user, Optional<String> guidToKeepOpt) {
         String ssoGuid = user.getSsoGuid();
