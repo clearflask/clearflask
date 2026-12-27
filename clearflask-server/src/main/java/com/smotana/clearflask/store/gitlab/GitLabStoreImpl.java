@@ -604,6 +604,15 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
     }
 
     private Optional<GitLabAuthorization> getAccountAuthorizationForProject(String accountId, String instanceUrl, long projectId) {
+        // Authorizations are stored under the configured spelling of the URL, settings hold what the admin has typed
+        String configuredInstanceUrl = resolveInstanceUrl(null);
+        return getStoredAuthorizationForProject(accountId, instanceUrl, projectId)
+                .or(() -> !configuredInstanceUrl.equals(instanceUrl) && isSameInstance(configuredInstanceUrl, instanceUrl)
+                        ? getStoredAuthorizationForProject(accountId, configuredInstanceUrl, projectId)
+                        : Optional.empty());
+    }
+
+    private Optional<GitLabAuthorization> getStoredAuthorizationForProject(String accountId, String instanceUrl, long projectId) {
         return Optional.ofNullable(gitLabAuthorizationSchema.fromItem(gitLabAuthorizationSchema.table().getItem(new GetItemSpec()
                         .withPrimaryKey(gitLabAuthorizationSchema.primaryKey(Map.of(
                                 "accountId", accountId,
@@ -715,7 +724,10 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                                 : GitLabStatusSync::getClosedStatus);
                 if (switchToStatusOpt.isPresent()) {
                     Optional<IdeaModel> ideaOpt = ideaStore.getIdea(project.getProjectId(), ideaId);
-                    if (ideaOpt.isPresent() && !switchToStatusOpt.get().equals(ideaOpt.get().getStatusId())) {
+                    if (ideaOpt.isPresent()
+                            && !switchToStatusOpt.get().equals(ideaOpt.get().getStatusId())
+                            // Post may be in another category than the one configured now
+                            && project.getStatus(ideaOpt.get().getCategoryId(), switchToStatusOpt.get()).isPresent()) {
                         return Optional.of(ideaStore.updateIdea(project.getProjectId(), ideaId, IdeaUpdateAdmin.builder()
                                 .statusId(switchToStatusOpt.get())
                                 .build(), Optional.empty()));
@@ -1188,13 +1200,29 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                 || trusted.getUserInfo() != null || trusted.getRawQuery() != null || trusted.getRawFragment() != null
                 || !"https".equalsIgnoreCase(candidate.getScheme()) || candidate.getHost() == null
                 || candidate.getUserInfo() != null || candidate.getRawQuery() != null || candidate.getRawFragment() != null
-                || !trusted.getHost().equalsIgnoreCase(candidate.getHost())
-                || (trusted.getPort() == -1 ? 443 : trusted.getPort()) != (candidate.getPort() == -1 ? 443 : candidate.getPort())
-                || !trusted.getRawPath().equals(candidate.getRawPath())) {
+                || !isSameInstance(configured, requested)) {
             throw new ApiException(Response.Status.BAD_REQUEST, "GitLab instance does not match the configured OAuth provider");
         }
         outboundUrlGuard.validateAndResolve(configured, "GitLab OAuth provider");
         return configured;
+    }
+
+    /** Whether two resolved URLs only differ in spelling, such as letter case of the host or an explicit default port. */
+    private boolean isSameInstance(String instanceUrl, String otherInstanceUrl) {
+        try {
+            URI uri = URI.create(instanceUrl);
+            URI other = URI.create(otherInstanceUrl);
+            return uri.getScheme() != null && uri.getScheme().equalsIgnoreCase(other.getScheme())
+                    && uri.getHost() != null && uri.getHost().equalsIgnoreCase(other.getHost())
+                    && getEffectivePort(uri) == getEffectivePort(other)
+                    && uri.getRawPath().equals(other.getRawPath());
+        } catch (IllegalArgumentException ex) {
+            return false;
+        }
+    }
+
+    private int getEffectivePort(URI uri) {
+        return uri.getPort() != -1 ? uri.getPort() : ("https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80);
     }
 
     private <T> ListenableFuture<T> submit(Callable<T> task) {

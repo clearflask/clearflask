@@ -8,10 +8,12 @@ import com.google.inject.Inject;
 import com.kik.config.ice.ConfigSystem;
 import com.smotana.clearflask.api.model.CommentUpdate;
 import com.smotana.clearflask.api.model.ConfigAdmin;
+import com.smotana.clearflask.api.model.IdeaStatus;
 import com.smotana.clearflask.api.model.IdeaUpdate;
 import com.smotana.clearflask.api.model.IdeaUpdateAdmin;
 import com.smotana.clearflask.api.model.IdeaVisibility;
 import com.smotana.clearflask.api.model.Jira;
+import com.smotana.clearflask.api.model.JiraStatusSync;
 import com.smotana.clearflask.api.model.VersionedConfigAdmin;
 import com.smotana.clearflask.billing.Billing;
 import com.smotana.clearflask.core.push.NotificationService;
@@ -47,6 +49,7 @@ import org.mockito.ArgumentCaptor;
 import javax.servlet.http.HttpServletRequest;
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
@@ -391,6 +394,27 @@ public class JiraStoreTest extends AbstractTest {
         when(client.getProjects()).thenReturn(ImmutableList.of());
         when(jiraClientProvider.getClient(CLOUD_ID, "access")).thenReturn(new JiraClient(client, () -> true));
         store.getProjectsForUser("account", "code");
+    }
+
+    @Test(timeout = 20_000L)
+    public void statusOfAnotherCategoryIsIgnored() throws Exception {
+        authorize();
+        when(client.getIssueInfo("CF-1")).thenReturn(VISIBLE);
+        ConfigAdmin config = project.getVersionedConfigAdmin().getConfig();
+        config = config.toBuilder().jira(config.getJira().toBuilder().statusSync(JiraStatusSync.builder()
+                .statusMap(Map.of("mapped", "Done")).defaultCfStatusId("default").build()).build()).build();
+        when(project.getVersionedConfigAdmin()).thenReturn(new VersionedConfigAdmin(config, "v"));
+        when(ideaStore.getIdea(PROJECT_ID, IDEA_ID)).thenReturn(Optional.of(MockModelUtil.getRandomIdea().toBuilder()
+                .projectId(PROJECT_ID).ideaId(IDEA_ID).visibility(null).categoryId("previous").title("title").build()));
+        String event = "{\"webhookEvent\":\"jira:issue_updated\",\"issue\":{\"id\":\"1\",\"key\":\"CF-1\",\"fields\":{\"summary\":\"title\""
+                + ",\"reporter\":{\"accountId\":\"a\",\"displayName\":\"name\"},\"status\":{\"name\":\"Done\"}}}}";
+
+        send(event);
+        verify(ideaStore, never()).updateIdea(anyString(), anyString(), any(IdeaUpdate.class));
+
+        when(project.getStatus("previous", "mapped")).thenReturn(Optional.of(mock(IdeaStatus.class)));
+        send(event);
+        verify(ideaStore).updateIdea(anyString(), anyString(), any(IdeaUpdate.class));
     }
 
     private void post(IdeaVisibility visibility) {

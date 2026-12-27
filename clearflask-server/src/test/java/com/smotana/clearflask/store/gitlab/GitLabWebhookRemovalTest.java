@@ -67,6 +67,7 @@ public class GitLabWebhookRemovalTest extends AbstractTest {
 
         authorizationSchema = singleTable.parseTableSchema(GitLabAuthorization.class);
         inject("configApp", appConfig);
+        setConfiguredInstance("https://gitlab.com");
         inject("projectStore", projects);
         inject("gitLabAuthorizationSchema", authorizationSchema);
 
@@ -108,11 +109,23 @@ public class GitLabWebhookRemovalTest extends AbstractTest {
 
     @Test(timeout = 30_000L)
     public void missingInstanceIsTheConfiguredOne() throws Exception {
-        GitLabStoreImpl.Config config = mock(GitLabStoreImpl.Config.class);
-        when(config.oauthInstanceUrl()).thenReturn(gitLabUrl + "/");
-        inject("config", config);
+        setConfiguredInstance(gitLabUrl + "/");
         authorize("owner");
         store.removeIntegrationWebhook("project", null, 3L);
+        assertEquals(List.of("/api/v4/projects/3/hooks/7"), deletedPaths);
+    }
+
+    @Test(timeout = 30_000L)
+    public void authorizationIsFoundForAnotherSpellingOfInstance() throws Exception {
+        gitLabUrl = "http://localhost:" + gitLab.getAddress().getPort();
+        authorize("owner");
+        store.removeIntegrationWebhook("project", gitLabUrl.replace("localhost", "LocalHost"), 3L);
+        assertEquals(List.of(), deletedPaths);
+
+        setConfiguredInstance(gitLabUrl);
+        store.removeIntegrationWebhook("project", gitLabUrl + "/other", 3L);
+        assertEquals(List.of(), deletedPaths);
+        store.removeIntegrationWebhook("project", gitLabUrl.replace("localhost", "LocalHost"), 3L);
         assertEquals(List.of("/api/v4/projects/3/hooks/7"), deletedPaths);
     }
 
@@ -121,6 +134,12 @@ public class GitLabWebhookRemovalTest extends AbstractTest {
         authorize("stranger");
         store.removeIntegrationWebhook("project", gitLabUrl, 3L);
         assertEquals(List.of(), deletedPaths);
+    }
+
+    private void setConfiguredInstance(String instanceUrl) throws Exception {
+        GitLabStoreImpl.Config config = mock(GitLabStoreImpl.Config.class);
+        when(config.oauthInstanceUrl()).thenReturn(instanceUrl);
+        inject("config", config);
     }
 
     private Object webhookUrl() throws Exception {

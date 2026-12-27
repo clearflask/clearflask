@@ -780,12 +780,15 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
 
                 // Create reverse map (Jira status name → CF status ID)
                 Map<String, String> reversedMap = jiraConfig.getStatusSync().getStatusMap().entrySet().stream()
+                        // Post may be in another category than the one configured now
+                        .filter(entry -> project.getStatus(idea.getCategoryId(), entry.getKey()).isPresent())
                         .collect(ImmutableMap.toImmutableMap(Map.Entry::getValue, Map.Entry::getKey, (v1, v2) -> v1));
 
                 String mappedCfStatusId = reversedMap.get(event.getStatus());
 
                 // Fall back to default if no mapping found
-                if (mappedCfStatusId == null && jiraConfig.getStatusSync().getDefaultCfStatusId() != null) {
+                if (mappedCfStatusId == null && jiraConfig.getStatusSync().getDefaultCfStatusId() != null
+                        && project.getStatus(idea.getCategoryId(), jiraConfig.getStatusSync().getDefaultCfStatusId()).isPresent()) {
                     mappedCfStatusId = jiraConfig.getStatusSync().getDefaultCfStatusId();
                 }
 

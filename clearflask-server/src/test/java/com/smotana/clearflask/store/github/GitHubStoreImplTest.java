@@ -10,6 +10,7 @@ import com.smotana.clearflask.api.model.AvailableRepo;
 import com.smotana.clearflask.api.model.Category;
 import com.smotana.clearflask.api.model.GitHubStatusSync;
 import com.smotana.clearflask.api.model.IdeaStatus;
+import com.smotana.clearflask.api.model.IdeaUpdateAdmin;
 import com.smotana.clearflask.api.model.IdeaVisibility;
 import com.smotana.clearflask.billing.Billing;
 import com.smotana.clearflask.store.CommentStore;
@@ -205,6 +206,25 @@ public class GitHubStoreImplTest {
         when(ideaStore.isImportedIdeaDeleted(PROJECT_ID, POST_ID)).thenReturn(false);
         openedEvent();
         verify(ideaStore).createIdeaAndUpvote(any());
+    }
+
+    @Test
+    public void closedIssueOnlySetsStatusOfPostCategory() throws Exception {
+        GitHubStatusSync statusSync = mock(GitHubStatusSync.class);
+        when(statusSync.getClosedStatus()).thenReturn("closed");
+        when(statusSync.getOpenStatus()).thenReturn("open");
+        when(integration.getStatusSync()).thenReturn(statusSync);
+        when(project.getStatus("current", "closed")).thenReturn(Optional.of(mock(IdeaStatus.class)));
+        when(ideaStore.updateIdea(any(), any(), any(IdeaUpdateAdmin.class), any())).thenReturn(new IdeaStore.IdeaAndIndexingFuture(post(null), Futures.immediateFuture(null)));
+
+        when(ideaStore.getIdea(PROJECT_ID, POST_ID)).thenReturn(Optional.of(post(null).toBuilder().categoryId("previous").build()));
+        issueEvent("closed");
+        issueEvent("reopened");
+        verify(ideaStore, never()).updateIdea(any(), any(), any(IdeaUpdateAdmin.class), any());
+
+        when(ideaStore.getIdea(PROJECT_ID, POST_ID)).thenReturn(Optional.of(post(null).toBuilder().categoryId("current").build()));
+        issueEvent("closed");
+        verify(ideaStore).updateIdea(PROJECT_ID, POST_ID, IdeaUpdateAdmin.builder().statusId("closed").build(), Optional.empty());
     }
 
     @Test

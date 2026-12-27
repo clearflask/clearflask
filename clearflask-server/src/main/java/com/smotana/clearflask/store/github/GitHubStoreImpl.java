@@ -511,7 +511,10 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                                 : GitHubStatusSync::getClosedStatus);
                 if (switchToStatusOpt.isPresent()) {
                     Optional<IdeaModel> ideaOpt = ideaStore.getIdea(project.getProjectId(), ideaId);
-                    if (ideaOpt.isPresent() && !switchToStatusOpt.get().equals(ideaOpt.get().getStatusId())) {
+                    if (ideaOpt.isPresent()
+                            && !switchToStatusOpt.get().equals(ideaOpt.get().getStatusId())
+                            // Post may be in another category than the one configured now
+                            && project.getStatus(ideaOpt.get().getCategoryId(), switchToStatusOpt.get()).isPresent()) {
                         return Optional.of(ideaStore.updateIdea(project.getProjectId(), ideaId, IdeaUpdateAdmin.builder()
                                 .statusId(switchToStatusOpt.get())
                                 .build(), Optional.empty()));
