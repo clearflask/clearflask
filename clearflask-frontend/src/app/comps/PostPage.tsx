@@ -16,6 +16,7 @@ import { WithMediaQueries, withMediaQueries } from '../../common/util/MediaQuery
 import { RedirectIso } from '../../common/util/routerUtil';
 import { initialWidth } from '../../common/util/screenUtil';
 import { setAppTitle } from '../../common/util/titleUtil';
+import windowIso from '../../common/windowIso';
 import ErrorPage from '../ErrorPage';
 import DividerCorner from '../utils/DividerCorner';
 import LogIn from './LogIn';
@@ -76,6 +77,7 @@ interface ConnectProps {
   postStatus: Status;
   post?: Client.Idea;
   loggedInUser?: Client.UserMe;
+  isSigningIn: boolean;
   category?: Client.Category;
   projectName?: string,
   suppressSetTitle?: boolean,
@@ -84,11 +86,36 @@ interface State {
   isSubmitting?: boolean;
   logInOpen?: boolean;
 }
-class PostPage extends Component<Props & ConnectProps & WithTranslation<'app'> & WithWidthProps & WithMediaQueries<keyof MediaQueries> & RouteComponentProps & WithStyles<typeof styles, true>, State> {
+export class PostPage extends Component<Props & ConnectProps & WithTranslation<'app'> & WithWidthProps & WithMediaQueries<keyof MediaQueries> & RouteComponentProps & WithStyles<typeof styles, true>, State> {
   state: State = {};
 
+  async subscribe() {
+    const categoryId = this.props.category!.categoryId;
+    const user = this.props.server.getStore().getState().users.loggedIn.user;
+    if (user?.categorySubscriptions?.includes(categoryId)) return;
+    await (await this.props.server.dispatch()).categorySubscribe({
+      projectId: this.props.server.getProjectId(),
+      categoryId,
+      subscribe: true,
+    });
+  }
+
+  /**
+   * After a server render the browser shows loading first. A different root element makes React replace this one,
+   * instead of reusing it with its attributes.
+   */
+  renderNotFound() {
+    return (
+      <section style={{ width: '100%', height: '100%' }}>
+        <ErrorPage msg='Oops, not found' />
+      </section>
+    );
+  }
+
   render() {
-    if (!this.props.postStatus) {
+    // The outcome may depend on who is asking
+    const isWaitingForSignIn = this.props.isSigningIn && !this.props.post && !windowIso.isSsr;
+    if (!this.props.postStatus && !isWaitingForSignIn) {
       this.props.server.dispatch({ ssr: true, ssrStatusPassthrough: true, debounce: true }).then(d => d.ideaGet({
         projectId: this.props.server.getProjectId(),
         ideaId: this.props.postId,
@@ -105,16 +132,18 @@ class PostPage extends Component<Props & ConnectProps & WithTranslation<'app'> &
       setAppTitle(this.props.projectName, this.props.post.title);
     }
 
-    if (this.props.postStatus === Status.REJECTED) {
+    if (isWaitingForSignIn) {
+      // Continue to show loading
+    } else if (this.props.postStatus === Status.REJECTED) {
       if (this.props.projectName && !this.props.suppressSetTitle) {
         setAppTitle(this.props.projectName, 'Failed to load');
       }
-      return (<ErrorPage msg='Oops, not found' />);
+      return this.renderNotFound();
     } else if (this.props.postStatus === Status.FULFILLED && this.props.post === undefined) {
       if (this.props.projectName && !this.props.suppressSetTitle) {
         setAppTitle(this.props.projectName, 'Not found');
       }
-      return (<ErrorPage msg='Oops, not found' />);
+      return this.renderNotFound();
     }
 
     var subscribeToMe;
@@ -135,12 +164,7 @@ class PostPage extends Component<Props & ConnectProps & WithTranslation<'app'> &
               }
               this.setState({ isSubmitting: true });
               try {
-                const dispatcher = await this.props.server.dispatch();
-                await dispatcher.categorySubscribe({
-                  projectId: this.props.server.getProjectId(),
-                  categoryId: this.props.category!.categoryId,
-                  subscribe: !isSubscribed,
-                });
+                await this.subscribe();
               } finally {
                 this.setState({ isSubmitting: false });
               }
@@ -156,12 +180,7 @@ class PostPage extends Component<Props & ConnectProps & WithTranslation<'app'> &
             onClose={() => this.setState({ logInOpen: false })}
             onLoggedInAndClose={async () => {
               this.setState({ logInOpen: false });
-              const dispatcher = await this.props.server.dispatch();
-              await dispatcher.categorySubscribe({
-                projectId: this.props.server.getProjectId(),
-                categoryId: this.props.category!.categoryId,
-                subscribe: !isSubscribed,
-              });
+              await this.subscribe();
             }}
           />
         </>
@@ -266,6 +285,7 @@ export default connect<ConnectProps, {}, Props, ReduxState>((state: ReduxState, 
     post: undefined,
     category: undefined,
     loggedInUser: state.users.loggedIn.user,
+    isSigningIn: state.users.loggedIn.status === Status.PENDING,
     projectName: state.conf.conf?.layout.pageTitleSuffix || state.conf.conf?.name,
     suppressSetTitle: state.settings.suppressSetTitle,
   };

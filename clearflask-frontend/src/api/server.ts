@@ -51,6 +51,7 @@ export class Server {
   readonly dispatcherClient: Client.Dispatcher;
   readonly dispatcherAdmin: Admin.Dispatcher;
   readonly dispatchDebounceCache = new Cache(1000);
+  dispatchDebounceUser?: Client.UserMe;
 
   // NOTE: If creating multiple projects, only one project can have projectId undefined
   // and is conside
@@ -63,9 +64,8 @@ export class Server {
         || createStore(reducers, Server.initialState(projectId, settings), storeMiddleware);
       this.store = windowIso.storesState.serverStores[projectStoreId];
     } else {
-      const preloadedState = (htmlDataRetrieve('__SSR_STORE_INITIAL_STATE__') as StoresStateSerializable | undefined)?.serverStores?.[projectStoreId]
-        || Server.initialState(projectId, settings);
-      this.store = createStore(reducers, preloadedState, storeMiddleware);
+      const ssrState = (htmlDataRetrieve('__SSR_STORE_INITIAL_STATE__') as StoresStateSerializable | undefined)?.serverStores?.[projectStoreId];
+      this.store = createStore(reducers, ssrState ? withoutFailedRequests(ssrState) : Server.initialState(projectId, settings), storeMiddleware);
     }
 
     const castleMiddleware = getCastleApiMiddleware()
@@ -186,11 +186,21 @@ export class Server {
   }
 
   dispatch(props: DispatchProps = {}): Promise<Client.Dispatcher> {
+    this.clearDebounceIfUserChanged();
     return Server.__dispatch(props, this.dispatcherClient, this.dispatchDebounceCache);
   }
 
   dispatchAdmin(props: DispatchProps = {}): Promise<Admin.Dispatcher> {
+    this.clearDebounceIfUserChanged();
     return Server.__dispatch(props, this.dispatcherAdmin, this.dispatchDebounceCache);
+  }
+
+  /** Another user may get a different response to the same call */
+  clearDebounceIfUserChanged() {
+    const user = this.store.getState().users.loggedIn.user;
+    if (user === this.dispatchDebounceUser) return;
+    this.dispatchDebounceUser = user;
+    this.dispatchDebounceCache.clear();
   }
 
   static __dispatch<D extends object>(props: DispatchProps = {}, dispatcher: D, debounceCache: Cache): Promise<D> {
@@ -316,6 +326,22 @@ export class Server {
     Server._dispatch(msg, this.store);
   }
 }
+
+const onlyFulfilled = <T extends { status?: Status }>(entries: { [key: string]: T }): { [key: string]: T } => {
+  const result: { [key: string]: T } = {};
+  Object.keys(entries).forEach(key => {
+    if (entries[key].status === Status.FULFILLED) result[key] = entries[key];
+  });
+  return result;
+}
+
+/** The page is rendered on the server without a user, whatever failed there may succeed in the browser */
+const withoutFailedRequests = (state: ReduxState): ReduxState => ({
+  ...state,
+  ideas: { ...state.ideas, byId: onlyFulfilled(state.ideas.byId), bySearch: onlyFulfilled(state.ideas.bySearch) },
+  comments: { ...state.comments, bySearch: onlyFulfilled(state.comments.bySearch) },
+  users: { ...state.users, byId: onlyFulfilled(state.users.byId) },
+});
 
 export const getSearchKey = (search?: object): string => {
   var searchKey = 'sk';
@@ -489,7 +515,7 @@ export interface StateIdeas {
   // TODO eventually we should invalidate these searches over time
   bySearch: {
     [searchKey: string]: {
-      status: Status,
+      status?: Status, // Unset if results are outdated
       ideaIds?: string[],
       cursor?: string,
       filterStatusIds?: string[],
@@ -907,6 +933,21 @@ function reducerIdeas(state: StateIdeas = stateIdeasDefault, action: AllActions)
           },
         },
         maxFundAmountSeen: Math.max(action.payload.idea.funded || 0, state.maxFundAmountSeen),
+      };
+    case Client.userBindActionStatus.Fulfilled:
+    case Client.userBindSlugActionStatus.Fulfilled:
+    case Client.configAndUserBindSlugActionStatus.Fulfilled:
+    case Client.userLoginActionStatus.Fulfilled:
+    case Client.userCreateActionStatus.Fulfilled:
+      const signedInUser: Client.UserMe | undefined = action.type === Client.userLoginActionStatus.Fulfilled
+        ? action.payload : action.payload.user;
+      if (!signedInUser) return state;
+      // The user may see posts that were not found before, only moderators also see more posts in lists
+      return {
+        ...state,
+        byId: onlyFulfilled(state.byId),
+        bySearch: !signedInUser.isMod ? onlyFulfilled(state.bySearch) : Object.keys(state.bySearch)
+          .reduce((obj, key) => ({ ...obj, [key]: { ...state.bySearch[key], status: undefined, cursor: undefined } }), {}),
       };
     default:
       return state;
@@ -1520,6 +1561,7 @@ function reducerUsers(state: StateUsers = stateUsersDefault, action: AllActions)
       return {
         ...state,
         loggedIn: {
+          ...state.loggedIn,
           status: Status.PENDING,
         },
       };
@@ -1529,6 +1571,7 @@ function reducerUsers(state: StateUsers = stateUsersDefault, action: AllActions)
       return {
         ...state,
         loggedIn: {
+          ...state.loggedIn,
           status: Status.REJECTED,
         },
       };
@@ -1539,7 +1582,6 @@ function reducerUsers(state: StateUsers = stateUsersDefault, action: AllActions)
         return {
           ...state,
           loggedIn: {
-            ...state.loggedIn,
             status: Status.FULFILLED,
           },
         };
@@ -1854,6 +1896,11 @@ function reducerVotes(state: StateVotes = stateVotesDefault, action: AllActions)
           },
         },
       };
+    case Client.userBindActionStatus.Fulfilled:
+    case Client.userBindSlugActionStatus.Fulfilled:
+    case Client.configAndUserBindSlugActionStatus.Fulfilled:
+      // An anonymous server render marks everything as loaded without any vote
+      return action.payload.user ? stateVotesDefault : state;
     case Client.userLoginActionStatus.Fulfilled:
     case Client.userCreateActionStatus.Fulfilled:
     case Client.userLogoutActionStatus.Fulfilled:
@@ -1992,6 +2039,11 @@ function reducerCommentVotes(state: StateCommentVotes = stateCommentVotesDefault
             }, {}),
         },
       };
+    case Client.userBindActionStatus.Fulfilled:
+    case Client.userBindSlugActionStatus.Fulfilled:
+    case Client.configAndUserBindSlugActionStatus.Fulfilled:
+      // An anonymous server render marks everything as loaded without any vote
+      return action.payload.user ? stateCommentVotesDefault : state;
     case Client.userLoginActionStatus.Fulfilled:
     case Client.userCreateActionStatus.Fulfilled:
     case Client.userLogoutActionStatus.Fulfilled:

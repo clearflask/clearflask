@@ -34,6 +34,7 @@ interface Props {
 }
 interface ConnectProps {
   callOnMount?: () => void,
+  missingVotes?: string;
   comments: Client.CommentWithVote[];
   commentsStatus?: Status;
   settings: StateSettings;
@@ -55,6 +56,12 @@ class CommentListRaw extends Component<Props & ConnectProps & WithStyles<typeof 
         ideaId: this.props.ideaId,
         ideaCommentSearch: {},
       }));
+    }
+  }
+
+  componentDidUpdate(prevProps: ConnectProps) {
+    if (this.props.missingVotes && this.props.missingVotes !== prevProps.missingVotes) {
+      this.props.callOnMount?.();
     }
   }
 
@@ -136,6 +143,7 @@ class CommentListRaw extends Component<Props & ConnectProps & WithStyles<typeof 
 
 const CommentList = connect<ConnectProps, {}, Props, ReduxState>((state: ReduxState, ownProps: Props): ConnectProps => {
   var callOnMount;
+  var missingVotes: string | undefined;
   const comments: Client.CommentWithVote[] = [];
   var ideaIdOrParentCommentId = ownProps.parentCommentId || ownProps.ideaId;
   const commentIds = state.comments.byIdeaIdOrParentCommentId[ideaIdOrParentCommentId];
@@ -155,7 +163,8 @@ const CommentList = connect<ConnectProps, {}, Props, ReduxState>((state: ReduxSt
       }
       comments.push(comment.comment);
     });
-    if (state.users.loggedIn.status === Status.FULFILLED && missingVotesByCommentIds.length > 0) {
+    if (state.users.loggedIn.status === Status.FULFILLED && state.users.loggedIn.user && missingVotesByCommentIds.length > 0) {
+      missingVotes = missingVotesByCommentIds.join();
       callOnMount = () => {
         ownProps.server.dispatch().then(d => d.commentVoteGetOwn({
           projectId: state.projectId!,
@@ -172,6 +181,7 @@ const CommentList = connect<ConnectProps, {}, Props, ReduxState>((state: ReduxSt
   comments.sort((l, r) => r.voteValue - l.voteValue);
   return {
     callOnMount,
+    missingVotes,
     commentIds: commentIds?.commentIds,
     commentsStatus: commentsStatus,
     comments: comments,

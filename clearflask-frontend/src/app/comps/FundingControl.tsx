@@ -459,7 +459,7 @@ export default connect<ConnectProps, {}, Props, ReduxState>((state: ReduxState, 
 
   const bySearch = state.ideas.bySearch[getSearchKey(search)];
   if (bySearch) {
-    newProps.otherFundedIdeas.status = bySearch.status;
+    newProps.otherFundedIdeas.status = bySearch.status || Status.PENDING;
     newProps.otherFundedIdeas.cursor = bySearch.cursor;
     newProps.otherFundedIdeas.ideas = (bySearch.ideaIds || [])
       .filter(ideaId => ideaId !== ownProps.ideaId)

@@ -39,6 +39,7 @@ export default class ServerAdmin {
   static instance: ServerAdmin | undefined;
 
   readonly projects: { [projectId: string]: Project } = {};
+  readonly portalServers: Set<Server> = new Set();
   isReloading: boolean = false;
   // Account whose data is held in memory, kept while signed out
   lastAccountId?: string;
@@ -112,6 +113,12 @@ export default class ServerAdmin {
 
   getServers(): Server[] {
     return Object.values(this.projects).map(p => p.server);
+  }
+
+  /** Portals are not a project of an account, but their user may also lose access */
+  registerPortalServer(server: Server): () => void {
+    this.portalServers.add(server);
+    return () => { this.portalServers.delete(server); };
   }
 
   dispatchAdmin(props: DispatchProps = {}): Promise<Admin.Dispatcher> {
@@ -263,6 +270,13 @@ export default class ServerAdmin {
         const slug = server.getStore().getState().conf.conf?.slug;
         if (slug) {
           await (await server.dispatch()).configAndUserBindSlug({ slug, userBind: {} });
+        }
+      }
+      for (const server of this.portalServers) {
+        const slug = server.getStore().getState().conf.conf?.slug;
+        if (slug) {
+          // Loading the config again would close the page along with any unsaved text
+          await (await server.dispatch()).userBindSlug({ slug, userBind: {} });
         }
       }
     }
