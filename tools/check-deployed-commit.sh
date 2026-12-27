@@ -1,12 +1,28 @@
 #!/usr/bin/env bash
-# Refuses to replace what runs on a host with an older commit, such as by a deployment that was started earlier but took
-# longer to build. Records the commit about to be deployed. Set ALLOW_OLDER=1 to roll back on purpose.
+# Usage: check-deployed-commit.sh check|record <host>
+# check: Refuses to replace what runs on a host with an older commit, such as by a deployment that was started earlier
+# but took longer to build. Set ALLOW_OLDER=1 to roll back on purpose.
+# record: Remembers the commit once it is deployed.
 set -euo pipefail
 
-HOST=$1
+ACTION=$1
+HOST=$2
 MARKER=/home/ec2-user/clearflask-deployed-commit
 
 COMMIT=$(git rev-parse HEAD)
+
+case "$ACTION" in
+  check) ;;
+  record)
+    ssh "$HOST" "echo $COMMIT > $MARKER"
+    exit 0
+    ;;
+  *)
+    echo "ERROR: unknown action '$ACTION'"
+    exit 1
+    ;;
+esac
+
 DEPLOYED=$(ssh "$HOST" "cat $MARKER 2>/dev/null || true")
 
 if [[ -z "$DEPLOYED" ]]; then
@@ -20,5 +36,3 @@ elif [[ "$DEPLOYED" != "$COMMIT" ]] && git merge-base --is-ancestor "$COMMIT" "$
   fi
   echo "Rolling back $HOST from $DEPLOYED to $COMMIT"
 fi
-
-ssh "$HOST" "echo $COMMIT > $MARKER"

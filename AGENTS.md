@@ -118,6 +118,10 @@ gh run watch <run-id>                                         # or: gh run view 
 Deployments run one at a time and refuse to replace a newer commit with an older one. To roll back on
 purpose, dispatch the older ref with `-f allowOlder=true`.
 
+Refs from before that input was added reject it as unexpected: dispatch those without the flag, they are not
+checked. They also leave the record of what is deployed as it was, so a later deployment may need the flag
+if its commit is older than the one deployed before the rollback.
+
 ### Cut a versioned release (git tag + ghcr images + Helm charts, for self-host)
 
 Uses the maven-release-plugin to bump the version, tag it, publish the `ghcr.io/clearflask/*`
