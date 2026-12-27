@@ -260,7 +260,10 @@ public class UserStoreIT extends AbstractIT {
         assertEquals(3, store.searchUsers(projectId, UserSearchAdmin.builder().searchText("example.com").build(), true, Optional.empty(), Optional.empty()).getUserIds().size());
         if (searchEngine.isReadElastic()) {
             assertEquals(2, store.searchUsers(projectId, UserSearchAdmin.builder().searchText("bobby matt").build(), false, Optional.empty(), Optional.empty()).getUserIds().size());
-            assertEquals(1, store.searchUsers(projectId, UserSearchAdmin.builder().searchText("Bobbby").build(), true, Optional.empty(), Optional.empty()).getUserIds().size());
+            assertEquals(1, store.searchUsers(projectId, UserSearchAdmin.builder().searchText("Bobbby").build(), false, Optional.empty(), Optional.empty()).getUserIds().size());
+            // Bulk deletion must not include similar names
+            assertEquals(0, store.searchUsers(projectId, UserSearchAdmin.builder().searchText("Bobbby").build(), true, Optional.empty(), Optional.empty()).getUserIds().size());
+            assertEquals(1, store.searchUsers(projectId, UserSearchAdmin.builder().searchText("Bobby").build(), true, Optional.empty(), Optional.empty()).getUserIds().size());
         }
         store.updateUser(projectId, user1.getUserId(), UserUpdate.builder()
                         .name("bubbby").build())

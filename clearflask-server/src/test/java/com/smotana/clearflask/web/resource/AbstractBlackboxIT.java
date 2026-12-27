@@ -328,6 +328,7 @@ public abstract class AbstractBlackboxIT extends AbstractIT {
                 // KillBill impls -- avoids pulling in StripeBilling and its ServiceSecretStore
                 // dep, which would expand test wiring without exercising anything we test here.
                 bind(com.smotana.clearflask.billing.Billing.class).to(com.smotana.clearflask.billing.NoOpBilling.class);
+                install(ConfigSystem.configModule(com.smotana.clearflask.billing.StripeBilling.Config.class));
                 bind(com.smotana.clearflask.billing.PlanStore.class).to(com.smotana.clearflask.billing.LegacyPlanStore.class);
                 install(ConfigSystem.overrideModule(DefaultServerSecret.Config.class, Names.named("cursor"), om -> {
                     om.override(om.id().sharedKey()).withValue(ServerSecretTest.getRandomSharedKey());
