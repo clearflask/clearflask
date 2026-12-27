@@ -409,7 +409,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                         .collect(ImmutableList.toImmutableList())));
     }
 
-    @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE})
+    @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE, Role.PROJECT_MODERATOR_ACTIVE})
     @Limit(requiredPermits = 1)
     @Override
     public Idea ideaGetAdmin(String projectId, String ideaId) {
@@ -429,7 +429,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         return ideaStore.histogram(projectId, ideaHistogramSearchAdmin);
     }
 
-    @RolesAllowed({Role.PROJECT_MODERATOR_ACTIVE})
+    @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE, Role.PROJECT_MODERATOR_ACTIVE})
     @Limit(requiredPermits = 10)
     @Override
     public IdeaConnectResponse ideaLinkAdmin(String projectId, String ideaId, String parentIdeaId) {
@@ -439,7 +439,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         return new IdeaConnectResponse(linkResponse.getIdea().toIdeaAdmin(sanitizer), linkResponse.getParentIdea().toIdeaAdmin(sanitizer));
     }
 
-    @RolesAllowed({Role.PROJECT_MODERATOR_ACTIVE})
+    @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE, Role.PROJECT_MODERATOR_ACTIVE})
     @Limit(requiredPermits = 10)
     @Override
     public IdeaConnectResponse ideaUnLinkAdmin(String projectId, String ideaId, String parentIdeaId) {
@@ -480,7 +480,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                 withReadableReferences(project, ideaStore, mergeResponse.getParentIdea()).toIdea(sanitizer));
     }
 
-    @RolesAllowed({Role.PROJECT_MODERATOR_ACTIVE})
+    @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE, Role.PROJECT_MODERATOR_ACTIVE})
     @Limit(requiredPermits = 10)
     @Override
     public IdeaConnectResponse ideaMergeAdmin(String projectId, String ideaId, String parentIdeaId) {
@@ -490,7 +490,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         return new IdeaConnectResponse(mergeResponse.getIdea().toIdeaAdmin(sanitizer), mergeResponse.getParentIdea().toIdeaAdmin(sanitizer));
     }
 
-    @RolesAllowed({Role.PROJECT_MODERATOR_ACTIVE})
+    @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE, Role.PROJECT_MODERATOR_ACTIVE})
     @Limit(requiredPermits = 10)
     @Override
     public IdeaConnectResponse ideaUnMergeAdmin(String projectId, String ideaId, String parentIdeaId) {
@@ -746,7 +746,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         return idea.toIdeaAdmin(sanitizer);
     }
 
-    @RolesAllowed({Role.PROJECT_MODERATOR})
+    @RolesAllowed({Role.PROJECT_ADMIN, Role.PROJECT_MODERATOR})
     @Limit(requiredPermits = 1)
     @Override
     public IdeaVotersAdminResponse ideaVotersGetAdmin(String projectId, String ideaId, String cursor) {

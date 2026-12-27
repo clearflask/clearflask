@@ -354,7 +354,7 @@ public class VoteResource extends AbstractResource implements VoteApi, VoteAdmin
                 || Character.isISOControl(codePoint));
     }
 
-    @RolesAllowed({Role.PROJECT_MODERATOR_ACTIVE})
+    @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE, Role.PROJECT_MODERATOR_ACTIVE})
     @Limit(requiredPermits = 10)
     @Override
     public IdeaVoteUpdateAdminResponse ideaVoteUpdateAdmin(String projectId, String ideaId, IdeaVoteUpdateAdmin voteUpdateAdmin) {
