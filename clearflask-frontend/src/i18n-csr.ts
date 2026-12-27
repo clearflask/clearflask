@@ -4,7 +4,7 @@ import i18n from 'i18next';
 import BrowserLanguageDetector from 'i18next-browser-languagedetector';
 import Cookies from './common/util/cookies';
 import { htmlDataRetrieve } from './common/util/htmlData';
-import { getI18n as getI18nGeneric, LANGUAGE_SELECTION_COOKIE_NAME, setLangIsUserSelected, supportedLanguages } from './i18n';
+import { getI18n as getI18nGeneric, LANGUAGE_SELECTION_COOKIE_NAME, setLangIsUserSelected, supportedLanguages, supportedLanguagesSet } from './i18n';
 
 var instance: typeof i18n | undefined;
 export const getI18n = () => {
@@ -42,6 +42,15 @@ export const getI18n = () => {
     );
   }
   return instance;
+};
+
+// The page may have been cached before the visitor chose a language. Call only
+// after hydration, which has to match the language the page was rendered in.
+export const applyUserSelection = (): void => {
+  const language = getUserSelection();
+  if (instance && language && supportedLanguagesSet.has(language) && instance.language !== language) {
+    instance.changeLanguage(language);
+  }
 };
 
 const isContributeOnlyCode = (code?: string): boolean =>
