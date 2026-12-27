@@ -128,9 +128,17 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         @DefaultValue("3")
         int importMaxConcurrent();
 
+        /** Total time to wait for the client to upload the file, keeps slow uploads from blocking imports of others. */
+        @DefaultValue("PT5M")
+        Duration importMaxClientWait();
+
         /** Exports hold a request thread for their entire duration. Each account is also limited to one at a time. */
         @DefaultValue("3")
         int exportMaxConcurrent();
+
+        /** Total time to wait for the client to receive data, keeps slow downloads from blocking exports of others. */
+        @DefaultValue("PT10M")
+        Duration exportMaxClientWait();
 
         /** Lifetime of the signed link that takes an account holder from the dashboard to their portal as moderator. */
         @DefaultValue("PT5M")
@@ -675,7 +683,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                 throw exportBusyException();
             }
             RateLimiter limiter = RateLimiter.create(config.exportRateLimitPerSecond());
-            try (ZipOutputStream zos = new ZipOutputStream(outputStream)) {
+            try (ZipOutputStream zos = new ZipOutputStream(CsvUtil.limit(outputStream, config.exportMaxClientWait()))) {
                 CSVFormat format = CSVFormat.DEFAULT;
                 if (includePosts == Boolean.TRUE) {
                     zos.putNextEntry(new ZipEntry(getExportFileName(projectId, "posts", "csv")));
@@ -858,7 +866,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         if (!importLimit.tryAcquire(ownerAccountId, config.importMaxConcurrent())) {
             throw new ApiException(Response.Status.TOO_MANY_REQUESTS, "Another import is in progress, please try again later");
         }
-        try (CSVParser csvFileParser = CSVParser.parse(CsvUtil.limit(body, config.importMaxBytes(), config.importMaxCells()), Charsets.UTF_8, format)) {
+        try (CSVParser csvFileParser = CSVParser.parse(CsvUtil.limit(body, config.importMaxBytes(), config.importMaxCells(), config.importMaxClientWait()), Charsets.UTF_8, format)) {
             ideaStore.createIdeas(projectId, StreamSupport.stream(csvFileParser.spliterator(), false).map(record -> {
                 limiter.acquire();
                 long row = counter.incrementAndGet();

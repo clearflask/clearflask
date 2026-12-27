@@ -31,6 +31,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.List;
@@ -68,6 +69,8 @@ public class ProjectImportExportTest {
         when(config.importMaxRows()).thenReturn(3);
         when(config.importMaxConcurrent()).thenReturn(3);
         when(config.exportMaxConcurrent()).thenReturn(3);
+        when(config.importMaxClientWait()).thenReturn(Duration.ofMinutes(1));
+        when(config.exportMaxClientWait()).thenReturn(Duration.ofMinutes(1));
 
         category = ModelUtil.createEmptyConfig(PROJECT_ID).getConfig().getContent().getCategories().get(0);
         ProjectStore projectStore = mock(ProjectStore.class);
@@ -140,6 +143,20 @@ public class ProjectImportExportTest {
         };
         importCsv(PROJECT_ID, body);
         assertEquals(1, rejected.get());
+    }
+
+    @Test
+    public void slowClientsReleaseTheirSlot() throws Exception {
+        when(config.importMaxClientWait()).thenReturn(Duration.ofNanos(1));
+        assertRejected(Response.Status.BAD_REQUEST, "a,b", "too long");
+        when(config.importMaxClientWait()).thenReturn(Duration.ofMinutes(1));
+        assertNull(importCsv("a,b").getIsError());
+
+        when(config.exportMaxClientWait()).thenReturn(Duration.ofNanos(1));
+        StreamingOutput slow = resource.projectExportAdmin(PROJECT_ID, true, false, false);
+        assertThrows(IOException.class, () -> slow.write(new ByteArrayOutputStream()));
+        when(config.exportMaxClientWait()).thenReturn(Duration.ofMinutes(1));
+        write(resource.projectExportAdmin(PROJECT_ID, true, false, false));
     }
 
     @Test
