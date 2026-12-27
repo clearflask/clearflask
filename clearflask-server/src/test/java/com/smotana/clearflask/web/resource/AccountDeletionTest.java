@@ -216,7 +216,6 @@ public class AccountDeletionTest {
         AccountStore.Account previous = mock(AccountStore.Account.class);
         AccountStore.Account next = mock(AccountStore.Account.class);
         when(previous.getAccountId()).thenReturn("previous");
-        when(previous.getProjectIds()).thenReturn(ImmutableSet.of("project"));
         when(next.getAccountId()).thenReturn("next");
         when(next.getExternalProjectIds()).thenReturn(ImmutableSet.of());
         ProjectStore.Project project = mock(ProjectStore.Project.class, RETURNS_DEEP_STUBS);
@@ -238,11 +237,22 @@ public class AccountDeletionTest {
         resource.projectOwnerSwapSuperAdmin(ProjectOwnerSwapSuperAdmin.builder()
                 .projectId("project").newOwnerAccountId("next").build());
 
-        InOrder order = inOrder(projects);
+        InOrder order = inOrder(accounts, projects, projectStore);
+        order.verify(accounts).addProject("next", "project");
+        order.verify(accounts).removeProject("previous", "project");
         order.verify(projects).revokeInvitations("project", "previous");
         order.verify(projects).removePortalModerator("project", "previous");
+        order.verify(projectStore).changeOwner("project", "next");
         order.verify(projects).restorePortalModerator("project", next);
         verifyNoMoreInteractions(projects);
+
+        // Repeating it must not take the project away
+        when(project.getAccountId()).thenReturn("next");
+        resource.projectOwnerSwapSuperAdmin(ProjectOwnerSwapSuperAdmin.builder()
+                .projectId("project").newOwnerAccountId("next").build());
+        verify(accounts, times(2)).addProject("next", "project");
+        verify(accounts, never()).removeProject("next", "project");
+        verify(projectStore, times(1)).changeOwner(any(), any());
     }
 
     @Test

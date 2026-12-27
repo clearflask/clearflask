@@ -949,7 +949,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                 invitation.getIsAcceptedByAccountId() != null);
     }
 
-    @RolesAllowed({Role.ADMINISTRATOR_ACTIVE})
+    @RolesAllowed({Role.ADMINISTRATOR})
     @Limit(requiredPermits = 10, challengeAfter = 15)
     @Override
     public AvailableRepos gitHubGetReposAdmin(String code) {
@@ -960,7 +960,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         return gitHubStore.getReposForUser(accountId, code);
     }
 
-    @RolesAllowed({Role.ADMINISTRATOR_ACTIVE})
+    @RolesAllowed({Role.ADMINISTRATOR})
     @Limit(requiredPermits = 10, challengeAfter = 15)
     @Override
     public AvailableJiraProjects jiraGetProjectsAdmin(String code) {
@@ -971,7 +971,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         return jiraStore.getProjectsForUser(accountId, code);
     }
 
-    @RolesAllowed({Role.ADMINISTRATOR_ACTIVE})
+    @RolesAllowed({Role.ADMINISTRATOR})
     @Limit(requiredPermits = 10, challengeAfter = 15)
     @Override
     public JiraIssueTypesResponse jiraGetIssueTypesAdmin(String cloudId, String projectKey) {
@@ -982,7 +982,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         return jiraStore.getIssueTypesForProject(accountId, cloudId, projectKey);
     }
 
-    @RolesAllowed({Role.ADMINISTRATOR_ACTIVE})
+    @RolesAllowed({Role.ADMINISTRATOR})
     @Limit(requiredPermits = 10, challengeAfter = 15)
     @Override
     public JiraStatusesResponse jiraGetStatusesAdmin(String cloudId, String projectKey) {
@@ -993,7 +993,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         return jiraStore.getStatusesForProject(accountId, cloudId, projectKey);
     }
 
-    @RolesAllowed({Role.ADMINISTRATOR_ACTIVE})
+    @RolesAllowed({Role.ADMINISTRATOR})
     @Limit(requiredPermits = 10, challengeAfter = 15)
     @Override
     public GitLabAvailableProjects gitLabGetProjectsAdmin(GitLabGetProjectsBody body) {
@@ -1004,7 +1004,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         return gitLabStore.getProjectsForUser(accountId, body.getCode(), body.getGitlabInstanceUrl());
     }
 
-    @RolesAllowed({Role.ADMINISTRATOR_ACTIVE})
+    @RolesAllowed({Role.ADMINISTRATOR})
     @Limit(requiredPermits = 10, challengeAfter = 15)
     @Override
     public com.smotana.clearflask.api.model.SlackWorkspaceInfo slackGetWorkspaceInfoAdmin(String projectId, String code) {
@@ -1012,12 +1012,10 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                 .flatMap(ExtendedPrincipal::getAuthenticatedAccountIdOpt)
                 .get();
 
-        // Verify the caller owns the project the workspace will be associated with;
+        // Verify the caller administers the project the workspace will be associated with;
         // the access token is persisted server-side keyed by projectId, so a missing
         // check here would let one tenant overwrite another tenant's Slack credentials.
-        Account account = accountStore.getAccount(accountId, true)
-                .orElseThrow(() -> new ApiException(Response.Status.UNAUTHORIZED, "Account not found"));
-        if (!account.getProjectIds().contains(projectId)) {
+        if (projectStore.getProject(projectId, false).filter(project -> project.isAdmin(accountId)).isEmpty()) {
             throw new ApiException(Response.Status.FORBIDDEN, "Project does not belong to this account");
         }
 
@@ -1124,11 +1122,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
     public void projectOwnerSwapSuperAdmin(ProjectOwnerSwapSuperAdmin projectOwnerSwapSuperAdmin) {
         Project project = projectStore.getProject(projectOwnerSwapSuperAdmin.getProjectId(), false).orElseThrow(NotFoundException::new);
         Account ownerNew = accountStore.getAccount(projectOwnerSwapSuperAdmin.getNewOwnerAccountId(), false).orElseThrow(NotFoundException::new);
-        Account ownerOld = accountStore.getAccount(project.getAccountId(), false).orElseThrow();
-
-        // Ensure old owner is an owner
-        checkState(ownerOld.getProjectIds().contains(project.getProjectId()));
-        checkState(project.getAccountId().equals(ownerOld.getAccountId()));
+        String ownerOldAccountId = project.getAccountId();
 
         // First remove new owner as an admin
         if (ownerNew.getExternalProjectIds().contains(project.getProjectId())) {
@@ -1138,14 +1132,17 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
             project = projectStore.removeAdmin(project.getProjectId(), ownerNew.getAccountId());
         }
 
-        // Swap owner
-        ownerOld = accountStore.removeProject(ownerOld.getAccountId(), project.getProjectId()).getAccount();
-        project = projectStore.changeOwner(project.getProjectId(), ownerNew.getAccountId());
+        // Swap owner. The project is changed last, so that an interrupted swap can be repeated.
         ownerNew = accountStore.addProject(ownerNew.getAccountId(), project.getProjectId()).getAccount();
-
-        if (!project.getModel().getAdminsAccountIds().contains(ownerOld.getAccountId())) {
-            projectResource.revokeInvitations(project.getProjectId(), ownerOld.getAccountId());
-            projectResource.removePortalModerator(project.getProjectId(), ownerOld.getAccountId());
+        if (!ownerOldAccountId.equals(ownerNew.getAccountId())) {
+            if (accountStore.getAccount(ownerOldAccountId, false).isPresent()) {
+                accountStore.removeProject(ownerOldAccountId, project.getProjectId());
+            }
+            if (!project.getModel().getAdminsAccountIds().contains(ownerOldAccountId)) {
+                projectResource.revokeInvitations(project.getProjectId(), ownerOldAccountId);
+                projectResource.removePortalModerator(project.getProjectId(), ownerOldAccountId);
+            }
+            projectStore.changeOwner(project.getProjectId(), ownerNew.getAccountId());
         }
         projectResource.restorePortalModerator(project.getProjectId(), ownerNew);
     }
