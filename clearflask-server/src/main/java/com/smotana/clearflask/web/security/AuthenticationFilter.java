@@ -174,7 +174,21 @@ public class AuthenticationFilter implements ContainerRequestFilter {
     private Optional<UserSession> authenticateUser(String projectId, ContainerRequestContext requestContext) {
         return authenticateUserCookie(
                 userStore,
-                requestContext.getCookies().get(UserResource.USER_AUTH_COOKIE_NAME_PREFIX + projectId));
+                requestContext.getCookies().get(UserResource.USER_AUTH_COOKIE_NAME_PREFIX + projectId))
+                .filter(session -> !isHostOfAnotherProject(projectId));
+    }
+
+    /**
+     * A hostname can change hands while browsers still hold the previous project's sessions for it. Hosts which do not
+     * lead to any project, such as the dashboard, are fine. Self-host may serve several projects from any hostname.
+     */
+    private boolean isHostOfAnotherProject(String projectId) {
+        if (env.isSelfHostLike() || Strings.isNullOrEmpty(request.getServerName())) {
+            return false;
+        }
+        return projectStore.getProjectBySlug(request.getServerName(), true)
+                .filter(project -> !projectId.equals(project.getProjectId()))
+                .isPresent();
     }
 
     /**
