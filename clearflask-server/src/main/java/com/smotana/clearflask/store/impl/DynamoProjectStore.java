@@ -1348,67 +1348,47 @@ public class DynamoProjectStore implements ProjectStore {
 
         @Override
         public boolean isVotingAllowed(VoteValue voteValue, String categoryId, Optional<String> statusIdOpt) {
-            Optional<Voting> votingOpt = Optional.ofNullable(getCategory(categoryId)
-                    .orElseThrow(() -> new ApiException(Response.Status.INTERNAL_SERVER_ERROR, "Cannot find category"))
-                    .getSupport()
-                    .getVote());
+            Optional<Voting> votingOpt = getCategory(categoryId)
+                    .map(category -> category.getSupport().getVote());
             if (!votingOpt.isPresent()) {
                 return false;
             } else if (voteValue == VoteValue.Downvote && votingOpt.get().getEnableDownvotes() != Boolean.TRUE) {
                 return false;
             }
 
-            if (statusIdOpt.isPresent()) {
-                IdeaStatus status = getStatus(categoryId, statusIdOpt.get())
-                        .orElseThrow(() -> new ApiException(Response.Status.INTERNAL_SERVER_ERROR, "Cannot find status"));
-                if (status.getDisableVoting() == Boolean.TRUE) {
-                    return false;
-                }
-            }
-
-            return true;
+            // A status that was deleted has no restrictions, same as in the portal
+            return statusIdOpt.flatMap(statusId -> getStatus(categoryId, statusId))
+                    .map(IdeaStatus::getDisableVoting)
+                    .orElse(false) != Boolean.TRUE;
         }
 
         @Override
         public boolean isExpressingAllowed(String categoryId, Optional<String> statusIdOpt) {
-            Optional<Expressing> expressOpt = Optional.ofNullable(getCategory(categoryId)
-                    .orElseThrow(() -> new ApiException(Response.Status.INTERNAL_SERVER_ERROR, "Cannot find category"))
-                    .getSupport()
-                    .getExpress());
+            Optional<Expressing> expressOpt = getCategory(categoryId)
+                    .map(category -> category.getSupport().getExpress());
             if (!expressOpt.isPresent()) {
                 return false;
             }
 
-            if (statusIdOpt.isPresent()) {
-                IdeaStatus status = getStatus(categoryId, statusIdOpt.get())
-                        .orElseThrow(() -> new ApiException(Response.Status.INTERNAL_SERVER_ERROR, "Cannot find status"));
-                if (status.getDisableExpressions() == Boolean.TRUE) {
-                    return false;
-                }
-            }
-
-            return true;
+            // A status that was deleted has no restrictions, same as in the portal
+            return statusIdOpt.flatMap(statusId -> getStatus(categoryId, statusId))
+                    .map(IdeaStatus::getDisableExpressions)
+                    .orElse(false) != Boolean.TRUE;
         }
 
         @Override
         public boolean isFundingAllowed(String categoryId, Optional<String> statusIdOpt) {
             boolean fundAllowed = getCategory(categoryId)
-                    .orElseThrow(() -> new ApiException(Response.Status.INTERNAL_SERVER_ERROR, "Cannot find category"))
-                    .getSupport()
-                    .getFund();
+                    .map(category -> category.getSupport().getFund())
+                    .orElse(false);
             if (!fundAllowed) {
                 return false;
             }
 
-            if (statusIdOpt.isPresent()) {
-                IdeaStatus status = getStatus(categoryId, statusIdOpt.get())
-                        .orElseThrow(() -> new ApiException(Response.Status.INTERNAL_SERVER_ERROR, "Cannot find status"));
-                if (status.getDisableFunding() == Boolean.TRUE) {
-                    return false;
-                }
-            }
-
-            return true;
+            // A status that was deleted has no restrictions, same as in the portal
+            return statusIdOpt.flatMap(statusId -> getStatus(categoryId, statusId))
+                    .map(IdeaStatus::getDisableFunding)
+                    .orElse(false) != Boolean.TRUE;
         }
 
         @Override
