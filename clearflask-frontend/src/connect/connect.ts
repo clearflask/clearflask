@@ -22,6 +22,7 @@ import {CertGetOrCreateResponse} from "../api/connect";
 import {getI18n} from '../i18n-ssr';
 import connectConfig from './config';
 import httpx from './httpx';
+import { shareInFlight } from './inFlight';
 import reactRenderer, {replaceParentDomain} from './renderer';
 import ServerConnect from './serverConnect';
 import {getBanClient, isBanned, isHostNotFound, isProbePath, isStrikeable, recordHostNotFound, recordStrike} from './banlist';
@@ -111,7 +112,17 @@ const certFailureCache = new MapExpire([], {
   capacity: 10000,
   duration: 60 * 1000,
 });
+// The backend answers this while a cert is still being created, or it is too busy to create one
+const certPendingRetryMs = 5 * 1000;
+const loadCert = shareInFlight<CertGetOrCreateResponse>(servername => ServerConnect.get()
+  .dispatch()
+  .certGetOrCreateConnect(
+    { domain: servername },
+    undefined,
+    { [connectTokenHeader]: connectConfig.connectToken }));
 const sniCallback: ServerOptions['SNICallback'] = async (servername, callback) => {
+  servername = servername.toLowerCase();
+
   // The parent domain's wildcard cert covers a single label (foo.clearflask.com),
   // so a deeper name (a.b.clearflask.com) can never be served — only subdomain
   // scanners ask for those. Reject before involving the backend.
@@ -135,12 +146,7 @@ const sniCallback: ServerOptions['SNICallback'] = async (servername, callback) =
     }
     var certAndKey: CertGetOrCreateResponse;
     try {
-      certAndKey = await ServerConnect.get()
-        .dispatch()
-        .certGetOrCreateConnect(
-          { domain: servername },
-          undefined,
-          { [connectTokenHeader]: connectConfig.connectToken });
+      certAndKey = await loadCert(servername);
       console.log('Found cert for servername', servername);
     } catch (response: any) {
       // A 404 is the backend's normal answer for "no project owns this domain":
@@ -149,6 +155,11 @@ const sniCallback: ServerOptions['SNICallback'] = async (servername, callback) =
       // the full response dump for genuinely unexpected failures.
       if (response?.status === 404) {
         console.log('No cert for servername', servername);
+      } else if (response?.status === 503) {
+        console.log('Cert not ready yet for servername', servername);
+        certFailureCache.set(servername, true, certPendingRetryMs);
+        callback(new Error('No certificate found'), null as any);
+        return;
       } else {
         console.log('Cert get unknown error for servername', servername, response);
       }
