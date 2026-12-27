@@ -1327,6 +1327,10 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
                 throw new ApiException(Response.Status.NOT_FOUND, "Account not found", ex);
             }
             return new AccountAndIndexingFuture(existing.get(), Futures.immediateFuture(null));
+        } catch (RuntimeException ex) {
+            // Access depends on the status stored, callers usually retry rather than report this
+            log.error("Failed to change status of account {} to {}", accountId, status, ex);
+            throw ex;
         }
         accountCache.put(accountId, Optional.of(account));
 

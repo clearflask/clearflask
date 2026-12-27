@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.web.resource;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.Futures;
@@ -12,6 +13,7 @@ import com.smotana.clearflask.billing.CouponStore.CouponModel;
 import com.smotana.clearflask.billing.PlanConstants;
 import com.smotana.clearflask.billing.PlanStore;
 import com.smotana.clearflask.billing.PlanStore.PlanWithAddons;
+import com.smotana.clearflask.billing.PlanStoreRouter;
 import com.smotana.clearflask.billing.PlanVerifyStore;
 import com.smotana.clearflask.core.ServiceInjector.Environment;
 import com.smotana.clearflask.store.AccountStore;
@@ -26,7 +28,10 @@ import org.killbill.billing.client.model.gen.Subscription;
 import javax.ws.rs.core.Response;
 import java.lang.reflect.Field;
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
@@ -57,6 +62,9 @@ public class AccountBillingTest {
         when(context.getUserPrincipal()).thenReturn(principal);
         AdminEmailVerification verification = mock(AdminEmailVerification.class);
         when(verification.mode()).thenReturn(AdminEmailVerification.Mode.mandatory);
+
+        Plan lifetime = plan("pro-lifetime", null);
+        when(plans.getCouponPlans()).thenReturn(ImmutableList.of(lifetime));
 
         resource.securityContext = context;
         inject("config", mock(AccountResource.Config.class));
@@ -105,6 +113,80 @@ public class AccountBillingTest {
         when(coupons.check("coupon")).thenReturn(Optional.of(
                 new CouponModel("coupon", "pro-lifetime", Instant.now(), "other", null)));
         assertStatus(Response.Status.NOT_FOUND, () -> resource.accountAcceptCouponAdmin("coupon"));
+    }
+
+    @Test
+    public void couponThatChangesNothingIsNotUsedUp() {
+        // Paid plans, a coupon does not start a subscription
+        onPlan("cloud-monthly2");
+        for (String planId : new String[]{"cloud-monthly2", "flat-yearly"}) {
+            when(coupons.check("coupon")).thenReturn(Optional.of(new CouponModel("coupon", planId, Instant.now(), null, null)));
+            when(plans.getPlan(eq(planId), any())).thenReturn(Optional.of(plan(planId, null)));
+            when(plans.getCouponPlan(any(), any())).thenReturn(Optional.of(new PlanWithAddons(plan(planId, null), ImmutableMap.of())));
+            assertStatus(Response.Status.BAD_REQUEST, () -> resource.accountAcceptCouponAdmin("coupon"));
+            assertStatus(Response.Status.BAD_REQUEST, () -> resource.couponGenerateSuperAdmin(
+                    CouponGenerateSuperAdmin.builder().basePlanId(planId).amount(1L).build()));
+        }
+        // Nothing to stack
+        onPlan("pro-lifetime");
+        when(coupons.check("coupon")).thenReturn(Optional.of(new CouponModel("coupon", "pro-lifetime", Instant.now(), null, null)));
+        when(plans.getCouponPlan(any(), any())).thenReturn(Optional.of(new PlanWithAddons(plan("pro-lifetime", null), ImmutableMap.of())));
+        assertStatus(Response.Status.BAD_REQUEST, () -> resource.accountAcceptCouponAdmin("coupon"));
+        // Exceeds what the plan allows
+        onPlan("cloud-monthly2");
+        doThrow(new ApiException(Response.Status.BAD_REQUEST, "test"))
+                .when(planVerify).verifyAccountMeetsPlanRestrictions("pro-lifetime", "account");
+        assertStatus(Response.Status.BAD_REQUEST, () -> resource.accountAcceptCouponAdmin("coupon"));
+        verify(coupons, never()).redeemFirst(any(), any());
+    }
+
+    @Test
+    public void lifetimePlansAreOfferedForCoupons() throws Exception {
+        PlanStoreRouter router = new PlanStoreRouter();
+        PlanStore legacy = mock(PlanStore.class);
+        Field field = PlanStoreRouter.class.getDeclaredField("legacyPlanStore");
+        field.setAccessible(true);
+        field.set(router, legacy);
+        when(legacy.getAllPlans()).thenReturn(new AllPlansGetResponse(ImmutableList.of(
+                plan("pro-lifetime", null), plan("flat-yearly", null), plan("cloud-monthly2", null), plan(PlanStore.TEAMMATE_PLAN_ID, null))));
+        assertEquals(List.of("pro-lifetime"), router.getCouponPlans().stream().map(Plan::getBasePlanId).collect(Collectors.toList()));
+    }
+
+    @Test
+    public void accountRecordCannotBeFilledUp() {
+        when(accounts.updateAttrs(any(), any(), anyBoolean())).thenReturn(account);
+        when(account.getProjectIds()).thenReturn(ImmutableSet.of("own"));
+        when(account.getExternalProjectIds()).thenReturn(ImmutableSet.of("shared"));
+        when(accounts.setWeeklyDigestOptOut(any(), any())).thenReturn(account);
+        resource.accountUpdateAdmin(AccountUpdateAdmin.builder().digestOptOutForProjectIds(ImmutableList.of("own", "invented", "shared")).build());
+        verify(accounts).setWeeklyDigestOptOut("account", ImmutableSet.of("own", "shared"));
+
+        assertAttrsRefused(ImmutableMap.of("key", "v".repeat(1_001)));
+        assertAttrsRefused(ImmutableMap.of("k".repeat(101), "value"));
+        assertAttrsRefused(attrs(51, "v"));
+        assertAttrsRefused(attrs(30, "v".repeat(1_000)));
+        when(account.getAttrs()).thenReturn(attrs(50, "v"));
+        assertAttrsRefused(ImmutableMap.of("another", "v"));
+        verify(accounts, never()).updateAttrs(any(), any(), anyBoolean());
+
+        resource.accountAttrsUpdateAdmin(new AccountAttrsUpdateAdmin(ImmutableMap.of("key1", "w")));
+        // Stored before there was a limit
+        when(account.getAttrs()).thenReturn(attrs(60, "v".repeat(2_000)));
+        resource.accountAttrsUpdateAdmin(new AccountAttrsUpdateAdmin(ImmutableMap.of("key1", "")));
+        resource.accountAttrsUpdateAdmin(new AccountAttrsUpdateAdmin(ImmutableMap.of("key1", "short")));
+        verify(accounts, times(3)).updateAttrs(any(), any(), anyBoolean());
+
+        assertStatus(Response.Status.BAD_REQUEST, () -> resource.accountUpdateAdmin(
+                AccountUpdateAdmin.builder().apiKey("k".repeat(201)).build()));
+    }
+
+    private void assertAttrsRefused(ImmutableMap<String, String> attrs) {
+        assertStatus(Response.Status.BAD_REQUEST, () -> resource.accountAttrsUpdateAdmin(new AccountAttrsUpdateAdmin(attrs)));
+        assertStatus(Response.Status.BAD_REQUEST, () -> resource.accountUpdateAdmin(AccountUpdateAdmin.builder().attrs(attrs).build()));
+    }
+
+    private static ImmutableMap<String, String> attrs(int count, String value) {
+        return IntStream.range(0, count).boxed().collect(ImmutableMap.toImmutableMap(i -> "key" + i, i -> value));
     }
 
     @Test

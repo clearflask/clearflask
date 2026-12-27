@@ -3,6 +3,7 @@
 package com.smotana.clearflask.billing;
 
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
@@ -15,6 +16,7 @@ import com.smotana.clearflask.api.model.PlansGetResponse;
 import com.smotana.clearflask.store.AccountStore;
 import lombok.extern.slf4j.Slf4j;
 
+import java.util.List;
 import java.util.Optional;
 
 /**
@@ -98,6 +100,15 @@ public class PlanStoreRouter implements PlanStore {
         }
         log.warn("PlanStoreRouter.getAllPlans: primary returned empty, falling back to legacy plan catalog");
         return legacyPlanStore.getAllPlans();
+    }
+
+    @Override
+    public List<Plan> getCouponPlans() {
+        // Lifetime plans are not provisioned in Stripe
+        return legacyPlanStore.getAllPlans().getPlans().stream()
+                .filter(plan -> BillingRouter.isNeverBilledViaStripe(plan.getBasePlanId()))
+                .filter(plan -> !TEAMMATE_PLAN_ID.equals(plan.getBasePlanId()))
+                .collect(ImmutableList.toImmutableList());
     }
 
     @Override

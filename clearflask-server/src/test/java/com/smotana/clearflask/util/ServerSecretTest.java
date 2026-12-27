@@ -93,6 +93,9 @@ public class ServerSecretTest extends AbstractTest {
         // '+' arriving as a space after query string decoding
         assertEquals(expected, serverSecretOne.decryptString(cipherTextOne.replace('+', ' ')));
 
+        assertEquals(serverSecretOne.mac(expected), serverSecretOne.mac(expected));
+        assertNotEquals(serverSecretOne.mac(expected), serverSecretTwo.mac(expected));
+
         assertBadRequest(() -> serverSecretOne.decryptString("not base64!"));
         assertBadRequest(() -> serverSecretOne.decryptString(Base64.getEncoder().encodeToString(new byte[]{1, 2, 3})));
         assertBadRequest(() -> serverSecretOne.decryptString(cipherTextTwo));

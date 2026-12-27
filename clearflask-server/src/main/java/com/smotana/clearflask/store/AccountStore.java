@@ -366,9 +366,9 @@ public interface AccountStore {
                     !Strings.isNullOrEmpty(getOauthGuid()));
         }
 
-        public ProjectAdmin toProjectAdmin(ProjectAdmin.RoleEnum role) {
+        public ProjectAdmin toProjectAdmin(String projectAdminId, ProjectAdmin.RoleEnum role) {
             return new ProjectAdmin(
-                    getAccountId(),
+                    projectAdminId,
                     getName(),
                     getEmail(),
                     role);
