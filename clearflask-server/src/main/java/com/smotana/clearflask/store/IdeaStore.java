@@ -3,7 +3,6 @@
 package com.smotana.clearflask.store;
 
 import com.google.common.base.Strings;
-import com.google.common.collect.ImmutableCollection;
 import com.google.common.collect.*;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.smotana.clearflask.api.model.*;
@@ -105,8 +104,10 @@ public interface IdeaStore {
     /**
      * Posts and responses keep a copy of the author's name and picture. Updates those written by the given users, null
      * clears it. Returns once all are updated.
+     *
+     * @param newUserIds By the id of the user, the id to refer to the author by from now on. The same one to keep it.
      */
-    void updateAuthor(String projectId, ImmutableCollection<String> userIds, @Nullable String name, @Nullable String pic, @Nullable String picUrl);
+    void updateAuthor(String projectId, ImmutableMap<String, String> newUserIds, @Nullable String name, @Nullable String pic, @Nullable String picUrl);
 
     IdeaAndIndexingFuture voteIdea(String projectId, String ideaId, String userId, VoteValue vote);
 

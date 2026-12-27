@@ -722,21 +722,22 @@ public class IdeaCommentIntegrityTest extends AbstractTest {
         writtenCommentIds.put(otherComment.getCommentId(), idea.getIdeaId());
         IdeaModel ideaStored = ideaStore.getIdea(projectId, idea.getIdeaId()).get();
 
-        ideaStore.updateAuthor(projectId, ImmutableSet.of("user"), "after", null, null);
-        commentStore.updateAuthor(projectId, ImmutableSet.of("user"), "after", null, null);
+        ideaStore.updateAuthor(projectId, ImmutableMap.of("user", "user"), "after", null, null);
+        commentStore.updateAuthor(projectId, ImmutableMap.of("user", "user"), "after", null, null);
         assertEquals(ideaStored.toBuilder().authorName("after").authorPic(null).authorPicUrl(null).build(),
                 ideaStore.getIdea(projectId, idea.getIdeaId()).get());
         assertEquals("after", commentStore.getComment(projectId, idea.getIdeaId(), comment.getCommentId()).get().getAuthorName());
 
-        ideaStore.updateAuthor(projectId, ImmutableList.of("user", "mod"), null, null, null);
-        commentStore.updateAuthor(projectId, ImmutableList.of("user", "mod"), null, null, null);
+        ideaStore.updateAuthor(projectId, ImmutableMap.of("user", "anonymous", "mod", "mod"), null, null, null);
+        commentStore.updateAuthor(projectId, ImmutableMap.of("user", "anonymous", "mod", "mod"), null, null, null);
         IdeaModel anonymous = ideaStore.getIdea(projectId, idea.getIdeaId()).get();
         assertEquals(null, anonymous.getAuthorName());
-        assertEquals("user", anonymous.getAuthorUserId());
+        assertEquals("anonymous", anonymous.getAuthorUserId());
+        assertEquals("mod", anonymous.getResponseAuthorUserId());
         assertEquals(null, anonymous.getResponseAuthorName());
         CommentModel anonymousComment = commentStore.getComment(projectId, idea.getIdeaId(), comment.getCommentId()).get();
         assertEquals(null, anonymousComment.getAuthorName());
-        assertEquals(comment.toBuilder().authorName(null).authorPic(null).authorPicUrl(null).build(), anonymousComment);
+        assertEquals(comment.toBuilder().authorUserId("anonymous").authorName(null).authorPic(null).authorPicUrl(null).build(), anonymousComment);
         assertEquals("other", commentStore.getComment(projectId, idea.getIdeaId(), otherComment.getCommentId()).get().getAuthorName());
         assertTrue(ideaStore.getIdea(projectId, "deleted").isEmpty());
         assertTrue(sqlStatements.stream().anyMatch(sql -> sql.startsWith("update `idea` set `idea`.`authorName` = null")));

@@ -1978,20 +1978,22 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
     }
 
     @Override
-    public void updateAuthor(String projectId, ImmutableCollection<String> userIds, @Nullable String name, @Nullable String pic, @Nullable String picUrl) {
-        if (userIds.isEmpty()) {
+    public void updateAuthor(String projectId, ImmutableMap<String, String> newUserIds, @Nullable String name, @Nullable String pic, @Nullable String picUrl) {
+        if (newUserIds.isEmpty()) {
             return;
         }
         SearchEngine searchEngine = projectStore.getSearchEngineForProject(projectId);
-        getIdeaIdsWrittenBy(projectId, userIds).forEach(ideaId -> {
+        getIdeaIdsWrittenBy(projectId, newUserIds.keySet()).forEach(ideaId -> {
             Map<String, Object> indexUpdatesElastic = Maps.newHashMap();
             getIdea(projectId, ideaId).ifPresent(idea -> {
-                if (userIds.contains(idea.getAuthorUserId())
-                        && updateAuthor(idea, "author", idea.getAuthorUserId(), name, pic, picUrl)) {
+                if (newUserIds.containsKey(idea.getAuthorUserId())
+                        && updateAuthor(idea, "author", idea.getAuthorUserId(), newUserIds.get(idea.getAuthorUserId()), name, pic, picUrl)) {
+                    indexUpdatesElastic.put("authorUserId", newUserIds.get(idea.getAuthorUserId()));
                     indexUpdatesElastic.put("authorName", orNull(name));
                 }
-                if (idea.getResponseAuthorUserId() != null && userIds.contains(idea.getResponseAuthorUserId())
-                        && updateAuthor(idea, "responseAuthor", idea.getResponseAuthorUserId(), name, pic, picUrl)) {
+                if (idea.getResponseAuthorUserId() != null && newUserIds.containsKey(idea.getResponseAuthorUserId())
+                        && updateAuthor(idea, "responseAuthor", idea.getResponseAuthorUserId(), newUserIds.get(idea.getResponseAuthorUserId()), name, pic, picUrl)) {
+                    indexUpdatesElastic.put("responseAuthorUserId", newUserIds.get(idea.getResponseAuthorUserId()));
                     indexUpdatesElastic.put("responseAuthorName", orNull(name));
                 }
             });
@@ -2003,16 +2005,20 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
             }
         });
         if (searchEngine.isWriteMysql()) {
-            mysql.get().update(JooqIdea.IDEA)
-                    .set(JooqIdea.IDEA.AUTHORNAME, name)
-                    .where(JooqIdea.IDEA.PROJECTID.eq(projectId)
-                            .and(JooqIdea.IDEA.AUTHORUSERID.in(userIds)))
-                    .execute();
-            mysql.get().update(JooqIdea.IDEA)
-                    .set(JooqIdea.IDEA.RESPONSEAUTHORNAME, name)
-                    .where(JooqIdea.IDEA.PROJECTID.eq(projectId)
-                            .and(JooqIdea.IDEA.RESPONSEAUTHORUSERID.in(userIds)))
-                    .execute();
+            newUserIds.forEach((userId, newUserId) -> {
+                mysql.get().update(JooqIdea.IDEA)
+                        .set(JooqIdea.IDEA.AUTHORNAME, name)
+                        .set(JooqIdea.IDEA.AUTHORUSERID, newUserId)
+                        .where(JooqIdea.IDEA.PROJECTID.eq(projectId)
+                                .and(JooqIdea.IDEA.AUTHORUSERID.eq(userId)))
+                        .execute();
+                mysql.get().update(JooqIdea.IDEA)
+                        .set(JooqIdea.IDEA.RESPONSEAUTHORNAME, name)
+                        .set(JooqIdea.IDEA.RESPONSEAUTHORUSERID, newUserId)
+                        .where(JooqIdea.IDEA.PROJECTID.eq(projectId)
+                                .and(JooqIdea.IDEA.RESPONSEAUTHORUSERID.eq(userId)))
+                        .execute();
+            });
         }
     }
 
@@ -2046,11 +2052,11 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
     }
 
     /** @return False if it was deleted or written by someone else meanwhile */
-    private boolean updateAuthor(IdeaModel idea, String attributePrefix, String userId, @Nullable String name, @Nullable String pic, @Nullable String picUrl) {
-        List<String> setUpdates = Lists.newArrayList();
+    private boolean updateAuthor(IdeaModel idea, String attributePrefix, String userId, String newUserId, @Nullable String name, @Nullable String pic, @Nullable String picUrl) {
+        List<String> setUpdates = Lists.newArrayList("#userId = :newUserId");
         List<String> removeUpdates = Lists.newArrayList();
         Map<String, String> nameMap = Maps.newHashMap(Map.of("#userId", attributePrefix + "UserId"));
-        Map<String, Object> valMap = Maps.newHashMap(Map.of(":userId", userId));
+        Map<String, Object> valMap = Maps.newHashMap(Map.of(":userId", userId, ":newUserId", newUserId));
         setOrRemove(attributePrefix + "Name", name, setUpdates, removeUpdates, nameMap, valMap);
         setOrRemove(attributePrefix + "Pic", pic, setUpdates, removeUpdates, nameMap, valMap);
         setOrRemove(attributePrefix + "PicUrl", picUrl, setUpdates, removeUpdates, nameMap, valMap);

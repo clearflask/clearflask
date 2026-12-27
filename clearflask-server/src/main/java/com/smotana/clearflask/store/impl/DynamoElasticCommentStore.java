@@ -866,12 +866,12 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
     }
 
     @Override
-    public void updateAuthor(String projectId, ImmutableCollection<String> userIds, @Nullable String name, @Nullable String pic, @Nullable String picUrl) {
-        if (userIds.isEmpty()) {
+    public void updateAuthor(String projectId, ImmutableMap<String, String> newUserIds, @Nullable String name, @Nullable String pic, @Nullable String picUrl) {
+        if (newUserIds.isEmpty()) {
             return;
         }
         SearchEngine searchEngine = projectStore.getSearchEngineForProject(projectId);
-        List<String> setUpdates = Lists.newArrayList();
+        List<String> setUpdates = Lists.newArrayList("#authorUserId = :newAuthorUserId");
         List<String> removeUpdates = Lists.newArrayList();
         Map<String, String> nameMap = Maps.newHashMap(Map.of("#authorUserId", "authorUserId"));
         Map<String, Object> valMap = Maps.newHashMap();
@@ -879,16 +879,18 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
         DynamoElasticIdeaStore.setOrRemove("authorPic", pic, setUpdates, removeUpdates, nameMap, valMap);
         DynamoElasticIdeaStore.setOrRemove("authorPicUrl", picUrl, setUpdates, removeUpdates, nameMap, valMap);
         String updateExpression = DynamoElasticIdeaStore.toUpdateExpression(setUpdates, removeUpdates);
-        getCommentIdsWrittenBy(projectId, userIds).forEach((commentId, ideaId) -> {
+        getCommentIdsWrittenBy(projectId, newUserIds.keySet()).forEach((commentId, ideaId) -> {
             // Deleting a comment removes the author
             Optional<String> authorUserIdOpt = getComment(projectId, ideaId, commentId)
                     .map(CommentModel::getAuthorUserId)
-                    .filter(userIds::contains);
+                    .filter(newUserIds::containsKey);
             if (authorUserIdOpt.isEmpty()) {
                 return;
             }
             Map<String, Object> commentValMap = Maps.newHashMap(valMap);
+            String newAuthorUserId = newUserIds.get(authorUserIdOpt.get());
             commentValMap.put(":authorUserId", authorUserIdOpt.get());
+            commentValMap.put(":newAuthorUserId", newAuthorUserId);
             try {
                 commentSchema.table().updateItem(new UpdateItemSpec()
                         .withPrimaryKey(commentSchema.primaryKey(Map.of(
@@ -904,17 +906,20 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
             }
             if (searchEngine.isWriteElastic()) {
                 elastic.get().updateAsync(new UpdateRequest(elasticUtil.getIndexName(COMMENT_INDEX, projectId), commentId)
-                                .doc(gson.toJson(Map.of("authorName", orNull(name))), XContentType.JSON),
+                                .doc(gson.toJson(Map.of(
+                                        "authorUserId", newAuthorUserId,
+                                        "authorName", orNull(name))), XContentType.JSON),
                         RequestOptions.DEFAULT,
                         ActionListeners.onFailureRetry(() -> indexComment(projectId, ideaId, commentId)));
             }
         });
         if (searchEngine.isWriteMysql()) {
-            mysql.get().update(JooqComment.COMMENT)
+            newUserIds.forEach((userId, newUserId) -> mysql.get().update(JooqComment.COMMENT)
                     .set(JooqComment.COMMENT.AUTHORNAME, name)
+                    .set(JooqComment.COMMENT.AUTHORUSERID, newUserId)
                     .where(JooqComment.COMMENT.PROJECTID.eq(projectId)
-                            .and(JooqComment.COMMENT.AUTHORUSERID.in(userIds)))
-                    .execute();
+                            .and(JooqComment.COMMENT.AUTHORUSERID.eq(userId)))
+                    .execute());
         }
     }
 

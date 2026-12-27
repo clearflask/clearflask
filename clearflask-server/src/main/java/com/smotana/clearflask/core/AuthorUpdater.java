@@ -5,7 +5,10 @@ package com.smotana.clearflask.core;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableCollection;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.util.concurrent.Striped;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
@@ -16,14 +19,17 @@ import com.smotana.clearflask.store.CommentStore;
 import com.smotana.clearflask.store.IdeaStore;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.store.UserStore.UserModel;
+import com.smotana.clearflask.util.IdUtil;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Lock;
 
 /**
  * Posts, responses and comments keep a copy of the author's name and picture, this keeps them up to date.
@@ -41,6 +47,7 @@ public class AuthorUpdater extends ManagedService {
     @Inject
     private UserStore userStore;
 
+    private final Striped<Lock> userLocks = Striped.lazyWeakLock(1024);
     private final ThreadPoolExecutor executor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.SECONDS,
             new LinkedBlockingQueue<>(QUEUE_CAPACITY),
             new ThreadFactoryBuilder().setNameFormat("author-updater-%d").setDaemon(true).build());
@@ -68,7 +75,8 @@ public class AuthorUpdater extends ManagedService {
 
     public void onUserUpdated(UserModel user) {
         try {
-            executor.execute(() -> updateToCurrent(user.getProjectId(), user.getUserId()));
+            executor.execute(() -> withLock(user.getProjectId(), ImmutableSet.of(user.getUserId()),
+                    () -> updateToCurrent(user.getProjectId(), user.getUserId())));
         } catch (RejectedExecutionException ex) {
             log.warn("Too many author updates in progress, skipping project {} user {}", user.getProjectId(), user.getUserId());
         }
@@ -76,14 +84,32 @@ public class AuthorUpdater extends ManagedService {
 
     /** Leaves posts and comments of deleted users without a name and picture. */
     public void onUsersDeleted(String projectId, ImmutableCollection<String> userIds) {
-        update(projectId, userIds, null, null, null);
+        ImmutableMap<String, String> newUserIds = userIds.stream().distinct().collect(ImmutableMap.toImmutableMap(
+                userId -> userId,
+                // Ids used to be made of the name
+                userId -> IdUtil.isRandomId(userId) || UserStore.IMPORTED_USER_ID_PATTERN.matcher(userId).matches()
+                        ? userId : IdUtil.randomId()));
+        withLock(projectId, userIds, () -> update(projectId, newUserIds, null, null, null));
+    }
+
+    /** An update in progress would otherwise bring back what was just cleared. Those of other users must not wait for it. */
+    private void withLock(String projectId, ImmutableCollection<String> userIds, Runnable update) {
+        List<Lock> locks = ImmutableList.copyOf(userLocks.bulkGet(userIds.stream()
+                .map(userId -> projectId + '/' + userId)
+                .collect(ImmutableSet.toImmutableSet())));
+        locks.forEach(Lock::lock);
+        try {
+            update.run();
+        } finally {
+            locks.forEach(Lock::unlock);
+        }
     }
 
     /** Reads the user again, it may have been changed or deleted while waiting. */
-    private synchronized void updateToCurrent(String projectId, String userId) {
+    private void updateToCurrent(String projectId, String userId) {
         try {
             Optional<UserModel> userOpt = userStore.getUser(projectId, userId);
-            update(projectId, ImmutableSet.of(userId),
+            update(projectId, ImmutableMap.of(userId, userId),
                     userOpt.map(UserModel::getName).orElse(null),
                     userOpt.map(UserModel::getPic).orElse(null),
                     userOpt.map(UserModel::getPicUrl).orElse(null));
@@ -92,16 +118,16 @@ public class AuthorUpdater extends ManagedService {
         }
     }
 
-    private synchronized void update(String projectId, ImmutableCollection<String> userIds, String name, String pic, String picUrl) {
+    private void update(String projectId, ImmutableMap<String, String> newUserIds, String name, String pic, String picUrl) {
         try {
-            ideaStore.updateAuthor(projectId, userIds, name, pic, picUrl);
+            ideaStore.updateAuthor(projectId, newUserIds, name, pic, picUrl);
         } catch (Exception ex) {
-            log.warn("Failed to update author of posts, project {} users {}", projectId, userIds, ex);
+            log.warn("Failed to update author of posts, project {} users {}", projectId, newUserIds.keySet(), ex);
         }
         try {
-            commentStore.updateAuthor(projectId, userIds, name, pic, picUrl);
+            commentStore.updateAuthor(projectId, newUserIds, name, pic, picUrl);
         } catch (Exception ex) {
-            log.warn("Failed to update author of comments, project {} users {}", projectId, userIds, ex);
+            log.warn("Failed to update author of comments, project {} users {}", projectId, newUserIds.keySet(), ex);
         }
     }
 

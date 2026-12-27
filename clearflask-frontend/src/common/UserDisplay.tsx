@@ -18,7 +18,10 @@ export const DisplayUserName = (user?: Partial<Client.User> | Client.UserMe, max
     displayName = user['email'];
   }
   if (!displayName && user['userId']) {
-    displayName = 'Anon' + user['userId'].substring(0, 5);
+    // Older ids are made of the name the user had when signing up
+    displayName = /^[0-9a-f-]{32,36}$/.test(user['userId'])
+      ? 'Anon' + user['userId'].substring(0, 5)
+      : 'Anonymous';
   }
   if (!displayName) {
     displayName = 'Nameless';
