@@ -6,6 +6,8 @@ import { withSnackbar, WithSnackbarProps } from 'notistack';
 import React, { Component } from 'react';
 import { Server, Unsubscribe } from '../../api/server';
 
+const PERSIST_LONGER_THAN = 120;
+
 class ServerErrorNotifier extends Component<WithSnackbarProps> {
   unsubscribe?: Unsubscribe;
 
@@ -16,6 +18,8 @@ class ServerErrorNotifier extends Component<WithSnackbarProps> {
         this.props.enqueueSnackbar(errorMsg, {
           variant: 'error',
           preventDuplicate: false,
+          // Too long to read before it closes, and may contain a value to copy, such as a DNS record
+          persist: errorMsg.length > PERSIST_LONGER_THAN,
           action: (key) => (
             <IconButton aria-label="Close" color="inherit" onClick={() => this.props.closeSnackbar(key)}>
               <CloseIcon fontSize='small' />
