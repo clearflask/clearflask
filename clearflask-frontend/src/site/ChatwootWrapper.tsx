@@ -38,15 +38,15 @@ const loadWidget = (websiteToken: string, callback: (() => void)) => {
     }
   })(document, 'script');
 };
-const identifyUser = (chatwootToken: string, name: string, email: string) => {
+const identifyUser = (chatwootToken: string, name: string, email: string, basePlanId: string, subscriptionStatus: SubscriptionStatus) => {
   chatwoot?.setUser?.(email, {
     email,
     name,
     identifier_hash: chatwootToken,
   });
   chatwoot?.setCustomAttributes?.({
-    accountId: 1,
-    pricingPlan: "paid",
+    pricingPlan: basePlanId,
+    subscriptionStatus,
   });
 };
 const resetUser = () => {
@@ -105,7 +105,8 @@ class ChatwootWrapper extends Component<ChatwootWrapperConnectProps & WithTransl
       return null;
     }
     if (this.props.disabled) {
-      if (loadedToken) {
+      // While still loading, this is rendered again once ready
+      if (loadedToken && chatwoot) {
         disableWidget();
         loadedToken = undefined;
       }
@@ -123,6 +124,11 @@ class ChatwootWrapper extends Component<ChatwootWrapperConnectProps & WithTransl
       loadedToken = this.props.websiteToken;
     }
 
+    // Rendered again once ready
+    if (!chatwoot) {
+      return null;
+    }
+
     if (!!this.props.i18n.language && currentLocale !== this.props.i18n.language) {
       currentLocale = this.props.i18n.language;
       setLocale(this.props.i18n.language);
@@ -135,7 +141,9 @@ class ChatwootWrapper extends Component<ChatwootWrapperConnectProps & WithTransl
         identifyUser(
           this.props.userData.identity,
           this.props.userData.name,
-          this.props.userData.email);
+          this.props.userData.email,
+          this.props.userData.basePlanId,
+          this.props.userData.subscriptionStatus);
       } else {
         resetUser();
       }
