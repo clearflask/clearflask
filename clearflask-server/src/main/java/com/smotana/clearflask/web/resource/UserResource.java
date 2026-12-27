@@ -8,6 +8,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.google.inject.AbstractModule;
 import com.google.inject.Module;
@@ -64,6 +65,7 @@ import com.smotana.clearflask.store.VoteStore.TransactionModel;
 import com.smotana.clearflask.store.dynamo.DefaultDynamoDbProvider;
 import com.smotana.clearflask.util.OutboundUrlGuard;
 import com.smotana.clearflask.util.PasswordUtil;
+import com.smotana.clearflask.util.EmailUtil;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.security.AuthCookie;
@@ -113,7 +115,6 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
     }
 
     public static final String USER_AUTH_COOKIE_NAME_PREFIX = "cf_usr_auth_";
-    private static final Duration CREATED_CLOCK_SKEW_MAX = Duration.ofMinutes(5);
 
     @Inject
     private OutboundUrlGuard outboundUrlGuard;
@@ -451,13 +452,8 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
 
     private Instant sanitizeCreated(Instant created) {
         Instant now = Instant.now();
-        if (created == null) {
-            return now;
-        }
-        if (created.isAfter(now.plus(CREATED_CLOCK_SKEW_MAX)) || created.isBefore(Instant.EPOCH)) {
-            throw new ApiException(Response.Status.BAD_REQUEST, "Created date must be in the past");
-        }
-        return created.isAfter(now) ? now : created;
+        // Some clients always send a date, one that is not set is then the earliest they know of
+        return created == null || !created.isAfter(Instant.EPOCH) || created.isAfter(now) ? now : created;
     }
 
     /** The person already exists as an author of imported content, so there is no other way for an admin to add them. */
@@ -489,8 +485,11 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
     @Override
     public void userDelete(String projectId, String userId) {
         assertUserIsSelf(userId);
-        // Otherwise the user could keep voting while votes are being withdrawn
-        userStore.revokeSessions(projectId, userId, Optional.empty());
+        // Otherwise the user could keep voting while votes are being withdrawn. The current session is needed to try again
+        // if this fails, a guest has no other way to sign in.
+        userStore.revokeSessions(projectId, userId, getExtendedPrincipal()
+                .flatMap(ExtendedPrincipal::getAuthenticatedUserSessionOpt)
+                .map(UserSession::getSessionId));
         withdrawIdeaSupport(projectId, userId);
         deleteUsers(projectId, ImmutableList.of(userId));
         try {
@@ -499,6 +498,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         } catch (Exception ex) {
             log.warn("Failed to withdraw remaining support of deleted user {} in project {}", userId, projectId, ex);
         }
+        authorUpdater.onUsersDeleted(projectId, ImmutableList.of(userId));
     }
 
     /**
@@ -562,6 +562,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             assertModeratorCanDelete(projectId, userId);
         }
         deleteUsers(projectId, ImmutableList.of(userId));
+        authorUpdater.onUsersDeleted(projectId, ImmutableList.of(userId));
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE})
@@ -585,14 +586,25 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             cursorOpt = searchResponse.getCursorOpt();
         } while (cursorOpt.isPresent() && hasProgress);
         boolean isFiltered = userSearchAdmin.getIsMod() != null || !Strings.isNullOrEmpty(userSearchAdmin.getSearchText());
-        Iterables.partition(userIds, DefaultDynamoDbProvider.DYNAMO_WRITE_BATCH_MAX_SIZE).forEach(userIdsBatch ->
-                deleteUsers(projectId, isFiltered
+        List<ImmutableList<String>> deletedBatches = Lists.newArrayList();
+        try {
+            Iterables.partition(userIds, DefaultDynamoDbProvider.DYNAMO_WRITE_BATCH_MAX_SIZE).forEach(userIdsBatch -> {
+                ImmutableList<String> userIdsToDelete = isFiltered
                         // The search index may be outdated or match loosely
                         ? userStore.getUsers(projectId, ImmutableList.copyOf(userIdsBatch)).values().stream()
                         .filter(user -> isMatching(user, userSearchAdmin))
                         .map(UserModel::getUserId)
                         .collect(ImmutableList.toImmutableList())
-                        : ImmutableList.copyOf(userIdsBatch)));
+                        : ImmutableList.copyOf(userIdsBatch);
+                if (!userIdsToDelete.isEmpty()) {
+                    deleteUsers(projectId, userIdsToDelete);
+                    deletedBatches.add(userIdsToDelete);
+                }
+            });
+        } finally {
+            // Takes a while if they wrote a lot
+            deletedBatches.forEach(userIdsBatch -> authorUpdater.onUsersDeleted(projectId, userIdsBatch));
+        }
     }
 
     private static boolean isMatching(UserModel user, UserSearchAdmin userSearchAdmin) {
@@ -604,9 +616,6 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
     }
 
     private void deleteUsers(String projectId, ImmutableList<String> userIds) {
-        if (userIds.isEmpty()) {
-            return;
-        }
         try {
             userStore.getUsers(projectId, userIds).values().forEach(user -> user.getSubscribedCategoryIds().forEach(categoryId ->
                     voteStore.vote(projectId, user.getUserId(), categoryId, VoteStore.VoteValue.None)));
@@ -620,7 +629,6 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         } catch (Exception ex) {
             log.warn("Failed to delete profile pictures of deleted users in project {}", projectId, ex);
         }
-        authorUpdater.onUsersDeleted(projectId, userIds);
         userIds.forEach(userId -> {
             try {
                 notificationStore.notificationClearAll(projectId, userId);
@@ -822,7 +830,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
 
     private boolean isEmailChanged(UserModel user, String email) {
         // Another spelling is the same mailbox
-        return email != null && !email.equalsIgnoreCase(Strings.nullToEmpty(user.getEmail()));
+        return email != null && !EmailUtil.isSameAddress(email, user.getEmail());
     }
 
     /**

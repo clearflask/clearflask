@@ -15,6 +15,7 @@ import com.smotana.clearflask.store.TokenVerifyStore;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.store.UserStore.UserModel;
 import com.smotana.clearflask.store.UserStore.UserSession;
+import com.smotana.clearflask.util.EmailUtil;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.resource.UserResource;
 import lombok.extern.slf4j.Slf4j;
@@ -131,7 +132,7 @@ public class UserBindUtil {
             Project project = projectStore.getProject(projectId, true)
                     .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
             Optional<UserModel> ssoUserOpt = keepSessionOnFailure(userOpt, () -> userStore.ssoCreateOrGet(
-                    projectId, project.getVersionedConfigAdmin().getConfig().getSsoSecretKey(), ssoTokenOpt.get()));
+                    projectId, project.getVersionedConfigAdmin().getConfig().getSsoSecretKey(), ssoTokenOpt.get(), this::isAccountEmail));
             if (isSessionReplaced(project, userOpt, ssoUserOpt)) {
                 userOpt = ssoUserOpt;
                 createSession = true;
@@ -257,6 +258,13 @@ public class UserBindUtil {
             return !Objects.equals(sessionUser.getAuthTokenValidityStart(), signedInUser.getAuthTokenValidityStart());
         }
         return ProjectAccess.isAdmitted(project, signedInUser);
+    }
+
+    private boolean isAccountEmail(String accountId, String email) {
+        return accountStore.getAccount(accountId, true)
+                .filter(account -> account.getEmailVerified() != Boolean.FALSE)
+                .filter(account -> EmailUtil.isSameAddress(account.getEmail(), email))
+                .isPresent();
     }
 
     private boolean isAdmitted(String projectId, UserModel user) {

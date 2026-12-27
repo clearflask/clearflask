@@ -19,6 +19,7 @@ import lombok.*;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
+import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -121,6 +122,12 @@ public interface UserStore {
      * Create or return existing user IFF token is valid
      */
     Optional<UserModel> ssoCreateOrGet(String projectId, String secretKey, String token);
+
+    /**
+     * @param isAccountEmail Whether the account with the given id has the given email. A teammate that changed it is
+     *                       still recognized by it.
+     */
+    Optional<UserModel> ssoCreateOrGet(String projectId, String secretKey, String token, BiPredicate<String, String> isAccountEmail);
 
     /**
      * Create or return existing user IFF OAuth is valid

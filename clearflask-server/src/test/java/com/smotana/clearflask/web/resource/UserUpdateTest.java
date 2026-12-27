@@ -397,6 +397,24 @@ public class UserUpdateTest {
     }
 
     @Test
+    public void lookAlikeEmailIsNewEmail() {
+        user("me", null, "ceo@w\u0131kimedia.org");
+        emailSignup(EmailSignup.VerificationEnum.REQUIRED, null);
+        resource.userUpdate(PROJECT_ID, "me", UserUpdate.builder().email("ceo@wikimedia.org").build());
+        verify(tokenVerifyStore).createToken("userUpdateEmailVerify/" + PROJECT_ID + "/me/ceo@wikimedia.org");
+        assertNull(update("me").getEmail());
+    }
+
+    @Test
+    public void failedDeletionCanBeRepeated() {
+        when(voteStore.voteListByUser(any(), any(), any())).thenThrow(new IllegalStateException("throttled"));
+        assertThrows(IllegalStateException.class, () -> resource.userDelete(PROJECT_ID, "me"));
+        verify(userStore).revokeSessions(PROJECT_ID, "me", Optional.of("session"));
+        verify(userStore, never()).revokeSessions(PROJECT_ID, "me", Optional.empty());
+        verify(userStore, never()).deleteUsers(any(), any());
+    }
+
+    @Test
     public void removedPictureIsDeleted() {
         UserModel before = storedUser("me", null, OWN_EMAIL).toBuilder().pic("uploaded").picUrl("https://example.com/pic").build();
         UserModel after = before.toBuilder().pic("").picUrl("").build();
@@ -418,8 +436,9 @@ public class UserUpdateTest {
         UserCreateAdmin create = UserCreateAdmin.builder().name("Ann").email("ann@example.com").created(created).build();
         when(userStore.genUserId(any())).thenReturn("ann");
         assertEquals(created, resource.userCreateAdmin(PROJECT_ID, create).getCreated());
-        for (Instant invalid : new Instant[]{Instant.now().plus(Duration.ofHours(1)), Instant.EPOCH.minusSeconds(1)}) {
-            assertStatus(Response.Status.BAD_REQUEST, () -> resource.userCreateAdmin(PROJECT_ID, create.toBuilder().created(invalid).build()));
+        for (Instant invalid : new Instant[]{Instant.now().plus(Duration.ofHours(1)), Instant.EPOCH, Instant.parse("0001-01-01T00:00:00Z")}) {
+            Instant createdNow = resource.userCreateAdmin(PROJECT_ID, create.toBuilder().created(invalid).build()).getCreated();
+            assertTrue(Duration.between(createdNow, Instant.now()).abs().getSeconds() < 60);
         }
 
         // Would be refused as someone from before the rules were narrowed

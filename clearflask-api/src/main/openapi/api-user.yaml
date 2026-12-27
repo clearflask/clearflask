@@ -160,8 +160,8 @@ components:
               type: string
               format: date-time
               description: |
-                Sign-up date for imported users, defaults to now. Must be in the past. Ignored if a user with that date
-                could not sign in, because the project has since restricted who can sign up.
+                Sign-up date for imported users, defaults to now. Ignored if it is in the future, not after 1970-01-01, or
+                if a user with that date could not sign in, because the project has since restricted who can sign up.
     UserUpdate:
       type: object
       properties:

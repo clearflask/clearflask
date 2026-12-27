@@ -49,6 +49,7 @@ import com.smotana.clearflask.store.mysql.model.tables.JooqUser;
 import com.smotana.clearflask.store.mysql.model.tables.records.JooqUserRecord;
 import com.smotana.clearflask.util.BloomFilters;
 import com.smotana.clearflask.util.BoundedCompressionCodecResolver;
+import com.smotana.clearflask.util.EmailUtil;
 import com.smotana.clearflask.util.Extern;
 import com.smotana.clearflask.util.KeyedConcurrencyLimiter;
 import com.smotana.clearflask.util.LogUtil;
@@ -110,6 +111,7 @@ import java.util.*;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -195,6 +197,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
     private static final String TOKEN_CLAIM_EMAIL = "eml";
     private static final int INDEXED_EMAIL_MAX_LENGTH = 255;
     private static final int BLOOM_UPDATE_MAX_ATTEMPTS = 10;
+    private static final int BALANCE_UPDATE_MAX_ATTEMPTS = 10;
     private static final String OAUTH_GUID_PREFIX = "oauth:";
 
     private final HashFunction hashFunction = Hashing.murmur3_128(-223823442);
@@ -550,7 +553,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
     /** Whether the user found by an identifier is the one it was looked up for */
     private boolean isIdentifiedBy(UserModel user, IdentifierUser identifierUser, IdentifierType type, String identifier) {
         if (type == IdentifierType.EMAIL) {
-            return identifier.equalsIgnoreCase(user.getEmail());
+            return EmailUtil.isSameAddress(identifier, user.getEmail());
         }
         if (type != IdentifierType.GUID) {
             return identifier.equals(getUserIdentifiers(user).get(type));
@@ -1011,7 +1014,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
         }
         if (!Strings.isNullOrEmpty(updates.getEmail())
                 && !updates.getEmail().equals(user.getEmail())
-                && updates.getEmail().equalsIgnoreCase(user.getEmail())) {
+                && EmailUtil.isSameAddress(updates.getEmail(), user.getEmail())) {
             // Same mailbox in another spelling, whatever is known about it still holds
             conditions.add(unchangedCondition("email", user.getEmail(), nameMap, valMap));
             valMap.put(":email", userSchema.toAttrValue("email", updates.getEmail()));
@@ -1342,7 +1345,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                                 .withValueMap(valueMap)
                                 .withReturnValues(ReturnValue.ALL_NEW))
                         .getItem());
-            } catch (ConditionalCheckFailedException ex) {
+            } catch (ConditionalCheckFailedException | TransactionConflictException ex) {
                 log.trace("User changed at the same time, projectId {} userId {} attempt {}", projectId, userId, attempt);
                 Uninterruptibles.sleepUninterruptibly(Duration.ofMillis(ThreadLocalRandom.current().nextLong(10L * attempt)));
             }
@@ -1417,30 +1420,35 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
 
         String updateExpression = "SET " + String.join(", ", setUpdates);
         log.trace("updateUserBalance expression: {}", updateExpression);
-        UserModel userModel;
-        try {
-            userModel = userSchema.fromItem(userSchema.table().updateItem(new UpdateItemSpec()
-                            .withPrimaryKey(userSchema.primaryKey(Map.of(
-                                    "projectId", projectId,
-                                    "userId", userId)))
-                            .withUpdateExpression(updateExpression)
-                            .withConditionExpression(String.join(" AND ", conditions))
-                            .withNameMap(nameMap)
-                            .withValueMap(valMap)
-                            .withReturnValues(ReturnValue.ALL_NEW))
-                    .getItem());
-        } catch (ConditionalCheckFailedException ex) {
-            if (balanceDiff >= 0L) {
-                throw new ApiException(Response.Status.NOT_FOUND, "User not found", ex);
+        for (int attempt = 1; ; attempt++) {
+            try {
+                UserModel userModel = userSchema.fromItem(userSchema.table().updateItem(new UpdateItemSpec()
+                                .withPrimaryKey(userSchema.primaryKey(Map.of(
+                                        "projectId", projectId,
+                                        "userId", userId)))
+                                .withUpdateExpression(updateExpression)
+                                .withConditionExpression(String.join(" AND ", conditions))
+                                .withNameMap(nameMap)
+                                .withValueMap(valMap)
+                                .withReturnValues(ReturnValue.ALL_NEW))
+                        .getItem());
+                return new UserAndIndexingFuture(userModel, indexUserBalance(userModel));
+            } catch (ConditionalCheckFailedException ex) {
+                if (balanceDiff >= 0L) {
+                    throw new ApiException(Response.Status.NOT_FOUND, "User not found", ex);
+                }
+                if (LogUtil.rateLimitAllowLog("userStore-negativeBalanceWarn")) {
+                    log.warn("Attempted to set balance below zero, projectId {} userId {} balanceDiff {} updateBloomWithIdeaIdOpt {}",
+                            projectId, userId, balanceDiff, updateBloomWithIdeaIdOpt, ex);
+                }
+                throw new ApiException(Response.Status.BAD_REQUEST, "Not enough credits");
+            } catch (TransactionConflictException ex) {
+                if (attempt >= BALANCE_UPDATE_MAX_ATTEMPTS) {
+                    throw new ApiException(Response.Status.SERVICE_UNAVAILABLE, "User was changed at the same time, please try again.", ex);
+                }
+                Uninterruptibles.sleepUninterruptibly(Duration.ofMillis(ThreadLocalRandom.current().nextLong(20L * attempt)));
             }
-            if (LogUtil.rateLimitAllowLog("userStore-negativeBalanceWarn")) {
-                log.warn("Attempted to set balance below zero, projectId {} userId {} balanceDiff {} updateBloomWithIdeaIdOpt {}",
-                        projectId, userId, balanceDiff, updateBloomWithIdeaIdOpt, ex);
-            }
-            throw new ApiException(Response.Status.BAD_REQUEST, "Not enough credits");
         }
-
-        return new UserAndIndexingFuture(userModel, indexUserBalance(userModel));
     }
 
     @Override
@@ -1499,7 +1507,6 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             batchDelete(userSchema.tableName(), userKeys);
             return Futures.immediateFuture(null);
         }
-        users.forEach(user -> revokeSessions(projectId, user.getUserId(), Optional.empty()));
 
         // User rows go last so that a failure half way can be retried
         batchDelete(identifierToUserIdSchema.tableName(), users.stream()
@@ -1518,7 +1525,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                 .filter(user -> user.getIsTracked() == Boolean.TRUE)
                 .count());
 
-        // Again for a login that happened while deleting
+        // Not before, someone deleting themselves could not try again after a failure. Sessions are of no use without a user.
         users.forEach(user -> revokeSessions(projectId, user.getUserId(), Optional.empty()));
 
         SettableFuture<Void> indexingFuture = SettableFuture.create();
@@ -1655,7 +1662,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
         }
 
         if (claims.get(TOKEN_CLAIM_EMAIL) != null) {
-            if (!claims.get(TOKEN_CLAIM_EMAIL).toString().equalsIgnoreCase(userOpt.get().getEmail())) {
+            if (!EmailUtil.isSameAddress(claims.get(TOKEN_CLAIM_EMAIL).toString(), userOpt.get().getEmail())) {
                 log.debug("Token was sent to another email, projectId {} userId {}", projectId, userId);
                 return Optional.empty();
             }
@@ -1668,6 +1675,11 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
     @Extern
     @Override
     public Optional<UserModel> ssoCreateOrGet(String projectId, String secretKey, String token) {
+        return ssoCreateOrGet(projectId, secretKey, token, (accountId, email) -> false);
+    }
+
+    @Override
+    public Optional<UserModel> ssoCreateOrGet(String projectId, String secretKey, String token, BiPredicate<String, String> isAccountEmail) {
         if (Strings.isNullOrEmpty(token) || Strings.isNullOrEmpty(secretKey)) {
             return Optional.empty();
         }
@@ -1721,9 +1733,12 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             return Optional.empty();
         }
 
-        // Anyone that was once a teammate may still know the key and the account ids
-        Optional<String> verifiedEmailOpt = emailOpt.filter(email -> emailVerifiedOpt.orElse(false));
-        if (isTeammateUser(projectId, guid, user -> verifiedEmailOpt.filter(email -> email.equalsIgnoreCase(user.getEmail())).isPresent())) {
+        // Anyone that was once a teammate may still know the key and the account ids. A missing claim is fine, whoever has
+        // the key could add it as well.
+        if (isTeammateUser(projectId, guid, user -> emailOpt
+                .filter(email -> emailVerifiedOpt.orElse(true))
+                .filter(email -> EmailUtil.isSameAddress(email, user.getEmail()) || isAccountEmail.test(guid, email))
+                .isPresent())) {
             if (LogUtil.rateLimitAllowLog("ssoCreateOrGet-teammate-refused")) {
                 log.info("SSO token refused, guid is an account of a teammate, projectId {}", projectId);
             }
@@ -1836,9 +1851,13 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
      */
     private boolean isSameOauthUser(String projectId, UserModel user, OAuthResult result) {
         if (Strings.isNullOrEmpty(user.getEmail())
-                || user.getEmail().equalsIgnoreCase(result.getEmailOpt().orElse(null))) {
+                || EmailUtil.isSameAddress(user.getEmail(), result.getEmailOpt().orElse(null))) {
             return true;
         }
+        return isOauthOnlySource(projectId);
+    }
+
+    private boolean isOauthOnlySource(String projectId) {
         return projectStore.getProject(projectId, true)
                 .map(project -> project.getVersionedConfigAdmin().getConfig())
                 // SSO tokens are accepted as long as there is a key
@@ -1895,7 +1914,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             UserModel attachedUser = userOpt.get();
             // The claim says nothing about any other email
             boolean isSameEmail = emailOptSupplier.get()
-                    .map(email -> email.equalsIgnoreCase(attachedUser.getEmail()))
+                    .map(email -> EmailUtil.isSameAddress(email, attachedUser.getEmail()))
                     .orElse(emailVerified == null);
             // As long as nobody else is known to own the user, whoever proves the email later evicts this guid again
             boolean isUnowned = !attachedUser.hasProvenEmail() && !attachedUser.hasSingleSignOn() && attachedUser.getIsMod() != Boolean.TRUE;
@@ -1921,7 +1940,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                     && emailVerified != Boolean.FALSE
                     && userOpt.get().getEmailVerified() == Boolean.FALSE
                     && emailOpt.isPresent()
-                    && emailOpt.get().equalsIgnoreCase(userOpt.get().getEmail())) {
+                    && EmailUtil.isSameAddress(emailOpt.get(), userOpt.get().getEmail())) {
                 return Optional.of(linkGuid(userOpt.get(), guid, true, emailVerified, signInAccessReset, isImport));
             }
             return Optional.of(updateEmailVerified(userOpt.get(), emailOpt, emailVerified));
@@ -1930,6 +1949,15 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             userOpt = getUserByIdentifier(projectId, IdentifierType.EMAIL, emailOpt.get());
             if (userOpt.isPresent() && !canLinkByEmail.test(userOpt.get())) {
                 return Optional.empty();
+            }
+            if (userOpt.isPresent() && signInAccessReset.isPresent() && isOtherPersonOfSameSource(userOpt.get(), guid, isMod)) {
+                // The source has given the email to someone else since
+                if (emailVerified == Boolean.FALSE) {
+                    emailOpt = Optional.empty();
+                } else {
+                    moveSignInEmail(userOpt.get(), null, null);
+                }
+                userOpt = Optional.empty();
             }
 
             // A user already exists that was created a different way other than SSO, OAuth, ...
@@ -1983,6 +2011,31 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                     .getUser());
         }
         return userOpt;
+    }
+
+    /**
+     * Whether a user found by email signs in at the same place as the holder of the guid, but as someone else. Ids given by
+     * an import or by another source are of the same person.
+     */
+    private boolean isOtherPersonOfSameSource(UserModel user, String guid, boolean isAccount) {
+        String userGuid = user.getSsoGuid();
+        if (!user.hasSingleSignOn() || guid.equals(userGuid)) {
+            return false;
+        }
+        if (userGuid.startsWith(OAUTH_GUID_PREFIX)) {
+            return guid.startsWith(userGuid.substring(0, userGuid.indexOf(':', OAUTH_GUID_PREFIX.length()) + 1));
+        }
+        if (guid.startsWith(OAUTH_GUID_PREFIX)) {
+            // Ids from before they told the provider
+            return isOauthOnlySource(user.getProjectId());
+        }
+        boolean isUserOfAccount = projectStore.getProject(user.getProjectId(), true)
+                .filter(project -> project.isAdmin(userGuid))
+                .isPresent();
+        if (isAccount) {
+            return isUserOfAccount;
+        }
+        return !isUserOfAccount && !userGuid.equals(user.getFormerAccountId());
     }
 
     /**
@@ -2182,7 +2235,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                 || user.hasProvenEmail()
                 || (emailVerified.equals(user.getEmailVerified()) && user.getEmailLastUpdated() == null)
                 || Strings.isNullOrEmpty(user.getEmail())
-                || loginEmailOpt.filter(user.getEmail()::equalsIgnoreCase).isEmpty()) {
+                || loginEmailOpt.filter(email -> EmailUtil.isSameAddress(email, user.getEmail())).isEmpty()) {
             return user;
         }
         try {
@@ -2224,7 +2277,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                 || !guid.equals(user.getSsoGuid())
                 // Someone else may have access until the login that proves it
                 || user.getEmailVerified() == Boolean.FALSE
-                || email.equalsIgnoreCase(user.getEmail())
+                || EmailUtil.isSameAddress(email, user.getEmail())
                 || user.getEmailChangedAt() != null
                 || user.getEmailLastUpdated() != null) {
             return user;
@@ -2235,7 +2288,15 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
         if (isTaken && Strings.isNullOrEmpty(user.getEmail())) {
             return user;
         }
+        return moveSignInEmail(user, isTaken ? null : email, emailVerified);
+    }
 
+    /**
+     * Earlier login links stop working, sessions are kept.
+     *
+     * @param email Null to leave the user without one until the next login
+     */
+    private UserModel moveSignInEmail(UserModel user, @Nullable String email, @Nullable Boolean emailVerified) {
         Map<String, String> nameMap = Maps.newHashMap(Map.of(
                 "#partitionKey", userSchema.partitionKeyName(),
                 "#ssoGuid", "ssoGuid",
@@ -2248,13 +2309,27 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
         List<String> removeUpdates = Lists.newArrayList();
         String conditionExpression = "attribute_exists(#partitionKey) AND " + ssoGuidUnchangedCondition(user, valMap)
                 + " AND " + unchangedCondition("email", user.getEmail(), nameMap, valMap);
-        if (isTaken) {
+        if (email == null) {
             removeUpdates.add("#email");
+            nameMap.put("#emailChangedAt", "emailChangedAt");
+            removeUpdates.add("#emailChangedAt");
+            nameMap.put("#emailLastUpdated", "emailLastUpdated");
+            removeUpdates.add("#emailLastUpdated");
         } else {
             valMap.put(":email", userSchema.toAttrValue("email", email));
             setUpdates.add("#email = :email");
+            // Same as when signing up with an email. Every removal of an email sets the start, notifications may then have
+            // been turned off by choice.
+            if (Strings.isNullOrEmpty(user.getEmail()) && user.getAuthTokenValidityStart() == null) {
+                nameMap.put("#emailNotify", "emailNotify");
+                valMap.put(":emailNotify", userSchema.toAttrValue("emailNotify", true));
+                setUpdates.add("#emailNotify = :emailNotify");
+            }
         }
-        if (isTaken || emailVerified == null) {
+        if (email == null && user.getEmailVerified() == Boolean.FALSE) {
+            // Someone else may still have access, see followSignInEmail
+            nameMap.remove("#emailVerified");
+        } else if (email == null || emailVerified == null) {
             removeUpdates.add("#emailVerified");
         } else {
             valMap.put(":emailVerified", userSchema.toAttrValue("emailVerified", true));
@@ -2270,7 +2345,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                                     + (removeUpdates.isEmpty() ? "" : " REMOVE " + String.join(", ", removeUpdates)))
                             .withExpressionAttributeNames(nameMap)
                             .withExpressionAttributeValues(valMap)))
-                    .addAll(updateEmailIdentifier(user, isTaken ? null : email))
+                    .addAll(updateEmailIdentifier(user, email))
                     .build()));
         } catch (TransactionCanceledException ex) {
             if (ex.getCancellationReasons().stream().map(CancellationReason::getCode).noneMatch("ConditionalCheckFailed"::equals)) {
@@ -2288,7 +2363,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
 
     @Override
     public Optional<UserModel> confirmEmail(UserModel user, String email) {
-        if (!email.equalsIgnoreCase(user.getEmail())) {
+        if (!EmailUtil.isSameAddress(email, user.getEmail())) {
             return Optional.empty();
         }
         if (user.hasProvenEmail()) {
@@ -2340,7 +2415,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             // It may have been confirmed by a parallel request
             return getUser(user.getProjectId(), user.getUserId(), true)
                     .filter(UserModel::hasProvenEmail)
-                    .filter(userCurrent -> email.equalsIgnoreCase(userCurrent.getEmail()));
+                    .filter(userCurrent -> EmailUtil.isSameAddress(email, userCurrent.getEmail()));
         }
         releasePushIdentifiers(user);
         // The password was still usable until now

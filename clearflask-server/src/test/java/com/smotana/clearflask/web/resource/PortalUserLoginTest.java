@@ -259,7 +259,7 @@ public class PortalUserLoginTest {
         resource.userDelete(PROJECT_ID, "user");
 
         InOrder order = inOrder(ideaStore, userStore);
-        order.verify(userStore).revokeSessions(PROJECT_ID, "user", Optional.empty());
+        order.verify(userStore).revokeSessions(PROJECT_ID, "user", Optional.of("session"));
         order.verify(ideaStore).voteIdea(PROJECT_ID, "idea", "user", VoteValue.None);
         order.verify(ideaStore).expressIdeaSet(eq(PROJECT_ID), eq("idea"), eq("user"), any(), eq(Optional.empty()));
         order.verify(ideaStore).fundIdea(eq(PROJECT_ID), eq("idea"), eq("user"), eq(-5L), any(), any());

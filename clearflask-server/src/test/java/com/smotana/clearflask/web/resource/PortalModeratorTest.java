@@ -203,6 +203,9 @@ public class PortalModeratorTest extends AbstractTest {
         AccountStore.Account account = account("account");
         when(account.getEmailVerified()).thenReturn(true);
         UserModel user = store.accountCreateOrGet(projectId, account);
+        ProjectStore.Project project = privateProject(EmailSignup.ModeEnum.LOGINONLY);
+        when(project.isAdmin("account")).thenReturn(true);
+        when(projectStore.getProject(projectId, true)).thenReturn(Optional.of(project));
         assertEquals(user.getUserId(), sso("employee", EMAIL, true).get().getUserId());
         resource.removePortalModerator(projectId, "account");
         assertFalse(isMod(user));
