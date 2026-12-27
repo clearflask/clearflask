@@ -35,5 +35,7 @@ export const toDomain = (value?: string): string => (value || '').trim().toLower
   .replace(/^.*@/, '')
   .replace(/:\d*$/, '');
 
+export const toDomains = (values: string[]): string[] => [...new Set(values.map(toDomain))].filter(domain => !!domain);
+
 /** Domain that email addresses of the project website likely use */
 export const websiteEmailDomain = (website?: string): string => toDomain(website).replace(/^www\./, '');

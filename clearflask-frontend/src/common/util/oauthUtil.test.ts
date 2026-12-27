@@ -24,3 +24,16 @@ test('authorization started without a project is still accepted', () => {
   window.history.replaceState({}, '', '/dashboard?state=%7B');
   expect(getOAuthProjectIdFromUrl()).toBeUndefined();
 });
+
+test('GitLab is authorized at the configured instance', () => {
+  const gitLab = flow('one');
+  const open = jest.spyOn(gitLab, 'open').mockReturnValue(true);
+  gitLab.openForGitLab();
+  expect(open.mock.calls[0][0].authorizeUrl).toBe('https://gitlab.com/oauth/authorize');
+  expect(open.mock.calls[0][2]).toBeUndefined();
+  window.__OAUTH_CONFIG__ = { gitlabInstanceUrl: 'https://gitlab.example.com/' };
+  gitLab.openForGitLab();
+  expect(open.mock.calls[1][0].authorizeUrl).toBe('https://gitlab.example.com/oauth/authorize');
+  expect(open.mock.calls[1][2]).toBe('https://gitlab.example.com/');
+  delete window.__OAUTH_CONFIG__;
+});

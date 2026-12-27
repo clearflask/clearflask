@@ -95,6 +95,23 @@ test('page slugs are neither empty nor repeated', async () => {
   expect(slug(second)).toBe('ideas');
 });
 
+test('item of a list is found before the list was read', () => {
+  const source = new EditorImpl(false);
+  source.getPageGroup(['layout', 'pages']).insert();
+  const config = source.getConfig();
+  config.layout.pages[0].landing = { links: [{ title: 'one' }, { title: 'two' }] };
+  const editor = new EditorImpl(false, config);
+  const path = ['layout', 'pages', 0, 'landing', 'links'];
+  const keys = [0, 1].map(index => editor.getProperty([...path, index]).key);
+  expect(new Set(keys).size).toBe(2);
+  const links = editor.getProperty<ArrayProperty>(path);
+  expect(links.childProperties!.map(child => child.key)).toEqual(keys);
+
+  editor.getProperty<StringProperty>([...path, 1, 'url']).set('https://example.com');
+  expect(editor.getConfig().layout.pages[0].landing!.links[1]).toEqual({ title: 'two', url: 'https://example.com' });
+  expect(editor.getProperty([...path, 1]).key).toBe(keys[1]);
+});
+
 test('whole numbers and limits are validated', () => {
   const editor = createEditor();
   editor.getPageGroup(['layout', 'pages']).insert();

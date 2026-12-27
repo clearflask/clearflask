@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 import { getPostStatusIframeSrc } from '../../app/PostStatusIframe';
 import { getMinutesToUtc } from '../../common/util/dateUtil';
-import { toDomain, websiteEmailDomain } from '../../common/util/safeUrl';
+import { toDomain, toDomains, websiteEmailDomain } from '../../common/util/safeUrl';
 import { isFreePlan } from '../../common/util/stripePlanIds';
 import { inviteModerators } from './inviteModerators';
-import { suggestJiraStatusMap } from './jiraStatusMap';
+import { refreshJiraStatusSync, suggestJiraStatusMap } from './jiraStatusMap';
 
 test('domain is taken out of what is commonly entered', () => {
   expect(websiteEmailDomain('https://www.Example.com/about?a=b')).toBe('example.com');
@@ -14,6 +14,7 @@ test('domain is taken out of what is commonly entered', () => {
   expect(websiteEmailDomain(undefined)).toBe('');
   expect(toDomain(' @Example.com ')).toBe('example.com');
   expect(toDomain('joe@example.com')).toBe('example.com');
+  expect(toDomains(['company.com/en', '', 'Company.com', 'other.com'])).toEqual(['company.com', 'other.com']);
 });
 
 test('failed invites are kept and do not stop the others', async () => {
@@ -29,6 +30,18 @@ test('statuses are matched by name', () => {
   expect(suggestJiraStatusMap(
     [{ statusId: 'a', name: 'Progress' }, { statusId: 'b', name: 'Planned' }],
     [{ name: 'In progress' }, { name: 'Done' }])).toEqual({ a: 'In progress' });
+});
+
+test('mappings of a previous category are replaced', () => {
+  const cfStatuses = [{ statusId: 'b1', name: 'Planned' }, { statusId: 'b2', name: 'Done' }];
+  const stale = { statusMap: { a1: 'To do' }, defaultCfStatusId: 'a1', defaultJiraStatusName: 'To do' };
+  expect(refreshJiraStatusSync(stale, cfStatuses)).toEqual({ statusMap: {}, defaultCfStatusId: undefined, defaultJiraStatusName: 'To do' });
+  expect(refreshJiraStatusSync(stale, cfStatuses, [{ name: 'Done' }])).toEqual({ statusMap: { b2: 'Done' }, defaultCfStatusId: undefined, defaultJiraStatusName: 'To do' });
+
+  const current = { statusMap: { b1: 'To do' }, defaultCfStatusId: 'b2' };
+  expect(refreshJiraStatusSync(current, cfStatuses, [{ name: 'Done' }])).toBe(current);
+  // Category was deleted
+  expect(refreshJiraStatusSync(stale, [], [{ name: 'Done' }])).toBe(stale);
 });
 
 test('status is embedded from the address of the project', () => {

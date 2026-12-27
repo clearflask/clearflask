@@ -1253,7 +1253,9 @@ export class EditorImpl implements Editor {
     } else {
       const parentSchema = this.getSubSchema(path.slice(0, path.length - 1));
       const propName = path[path.length - 1];
-      propSchema = parentSchema.properties && parentSchema.properties[propName]
+      propSchema = (typeof propName === 'number'
+        ? parentSchema.items && this.mergeAllOf(parentSchema.items)
+        : parentSchema.properties && parentSchema.properties[propName])
         || (() => { throw Error(`Cannot find property on path ${path}`) })();
       isRequired = !!(parentSchema.type === 'array' || parentSchema.required && parentSchema.required.includes(propName));
     }

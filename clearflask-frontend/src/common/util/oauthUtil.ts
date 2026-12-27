@@ -13,6 +13,7 @@ const OAUTH_CSRF_SESSIONSTORAGE_KEY_PREFIX = 'oauth-state';
 // OAuth config injected by server at runtime
 interface OAuthConfig {
   gitlabClientId?: string;
+  gitlabInstanceUrl?: string;
   jiraClientId?: string;
   slackClientId?: string;
 }
@@ -33,16 +34,21 @@ const GitHubAppProvider = {
   authorizeUrl: 'https://github.com/login/oauth/authorize',
 };
 
-// GitLab OAuth provider for gitlab.com
-// For self-hosted GitLab, the authorizeUrl needs to be constructed dynamically
-// NOTE: This client ID must match the backend GitLab OAuth configuration
-const GitLabProvider: OAuthProvider = {
+/** GitLab instance and client ID this installation is configured with, if any */
+export const getGitLabConfig = (): { instanceUrl?: string, clientId?: string } => ({
+  instanceUrl: getOAuthConfig().gitlabInstanceUrl || undefined,
+  clientId: getOAuthConfig().gitlabClientId || undefined,
+});
+
+// GitLab OAuth provider for the configured instance, gitlab.com by default
+// NOTE: Client ID and instance must match the backend GitLab OAuth configuration
+const getGitLabProvider = (): OAuthProvider => ({
   clientId: isProd()
-    ? (getOAuthConfig().gitlabClientId || 'gitlab-client-id')
+    ? (getGitLabConfig().clientId || 'gitlab-client-id')
     : 'gitlab-client-id',
-  authorizeUrl: 'https://gitlab.com/oauth/authorize',
+  authorizeUrl: `${(getGitLabConfig().instanceUrl || 'https://gitlab.com').replace(/\/+$/, '')}/oauth/authorize`,
   scope: 'api read_user',
-};
+});
 
 // Jira OAuth provider for Atlassian
 // NOTE: This client ID must match the backend Jira OAuth configuration
@@ -163,10 +169,10 @@ export class OAuthFlow {
   }
 
   /**
-   * Open GitLab OAuth authorization for gitlab.com
+   * Open GitLab OAuth authorization for the configured instance, gitlab.com by default
    */
   openForGitLab() {
-    this.open(GitLabProvider, 'self');
+    this.open(getGitLabProvider(), 'self', getGitLabConfig().instanceUrl);
   }
 
   /**

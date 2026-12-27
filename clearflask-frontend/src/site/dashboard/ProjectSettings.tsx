@@ -112,9 +112,9 @@ import { notEmpty } from '../../common/util/arrayUtil';
 import { Bag } from '../../common/util/bag';
 import debounce, { SearchTypeDebounceTime } from '../../common/util/debounce';
 import { isSelfHostLike, detectEnv, Environment } from '../../common/util/detectEnv';
-import { OAUTH_CODE_PARAM_NAME, OAuthFlow } from '../../common/util/oauthUtil';
+import { getGitLabConfig, OAUTH_CODE_PARAM_NAME, OAuthFlow } from '../../common/util/oauthUtil';
 import { getEmbedPath, getProjectLink } from '../../common/util/projectUtil';
-import { toDomain, websiteEmailDomain } from '../../common/util/safeUrl';
+import { toDomain, toDomains, websiteEmailDomain } from '../../common/util/safeUrl';
 import randomUuid from '../../common/util/uuid';
 import windowIso from '../../common/windowIso';
 import { getProject, Project } from '../DemoApp';
@@ -122,7 +122,7 @@ import Demo from '../landing/Demo';
 import OnboardingDemo from '../landing/OnboardingDemo';
 import PostSelection from './PostSelection';
 import { inviteModerators } from './inviteModerators';
-import { suggestJiraStatusMap } from './jiraStatusMap';
+import { getJiraCategoryStatuses, refreshJiraStatusSync } from './jiraStatusMap';
 import { applySlackWorkspace, newSlackChannelLink } from './slackChannelLink';
 import { useSlackChannels } from './useSlackChannels';
 
@@ -1310,13 +1310,13 @@ const ProjectSettingsUsersOnboardingInternal = (props: {
   const [ssoSecretKey, setSsoSecretKey] = useState<string | undefined>(ssoSecretKeyProp.value);
   useEffect(() => props.editor.subscribe(() => setSsoSecretKey((props.editor.getProperty(['ssoSecretKey']) as ConfigEditor.StringProperty).value)), [props.editor]);
   const allowedDomainsProp = props.editor.getProperty(['users', 'onboarding', 'notificationMethods', 'email', 'allowedDomains']) as ConfigEditor.ArrayProperty;
-  const [allowedDomains, setAllowedDomains] = useDebounceProp<string[]>(
+  const [allowedDomains, setAllowedDomains, setShownAllowedDomains] = useDebounceProp<string[]>(
     !!email?.allowedDomains?.length
       ? email.allowedDomains
       : (!!websiteDomain ? [websiteDomain, ''] : ['']),
     newAllowedDomains => {
       if (!allowedDomainsProp.value) allowedDomainsProp.set(true);
-      allowedDomainsProp.setRaw(newAllowedDomains.map(toDomain).filter(newAllowedDomain => !!newAllowedDomain));
+      allowedDomainsProp.setRaw(toDomains(newAllowedDomains));
     },
   );
 
@@ -1327,6 +1327,7 @@ const ProjectSettingsUsersOnboardingInternal = (props: {
     setInviteMods = props.setInviteMods! as any;
     inviteMods = props.inviteMods!;
   }
+  const invalidDomains = email?.allowedDomains?.filter(allowedDomain => allowedDomain.toLowerCase() !== toDomain(allowedDomain)) || [];
   const inviteModsLabels = inviteMods.map(email => ({ label: email, value: email }));
 
   const checkboxLabel = (primary: string, secondary: string): React.ReactNode => (
@@ -1504,7 +1505,7 @@ const ProjectSettingsUsersOnboardingInternal = (props: {
                           mode: Admin.EmailSignupModeEnum.SignupAndLogin,
                           password: Admin.EmailSignupPasswordEnum.None,
                           verification: Admin.EmailSignupVerificationEnum.None,
-                          allowedDomains: allowedDomains.map(toDomain).filter(allowedDomain => !!allowedDomain),
+                          allowedDomains: toDomains(allowedDomains),
                         }) : undefined);
                       next();
                       tourSetGuideState('onboarding', TourDefinitionGuideState.Completed);
@@ -1516,6 +1517,19 @@ const ProjectSettingsUsersOnboardingInternal = (props: {
                 <Message
                   severity="warning"
                   message="Enter at least one domain, nobody can use email to sign in otherwise."
+                />
+              </Collapse>
+              <Collapse mountOnEnter in={!!invalidDomains.length}>
+                <Message
+                  severity="warning"
+                  message={`Nobody can use email to sign in with ${invalidDomains.map(invalidDomain => `"${invalidDomain}"`).join(', ')}. Only enter the domain, such as company.com.`}
+                  action={(
+                    <Button onClick={() => {
+                      const correctedDomains = toDomains(email?.allowedDomains || []);
+                      allowedDomainsProp.setRaw(correctedDomains);
+                      setShownAllowedDomains([...correctedDomains, '']);
+                    }}>Correct</Button>
+                  )}
                 />
               </Collapse>
               <div className={classNames(classes.usersOnboardOption, classes.usersInlineTextField)}>
@@ -3580,8 +3594,9 @@ export const ProjectSettingsGitLab = (props: {
   const [isLoadingProjects, setIsLoadingProjects] = useState<boolean>(false);
   const [authorizedInstanceUrl, setAuthorizedInstanceUrl] = useState<string | undefined>();
   const [selfHostedUrl, setSelfHostedUrl] = useState<string>('');
-  const [selfHostedClientId, setSelfHostedClientId] = useState<string>('');
-  const [showSelfHosted, setShowSelfHosted] = useState<boolean>(false);
+  const [selfHostedClientId, setSelfHostedClientId] = useState<string>(isSelfHostLike() && getGitLabConfig().clientId || '');
+  // Unless configured, Install button leads to gitlab.com
+  const [showSelfHosted, setShowSelfHosted] = useState<boolean>(isSelfHostLike() && !getGitLabConfig().instanceUrl);
 
   const accountBasePlanId = useSelector<ReduxStateAdmin, string | undefined>(state => state.account.account.account?.basePlanId, shallowEqual);
   const accountAddons = useSelector<ReduxStateAdmin, {
@@ -3907,30 +3922,26 @@ const JiraStatusSyncConfig = (props: {
     });
   }, [props.editor]);
 
-  // Get ClearFlask statuses from the linked category
-  const cfStatuses = React.useMemo(() => {
-    const statuses: Array<{ statusId: string; name: string; color?: string }> = [];
-    if (props.jira?.createWithCategoryId) {
-      const category = props.editor.getConfig().content.categories.find(c => c.categoryId === props.jira!.createWithCategoryId);
-      if (category?.workflow?.statuses) {
-        statuses.push(...category.workflow.statuses);
-      }
-    }
-    return statuses;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [props.jira, props.editor, renderKey]);
+  // ClearFlask statuses from the linked category
+  const cfStatuses = getJiraCategoryStatuses(props.editor.getConfig());
 
-  const autoSuggestMappings = React.useCallback((jiraStatusList: Array<{ id: string; name: string }>) => {
-    if (!cfStatuses.length || !jiraStatusList.length) return;
+  // Leave out statuses of a previously linked category and suggest mappings if there are none
+  const refreshMappings = React.useCallback((jiraStatusList?: Array<{ name: string }>) => {
+    const config = props.editor.getConfig();
+    const statusSync = config.jira?.statusSync;
+    if (!statusSync) return;
+    const newStatusSync = refreshJiraStatusSync(statusSync, getJiraCategoryStatuses(config), jiraStatusList);
+    if (newStatusSync === statusSync) return;
+    (props.editor.getProperty(['jira', 'statusSync']) as ConfigEditor.ObjectProperty).setRaw(Admin.JiraStatusSyncToJSON(newStatusSync));
+  }, [props.editor]);
 
-    const statusMap = suggestJiraStatusMap(cfStatuses, jiraStatusList);
-    if (!Object.keys(statusMap).length) return;
-
-    (props.editor.getProperty(['jira', 'statusSync']) as ConfigEditor.ObjectProperty).setRaw(Admin.JiraStatusSyncToJSON({
-      ...props.editor.getConfig().jira?.statusSync,
-      statusMap,
-    }));
-  }, [cfStatuses, props.editor]);
+  const categoryId = props.editor.getConfig().jira?.createWithCategoryId;
+  const previousCategoryIdRef = useRef(categoryId);
+  useEffect(() => {
+    if (previousCategoryIdRef.current === categoryId) return;
+    previousCategoryIdRef.current = categoryId;
+    refreshMappings(jiraStatuses);
+  }, [categoryId, jiraStatuses, refreshMappings]);
 
   // Fetch Jira statuses when enabled
   useEffect(() => {
@@ -3953,17 +3964,13 @@ const JiraStatusSyncConfig = (props: {
         setJiraStatuses(uniqueStatuses);
         setLoading(false);
 
-        // Auto-suggest mappings if map is empty
-        const currentStatusSync = props.editor.getConfig().jira?.statusSync;
-        if (!currentStatusSync?.statusMap || Object.keys(currentStatusSync.statusMap).length === 0) {
-          autoSuggestMappings(uniqueStatuses);
-        }
+        refreshMappings(uniqueStatuses);
       })
       .catch(err => {
         setError(err.message || 'Failed to fetch Jira statuses');
         setLoading(false);
       });
-  }, [enabled, props.jira, jiraStatuses, props.editor, autoSuggestMappings]);
+  }, [enabled, props.jira, jiraStatuses, refreshMappings]);
 
   const handleToggle = (newEnabled: boolean) => {
     setEnabled(newEnabled);
@@ -3971,7 +3978,7 @@ const JiraStatusSyncConfig = (props: {
     if (newEnabled) {
       // Initialize with empty statusMap object so it can be modified later
       statusSyncProp.setRaw({ statusMap: {} });
-      jiraStatuses && autoSuggestMappings(jiraStatuses);
+      jiraStatuses && refreshMappings(jiraStatuses);
     } else {
       statusSyncProp.set(undefined);
     }
@@ -4967,25 +4974,30 @@ export const ProjectSettingsApi = () => {
               accountUpdateAdmin: { apiKey: newApiKey },
             }))}
             helperText="Resetting a token invalidates previous token"
-          />
-            {!!account?.apiKey && (
-              <SubmitButton
-                isSubmitting={isRemoving}
-                onClick={() => {
-                  setIsRemoving(true);
-                  ServerAdmin.get().dispatchAdmin().then(d => d.accountUpdateAdmin({
-                    accountUpdateAdmin: { apiKey: '' },
-                  })).catch(() => undefined).then(() => setIsRemoving(false));
-                }}
-              >Remove token</SubmitButton>
-            )}
-          </Grid>
-        </Grid>
-        <Grid container alignItems="baseline" className={classes.item}>
-          <Grid item xs={12} sm={4}><Typography>Account ID</Typography></Grid>
-          <Grid item xs={12} sm={8}>{account?.accountId}</Grid>
+          /></Grid>
         </Grid>
       </UpgradeWrapper>
+      {/* Tokens can be revoked on any plan */}
+      {!!account?.apiKey && (
+        <Grid container className={classes.item}>
+          <Grid item xs={false} sm={4} />
+          <Grid item xs={12} sm={8}>
+            <SubmitButton
+              isSubmitting={isRemoving}
+              onClick={() => {
+                setIsRemoving(true);
+                ServerAdmin.get().dispatchAdmin().then(d => d.accountUpdateAdmin({
+                  accountUpdateAdmin: { apiKey: '' },
+                })).catch(() => undefined).then(() => setIsRemoving(false));
+              }}
+            >Remove token</SubmitButton>
+          </Grid>
+        </Grid>
+      )}
+      <Grid container alignItems="baseline" className={classes.item}>
+        <Grid item xs={12} sm={4}><Typography>Account ID</Typography></Grid>
+        <Grid item xs={12} sm={8}>{account?.accountId}</Grid>
+      </Grid>
     </ProjectSettingsBase>
   );
 };

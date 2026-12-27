@@ -6,6 +6,7 @@ import connectConfig from './config';
 export const getClientGlobalsScripts = (): string => {
   const oauthConfig = {
     gitlabClientId: connectConfig.gitlabClientId,
+    gitlabInstanceUrl: connectConfig.gitlabInstanceUrl || undefined,
     jiraClientId: connectConfig.jiraClientId,
     slackClientId: connectConfig.slackClientId,
   };
