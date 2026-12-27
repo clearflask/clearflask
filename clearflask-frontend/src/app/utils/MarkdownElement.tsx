@@ -247,14 +247,62 @@ const styles = (theme: Theme) => createStyles({
 
 interface Props {
   text?: string,
+  /**
+   * For text influenced by someone else than the viewer. Drops anything the browser would load from elsewhere on its
+   * own, such as images, and reveals the destination of links leading to hosts other than the trusted one.
+   */
+  untrusted?: {
+    trustedHost?: string,
+  },
 }
+
+const untrustedAllowedTags = [
+  'p', 'br', 'hr', 'strong', 'em', 'del', 'code', 'pre', 'span', 'ul', 'ol', 'li', 'blockquote', 'a',
+  'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'table', 'thead', 'tbody', 'tr', 'th', 'td',
+];
+const untrustedAllowedAttrs = ['href', 'class'];
+
+const sanitizeUntrusted = (html: string, trustedHost?: string): string => {
+  const fragment = DOMPurify.sanitize(html, {
+    ALLOWED_TAGS: untrustedAllowedTags,
+    ALLOWED_ATTR: untrustedAllowedAttrs,
+    ALLOW_DATA_ATTR: false,
+    RETURN_DOM_FRAGMENT: true,
+  });
+  fragment.querySelectorAll('a').forEach(link => {
+    const href = link.getAttribute('href');
+    if (!link.textContent?.trim()) {
+      // Heading anchors and links that only had an image
+      link.remove();
+      return;
+    }
+    if (!href) {
+      return;
+    }
+    link.setAttribute('target', '_blank');
+    link.setAttribute('rel', 'noopener noreferrer nofollow');
+    let host: string;
+    try {
+      host = new URL(href, window.location.href).host;
+    } catch (e) {
+      host = href;
+    }
+    if (host && host !== trustedHost && host !== window.location.host && link.textContent !== href) {
+      link.append(` (${host})`);
+    }
+  });
+  const container = document.createElement('div');
+  container.append(fragment);
+  return container.innerHTML;
+};
 
 class MarkdownElement extends Component<Props & WithStyles<typeof styles, true>> {
   render() {
+    const html = marked.parse(this.props.text || '', markedOptions);
     return (
       <div
         className={this.props.classes.markdownBody}
-        dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(marked.parse(this.props.text || '', markedOptions)) }}
+        dangerouslySetInnerHTML={{ __html: this.props.untrusted ? sanitizeUntrusted(html, this.props.untrusted.trustedHost) : DOMPurify.sanitize(html) }}
       />
     );
   }

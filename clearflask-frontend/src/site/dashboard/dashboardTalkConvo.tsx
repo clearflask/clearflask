@@ -78,6 +78,10 @@ export const DashboardTalkConvo = (props: {
   const messages = useSelector<ReduxStateAdmin, Admin.ConvoMessage[] | undefined>(state => state.llm.byProjectId[projectId]?.convoDetailsByConvoId?.[props.convoId]?.messages, shallowEqual);
   const [upcomingMessageStr, setUpcomingMessageStr] = React.useState<string>('');
   const upcomingMessageId = useSelector<ReduxStateAdmin, string | undefined>(state => state.llm.byProjectId[projectId]?.convoDetailsByConvoId?.[props.convoId]?.upcomingMessageId, shallowEqual);
+  const projectHost = useSelector<ReduxStateAdmin, string | undefined>(state => {
+    const config = state.configs.configs.byProjectId?.[projectId]?.config.config;
+    return config && (config.domain || `${config.slug}.${window.location.host}`);
+  }, shallowEqual);
   const chatScrollRef = useChatScroll([messages?.length, upcomingMessageStr]);
 
   useEffect(() => {
@@ -189,7 +193,7 @@ export const DashboardTalkConvo = (props: {
               </div>
               <Typography variant="body1">
                 {message.authorType === Admin.ConvoMessageAuthorTypeEnum.AI ? (
-                  <MarkdownElement text={message.content} />
+                  <MarkdownElement text={message.content} untrusted={{ trustedHost: projectHost }} />
                 ) : (
                   message.content
                 )}
@@ -213,7 +217,7 @@ export const DashboardTalkConvo = (props: {
             </Typography>
           </div>
           <Typography variant="body1">
-            <MarkdownElement text={upcomingMessageStr || '...'} />
+            <MarkdownElement text={upcomingMessageStr || '...'} untrusted={{ trustedHost: projectHost }} />
           </Typography>
         </div>
       )}
