@@ -8,6 +8,7 @@ import org.junit.Test;
 
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -58,6 +59,42 @@ public class KeyedFairExecutorTest {
         }
         assertFalse(executor.submit("another", () -> {
         }));
+    }
+
+    @Test(timeout = 10_000L)
+    public void busyKeysMakeRoomForOthers() throws Exception {
+        AtomicInteger busyRuns = new AtomicInteger();
+        KeyedFairExecutor executor = new KeyedFairExecutor("test", 3, 1, 6, 8);
+        try {
+            for (int i = 0; i < 8; i++) {
+                assertTrue(executor.submit("busy" + (i % 2), () -> {
+                    Uninterruptibles.awaitUninterruptibly(release);
+                    busyRuns.incrementAndGet();
+                }));
+            }
+            assertFalse("Equally busy keys do not push out each other", executor.submit("busy0", () -> {
+            }));
+
+            // A free thread runs the first task right away
+            CountDownLatch quiet = new CountDownLatch(1);
+            assertTrue(executor.submit("quiet", quiet::countDown));
+            quiet.await();
+
+            CountDownLatch quietAgain = new CountDownLatch(2);
+            for (int i = 0; i < 2; i++) {
+                assertTrue(executor.submit("quiet", () -> {
+                    Uninterruptibles.awaitUninterruptibly(release);
+                    quietAgain.countDown();
+                }));
+            }
+            release.countDown();
+            quietAgain.await();
+            while (busyRuns.get() < 5) {
+                Thread.sleep(10);
+            }
+        } finally {
+            executor.shutdownNow();
+        }
     }
 
     @Test(timeout = 10_000L)

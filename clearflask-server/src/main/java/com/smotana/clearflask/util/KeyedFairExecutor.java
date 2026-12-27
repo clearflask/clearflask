@@ -7,8 +7,10 @@ import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.ArrayDeque;
+import java.util.Comparator;
+import java.util.Deque;
 import java.util.Map;
-import java.util.Queue;
+import java.util.Optional;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -31,13 +33,18 @@ public class KeyedFairExecutor {
     private int pending = 0;
 
     private static class KeyTasks {
-        private final Queue<Runnable> waiting = new ArrayDeque<>();
+        private final Deque<Runnable> waiting = new ArrayDeque<>();
         private int running = 0;
+
+        private int size() {
+            return running + waiting.size();
+        }
     }
 
     /**
      * @param maxPendingPerKey Tasks of one key that may run and wait, further tasks are dropped
-     * @param maxPending       Same for all keys together
+     * @param maxPending       Same for all keys together. Once reached, the key with the most tasks loses its newest one to
+     *                         make room for keys with fewer tasks.
      */
     public KeyedFairExecutor(String name, int maxThreads, int maxRunningPerKey, int maxPendingPerKey, int maxPending) {
         this.name = name;
@@ -54,7 +61,7 @@ public class KeyedFairExecutor {
     /**
      * Does not throw, a dropped task should not fail the request that caused it.
      *
-     * @return false if the task was dropped
+     * @return false if the task was dropped, true if it was accepted although it may still be dropped later
      */
     public boolean submit(String key, Runnable task) {
         Runnable keyTask = () -> {
@@ -69,11 +76,9 @@ public class KeyedFairExecutor {
         synchronized (tasksByKey) {
             KeyTasks tasks = tasksByKey.getOrDefault(key, new KeyTasks());
             if (executor.isShutdown()
-                    || pending >= maxPending
-                    || tasks.running + tasks.waiting.size() >= maxPendingPerKey) {
-                if (LogUtil.rateLimitAllowLog("keyedfairexecutor-dropped-" + name)) {
-                    log.warn("Too many pending tasks in {}, dropping task for {}", name, key);
-                }
+                    || tasks.size() >= maxPendingPerKey
+                    || (pending >= maxPending && !dropFromBusierKey(tasks.size()))) {
+                logDropped(key);
                 return false;
             }
             tasksByKey.put(key, tasks);
@@ -82,6 +87,25 @@ public class KeyedFairExecutor {
             startWaiting(tasks);
         }
         return true;
+    }
+
+    private boolean dropFromBusierKey(int size) {
+        Optional<Map.Entry<String, KeyTasks>> busiestOpt = tasksByKey.entrySet().stream()
+                .filter(entry -> !entry.getValue().waiting.isEmpty())
+                .max(Comparator.comparingInt(entry -> entry.getValue().size()))
+                .filter(entry -> entry.getValue().size() > size);
+        busiestOpt.ifPresent(busiest -> {
+            busiest.getValue().waiting.removeLast();
+            pending--;
+            logDropped(busiest.getKey());
+        });
+        return busiestOpt.isPresent();
+    }
+
+    private void logDropped(String key) {
+        if (LogUtil.rateLimitAllowLog("keyedfairexecutor-dropped-" + name)) {
+            log.warn("Too many pending tasks in {}, dropping task for {}", name, key);
+        }
     }
 
     private void finished(String key) {
