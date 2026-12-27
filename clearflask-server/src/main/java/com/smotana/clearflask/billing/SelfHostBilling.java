@@ -295,7 +295,7 @@ public class SelfHostBilling implements Billing {
 
     @Override
     public void closeAccount(String accountId) {
-        throw new ApiException(Response.Status.BAD_REQUEST, "Not allowed");
+        // No-op
     }
 
     public static Module module() {

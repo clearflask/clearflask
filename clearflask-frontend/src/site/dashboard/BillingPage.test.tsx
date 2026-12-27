@@ -16,6 +16,11 @@ jest.mock('../../api/server', () => ({
   Status: { PENDING: 'pending', FULFILLED: 'fulfilled', REJECTED: 'rejected' },
 }));
 jest.mock('../../api/serverAdmin', () => ({ __esModule: true, default: { get: jest.fn() } }));
+const mockIsSelfHostLike = jest.fn();
+jest.mock('../../common/util/detectEnv', () => ({
+  ...jest.requireActual('../../common/util/detectEnv'),
+  isSelfHostLike: () => mockIsSelfHostLike(),
+}));
 jest.mock('../../app/LoadingPage', () => () => null);
 jest.mock('../../app/utils/Loader', () => ({ children }) => <div>{children}</div>);
 jest.mock('../../app/utils/TimeAgoI18n', () => () => null);
@@ -68,6 +73,7 @@ const render = (subscriptionStatus: Admin.SubscriptionStatus, billing: object = 
 };
 
 beforeEach(() => {
+  mockIsSelfHostLike.mockReturnValue(false);
   container = document.createElement('div');
   document.body.appendChild(container);
   dispatcher = {
@@ -130,4 +136,46 @@ test('teammates can only be purchased with Stripe billing', () => {
   expect(button('Contact support to add teammates')).toBeDefined();
   render(Admin.SubscriptionStatus.Active, { teammateMax: 1 });
   expect(button('Add Teammate')).toBeDefined();
+});
+
+test('payment method added after the trial is only charged once the customer resumes', async () => {
+  dispatcher.accountUpdateAdmin.mockResolvedValue({});
+  render(Admin.SubscriptionStatus.NoPaymentMethod);
+  expect(button('Resume payments')).toBeUndefined();
+  render(Admin.SubscriptionStatus.NoPaymentMethod, { payment: { brand: 'visa', last4: '4242', expiryMonth: 1, expiryYear: 2030 } });
+  await click('Resume payments');
+  expect(dispatcher.accountUpdateAdmin).not.toHaveBeenCalled();
+  await click('Resume subscription');
+  expect(dispatcher.accountUpdateAdmin).toHaveBeenCalledWith({ accountUpdateAdmin: { resume: true } });
+});
+
+test.each([Admin.SubscriptionStatus.Cancelled, Admin.SubscriptionStatus.Blocked])('%s self-host can switch plan', status => {
+  mockIsSelfHostLike.mockReturnValue(true);
+  render(status, {
+    isStripeBilled: false,
+    plan: { basePlanId: 'selfhost-licensed', title: 'Licensed', perks: [] },
+    availablePlans: [{ basePlanId: 'self-host', title: 'Open-source', perks: [] }],
+  });
+  expect(button('Switch plan')).toBeDefined();
+});
+
+test('current license can be checked again', async () => {
+  mockIsSelfHostLike.mockReturnValue(true);
+  dispatcher.accountUpdateAdmin.mockResolvedValue({});
+  (ServerAdmin.get as jest.Mock).mockReturnValue({
+    dispatchAdmin: () => Promise.resolve(dispatcher),
+    isSuperAdminLoggedIn: () => true,
+  });
+  render(Admin.SubscriptionStatus.Blocked, { appliedLicenseKey: 'license' });
+  await click('Change License');
+  await click('Apply');
+  expect(dispatcher.accountUpdateAdmin).toHaveBeenCalledWith({ accountUpdateAdmin: { applyLicenseKey: 'license' } });
+});
+
+test('balance is only overdue if there is a payment issue', () => {
+  render(Admin.SubscriptionStatus.Active, { accountReceivable: 16 });
+  expect(container.textContent).toContain('Due on next invoice:$16');
+  expect(container.textContent).not.toContain('Overdue');
+  render(Admin.SubscriptionStatus.ActivePaymentRetry, { accountReceivable: 16 });
+  expect(container.textContent).toContain('Overdue:$16');
 });

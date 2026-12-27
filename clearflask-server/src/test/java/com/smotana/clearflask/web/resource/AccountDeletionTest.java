@@ -12,6 +12,7 @@ import com.smotana.clearflask.api.model.UserUpdateAdmin;
 import com.smotana.clearflask.billing.Billing;
 import com.smotana.clearflask.billing.PlanVerifyStore;
 import com.smotana.clearflask.core.push.NotificationService;
+import com.smotana.clearflask.billing.SelfHostBilling;
 import com.smotana.clearflask.store.AccountStore;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.UserStore;
@@ -33,7 +34,7 @@ import static org.mockito.Mockito.*;
 public class AccountDeletionTest {
 
     @Test
-    public void closesBillingBeforeDeletingAccountRecord() throws Exception {
+    public void closesBillingBeforeDeletingAnything() throws Exception {
         AccountResource resource = new AccountResource();
         AccountStore accounts = mock(AccountStore.class);
         Billing billing = mock(Billing.class);
@@ -51,10 +52,37 @@ public class AccountDeletionTest {
         resource.accountDeleteSuperAdmin(new AccountDeleteSuperAdmin(List.of("target")));
 
         InOrder order = inOrder(projects, billing, accounts);
+        order.verify(billing).closeAccount("target");
         order.verify(projects).projectDeleteAdmin(account, "owned");
         order.verify(projects).removeTeammate("shared", "target");
-        order.verify(billing).closeAccount("target");
         order.verify(accounts).deleteAccount("target");
+    }
+
+    @Test
+    public void failureToCancelSubscriptionKeepsEverything() throws Exception {
+        AccountResource resource = new AccountResource();
+        AccountStore accounts = mock(AccountStore.class);
+        Billing billing = mock(Billing.class);
+        ProjectResource projects = mock(ProjectResource.class);
+        AccountStore.Account account = mock(AccountStore.Account.class);
+        when(account.getAccountId()).thenReturn("target");
+        when(account.getProjectIds()).thenReturn(ImmutableSet.of("owned"));
+        when(account.getExternalProjectIds()).thenReturn(ImmutableSet.of("shared"));
+        when(accounts.getAccount("target", true)).thenReturn(Optional.of(account));
+        doThrow(new RuntimeException("unavailable")).when(billing).closeAccount("target");
+        inject(resource, "accountStore", accounts);
+        inject(resource, "billing", billing);
+        inject(resource, "projectResource", projects);
+
+        assertThrows(RuntimeException.class, () ->
+                resource.accountDeleteSuperAdmin(new AccountDeleteSuperAdmin(List.of("target"))));
+        verifyNoInteractions(projects);
+        verify(accounts, never()).deleteAccount(any());
+    }
+
+    @Test
+    public void selfHostAccountCanBeClosed() {
+        new SelfHostBilling().closeAccount("target");
     }
 
     @Test

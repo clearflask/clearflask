@@ -37,7 +37,7 @@ import static com.smotana.clearflask.api.model.SubscriptionStatus.NOPAYMENTMETHO
  *       (initial signup never authorized a card; 24h to recover before Stripe expires it)
  *   <li>{@code paused}             &mdash; {@link SubscriptionStatus#NOPAYMENTMETHOD}
  *       (trial ended without a payment method per {@code trial_settings.end_behavior=PAUSE};
- *       recoverable by adding a card via Customer Portal)
+ *       recoverable by adding a card via Customer Portal, see {@link StripeBilling#startAfterPaymentMethodAdded})
  *   <li>{@code incomplete_expired} &mdash; {@link SubscriptionStatus#BLOCKED} (24h-no-action
  *       terminal)
  *   <li>{@code unpaid}             &mdash; {@link SubscriptionStatus#BLOCKED} (Stripe Smart
@@ -110,6 +110,8 @@ public final class StripeStatusMapper {
                 // no payment method was added (per our trial_settings.end_behavior=PAUSE
                 // config). This is the grace state -- mirrors KillBill's NOPAYMENTMETHOD:
                 // the customer can recover by adding a card. NOT a terminal block.
+                // A card on file doesn't change it: nothing is charged until the
+                // subscription is resumed.
                 return NOPAYMENTMETHOD;
             case "unpaid":
                 // Terminal state: Stripe's Smart Retries gave up after the configured

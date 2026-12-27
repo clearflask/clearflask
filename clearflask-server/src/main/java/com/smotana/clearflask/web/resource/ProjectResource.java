@@ -33,6 +33,8 @@ import com.smotana.clearflask.billing.Billing;
 import com.smotana.clearflask.billing.PlanStore;
 import com.smotana.clearflask.billing.PlanVerifyStore;
 import com.smotana.clearflask.billing.RequiresUpgradeException;
+import com.smotana.clearflask.billing.SelfHostPlanStore;
+import com.smotana.clearflask.core.ServiceInjector.Environment;
 import com.smotana.clearflask.core.push.NotificationService;
 import com.smotana.clearflask.security.limiter.Limit;
 import com.smotana.clearflask.store.*;
@@ -78,6 +80,7 @@ import javax.annotation.security.PermitAll;
 import javax.annotation.security.RolesAllowed;
 import javax.inject.Inject;
 import javax.inject.Singleton;
+import javax.ws.rs.ForbiddenException;
 import javax.ws.rs.Path;
 import javax.ws.rs.core.Context;
 import javax.ws.rs.core.Cookie;
@@ -179,6 +182,8 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
     private Application.Config configApp;
     @Inject
     private UserResource.Config configUserResource;
+    @Inject
+    private Environment env;
     @Inject
     private ProjectStore projectStore;
     @Inject
@@ -365,7 +370,8 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         return new ConfigAndBindAllResult(byProjectId);
     }
 
-    @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE})
+    /** Not PROJECT_ADMIN_ACTIVE since an inactive owner has limited access, see below */
+    @RolesAllowed({Role.PROJECT_ADMIN})
     @Limit(requiredPermits = 1)
     @Override
     public VersionedConfigAdmin configSetAdmin(String projectId, ConfigAdmin configAdmin, String versionLast) {
@@ -386,12 +392,19 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         Project project = projectStore.getProject(projectId, false)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
 
+        // On self-host, moving off a lapsed license requires turning the licensed features off first
+        Account projectAccount = accountStore.getAccount(project.getAccountId(), true).get();
+        boolean isOwnerActive = Billing.SUBSCRIPTION_STATUS_ACTIVE_ENUMS.contains(projectAccount.getStatus());
+        if (!isOwnerActive && !env.isSelfHostLike()) {
+            throw new ForbiddenException();
+        }
+        String planId = isOwnerActive ? projectAccount.getPlanid() : SelfHostPlanStore.SELF_HOST_UNLIMITED_PLAN.getBasePlanId();
+
         validateOutboundUrls(Optional.of(project.getVersionedConfigAdmin().getConfig()), configAdmin);
         validateBrowserUrls(Optional.of(project.getVersionedConfigAdmin().getConfig()), configAdmin);
 
-        Account projectAccount = accountStore.getAccount(project.getAccountId(), true).get();
         try {
-            planVerifyStore.verifyConfigMeetsPlanRestrictions(projectAccount.getPlanid(), accountId, configAdmin);
+            planVerifyStore.verifyConfigMeetsPlanRestrictions(planId, accountId, configAdmin);
         } catch (RequiresUpgradeException ex) {
             if (!billing.tryAutoUpgradePlan(projectAccount, ex.getRequiredPlanId())) {
                 throw ex;

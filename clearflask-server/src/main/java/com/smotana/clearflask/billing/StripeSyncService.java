@@ -112,7 +112,12 @@ public class StripeSyncService extends ManagedService {
             Optional<AccountStore.Account> aOpt = stripeBilling.findOrLinkAccount(
                     customerId, sub.getMetadata(), !StripeBilling.isEnded(sub));
             if (aOpt.isEmpty()) {
-                log.debug("StripeSyncService: Stripe customer {} has no local account; skipping", customerId);
+                if (isCharging(sub)) {
+                    log.error("ACTION REQUIRED: Stripe subscription {} of customer {} is {} but has no local account, check if it should be cancelled",
+                            sub.getId(), customerId, sub.getStatus());
+                } else {
+                    log.debug("StripeSyncService: Stripe customer {} has no local account; skipping", customerId);
+                }
                 continue;
             }
             AccountStore.Account a = aOpt.get();
@@ -132,6 +137,14 @@ public class StripeSyncService extends ManagedService {
         String msg = String.format("StripeSyncService: checked=%d drift=%d", checked, drift);
         log.info(msg);
         return msg;
+    }
+
+    /** Subscriptions that ClearFlask did not create are ignored */
+    private static boolean isCharging(Subscription sub) {
+        return ("active".equals(sub.getStatus()) || "past_due".equals(sub.getStatus()))
+                && sub.getMetadata() != null
+                && (sub.getMetadata().containsKey(StripeBilling.META_CLEARFLASK_ACCOUNT_ID)
+                || sub.getMetadata().containsKey(StripeBilling.META_CLEARFLASK_PLAN_ID));
     }
 
     public static Module module() {

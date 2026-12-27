@@ -1216,6 +1216,22 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
     }
 
     @Override
+    public Account removeApiKey(String accountId) {
+        NameMap names = new NameMap()
+                .with("#partitionKey", accountSchema.partitionKeyName());
+        names.putAll(removeApiKeyNames());
+        Account account = accountSchema.fromItem(accountSchema.table().updateItem(new UpdateItemSpec()
+                        .withPrimaryKey(accountSchema.primaryKey(Map.of("accountId", accountId)))
+                        .withConditionExpression("attribute_exists(#partitionKey)")
+                        .withUpdateExpression("REMOVE " + API_KEY_ATTRIBUTES)
+                        .withNameMap(names)
+                        .withReturnValues(ReturnValue.ALL_NEW))
+                .getItem());
+        accountCache.put(accountId, Optional.of(account));
+        return account;
+    }
+
+    @Override
     public AccountAndIndexingFuture updateStatus(String accountId, SubscriptionStatus status) {
         // Atomic-with-no-op-on-unchanged: we want #statusChangedAt to bump ONLY when #status
         // actually changes value. Otherwise StripeSyncService's nightly reconcile (which

@@ -14,6 +14,7 @@ import com.smotana.clearflask.testutil.AbstractTest;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.Test;
 
+import java.time.Instant;
 import java.util.Optional;
 
 import static org.junit.Assert.*;
@@ -79,5 +80,22 @@ public class CouponStoreTest extends AbstractTest {
         assertEquals("account1", couponStore.redeemFirst(couponIds.get(1), "account1").get().getRedeemedAccountId());
         assertEquals(Optional.empty(), couponStore.redeemFirst(couponIds.get(1), "account1"));
         assertEquals(Optional.empty(), couponStore.redeemFirst("unknown", "account1"));
+    }
+
+    @Test(timeout = 20_000L)
+    public void releaseRestoresCoupon() throws Exception {
+        for (Optional<Instant> expiryOpt : ImmutableList.of(Optional.of(Instant.now().plusSeconds(3600)), Optional.<Instant>empty())) {
+            ImmutableList.Builder<String> couponIdBuilder = ImmutableList.builder();
+            couponStore.generate("plan1", 1, expiryOpt, couponIdBuilder::addAll);
+            CouponStore.CouponModel coupon = couponStore.check(couponIdBuilder.build().get(0)).get();
+            assertTrue(couponStore.redeem(coupon.getCouponId(), "account1").isPresent());
+
+            couponStore.release(coupon, "account2");
+            assertEquals("account1", couponStore.check(coupon.getCouponId()).get().getRedeemedAccountId());
+
+            couponStore.release(coupon, "account1");
+            assertEquals(Optional.of(coupon), couponStore.check(coupon.getCouponId()));
+            assertTrue(couponStore.redeem(coupon.getCouponId(), "account2").isPresent());
+        }
     }
 }

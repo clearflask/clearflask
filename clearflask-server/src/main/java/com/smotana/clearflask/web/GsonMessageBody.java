@@ -6,7 +6,7 @@ package com.smotana.clearflask.web;
 import com.google.common.base.Charsets;
 import com.google.gson.Gson;
 import com.google.gson.JsonIOException;
-import com.google.gson.JsonSyntaxException;
+import com.google.gson.JsonParseException;
 import com.google.inject.Inject;
 import com.smotana.clearflask.core.ServiceInjector;
 
@@ -49,8 +49,9 @@ public class GsonMessageBody implements MessageBodyWriter<Object>, MessageBodyRe
             InputStream entityStream) throws IOException {
         try (InputStreamReader streamReader = new InputStreamReader(entityStream, Charsets.UTF_8)) {
             return gson.fromJson(streamReader, genericType);
-        } catch (JsonSyntaxException ex) {
-            throw new IOException("Failed to parse JSON", ex);
+        } catch (JsonParseException ex) {
+            // Without the cause, its message may repeat the whole body
+            throw new ApiException(Response.Status.BAD_REQUEST, "Malformed JSON");
         } catch (IllegalArgumentException ex) {
             // Well-formed JSON that fails validation, e.g. a missing required field
             throw new ApiException(Response.Status.BAD_REQUEST, ex.getMessage(), ex);

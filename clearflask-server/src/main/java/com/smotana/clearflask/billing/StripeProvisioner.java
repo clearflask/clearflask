@@ -36,6 +36,8 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -74,6 +76,16 @@ public class StripeProvisioner {
         String interval;
         Set<String> featureKeys;
     }
+
+    private static final ImmutableList<WebhookEndpointCreateParams.EnabledEvent> WEBHOOK_EVENTS = ImmutableList.of(
+            WebhookEndpointCreateParams.EnabledEvent.CUSTOMER__UPDATED,
+            WebhookEndpointCreateParams.EnabledEvent.CUSTOMER__SUBSCRIPTION__CREATED,
+            WebhookEndpointCreateParams.EnabledEvent.CUSTOMER__SUBSCRIPTION__UPDATED,
+            WebhookEndpointCreateParams.EnabledEvent.CUSTOMER__SUBSCRIPTION__DELETED,
+            WebhookEndpointCreateParams.EnabledEvent.CUSTOMER__SUBSCRIPTION__TRIAL_WILL_END,
+            WebhookEndpointCreateParams.EnabledEvent.INVOICE__PAYMENT_SUCCEEDED,
+            WebhookEndpointCreateParams.EnabledEvent.INVOICE__PAYMENT_FAILED,
+            WebhookEndpointCreateParams.EnabledEvent.CHECKOUT__SESSION__COMPLETED);
 
     /**
      * Definitive list of plans backed by Stripe Products. Grandfathered $0 plans
@@ -315,7 +327,16 @@ public class StripeProvisioner {
             }
         }
         if (existing != null) {
-            report.append("  Webhook OK id=").append(existing.getId()).append(" url=").append(url).append("\n");
+            List<String> enabledEvents = existing.getEnabledEvents() == null ? List.of() : existing.getEnabledEvents();
+            Set<String> events = new LinkedHashSet<>(enabledEvents);
+            WEBHOOK_EVENTS.forEach(event -> events.add(event.getValue()));
+            if (!enabledEvents.contains(WebhookEndpointCreateParams.EnabledEvent.ALL.getValue())
+                    && events.size() > enabledEvents.size()) {
+                existing.update(Map.of("enabled_events", List.copyOf(events)));
+                report.append("  Webhook UPDATED id=").append(existing.getId()).append(" events=").append(events).append("\n");
+            } else {
+                report.append("  Webhook OK id=").append(existing.getId()).append(" url=").append(url).append("\n");
+            }
             // Stripe only returns the signing secret on creation, so for pre-existing endpoints
             // we rely on the operator setting StripeBilling.Config.webhookSecretOverride.
             Optional<String> stored = serviceSecretStore.get(StripeBilling.WEBHOOK_SECRET_NAME);
@@ -329,13 +350,7 @@ public class StripeProvisioner {
                 .setUrl(url)
                 // The SDK only deserializes events of its own API version.
                 .putExtraParam("api_version", com.stripe.Stripe.API_VERSION)
-                .addEnabledEvent(WebhookEndpointCreateParams.EnabledEvent.CUSTOMER__SUBSCRIPTION__CREATED)
-                .addEnabledEvent(WebhookEndpointCreateParams.EnabledEvent.CUSTOMER__SUBSCRIPTION__UPDATED)
-                .addEnabledEvent(WebhookEndpointCreateParams.EnabledEvent.CUSTOMER__SUBSCRIPTION__DELETED)
-                .addEnabledEvent(WebhookEndpointCreateParams.EnabledEvent.CUSTOMER__SUBSCRIPTION__TRIAL_WILL_END)
-                .addEnabledEvent(WebhookEndpointCreateParams.EnabledEvent.INVOICE__PAYMENT_SUCCEEDED)
-                .addEnabledEvent(WebhookEndpointCreateParams.EnabledEvent.INVOICE__PAYMENT_FAILED)
-                .addEnabledEvent(WebhookEndpointCreateParams.EnabledEvent.CHECKOUT__SESSION__COMPLETED)
+                .addAllEnabledEvent(WEBHOOK_EVENTS)
                 .putMetadata(StripeBilling.META_CLEARFLASK, "true")
                 .build();
         WebhookEndpoint created = WebhookEndpoint.create(params);

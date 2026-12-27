@@ -142,7 +142,7 @@ public class BillingRouter implements Billing {
     /**
      * NoOp plans, except flat-yearly which is also sold via Stripe with a per-customer price.
      */
-    private static boolean isNeverBilledViaStripe(String planId) {
+    static boolean isNeverBilledViaStripe(String planId) {
         return NoOpBilling.NOOP_BILLED_PLAN_IDS.contains(planId) && !"flat-yearly".equals(planId);
     }
 

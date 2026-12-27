@@ -79,7 +79,7 @@ class UpdatableField extends Component<Props & WithStyles<typeof styles, true>, 
             this.props.onSave(this.state.value || '')
               .then(() => this.setState({
                 isSubmitting: false,
-                value: this.props.value,
+                value: undefined,
               }))
               .catch(e => this.setState({
                 isSubmitting: false,

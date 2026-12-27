@@ -57,7 +57,8 @@ import java.util.concurrent.TimeUnit;
  *   <li>For each Stripe-billed one ({@code stripeCustomerId != null}) whose
  *       {@code statusChangedAt} is &ge; {@code overdueDays} ago (with fallback to
  *       {@code created} for legacy rows lacking the timestamp).
- *   <li>Re-verify against Stripe (the customer may have just added a card moments ago).
+ *   <li>Re-verify against Stripe (the customer may have just added a card moments ago). An account with a
+ *       payment method is never escalated.
  *   <li>Call {@link StripeBilling#cancelForOverdue(Account)}: marks the sub with metadata
  *       {@link StripeBilling#META_OVERDUE_CANCELLED} then cancels it. The resulting
  *       {@code customer.subscription.deleted} webhook + reconciles map the sub to
@@ -256,6 +257,16 @@ public class StripeOverdueEscalationService extends ManagedService {
         if (!SubscriptionStatus.NOPAYMENTMETHOD.equals(verified)) {
             log.info("StripeOverdueEscalation: account {} precheck flipped to {} -- skipping",
                     a.getAccountId(), verified);
+            return Result.SKIPPED;
+        }
+        try {
+            if (stripeBilling.hasPaymentMethod(a.getAccountId())) {
+                log.info("StripeOverdueEscalation: account {} has a payment method but has not resumed its subscription -- skipping",
+                        a.getAccountId());
+                return Result.SKIPPED;
+            }
+        } catch (Exception ex) {
+            log.warn("StripeOverdueEscalation: payment method check failed for {} (skipping)", a.getAccountId(), ex);
             return Result.SKIPPED;
         }
 
