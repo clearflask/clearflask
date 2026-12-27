@@ -2,8 +2,8 @@ apiVersion: v2
 name: clearflask
 description: Open-source feedback management platform (alternative to Canny/UserVoice)
 type: application
-version: 2.7.9
-appVersion: "2.7.9"
+version: 2.7.10
+appVersion: "2.7.10"
 home: https://clearflask.com
 sources:
   - https://github.com/clearflask/clearflask
