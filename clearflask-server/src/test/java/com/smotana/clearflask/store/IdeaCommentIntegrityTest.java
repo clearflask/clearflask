@@ -14,6 +14,7 @@ import com.google.inject.AbstractModule;
 import com.kik.config.ice.ConfigSystem;
 import com.smotana.clearflask.api.model.CommentUpdate;
 import com.smotana.clearflask.api.model.IdeaUpdateAdmin;
+import com.smotana.clearflask.api.model.IdeaVisibility;
 import com.smotana.clearflask.store.CommentStore.CommentModel;
 import com.smotana.clearflask.store.IdeaStore.IdeaModel;
 import com.smotana.clearflask.store.ProjectStore.SearchEngine;
@@ -49,15 +50,23 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /** Vote, expression, fund and comment records must stay consistent with the counters shown on posts. */
@@ -71,6 +80,8 @@ public class IdeaCommentIntegrityTest extends AbstractTest {
     private VoteStore voteStore;
     @Inject
     private ProjectStore projectStore;
+    @Inject
+    private UserStore userStore;
     @Inject
     private SingleTable singleTable;
 
@@ -252,6 +263,263 @@ public class IdeaCommentIntegrityTest extends AbstractTest {
     }
 
     @Test(timeout = 30_000L)
+    public void mergeShowsMovedSupportToUsers() throws Exception {
+        IdeaModel idea = createIdea();
+        IdeaModel parent = createIdea();
+        for (String user : ImmutableList.of("user1", parent.getAuthorUserId())) {
+            ideaStore.voteIdea(projectId, idea.getIdeaId(), user, VoteValue.Upvote);
+            ideaStore.expressIdeaAdd(projectId, idea.getIdeaId(), user, e -> 1d, "👀");
+            ideaStore.fundIdea(projectId, idea.getIdeaId(), user, 10L, "vote", "summary");
+        }
+        ideaStore.fundIdea(projectId, parent.getIdeaId(), "user2", 5L, "vote", "summary");
+        when(userStore.userVoteUpdateBloom(projectId, "user1", parent.getIdeaId())).thenThrow(new RuntimeException("expected"));
+        sqlStatements.clear();
+
+        ideaStore.mergeIdeas(projectId, idea.getIdeaId(), parent.getIdeaId(), false, (c, e) -> 1d);
+
+        verify(userStore).userVoteUpdateBloom(projectId, "user1", parent.getIdeaId());
+        verify(userStore).userExpressUpdateBloom(projectId, "user1", parent.getIdeaId());
+        verify(userStore).userFundUpdateBloom(projectId, "user1", parent.getIdeaId());
+        // Author always sees own support
+        verify(userStore, never()).userFundUpdateBloom(projectId, parent.getAuthorUserId(), parent.getIdeaId());
+        for (String funder : ImmutableList.of("user1", "user2", parent.getAuthorUserId())) {
+            awaitSql(sql -> sql.startsWith("insert") && sql.contains("idea_funders")
+                    && sql.contains("'" + parent.getIdeaId() + "'") && sql.contains("'" + funder + "'"));
+        }
+        awaitSql(sql -> sql.startsWith("delete") && sql.contains("idea_funders") && sql.contains("'" + idea.getIdeaId() + "'"));
+    }
+
+    private void awaitSql(Predicate<String> condition) throws InterruptedException {
+        // Search index of the parent is updated in the background
+        for (int i = 0; i < 100 && sqlStatements.stream().noneMatch(condition); i++) {
+            Thread.sleep(50);
+        }
+        assertTrue(sqlStatements.toString(), sqlStatements.stream().anyMatch(condition));
+    }
+
+    @Test(timeout = 30_000L)
+    public void mergedPostIsNotDeletedByAuthor() throws Exception {
+        IdeaModel idea = createIdea();
+        IdeaModel parent = createIdea();
+        ideaStore.mergeIdeas(projectId, idea.getIdeaId(), parent.getIdeaId(), false, (c, e) -> 1d);
+        assertStatus(Response.Status.CONFLICT, () -> ideaStore.deleteIdea(projectId, idea.getIdeaId(), false));
+        assertTrue(ideaStore.getIdea(projectId, idea.getIdeaId()).isPresent());
+        assertTrue(sqlStatements.toString(), sqlStatements.stream().noneMatch(sql -> sql.startsWith("delete from `idea` ")));
+
+        ideaStore.deleteIdea(projectId, idea.getIdeaId(), true).get();
+        assertTrue(sqlStatements.toString(), sqlStatements.stream().anyMatch(sql -> sql.startsWith("delete from `idea` ")));
+        assertEquals(Optional.empty(), ideaStore.getIdea(projectId, idea.getIdeaId()));
+        ideaStore.deleteIdea(projectId, idea.getIdeaId(), false);
+    }
+
+    @Test(timeout = 30_000L)
+    public void deletedPostGivesBackMergedPostsAndFunds() {
+        for (boolean bulk : ImmutableList.of(false, true)) {
+            String funder = "funder-" + bulk;
+            createUser(funder);
+            IdeaModel idea = createIdea();
+            IdeaModel deletedIdea = createIdea();
+            IdeaModel parent = createIdea();
+            ideaStore.voteIdea(projectId, idea.getIdeaId(), funder, VoteValue.Upvote);
+            ideaStore.fundIdea(projectId, idea.getIdeaId(), funder, 10L, "vote", "summary");
+            ideaStore.fundIdea(projectId, parent.getIdeaId(), funder, 5L, "vote", "summary");
+            ideaStore.fundIdea(projectId, parent.getIdeaId(), "missing-user", 5L, "vote", "summary");
+            ideaStore.mergeIdeas(projectId, idea.getIdeaId(), parent.getIdeaId(), false, (c, e) -> 1d);
+            ideaStore.mergeIdeas(projectId, deletedIdea.getIdeaId(), parent.getIdeaId(), false, (c, e) -> 1d);
+            ideaStore.deleteIdea(projectId, deletedIdea.getIdeaId(), true);
+
+            // Again for a retry
+            for (int i = 0; i < 2; i++) {
+                if (bulk) {
+                    ideaStore.deleteIdeas(projectId, ImmutableSet.of(parent.getIdeaId()));
+                } else {
+                    ideaStore.deleteIdea(projectId, parent.getIdeaId(), false);
+                }
+            }
+
+            assertEquals(Optional.empty(), ideaStore.getIdea(projectId, parent.getIdeaId()));
+            assertEquals(Optional.empty(), ideaStore.getIdea(projectId, deletedIdea.getIdeaId()));
+            IdeaModel released = ideaStore.getIdea(projectId, idea.getIdeaId()).get();
+            assertEquals(null, released.getMergedToPostId());
+            assertEquals(null, released.getMergedToPostTime());
+            assertEquals(null, released.getFunded());
+            assertEquals(Long.valueOf(1L), released.getVoteValue());
+            assertEquals(idea.getVisibility(), released.getVisibility());
+            assertEquals(0L, fundAmount(funder, parent));
+            assertEquals(15L, balance(funder));
+            verify(userStore, times(1)).indexUserBalance(projectId, funder);
+            assertEquals(0L, voteStore.transactionList(projectId, funder, Optional.empty()).getItems().stream()
+                    .mapToLong(VoteStore.TransactionModel::getAmount).sum());
+            assertEquals(null, userSchema().fromItem(userSchema().table().getItem(userKey("missing-user"))));
+            assertEquals(5L, fundAmount("missing-user", parent));
+        }
+    }
+
+    @Test(timeout = 30_000L)
+    public void parentDeletedDuringMergeGivesBackFunds() {
+        createUser("user1");
+        createUser("user2");
+        IdeaModel idea = createIdea();
+        IdeaModel parent = createIdea();
+        ideaStore.fundIdea(projectId, idea.getIdeaId(), "user1", 10L, "vote", "summary");
+        ideaStore.fundIdea(projectId, idea.getIdeaId(), "user2", 5L, "vote", "summary");
+        AtomicBoolean isDeleted = new AtomicBoolean();
+        when(userStore.userFundUpdateBloom(any(), any(), any())).thenAnswer(i -> {
+            if (!isDeleted.getAndSet(true)) {
+                ideaStore.deleteIdea(projectId, parent.getIdeaId(), true);
+            }
+            return null;
+        });
+
+        assertStatus(Response.Status.CONFLICT, () -> ideaStore.mergeIdeas(projectId, idea.getIdeaId(), parent.getIdeaId(), false, (c, e) -> 1d));
+
+        assertTrue(isDeleted.get());
+        assertEquals(Optional.empty(), ideaStore.getIdea(projectId, parent.getIdeaId()));
+        assertEquals(null, ideaStore.getIdea(projectId, idea.getIdeaId()).get().getMergedToPostId());
+        for (IdeaModel post : ImmutableList.of(idea, parent)) {
+            assertEquals(0L, fundAmount("user1", post));
+            assertEquals(0L, fundAmount("user2", post));
+        }
+        assertEquals(10L, balance("user1"));
+        assertEquals(5L, balance("user2"));
+    }
+
+    @Test(timeout = 30_000L)
+    public void refundWaitsForFundsNotYetListed() throws Exception {
+        createUser("user1");
+        IdeaModel idea = createIdea();
+        // Counter is updated, but the fund only shows up later
+        ideaStore.fundIdea(projectId, idea.getIdeaId(), "user1", 10L, "vote", "summary");
+        voteStore.fund(projectId, "user1", idea.getIdeaId(), -10L, "vote", "summary");
+        CompletableFuture<Void> late = CompletableFuture.runAsync(
+                () -> voteStore.fund(projectId, "user1", idea.getIdeaId(), 10L, "vote", "summary"),
+                CompletableFuture.delayedExecutor(100L, TimeUnit.MILLISECONDS));
+        ideaStore.deleteIdea(projectId, idea.getIdeaId(), true);
+        late.get();
+        assertEquals(0L, fundAmount("user1", idea));
+        assertEquals(10L, balance("user1"));
+    }
+
+    @Test(timeout = 30_000L)
+    public void refundIsAllOrNothing() {
+        voteStore.fund(projectId, "user1", "post", 10L, "vote", "summary");
+        assertEquals(Optional.empty(), voteStore.fundRefund(projectId, "user1", "post", "VOTE", "refund"));
+        assertEquals(10L, voteStore.fundSearch(projectId, "user1", ImmutableSet.of("post")).get("post").getFundAmount());
+        assertEquals(1, voteStore.transactionList(projectId, "user1", Optional.empty()).getItems().size());
+
+        createUser("user1");
+        assertEquals(Optional.of(10L), voteStore.fundRefund(projectId, "user1", "post", "VOTE", "refund"));
+        assertEquals(Optional.of(0L), voteStore.fundRefund(projectId, "user1", "post", "VOTE", "refund"));
+        assertEquals(10L, balance("user1"));
+        assertEquals(2, voteStore.transactionList(projectId, "user1", Optional.empty()).getItems().size());
+    }
+
+    @Test(timeout = 30_000L)
+    public void unmarkImportedPost() {
+        ideaStore.markImportedIdeasDeleted(projectId, ImmutableSet.of("github-1-2-3", "github-4-5-6"));
+        ideaStore.unmarkImportedIdeaDeleted(projectId, "github-1-2-3");
+        ideaStore.unmarkImportedIdeaDeleted(projectId, "other");
+        assertEquals(false, ideaStore.isImportedIdeaDeleted(projectId, "github-1-2-3"));
+        assertTrue(ideaStore.isImportedIdeaDeleted(projectId, "github-4-5-6"));
+    }
+
+    @Test(timeout = 30_000L)
+    public void postsMergedIntoPrivatePostStayPrivate() {
+        IdeaModel idea = createIdea();
+        IdeaModel parent = createIdea();
+        ideaStore.mergeIdeas(projectId, idea.getIdeaId(), parent.getIdeaId(), false, (c, e) -> 1d);
+        ideaStore.updateIdea(projectId, parent.getIdeaId(), IdeaUpdateAdmin.builder().visibility(IdeaVisibility.PRIVATE).build(), Optional.empty());
+        ideaStore.deleteIdea(projectId, parent.getIdeaId(), true);
+        IdeaModel released = ideaStore.getIdea(projectId, idea.getIdeaId()).get();
+        assertEquals(null, released.getMergedToPostId());
+        assertEquals(IdeaVisibility.PRIVATE, released.getVisibility());
+    }
+
+    @Test(timeout = 30_000L)
+    public void unmergeFromMissingPost() {
+        IdeaModel idea = createIdea();
+        IdeaModel parent = createIdea();
+        ideaStore.voteIdea(projectId, idea.getIdeaId(), "user1", VoteValue.Upvote);
+        ideaStore.mergeIdeas(projectId, idea.getIdeaId(), parent.getIdeaId(), false, (c, e) -> 1d);
+        singleTable.parseTableSchema(IdeaModel.class).table().deleteItem(ideaKey(parent.getIdeaId()));
+
+        assertStatus(Response.Status.BAD_REQUEST, () -> ideaStore.mergeIdeas(projectId, idea.getIdeaId(), "other", true, (c, e) -> 1d));
+        IdeaModel released = ideaStore.mergeIdeas(projectId, idea.getIdeaId(), parent.getIdeaId(), true, (c, e) -> 1d).getIdea();
+        assertEquals(null, released.getMergedToPostId());
+        assertEquals(Long.valueOf(1L), released.getVoteValue());
+
+        // Only counters are left of the parent
+        IdeaModel otherParent = createIdea();
+        ideaStore.mergeIdeas(projectId, idea.getIdeaId(), otherParent.getIdeaId(), false, (c, e) -> 1d);
+        TableSchema<IdeaModel> ideaSchema = singleTable.parseTableSchema(IdeaModel.class);
+        ideaSchema.table().deleteItem(ideaKey(otherParent.getIdeaId()));
+        ideaSchema.table().updateItem(new UpdateItemSpec()
+                .withPrimaryKey(ideaKey(otherParent.getIdeaId()))
+                .withUpdateExpression("SET voteValue = :one")
+                .withValueMap(Map.of(":one", 1)));
+        assertEquals(null, ideaStore.mergeIdeas(projectId, idea.getIdeaId(), otherParent.getIdeaId(), true, (c, e) -> 1d).getIdea().getMergedToPostId());
+    }
+
+    @Test(timeout = 30_000L)
+    public void writesDoNotRecreateDeletedPost() {
+        createUser("user1");
+        IdeaModel idea = MockModelUtil.getRandomIdea().toBuilder().projectId(projectId).build();
+        String ideaId = idea.getIdeaId();
+
+        assertStatus(Response.Status.NOT_FOUND, () -> ideaStore.voteIdea(projectId, ideaId, "user1", VoteValue.Upvote));
+        assertEquals(VoteValue.None, voteValue("user1", idea));
+        assertStatus(Response.Status.NOT_FOUND, () -> ideaStore.expressIdeaSet(projectId, ideaId, "user1", e -> 1d, Optional.of("👀")));
+        assertStatus(Response.Status.NOT_FOUND, () -> ideaStore.expressIdeaAdd(projectId, ideaId, "user1", e -> 1d, "👀"));
+        assertTrue(voteStore.expressSearch(projectId, "user1", ImmutableSet.of(ideaId)).isEmpty());
+        voteStore.expressMultiAdd(projectId, "user1", ideaId, ImmutableSet.of("👀"));
+        assertStatus(Response.Status.NOT_FOUND, () -> ideaStore.expressIdeaRemove(projectId, ideaId, "user1", e -> 1d, "👀"));
+
+        // Credits already taken from the user are returned
+        assertStatus(Response.Status.NOT_FOUND, () -> ideaStore.fundIdea(projectId, ideaId, "user1", 10L, "vote", "summary"));
+        assertEquals(0L, fundAmount("user1", idea));
+        assertEquals(10L, balance("user1"));
+        voteStore.fund(projectId, "user1", ideaId, 9L, "vote", "summary");
+        assertStatus(Response.Status.NOT_FOUND, () -> ideaStore.fundIdea(projectId, ideaId, "user1", -4L, "vote", "summary"));
+        assertEquals(0L, fundAmount("user1", idea));
+        verify(userStore).updateUserBalance(projectId, "user1", 4L, Optional.empty());
+        assertEquals(15L, balance("user1"));
+
+        assertStatus(Response.Status.NOT_FOUND, () -> createComment(idea, ImmutableList.of()));
+        commentStore.exportAllForProject(projectId, comment -> fail("Not removed: " + comment));
+
+        assertEquals(null, singleTable.parseTableSchema(IdeaModel.class).table().getItem(ideaKey(ideaId)));
+    }
+
+    @Test(timeout = 30_000L)
+    public void incompletePostCountsAsDeleted() {
+        IdeaModel idea = createIdea();
+        singleTable.parseTableSchema(IdeaModel.class).table().updateItem(new UpdateItemSpec()
+                .withPrimaryKey(ideaKey("incomplete"))
+                .withUpdateExpression("SET commentCount = :one")
+                .withValueMap(Map.of(":one", 1)));
+        assertEquals(Optional.empty(), ideaStore.getIdea(projectId, "incomplete"));
+        assertEquals(ImmutableSet.of(idea.getIdeaId()), ideaStore.getIdeas(projectId, ImmutableSet.of("incomplete", idea.getIdeaId())).keySet());
+        assertStatus(Response.Status.NOT_FOUND, () -> ideaStore.voteIdea(projectId, "incomplete", "user1", VoteValue.Upvote));
+        ideaStore.deleteIdea(projectId, "incomplete", true);
+        assertEquals(null, singleTable.parseTableSchema(IdeaModel.class).table().getItem(ideaKey("incomplete")));
+    }
+
+    @Test(timeout = 30_000L)
+    public void replyDoesNotRecreateDeletedComment() {
+        IdeaModel idea = createIdea();
+        CommentModel parent = createComment(idea, ImmutableList.of());
+        createComment(idea, ImmutableList.of(parent.getCommentId()));
+        assertEquals(parent.getChildCommentCount() + 1, commentStore.getComment(projectId, idea.getIdeaId(), parent.getCommentId()).get().getChildCommentCount());
+        commentStore.deleteComment(projectId, idea.getIdeaId(), parent.getCommentId());
+        createComment(idea, ImmutableList.of(parent.getCommentId()));
+        assertEquals(Optional.empty(), commentStore.getComment(projectId, idea.getIdeaId(), parent.getCommentId()));
+    }
+
+    private PrimaryKey ideaKey(String ideaId) {
+        return singleTable.parseTableSchema(IdeaModel.class).primaryKey(Map.of("projectId", projectId, "ideaId", ideaId));
+    }
+
+    @Test(timeout = 30_000L)
     public void linkAndUnlink() {
         IdeaModel idea = createIdea();
         IdeaModel parent = createIdea();
@@ -357,6 +625,26 @@ public class IdeaCommentIntegrityTest extends AbstractTest {
                 .collect(ImmutableList.toImmutableList());
         assertEquals(ImmutableSet.copyOf(commentIds), commentStore.getComments(projectId, idea.getIdeaId(),
                 ImmutableList.<String>builder().addAll(commentIds).add(commentIds.get(0)).build()).keySet());
+    }
+
+    private void createUser(String userId) {
+        userSchema().table().putItem(userSchema().toItem(MockModelUtil.getRandomUser().toBuilder()
+                .projectId(projectId)
+                .userId(userId)
+                .balance(0L)
+                .build()));
+    }
+
+    private long balance(String userId) {
+        return userSchema().fromItem(userSchema().table().getItem(userKey(userId))).getBalance();
+    }
+
+    private PrimaryKey userKey(String userId) {
+        return userSchema().primaryKey(Map.of("projectId", projectId, "userId", userId));
+    }
+
+    private TableSchema<UserStore.UserModel> userSchema() {
+        return singleTable.parseTableSchema(UserStore.UserModel.class);
     }
 
     private IdeaModel createIdea() {

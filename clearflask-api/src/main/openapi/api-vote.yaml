@@ -82,8 +82,7 @@ components:
         type: array
         items:
           type: string
-    # For optimizations only, own ideas are not present in bloom filter
-    # Need to specify them here in order to fetch votes
+    # Not used anymore, kept for compatibility
     - name: myOwnIdeaIds
       in: query
       required: true

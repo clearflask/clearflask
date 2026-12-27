@@ -817,7 +817,13 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
             return Optional.empty();
         }
 
+        if (!Strings.isNullOrEmpty(ideaOpt.get().getMergedToPostId())) {
+            log.info("Keeping idea {} for deleted Jira issue, it is merged into another", ideaId);
+            return Optional.empty();
+        }
+
         ideaStore.deleteIdea(project.getProjectId(), ideaId, false);
+        commentStore.deleteCommentsForIdea(project.getProjectId(), ideaId);
         log.info("Deleted idea {} for deleted Jira issue", ideaId);
         return Optional.empty();
     }

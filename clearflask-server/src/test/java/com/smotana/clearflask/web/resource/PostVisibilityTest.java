@@ -7,6 +7,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.smotana.clearflask.api.model.*;
+import com.smotana.clearflask.billing.Billing;
 import com.smotana.clearflask.store.CommentStore;
 import com.smotana.clearflask.store.CommentStore.CommentModel;
 import com.smotana.clearflask.store.CommentStore.SearchCommentsResponse;
@@ -379,6 +380,62 @@ public class PostVisibilityTest {
         assertNotFound(() -> ideaResource.ideaDelete(PROJECT_ID, "hidden"));
         assertNotFound(() -> ideaResource.ideaMerge(PROJECT_ID, "public", "hidden"));
         verify(ideaStore, never()).deleteIdea(any(), any(), anyBoolean());
+    }
+
+    @Test
+    public void authorCannotDeleteMergedPosts() throws Exception {
+        IdeaResource resource = init(new IdeaResource());
+        inject(resource, "billing", mock(Billing.class));
+        logIn(AUTHOR_ID);
+        add(post("merged").mergedToPostId("parent").build());
+        add(post("parent").mergedPostIds(ImmutableSet.of("merged", "missing")).build());
+        for (String ideaId : ImmutableList.of("merged", "parent")) {
+            assertEquals(Response.Status.BAD_REQUEST, assertThrows(ApiException.class, () -> resource.ideaDelete(PROJECT_ID, ideaId)).getStatus());
+        }
+        verify(ideaStore, never()).markImportedIdeasDeleted(any(), any());
+        verify(ideaStore, never()).deleteIdea(any(), any(), anyBoolean());
+        verify(commentStore, never()).deleteCommentsForIdea(any(), any());
+
+        // Merged post no longer exists
+        ideas.remove("merged");
+        resource.ideaDelete(PROJECT_ID, "parent");
+        verify(ideaStore).deleteIdea(PROJECT_ID, "parent", false);
+        verify(commentStore).deleteCommentsForIdea(PROJECT_ID, "parent");
+    }
+
+    @Test
+    public void supportMovedByMergeIsShown() throws Exception {
+        IdeaResource resource = init(new IdeaResource());
+        // Bloom filter of this user is empty
+        logIn(USER_ID);
+        when(voteStore.fundSearch(PROJECT_ID, USER_ID, ImmutableSet.of("public"))).thenReturn(ImmutableMap.of(
+                "public", new VoteStore.FundModel(USER_ID, PROJECT_ID, "public", 500L)));
+        assertEquals(Long.valueOf(500L), resource.ideaGet(PROJECT_ID, "public").getVote().getFundAmount());
+        assertEquals(Long.valueOf(500L), resource.ideaGetAll(PROJECT_ID, new IdeaGetAll(ImmutableList.of("public", "linked")))
+                .getResults().get(0).getVote().getFundAmount());
+    }
+
+    @Test
+    public void ownVotesIncludeSupportMovedByMerge() throws Exception {
+        VoteResource resource = init(new VoteResource());
+        // Bloom filter of this user is empty
+        logIn(USER_ID);
+        ImmutableSet<String> ideaIds = IntStream.range(0, 150).mapToObj(i -> "post" + i).collect(ImmutableSet.toImmutableSet());
+        when(voteStore.voteSearch(eq(PROJECT_ID), eq(USER_ID), any())).thenAnswer(i -> own(i.getArgument(2),
+                new VoteStore.VoteModel(USER_ID, PROJECT_ID, "post149", 1)));
+        when(voteStore.expressSearch(eq(PROJECT_ID), eq(USER_ID), any())).thenAnswer(i -> own(i.getArgument(2),
+                new VoteStore.ExpressModel(USER_ID, PROJECT_ID, "post149", ImmutableSet.of("a"))));
+        when(voteStore.fundSearch(eq(PROJECT_ID), eq(USER_ID), any())).thenAnswer(i -> own(i.getArgument(2),
+                new VoteStore.FundModel(USER_ID, PROJECT_ID, "post149", 500L)));
+        IdeaVoteGetOwnResponse response = resource.ideaVoteGetOwn(PROJECT_ID, ideaIds.asList(), ImmutableList.of());
+        assertEquals(ImmutableMap.of("post149", VoteOption.UPVOTE), response.getVotesByIdeaId());
+        assertEquals(ImmutableMap.of("post149", ImmutableList.of("a")), response.getExpressionByIdeaId());
+        assertEquals(ImmutableMap.of("post149", 500L), response.getFundAmountByIdeaId());
+    }
+
+    private static <T> ImmutableMap<String, T> own(ImmutableSet<String> ideaIds, T model) {
+        assertTrue("Exceeds batch size", ideaIds.size() <= 100);
+        return ideaIds.contains("post149") ? ImmutableMap.of("post149", model) : ImmutableMap.of();
     }
 
     private void logIn(String userId, String... roles) {

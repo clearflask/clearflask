@@ -1063,6 +1063,9 @@ components:
   delete:
     operationId: ideaDeleteBulkAdmin
     tags: [ IdeaAdmin ]
+    description: |
+      Deletes all posts matching the search. Posts merged into another post are never matched. If the post they were
+      merged into is deleted, they become standalone posts again; repeat the request to delete those that match too.
     parameters:
       - name: projectId
         in: path

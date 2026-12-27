@@ -379,19 +379,28 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
     }
 
     private CommentAndIndexingFuture<List<Void>> onCommentCreated(CommentModel commentWithVote) {
+        IdeaAndIndexingFuture incrementResponse;
+        try {
+            incrementResponse = ideaStore.incrementIdeaCommentCount(commentWithVote.getProjectId(), commentWithVote.getIdeaId(), commentWithVote.getLevel() == 0);
+        } catch (ApiException ex) {
+            if (ex.getStatus() == Response.Status.NOT_FOUND) {
+                // Post and its comments were deleted in the meantime
+                commentSchema.table().deleteItem(new DeleteItemSpec()
+                        .withPrimaryKey(commentSchema.primaryKey(Map.of(
+                                "projectId", commentWithVote.getProjectId(),
+                                "ideaId", commentWithVote.getIdeaId(),
+                                "commentId", commentWithVote.getCommentId()))));
+                voteStore.vote(commentWithVote.getProjectId(), commentWithVote.getAuthorUserId(), commentWithVote.getCommentId(), VoteValue.None);
+            }
+            throw ex;
+        }
+
         Optional<SettableFuture<Void>> parentIndexingFutureOpt = Optional.empty();
-        if (commentWithVote.getLevel() > 0) {
-            String parentCommentId = commentWithVote.getParentCommentIds().get(commentWithVote.getParentCommentIds().size() - 1);
-            long parentChildCommentCount = commentSchema.table().updateItem(new UpdateItemSpec()
-                            .withPrimaryKey(commentSchema.primaryKey(ImmutableMap.of(
-                                    "projectId", commentWithVote.getProjectId(),
-                                    "ideaId", commentWithVote.getIdeaId(),
-                                    "commentId", parentCommentId)))
-                            .addAttributeUpdate(new AttributeUpdate("childCommentCount")
-                                    .addNumeric(1))
-                            .withReturnValues(ReturnValue.ALL_NEW))
-                    .getItem()
-                    .getLong("childCommentCount");
+        Optional<Long> parentChildCommentCountOpt = commentWithVote.getLevel() > 0
+                ? incrementParentCommentCount(commentWithVote) : Optional.empty();
+        if (parentChildCommentCountOpt.isPresent()) {
+            String parentCommentId = Iterables.getLast(commentWithVote.getParentCommentIds());
+            long parentChildCommentCount = parentChildCommentCountOpt.get();
 
             SettableFuture<Void> parentIndexingFuture = SettableFuture.create();
             SearchEngine searchEngine = projectStore.getSearchEngineForProject(commentWithVote.getProjectId());
@@ -422,8 +431,6 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
             parentIndexingFutureOpt = Optional.of(parentIndexingFuture);
         }
 
-        IdeaAndIndexingFuture incrementResponse = ideaStore.incrementIdeaCommentCount(commentWithVote.getProjectId(), commentWithVote.getIdeaId(), commentWithVote.getLevel() == 0);
-
         SettableFuture<Void> indexingFuture = SettableFuture.create();
         indexComment(indexingFuture, commentWithVote);
 
@@ -432,6 +439,28 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
         builder.add(incrementResponse.getIndexingFuture());
         parentIndexingFutureOpt.ifPresent(builder::add);
         return new CommentAndIndexingFuture<>(commentWithVote, Futures.allAsList(builder.build()));
+    }
+
+    /**
+     * Empty if parent was deleted in the meantime, it must not be re-created with only the counter.
+     */
+    private Optional<Long> incrementParentCommentCount(CommentModel comment) {
+        try {
+            return Optional.of(commentSchema.table().updateItem(new UpdateItemSpec()
+                            .withPrimaryKey(commentSchema.primaryKey(ImmutableMap.of(
+                                    "projectId", comment.getProjectId(),
+                                    "ideaId", comment.getIdeaId(),
+                                    "commentId", Iterables.getLast(comment.getParentCommentIds()))))
+                            .withConditionExpression("attribute_exists(#partitionKey)")
+                            .withUpdateExpression("ADD childCommentCount :one")
+                            .withNameMap(Map.of("#partitionKey", commentSchema.partitionKeyName()))
+                            .withValueMap(Map.of(":one", 1))
+                            .withReturnValues(ReturnValue.ALL_NEW))
+                    .getItem()
+                    .getLong("childCommentCount"));
+        } catch (ConditionalCheckFailedException ex) {
+            return Optional.empty();
+        }
     }
 
     @Extern

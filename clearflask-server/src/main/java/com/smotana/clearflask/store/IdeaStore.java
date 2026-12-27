@@ -115,6 +115,12 @@ public interface IdeaStore {
      */
     IdeaAndIndexingFuture incrementIdeaCommentCount(String projectId, String ideaId, boolean incrementChildCount);
 
+    /**
+     * Posts merged into the deleted post become standalone posts again and funds are returned to users. Comments are
+     * not deleted.
+     *
+     * @param deleteMerged If false, fails with a conflict if the post is merged into another
+     */
     ListenableFuture<Void> deleteIdea(String projectId, String ideaId, boolean deleteMerged);
 
     ListenableFuture<Void> deleteIdeas(String projectId, ImmutableCollection<String> ideaIds);
@@ -124,6 +130,8 @@ public interface IdeaStore {
      * originate from an integration are ignored.
      */
     void markImportedIdeasDeleted(String projectId, ImmutableCollection<String> ideaIds);
+
+    void unmarkImportedIdeaDeleted(String projectId, String ideaId);
 
     boolean isImportedIdeaDeleted(String projectId, String ideaId);
 
