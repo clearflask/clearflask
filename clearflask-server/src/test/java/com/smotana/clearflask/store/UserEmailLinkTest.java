@@ -753,6 +753,26 @@ public class UserEmailLinkTest extends AbstractTest {
         return store.accountCreateOrGet(projectId, account);
     }
 
+    @Test(timeout = 20_000L)
+    public void integrationUserNeverTakesOverEmail() {
+        UserModel existing = createUser(false);
+
+        UserModel integrationUser = store.createIntegrationUser(existing.toBuilder()
+                .userId("jira-1").name("Engineer").build());
+        assertEquals("jira-1", integrationUser.getUserId());
+        assertNull(integrationUser.getEmail());
+        assertEquals(Optional.of(integrationUser), store.getUser(projectId, "jira-1"));
+        assertEquals(existing.getUserId(), store.getUserByIdentifier(projectId, UserStore.IdentifierType.EMAIL, EMAIL).get().getUserId());
+
+        // A concurrent event for the same user
+        assertEquals(integrationUser, store.createIntegrationUser(existing.toBuilder()
+                .userId("jira-1").name("Engineer").build()));
+
+        UserModel withEmail = store.createIntegrationUser(existing.toBuilder()
+                .userId("jira-2").email("other@example.com").build());
+        assertEquals("other@example.com", withEmail.getEmail());
+    }
+
     private UserModel createUser(boolean isMod) {
         return createUser(isMod, null, null, null);
     }

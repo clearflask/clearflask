@@ -181,6 +181,7 @@ public interface JiraStore {
         String reporterDisplayName;
         String reporterEmail;
         String issueUrl;
+        boolean restricted;  // Issue has a security level
     }
 
     @Value
@@ -193,6 +194,9 @@ public interface JiraStore {
         String authorAccountId;
         String authorDisplayName;
         String authorEmail;
+        boolean restricted;  // Comment is not visible to everyone
+        Boolean issueRestricted;  // Issue has a security level, null if the payload does not tell
+        String projectTypeKey;  // software, business, service_desk, ...
     }
 
     @Value

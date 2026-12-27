@@ -3,6 +3,7 @@
 package com.smotana.clearflask.store.jira;
 
 import com.google.common.collect.ImmutableList;
+import com.google.gson.JsonObject;
 import lombok.Builder;
 import lombok.NonNull;
 import lombok.Value;
@@ -81,6 +82,20 @@ public interface JiraClientProvider {
         boolean tryAcquire();
     }
 
+    /** Entity property set on every issue and comment created by us, so that their webhook events are recognized. */
+    String ORIGIN_PROPERTY_KEY = "clearflask-origin";
+
+    /** Whether a comment, as found in API responses and webhook payloads, is hidden from some viewers of its issue. */
+    static boolean isCommentRestricted(JsonObject comment) {
+        return (comment.has("visibility") && !comment.get("visibility").isJsonNull())
+                || (comment.has("jsdPublic") && !comment.get("jsdPublic").isJsonNull() && !comment.get("jsdPublic").getAsBoolean());
+    }
+
+    /** Whether an issue has a security level, given its fields as found in API responses and webhook payloads. */
+    static boolean isIssueRestricted(JsonObject fields) {
+        return fields.has("security") && !fields.get("security").isJsonNull();
+    }
+
     /**
      * Jira REST API client for a specific cloud instance.
      */
@@ -97,6 +112,8 @@ public interface JiraClientProvider {
         // Issue operations
         JiraIssue getIssue(String issueKey) throws IOException;
 
+        JiraItemInfo getIssueInfo(String issueKey) throws IOException;
+
         JiraIssue createIssue(CreateIssueRequest request) throws IOException;
 
         JiraIssue updateIssue(String issueKey, UpdateIssueRequest request) throws IOException;
@@ -110,7 +127,12 @@ public interface JiraClientProvider {
         // Comment operations
         ImmutableList<JiraComment> getComments(String issueKey) throws IOException;
 
-        JiraComment addComment(String issueKey, String body) throws IOException;
+        JiraItemInfo getCommentInfo(String issueKey, String commentId) throws IOException;
+
+        /**
+         * @param originProjectId ClearFlask project the comment is mirrored from
+         */
+        JiraComment addComment(String issueKey, String body, String originProjectId) throws IOException;
 
         JiraComment updateComment(String issueKey, String commentId, String body) throws IOException;
 
@@ -158,6 +180,21 @@ public interface JiraClientProvider {
         JiraUser assignee;
         String created;
         String updated;
+    }
+
+    /** The authorization is expired, revoked or lacks access, so that retrying does not help. */
+    class JiraUnauthorizedException extends IOException {
+        public JiraUnauthorizedException(String message) {
+            super(message);
+        }
+    }
+
+    /** Who may see an issue or a comment and where it came from. */
+    @Value
+    class JiraItemInfo {
+        boolean restricted;
+        /** ClearFlask project it was mirrored from, null if it was created in Jira. */
+        String originProjectId;
     }
 
     @Value
@@ -221,6 +258,7 @@ public interface JiraClientProvider {
         @NonNull String projectKey;
         @NonNull String issueTypeId;
         @NonNull String summary;
+        @NonNull String originProjectId;  // ClearFlask project the issue is mirrored from
         String description;  // ADF format JSON
         String priorityId;
         Map<String, Object> customFields;

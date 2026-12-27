@@ -7,9 +7,13 @@ import com.amazonaws.services.dynamodbv2.document.DynamoDB;
 import com.amazonaws.services.dynamodbv2.document.RangeKeyCondition;
 import com.amazonaws.services.dynamodbv2.document.spec.DeleteItemSpec;
 import com.amazonaws.services.dynamodbv2.document.spec.GetItemSpec;
+import com.amazonaws.services.dynamodbv2.document.spec.PutItemSpec;
 import com.amazonaws.services.dynamodbv2.document.spec.QuerySpec;
 import com.amazonaws.services.dynamodbv2.model.ConditionalCheckFailedException;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -25,9 +29,9 @@ import com.google.inject.Singleton;
 import com.google.inject.multibindings.Multibinder;
 import com.kik.config.ice.ConfigSystem;
 import com.kik.config.ice.annotations.DefaultValue;
-import com.slack.api.Slack;
 import com.slack.api.methods.MethodsClient;
 import com.slack.api.methods.SlackApiException;
+import com.slack.api.methods.response.auth.AuthTestResponse;
 import com.slack.api.methods.response.chat.ChatPostMessageResponse;
 import com.slack.api.methods.response.chat.ChatUpdateResponse;
 import com.slack.api.methods.response.conversations.ConversationsListResponse;
@@ -62,6 +66,7 @@ import lombok.extern.slf4j.Slf4j;
 
 import javax.ws.rs.core.Response;
 import java.io.IOException;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -72,7 +77,9 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
 
 @Slf4j
@@ -81,6 +88,10 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
 
     public static final String USER_GUID_SLACK_PREFIX = "slack-";
     public static final String POST_SOURCE_SLACK = "slack";
+
+    /** How long after the OAuth step a workspace can be linked. */
+    @VisibleForTesting
+    static final Duration AUTH_LINK_EXPIRY = Duration.ofDays(1L);
 
     public interface Config {
         @DefaultValue("true")
@@ -121,6 +132,11 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
     private TableSchema<SlackTeamMapping> teamMappingSchema;
     private TableSchema<SlackAuth> authSchema;
     private ListeningExecutorService executor;
+    /** Projects whose legacy token recently failed verification, so that inbound events don't keep calling Slack. */
+    private final Cache<String, Boolean> legacyTokenRejected = CacheBuilder.newBuilder()
+            .expireAfterWrite(Duration.ofMinutes(5L))
+            .maximumSize(1000L)
+            .build();
 
     @Override
     protected void serviceStart() throws Exception {
@@ -215,6 +231,8 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                     .teamName(teamName)
                     .botUserId(botUserId)
                     .channels(channels)
+                    .selectedChannelId(selectedChannelId)
+                    .selectedChannelName(selectedChannelName)
                     .build();
 
         } catch (IOException e) {
@@ -299,22 +317,93 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
 
     @Override
     public Optional<String> getAccessTokenForProject(Project project) {
-        Optional<String> token = Optional.ofNullable(authSchema.fromItem(
-                        authSchema.table().getItem(authSchema.primaryKey(Map.of("projectId", project.getProjectId())))))
-                .map(SlackAuth::getAccessToken)
-                .filter(t -> !Strings.isNullOrEmpty(t));
-        if (token.isPresent()) {
-            return token;
-        }
-        // Legacy fallback: tokens that were stored in the user-editable project config
-        // before they were migrated to the server-side SlackAuth table.
         com.smotana.clearflask.api.model.Slack slackConfig =
                 project.getVersionedConfigAdmin().getConfig().getSlack();
         if (slackConfig == null) {
             return Optional.empty();
         }
+        Optional<SlackAuth> authOpt = getAuth(project.getProjectId());
+        if (authOpt.isPresent()) {
+            return authOpt
+                    .filter(auth -> auth.getTeamId().equals(slackConfig.getTeamId()))
+                    .map(SlackAuth::getAccessToken)
+                    .filter(t -> !Strings.isNullOrEmpty(t));
+        }
+        // Legacy fallback: tokens that were stored in the user-editable project config
+        // before they were migrated to the server-side SlackAuth table.
         return Optional.ofNullable(slackConfig.getAccessToken())
                 .filter(t -> !Strings.isNullOrEmpty(t));
+    }
+
+    private Optional<SlackAuth> getAuth(String projectId) {
+        return Optional.ofNullable(authSchema.fromItem(
+                authSchema.table().getItem(authSchema.primaryKey(Map.of("projectId", projectId)))));
+    }
+
+    @Override
+    public boolean isAuthorizedForTeam(Project project, String teamId) {
+        com.smotana.clearflask.api.model.Slack slackConfig =
+                project.getVersionedConfigAdmin().getConfig().getSlack();
+        if (slackConfig == null || !teamId.equals(slackConfig.getTeamId())) {
+            return false;
+        }
+        Optional<SlackAuth> authOpt = getAuth(project.getProjectId());
+        if (authOpt.isPresent()) {
+            return teamId.equals(authOpt.get().getTeamId());
+        }
+        return verifyLegacyToken(project, slackConfig);
+    }
+
+    /**
+     * Projects connected before the SlackAuth table existed only have a token in their user-editable config. Ask Slack
+     * which workspace the token belongs to and, if it matches, store it as a regular authorization.
+     */
+    private boolean verifyLegacyToken(Project project, com.smotana.clearflask.api.model.Slack slackConfig) {
+        String projectId = project.getProjectId();
+        String teamId = slackConfig.getTeamId();
+        String accessToken = slackConfig.getAccessToken();
+        if (Strings.isNullOrEmpty(accessToken)) {
+            return false;
+        }
+        String cacheKey = projectId + ":" + teamId + ":" + accessToken.hashCode();
+        if (legacyTokenRejected.getIfPresent(cacheKey) != null) {
+            return false;
+        }
+        // A config token is weaker proof than an OAuth authorization, never let it displace one
+        boolean isTeamOwnedByAnother = getProjectIdByTeamId(teamId)
+                .filter(ownerProjectId -> !ownerProjectId.equals(projectId))
+                .flatMap(this::getAuth)
+                .filter(auth -> teamId.equals(auth.getTeamId()))
+                .isPresent();
+        if (!isTeamOwnedByAnother) {
+            try {
+                AuthTestResponse authTest = slackClientProvider.getClientWithToken(accessToken).authTest(r -> r);
+                if (authTest.isOk()
+                        && teamId.equals(authTest.getTeamId())
+                        && !Strings.isNullOrEmpty(authTest.getBotId())
+                        && !Strings.isNullOrEmpty(authTest.getUserId())) {
+                    authSchema.table().putItem(new PutItemSpec()
+                            .withItem(authSchema.toItem(SlackAuth.builder()
+                                    .projectId(projectId)
+                                    .accountId(project.getAccountId())
+                                    .teamId(teamId)
+                                    .accessToken(accessToken)
+                                    .botUserId(authTest.getUserId())
+                                    .updatedEpochMs(Instant.now().toEpochMilli())
+                                    .build()))
+                            .withConditionExpression("attribute_not_exists(#partitionKey)")
+                            .withNameMap(Map.of("#partitionKey", authSchema.partitionKeyName())));
+                    return true;
+                }
+                log.warn("Slack token in config of project {} does not match its workspace, re-authorization required", projectId);
+            } catch (ConditionalCheckFailedException ex) {
+                return getAuth(projectId).filter(auth -> teamId.equals(auth.getTeamId())).isPresent();
+            } catch (IOException | SlackApiException ex) {
+                log.warn("Failed to verify Slack token in config of project {}", projectId, ex);
+            }
+        }
+        legacyTokenRejected.put(cacheKey, Boolean.TRUE);
+        return false;
     }
 
     @Override
@@ -325,47 +414,91 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
     }
 
     @Override
-    public void setupConfigSlackIntegration(String accountId, Optional<ConfigAdmin> configPrevious, ConfigAdmin configAdmin) {
-        // If Slack config was removed, invalidate the client cache and remove team mapping
-        if (configPrevious.isPresent()
-                && configPrevious.get().getSlack() != null
-                && configAdmin.getSlack() == null) {
-            if (slackClientProvider instanceof SlackClientProviderImpl) {
-                ((SlackClientProviderImpl) slackClientProvider).invalidateClient(configAdmin.getProjectId());
-            }
-            // Remove teamId -> projectId mapping
-            String previousTeamId = configPrevious.get().getSlack().getTeamId();
-            if (previousTeamId != null) {
-                teamMappingSchema.table().deleteItem(teamMappingSchema.primaryKey(Map.of("teamId", previousTeamId)));
-                log.info("Removed Slack team mapping for teamId {} projectId {}", previousTeamId, configAdmin.getProjectId());
-            }
+    public void validateConfig(Optional<ConfigAdmin> configPrevious, ConfigAdmin configAdmin) {
+        if (configAdmin.getSlack() == null) {
+            return;
         }
-
-        // If Slack config was added or changed, invalidate and reload, and update team mapping
-        if (configAdmin.getSlack() != null) {
-            if (slackClientProvider instanceof SlackClientProviderImpl) {
-                ((SlackClientProviderImpl) slackClientProvider).invalidateClient(configAdmin.getProjectId());
-            }
-            // Create/update teamId -> projectId mapping
-            String teamId = configAdmin.getSlack().getTeamId();
-            if (teamId != null) {
-                SlackTeamMapping mapping = SlackTeamMapping.builder()
-                        .teamId(teamId)
-                        .accountId(accountId)
-                        .projectId(configAdmin.getProjectId())
-                        .updatedEpochMs(Instant.now().toEpochMilli())
-                        .build();
-                teamMappingSchema.table().putItem(teamMappingSchema.toItem(mapping));
-                log.info("Updated Slack team mapping for teamId {} -> projectId {} accountId {}", teamId, configAdmin.getProjectId(), accountId);
-            }
+        String teamId = Strings.nullToEmpty(configAdmin.getSlack().getTeamId());
+        String previousTeamId = configPrevious.map(ConfigAdmin::getSlack)
+                .map(com.smotana.clearflask.api.model.Slack::getTeamId)
+                .orElse(null);
+        // Unchanged values are not rejected so that projects connected before SlackAuth existed can still be saved
+        if (teamId.equals(previousTeamId)) {
+            return;
+        }
+        Optional<SlackAuth> authOpt = getAuth(configAdmin.getProjectId());
+        // An older authorization that is not in use was left behind by a disconnect or an unfinished setup
+        if (authOpt.isPresent()
+                && !authOpt.get().getTeamId().equals(previousTeamId)
+                && Instant.ofEpochMilli(authOpt.get().getUpdatedEpochMs()).isBefore(Instant.now().minus(AUTH_LINK_EXPIRY))) {
+            deleteAuth(configAdmin.getProjectId());
+            authOpt = Optional.empty();
+        }
+        if (authOpt.filter(auth -> teamId.equals(auth.getTeamId())).isEmpty()) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Slack workspace is not authorized for this project, please re-authorize Slack");
         }
     }
 
     @Override
     public void postConfigSaveActions(Optional<ConfigAdmin> configPrevious, ConfigAdmin configAdmin) {
+        String projectId = configAdmin.getProjectId();
+        Optional<String> previousTeamIdOpt = configPrevious.map(ConfigAdmin::getSlack)
+                .map(com.smotana.clearflask.api.model.Slack::getTeamId);
+        String teamId = configAdmin.getSlack() == null ? null : configAdmin.getSlack().getTeamId();
+
+        if (configAdmin.getSlack() != null || configPrevious.map(ConfigAdmin::getSlack).isPresent()) {
+            invalidateClient(projectId);
+        }
+        // The bot token is shared by all projects linked to the workspace, so it is only forgotten here, not revoked
+        if (configAdmin.getSlack() == null && configPrevious.map(ConfigAdmin::getSlack).isPresent()) {
+            deleteAuth(projectId);
+        }
+        previousTeamIdOpt
+                .filter(previousTeamId -> !previousTeamId.equals(teamId))
+                .ifPresent(previousTeamId -> deleteTeamMapping(previousTeamId, projectId));
+        if (!Strings.isNullOrEmpty(teamId)) {
+            projectStore.getProject(projectId, false)
+                    .filter(project -> isAuthorizedForTeam(project, teamId))
+                    .ifPresent(project -> storeTeamMapping(project, teamId));
+        }
+
         // Auto-join bot to newly linked channels AFTER config is saved
         // This ensures webhook events can be properly handled with the saved config
         autoJoinNewChannels(configPrevious, configAdmin);
+    }
+
+    @Override
+    public void storeTeamMapping(Project project, String teamId) {
+        teamMappingSchema.table().putItem(teamMappingSchema.toItem(SlackTeamMapping.builder()
+                .teamId(teamId)
+                .accountId(project.getAccountId())
+                .projectId(project.getProjectId())
+                .updatedEpochMs(Instant.now().toEpochMilli())
+                .build()));
+        log.info("Updated Slack team mapping for teamId {} -> projectId {}", teamId, project.getProjectId());
+    }
+
+    private void deleteTeamMapping(String teamId, String projectId) {
+        try {
+            teamMappingSchema.table().deleteItem(new DeleteItemSpec()
+                    .withPrimaryKey(teamMappingSchema.primaryKey(Map.of("teamId", teamId)))
+                    .withConditionExpression("#projectId = :projectId")
+                    .withNameMap(Map.of("#projectId", "projectId"))
+                    .withValueMap(Map.of(":projectId", projectId)));
+            log.info("Removed Slack team mapping for teamId {} projectId {}", teamId, projectId);
+        } catch (ConditionalCheckFailedException ex) {
+            // Mapping doesn't exist or belongs to another project linked to the same workspace
+        }
+    }
+
+    private void deleteAuth(String projectId) {
+        authSchema.table().deleteItem(authSchema.primaryKey(Map.of("projectId", projectId)));
+    }
+
+    private void invalidateClient(String projectId) {
+        if (slackClientProvider instanceof SlackClientProviderImpl) {
+            ((SlackClientProviderImpl) slackClientProvider).invalidateClient(projectId);
+        }
     }
 
     /**
@@ -405,8 +538,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         // Create Slack client directly from access token instead of using getClient()
         // which requires the config to be saved to database first
         try {
-            Slack slack = Slack.getInstance();
-            MethodsClient client = slack.methods(accessTokenOpt.get());
+            MethodsClient client = slackClientProvider.getClientWithToken(accessTokenOpt.get());
 
             for (String channelId : newChannels) {
                 try {
@@ -464,21 +596,18 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
 
     @Override
     public void removeIntegration(String projectId) {
-        if (slackClientProvider instanceof SlackClientProviderImpl) {
-            ((SlackClientProviderImpl) slackClientProvider).invalidateClient(projectId);
-        }
-
-        // Remove server-side stored access token
-        authSchema.table().deleteItem(authSchema.primaryKey(Map.of("projectId", projectId)));
-
-        // Remove teamId -> projectId mapping
-        projectStore.getProject(projectId, false).ifPresent(project -> {
-            com.smotana.clearflask.api.model.Slack slackConfig = project.getVersionedConfigAdmin().getConfig().getSlack();
-            if (slackConfig != null && slackConfig.getTeamId() != null) {
-                teamMappingSchema.table().deleteItem(teamMappingSchema.primaryKey(Map.of("teamId", slackConfig.getTeamId())));
-                log.info("Removed Slack team mapping for teamId {} projectId {}", slackConfig.getTeamId(), projectId);
-            }
-        });
+        invalidateClient(projectId);
+        Optional<SlackAuth> authOpt = getAuth(projectId);
+        deleteAuth(projectId);
+        Set<String> teamIds = Stream.concat(
+                        authOpt.map(SlackAuth::getTeamId).stream(),
+                        projectStore.getProject(projectId, false)
+                                .map(project -> project.getVersionedConfigAdmin().getConfig().getSlack())
+                                .map(com.smotana.clearflask.api.model.Slack::getTeamId)
+                                .stream())
+                .filter(teamId -> !Strings.isNullOrEmpty(teamId))
+                .collect(Collectors.toSet());
+        teamIds.forEach(teamId -> deleteTeamMapping(teamId, projectId));
 
         // TODO: Clean up message mappings for this project
     }
@@ -637,6 +766,9 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         }
 
         String postId = mappingOpt.get().getPostId();
+        if (!isPostVisible(project, postId)) {
+            return Optional.empty();
+        }
         String commentId = genDeterministicCommentIdForSlackReply(event.getChannelId(), event.getThreadTs(), event.getMessageTs());
 
         // Get user
@@ -679,6 +811,9 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
 
         if (msgMappingOpt.isPresent()) {
             // It's a post edit
+            if (!isPostSyncedFromSlack(project, event, msgMappingOpt.get())) {
+                return;
+            }
             String[] parts = parseSlackMessage(event.getText());
             try {
                 ideaStore.updateIdea(project.getProjectId(), msgMappingOpt.get().getPostId(),
@@ -700,7 +835,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
             Optional<SlackCommentMapping> commentMappingOpt = getCommentMapping(
                     project.getProjectId(), event.getChannelId(), event.getThreadTs(), event.getMessageTs());
 
-            if (commentMappingOpt.isPresent()) {
+            if (commentMappingOpt.isPresent() && isCommentSyncedFromSlack(project, event, commentMappingOpt.get())) {
                 try {
                     commentStore.updateCommentIfNotDeleted(project.getProjectId(),
                             commentMappingOpt.get().getPostId(),
@@ -730,6 +865,9 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                 project.getProjectId(), event.getChannelId(), event.getMessageTs());
 
         if (msgMappingOpt.isPresent()) {
+            if (!isPostSyncedFromSlack(project, event, msgMappingOpt.get())) {
+                return;
+            }
             try {
                 ideaStore.deleteIdea(project.getProjectId(), msgMappingOpt.get().getPostId(), true);
                 billing.recordUsage(Billing.UsageType.POST_DELETED,
@@ -746,7 +884,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
             Optional<SlackCommentMapping> commentMappingOpt = getCommentMapping(
                     project.getProjectId(), event.getChannelId(), event.getThreadTs(), event.getMessageTs());
 
-            if (commentMappingOpt.isPresent()) {
+            if (commentMappingOpt.isPresent() && isCommentSyncedFromSlack(project, event, commentMappingOpt.get())) {
                 try {
                     commentStore.markAsDeletedComment(project.getProjectId(),
                             commentMappingOpt.get().getPostId(),
@@ -767,6 +905,10 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
 
         if (!config.enabled()) {
             log.debug("Slack integration not enabled in config");
+            return Futures.immediateFuture(Optional.empty());
+        }
+
+        if (isPrivate(idea)) {
             return Futures.immediateFuture(Optional.empty());
         }
 
@@ -865,6 +1007,10 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
             return Futures.immediateFuture(Optional.empty());
         }
 
+        if (isPrivate(idea)) {
+            return Futures.immediateFuture(Optional.empty());
+        }
+
         com.smotana.clearflask.api.model.Slack slackConfig = project.getVersionedConfigAdmin().getConfig().getSlack();
         if (slackConfig == null || slackConfig.getChannelLinks() == null) {
             return Futures.immediateFuture(Optional.empty());
@@ -960,6 +1106,10 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
             return Futures.immediateFuture(Optional.empty());
         }
 
+        if (isPrivate(idea)) {
+            return Futures.immediateFuture(Optional.empty());
+        }
+
         com.smotana.clearflask.api.model.Slack slackConfig = project.getVersionedConfigAdmin().getConfig().getSlack();
         if (slackConfig == null || slackConfig.getChannelLinks() == null) {
             return Futures.immediateFuture(Optional.empty());
@@ -1030,7 +1180,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
 
                 // If we don't have mapping or update failed, post a new reply saying the comment was updated
                 String updateNotification = String.format("_%s updated their comment:_\n%s",
-                        author != null ? author.getName() : "User",
+                        author != null ? SlackMrkdwn.escape(author.getName()) : "User",
                         message);
 
                 ChatPostMessageResponse postResponse = client.getClient().chatPostMessage(r -> r
@@ -1062,6 +1212,10 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
     @Override
     public ListenableFuture<Optional<SlackMessageResult>> cfPostStatusChangedAsync(Project project, IdeaModel idea) {
         if (!config.enabled()) {
+            return Futures.immediateFuture(Optional.empty());
+        }
+
+        if (isPrivate(idea)) {
             return Futures.immediateFuture(Optional.empty());
         }
 
@@ -1143,6 +1297,10 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
     @Override
     public ListenableFuture<Optional<SlackMessageResult>> cfResponseChangedAsync(Project project, IdeaModel idea) {
         if (!config.enabled()) {
+            return Futures.immediateFuture(Optional.empty());
+        }
+
+        if (isPrivate(idea)) {
             return Futures.immediateFuture(Optional.empty());
         }
 
@@ -1230,6 +1388,42 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                 .findFirst();
     }
 
+    /**
+     * Message mappings exist for both directions. Only posts that were created from a Slack message, in a channel that
+     * still has that sync turned on, may be changed by later edits and deletes of that message.
+     */
+    private boolean isPostSyncedFromSlack(Project project, SlackMessageEvent event, SlackMessageMapping mapping) {
+        return genDeterministicPostIdForSlackMessage(event.getChannelId(), event.getMessageTs()).equals(mapping.getPostId())
+                && isInboundSyncEnabled(project, event, SlackChannelLink::getSyncSlackToPosts)
+                && isPostVisible(project, mapping.getPostId());
+    }
+
+    private boolean isCommentSyncedFromSlack(Project project, SlackMessageEvent event, SlackCommentMapping mapping) {
+        return genDeterministicCommentIdForSlackReply(event.getChannelId(), event.getThreadTs(), event.getMessageTs()).equals(mapping.getCommentId())
+                && isInboundSyncEnabled(project, event, SlackChannelLink::getSyncRepliesToComments)
+                && isPostVisible(project, mapping.getPostId());
+    }
+
+    private boolean isInboundSyncEnabled(Project project, SlackMessageEvent event, Function<SlackChannelLink, Boolean> syncSwitch) {
+        com.smotana.clearflask.api.model.Slack slackConfig = project.getVersionedConfigAdmin().getConfig().getSlack();
+        return slackConfig != null
+                && (event.getUserId() == null || !event.getUserId().equals(slackConfig.getBotUserId()))
+                && findChannelLink(slackConfig, event.getChannelId())
+                .map(syncSwitch)
+                .orElse(false);
+    }
+
+    /** Members of a linked channel are not necessarily moderators, so Private posts are not synced in either direction. */
+    private boolean isPostVisible(Project project, String postId) {
+        return ideaStore.getIdea(project.getProjectId(), postId)
+                .filter(idea -> !isPrivate(idea))
+                .isPresent();
+    }
+
+    private boolean isPrivate(IdeaModel idea) {
+        return !ideaStore.isSyncedOutward(idea);
+    }
+
     private String genDeterministicPostIdForSlackMessage(String channelId, String messageTs) {
         return POST_SOURCE_SLACK + "-" + channelId + "-" + messageTs.replace(".", "-");
     }
@@ -1271,7 +1465,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         }
 
         // Create the user
-        return userStore.createUser(new UserModel(
+        return userStore.createIntegrationUser(new UserModel(
                 projectId,
                 cfUserId,
                 null, // ssoGuid
@@ -1298,7 +1492,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                 ImmutableSet.of(), // subscribedCategoryIds
                 null, // formerModGuid
                 true // importedOnly
-        )).getUser();
+        ));
     }
 
     /**
@@ -1376,29 +1570,29 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         StringBuilder sb = new StringBuilder();
 
         // Title
-        sb.append("*").append(escapeSlackMrkdwn(idea.getTitle())).append("*\n\n");
+        sb.append("*").append(SlackMrkdwn.escape(idea.getTitle())).append("*\n\n");
 
         // Description (convert from Quill to text)
         if (!Strings.isNullOrEmpty(idea.getDescriptionAsUnsafeHtml())) {
             String markdown = markdownAndQuillUtil.quillToMarkdown(idea.getDescriptionSanitized(sanitizer));
-            sb.append(markdownToSlackMrkdwn(markdown)).append("\n\n");
+            sb.append(SlackMrkdwn.fromMarkdown(markdown)).append("\n\n");
         }
 
         // Category and status
         Optional<Category> categoryOpt = project.getCategory(idea.getCategoryId());
         sb.append("📁 ");
-        sb.append(categoryOpt.map(Category::getName).orElse("Unknown"));
+        sb.append(SlackMrkdwn.escape(categoryOpt.map(Category::getName).orElse("Unknown")));
 
         if (!Strings.isNullOrEmpty(idea.getStatusId())) {
             categoryOpt.flatMap(cat -> cat.getWorkflow().getStatuses().stream()
                             .filter(s -> idea.getStatusId().equals(s.getStatusId()))
                             .findFirst())
-                    .ifPresent(status -> sb.append(" • ").append(status.getName()));
+                    .ifPresent(status -> sb.append(" • ").append(SlackMrkdwn.escape(status.getName())));
         }
 
         // Author
         if (author != null) {
-            sb.append(" • 👤 ").append(escapeSlackMrkdwn(author.getName()));
+            sb.append(" • 👤 ").append(SlackMrkdwn.escape(author.getName()));
         }
 
         // Link to post
@@ -1412,11 +1606,11 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         StringBuilder sb = new StringBuilder();
 
         if (author != null) {
-            sb.append("💬 *").append(escapeSlackMrkdwn(author.getName())).append("* commented:\n");
+            sb.append("💬 *").append(SlackMrkdwn.escape(author.getName())).append("* commented:\n");
         }
 
         String markdown = markdownAndQuillUtil.quillToMarkdown(comment.getContentSanitized(sanitizer));
-        sb.append(markdownToSlackMrkdwn(markdown));
+        sb.append(SlackMrkdwn.fromMarkdown(markdown));
 
         return sb.toString();
     }
@@ -1426,46 +1620,14 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
 
         sb.append("📢 *Official Response");
         if (!Strings.isNullOrEmpty(idea.getResponseAuthorName())) {
-            sb.append(" from ").append(escapeSlackMrkdwn(idea.getResponseAuthorName()));
+            sb.append(" from ").append(SlackMrkdwn.escape(idea.getResponseAuthorName()));
         }
         sb.append("*:\n");
 
         String markdown = markdownAndQuillUtil.quillToMarkdown(idea.getResponseSanitized(sanitizer));
-        sb.append(markdownToSlackMrkdwn(markdown));
+        sb.append(SlackMrkdwn.fromMarkdown(markdown));
 
         return sb.toString();
-    }
-
-    private String markdownToSlackMrkdwn(String markdown) {
-        if (Strings.isNullOrEmpty(markdown)) {
-            return "";
-        }
-
-        String result = markdown;
-
-        // Convert bold: **text** → *text*
-        result = result.replaceAll("\\*\\*([^*]+)\\*\\*", "*$1*");
-
-        // Convert italic: *text* → _text_
-        result = result.replaceAll("(?<!\\*)\\*([^*]+)\\*(?!\\*)", "_$1_");
-
-        // Convert strikethrough: ~~text~~ → ~text~
-        result = result.replaceAll("~~([^~]+)~~", "~$1~");
-
-        // Convert links: [text](url) → <url|text>
-        result = result.replaceAll("\\[([^]]+)]\\(([^)]+)\\)", "<$2|$1>");
-
-        return result;
-    }
-
-    private String escapeSlackMrkdwn(String text) {
-        if (Strings.isNullOrEmpty(text)) {
-            return "";
-        }
-        return text
-                .replace("&", "&amp;")
-                .replace("<", "&lt;")
-                .replace(">", "&gt;");
     }
 
     // ===== DynamoDB Operations =====

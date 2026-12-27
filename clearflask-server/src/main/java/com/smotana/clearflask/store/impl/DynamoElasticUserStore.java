@@ -414,6 +414,20 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
         return new UserAndIndexingFuture(user, indexingFuture);
     }
 
+    @Override
+    public UserModel createIntegrationUser(UserModel user) {
+        try {
+            return createUser(user).getUser();
+        } catch (ApiException ex) {
+            if (!Response.Status.CONFLICT.equals(ex.getStatus())) {
+                throw ex;
+            }
+            // Either a concurrent event created the same user, or the email belongs to someone else
+            return getUser(user.getProjectId(), user.getUserId())
+                    .orElseGet(() -> createUser(user.toBuilder().email(null).build()).getUser());
+        }
+    }
+
     @Extern
     @Override
     public Optional<UserModel> getUser(String projectId, String userId) {

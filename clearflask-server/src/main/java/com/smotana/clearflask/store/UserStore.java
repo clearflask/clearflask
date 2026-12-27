@@ -42,6 +42,13 @@ public interface UserStore {
 
     UserAndIndexingFuture createUser(UserModel user);
 
+    /**
+     * Create the user standing in for a member of a third party integration, or return it if it already exists by id.
+     * If the email is already taken, the user is created without it; it is never linked to the existing user since the
+     * email was not verified.
+     */
+    UserModel createIntegrationUser(UserModel user);
+
     Optional<UserModel> getUser(String projectId, String userId);
 
     ImmutableMap<String, UserModel> getUsers(String projectId, ImmutableCollection<String> userIds);

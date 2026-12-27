@@ -122,6 +122,11 @@ public class GitHubClientProviderImpl implements GitHubClientProvider {
                 .forEach(o -> o.subscribe(v -> rateLimiter.clearAll()));
     }
 
+    @Override
+    public String getAppId() {
+        return config.appId();
+    }
+
     @SneakyThrows
     @Override
     public GitHub getAppClient() throws IOException {

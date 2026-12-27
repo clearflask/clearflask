@@ -120,6 +120,7 @@ import { getProject, Project } from '../DemoApp';
 import Demo from '../landing/Demo';
 import OnboardingDemo from '../landing/OnboardingDemo';
 import PostSelection from './PostSelection';
+import { newSlackChannelLink, pickedSlackChannelLink } from './slackChannelLink';
 
 const propertyWidth = 250;
 
@@ -4404,7 +4405,7 @@ const SlackChannelLinksConfig = (props: {
     return props.editor.getConfig().content.categories;
   }, [props.editor]);
 
-  // Fetch Slack channels when component mounts
+  // Fetch Slack channels when component mounts and again after publishing, a new connection is only usable from then on
   useEffect(() => {
     if (!props.slack) return;
 
@@ -4422,7 +4423,7 @@ const SlackChannelLinksConfig = (props: {
         setError(err.message || 'Failed to fetch Slack channels');
         setLoading(false);
       });
-  }, [props.slack, props.projectId]);
+  }, [props.slack, props.projectId, props.hasUnsavedChanges]);
 
   const isChannelLinked = (channelId: string) => {
     return channelLinks.some(link => link.channelId === channelId);
@@ -4430,20 +4431,8 @@ const SlackChannelLinksConfig = (props: {
 
   const handleLinkChannel = (channel: Admin.SlackChannel) => {
     const firstCategory = categories.length > 0 ? categories[0].categoryId : '';
-    const newLink = Admin.SlackChannelLinkToJSON({
-      channelId: channel.channelId,
-      channelName: channel.channelName,
-      categoryId: firstCategory,
-      syncSlackToPosts: true,
-      syncPostsToSlack: true,
-      syncCommentsToReplies: true,
-      syncRepliesToComments: true,
-      syncStatusUpdates: true,
-      syncResponseUpdates: true
-    });
-
     const channelLinksPageGroup = props.editor.getPageGroup(['slack', 'channelLinks']);
-    channelLinksPageGroup.insert().setRaw(newLink);
+    channelLinksPageGroup.insert().setRaw(Admin.SlackChannelLinkToJSON(newSlackChannelLink(channel, firstCategory)));
   };
 
   const handleUnlinkChannel = (channelId: string) => {
@@ -4694,32 +4683,14 @@ export const ProjectSettingsSlack = (props: {
         (props.editor.getProperty(['slack', 'botUserId']) as ConfigEditor.StringProperty)
           .set(result.botUserId);
 
-        // Auto-create channel links for all channels the bot has access to
         const categories = props.editor.getConfig().content.categories;
-        const firstCategory = categories.length > 0 ? categories[0].categoryId : '';
-        const existingLinks = props.editor.getConfig().slack?.channelLinks || [];
-        const existingChannelIds = new Set(existingLinks.map(link => link.channelId));
-
-        // Add channel links for any channels not already linked
-        // Note: We add all channels returned from OAuth, not just those where bot is member,
-        // because the OAuth flow should have granted access to the selected channel
-        const channelLinksPageGroup = props.editor.getPageGroup(['slack', 'channelLinks']);
-        result.channels.forEach(channel => {
-          if (!existingChannelIds.has(channel.channelId)) {
-            const newLink = Admin.SlackChannelLinkToJSON({
-              channelId: channel.channelId,
-              channelName: channel.channelName,
-              categoryId: firstCategory,
-              syncSlackToPosts: true,
-              syncPostsToSlack: true,
-              syncCommentsToReplies: true,
-              syncRepliesToComments: true,
-              syncStatusUpdates: true,
-              syncResponseUpdates: true
-            });
-            channelLinksPageGroup.insert().setRaw(newLink);
-          }
-        });
+        const pickedLink = pickedSlackChannelLink(
+          result,
+          props.editor.getConfig().slack?.channelLinks || [],
+          categories.length > 0 ? categories[0].categoryId : '');
+        if (pickedLink) {
+          props.editor.getPageGroup(['slack', 'channelLinks']).insert().setRaw(Admin.SlackChannelLinkToJSON(pickedLink));
+        }
 
         // Force re-render to show the workspace name
         setSlack(props.editor.getConfig().slack);
