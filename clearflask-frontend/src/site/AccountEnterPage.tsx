@@ -6,6 +6,7 @@ import {
   Container,
   IconButton,
   InputAdornment,
+  NoSsr,
   Paper,
   TextField,
   Typography,
@@ -42,8 +43,10 @@ import GoogleIcon from '../common/icon/GoogleIcon';
 import {saltHashPassword} from '../common/util/auth';
 import { isSelfHostLike, isProd } from '../common/util/detectEnv';
 import {OAuthFlow} from '../common/util/oauthUtil';
+import {addTokenToReturnUrl, isOwnReturnUrl} from '../common/util/returnUrl';
 import {RedirectIso} from '../common/util/routerUtil';
 import {trackingBlock} from '../common/util/trackingDelay';
+import {peekUrlToken, takeUrlToken} from '../common/util/urlSecrets';
 import windowIso from '../common/windowIso';
 import PricingPlan from './PricingPlan';
 import AnimBubble from './landing/AnimBubble';
@@ -211,23 +214,6 @@ interface State {
     resetPasswordError?: string; // reset-password
 }
 
-/**
- * The return URL receives the account's SSO token, so it must only ever point at this
- * deployment or one of its subdomains (e.g. product.clearflask.com). A plain suffix match
- * would also accept "https://notclearflask.com".
- */
-export function isOwnReturnUrl(url: string): boolean {
-  try {
-    const target = new URL(url);
-    const ownHost = windowIso.location.host;
-    const ownProtocol = windowIso.location.protocol;
-    if (target.protocol !== ownProtocol && target.protocol !== 'https:') return false;
-    return target.host === ownHost || target.host.endsWith('.' + ownHost);
-  } catch (er) {
-    return false;
-  }
-}
-
 class AccountEnterPage extends Component<Props & WithTranslation<'site'> & RouteComponentProps<{}, StaticContext, LocationState | undefined> & ConnectProps & WithStyles<typeof styles, true>, State> {
     readonly cfReturnUrl?: string;
     readonly oauthFlow = new OAuthFlow({accountType: 'admin', redirectPath: '/login'});
@@ -318,7 +304,8 @@ class AccountEnterPage extends Component<Props & WithTranslation<'site'> & Route
             return this.renderForgotPassword();
         }
         if (this.props.type === 'reset-password') {
-            return this.renderResetPassword();
+            // The token may be in the URL fragment, which the server cannot see
+            return <NoSsr>{this.renderResetPassword()}</NoSsr>;
         }
 
         if (this.props.accountStatus === Status.FULFILLED && !!this.props.account
@@ -328,7 +315,7 @@ class AccountEnterPage extends Component<Props & WithTranslation<'site'> & Route
                 return <RedirectIso to="/verify-email" />;
             }
             if (this.props.cfJwt && this.cfReturnUrl) {
-                windowIso.location.href = `${this.cfReturnUrl}?${SSO_TOKEN_PARAM_NAME}=${this.props.cfJwt}`;
+                windowIso.location.href = addTokenToReturnUrl(this.cfReturnUrl, SSO_TOKEN_PARAM_NAME, this.props.cfJwt);
                 return (<ErrorPage msg={this.props.t('redirecting-you-back')} variant='success'/>);
             }
             return (<RedirectIso to={this.state.redirectTo
@@ -911,9 +898,10 @@ class AccountEnterPage extends Component<Props & WithTranslation<'site'> & Route
     }
 
     renderResetPassword() {
-        // Get token from URL query parameter
-        const urlParams = new URLSearchParams(windowIso.location.search);
-        const token = urlParams.get('token');
+        // Links sent earlier have the token in the query instead of the fragment
+        const token = new URLSearchParams(windowIso.location.hash.replace(/^#/, '')).get('token')
+            || new URLSearchParams(windowIso.location.search).get('token')
+            || peekUrlToken('resetPassword');
 
         if (!token) {
             return (
@@ -996,6 +984,7 @@ class AccountEnterPage extends Component<Props & WithTranslation<'site'> & Route
                 }
             });
             // Successful reset - user is now logged in, redirect to dashboard
+            takeUrlToken('resetPassword');
             this.setState({isSubmitting: false});
             this.props.history.push('/dashboard');
         } catch (e: any) {

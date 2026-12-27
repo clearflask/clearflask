@@ -59,6 +59,7 @@ import static nl.martijndwars.webpush.Utils.CURVE;
 import static org.bouncycastle.jce.provider.BouncyCastleProvider.PROVIDER_NAME;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -690,6 +691,21 @@ public class NotificationServiceTest extends AbstractTest {
         NotificationModel inApp = mockNotificationStore.sent.take();
         assertNotNull(email);
         assertNotNull(inApp);
+    }
+
+    @Test(timeout = 10_000L)
+    public void testOnAdminForgotPassword() throws Exception {
+        Account account = mock(Account.class);
+        when(account.getAccountId()).thenReturn("myAccount");
+        when(account.getName()).thenReturn("Joe");
+        when(account.getEmail()).thenReturn("joe@email.com");
+
+        service.onAdminForgotPassword(account, "myAccount:myToken");
+
+        Email email = mockEmailService.sent.take();
+        assertTrue(email.getContentHtml(), email.getContentHtml().contains("/reset-password#token=myAccount%3AmyToken"));
+        assertTrue(email.getContentText(), email.getContentText().contains("/reset-password#token=myAccount%3AmyToken"));
+        assertFalse(email.getContentHtml(), email.getContentHtml().contains("?token="));
     }
 
     private KeyPair generateKeyPair() {

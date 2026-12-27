@@ -66,7 +66,8 @@ public class OnAdminForgotPassword {
         templateHtml = templateHtml.replace("__BUTTON_TEXT__", buttonText);
         templateText = templateText.replace("__BUTTON_TEXT__", buttonText);
 
-        String fullLink = link + "?token=" + URLEncoder.encode(resetToken, StandardCharsets.UTF_8);
+        // In the fragment, so the token is not sent to servers or included in referrers
+        String fullLink = link + "#token=" + URLEncoder.encode(resetToken, StandardCharsets.UTF_8);
         templateHtml = templateHtml.replace("__BUTTON_URL__", fullLink);
         templateText = templateText.replace("__BUTTON_URL__", fullLink);
 
