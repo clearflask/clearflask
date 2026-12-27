@@ -928,7 +928,8 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                 null,  // linkedGitHubUrl
                 null,  // coverImg
                 null,  // visibility
-                null   // adminNotes
+                null,  // adminNotes
+                null   // externalUrl
         );
         Optional<IdeaAndIndexingFuture> resultOpt;
         try {

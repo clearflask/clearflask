@@ -1801,7 +1801,12 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                 indexUpdatesMysql.setDescription(descriptionAsPlainText);
             }
         }
-        if ((ideaUpdateAdmin.getResponse() != null || ideaUpdateAdmin.getStatusId() != null)) {
+        // Changing only the status must not take over the response of someone else
+        if (ideaUpdateAdmin.getResponse() != null
+                || (ideaUpdateAdmin.getStatusId() != null
+                && findIdeaConsistent(projectId, ideaId)
+                .filter(ideaPrevious -> !Strings.isNullOrEmpty(ideaPrevious.getResponseAsUnsafeHtml()))
+                .isEmpty())) {
             updateItemSpec.addAttributeUpdate(new AttributeUpdate("responseEdited")
                     .put(ideaSchema.toDynamoValue("responseEdited", Instant.now())));
             if (responseAuthor.isPresent()) {
@@ -1935,6 +1940,14 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         }
 
         SettableFuture<Void> indexingFuture = SettableFuture.create();
+                updateItemSpec.addAttributeUpdate(responseAuthor.get().getPic() == null
+                        ? new AttributeUpdate("responseAuthorPic").delete()
+                        : new AttributeUpdate("responseAuthorPic")
+                        .put(ideaSchema.toDynamoValue("responseAuthorPic", responseAuthor.get().getPic())));
+                updateItemSpec.addAttributeUpdate(responseAuthor.get().getPicUrl() == null
+                        ? new AttributeUpdate("responseAuthorPicUrl").delete()
+                        : new AttributeUpdate("responseAuthorPicUrl")
+                        .put(ideaSchema.toDynamoValue("responseAuthorPicUrl", responseAuthor.get().getPicUrl())));
         if (searchEngine.isWriteElastic()) {
             if (indexUpdatesElastic.size() > 0) {
                 elastic.get().updateAsync(new UpdateRequest(elasticUtil.getIndexName(IDEA_INDEX, projectId), idea.getIdeaId())
@@ -2042,6 +2055,14 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                 } else {
                     updateRequest.doc(gson.toJson(indexUpdatesElastic), XContentType.JSON);
                 }
+        if (ideaUpdateAdmin.getExternalUrl() != null) {
+            if (ideaUpdateAdmin.getExternalUrl().isEmpty()) {
+                updateItemSpec.addAttributeUpdate(new AttributeUpdate("externalUrl").delete());
+            } else {
+                updateItemSpec.addAttributeUpdate(new AttributeUpdate("externalUrl")
+                        .put(ideaSchema.toDynamoValue("externalUrl", ideaUpdateAdmin.getExternalUrl())));
+            }
+        }
                 elastic.get().updateAsync(updateRequest.setRefreshPolicy(config.elasticForceRefresh() ? WriteRequest.RefreshPolicy.IMMEDIATE : WriteRequest.RefreshPolicy.WAIT_UNTIL),
                         RequestOptions.DEFAULT,
                         searchEngine.isReadElastic() ? ActionListeners.onFailureRetry(indexingFuture, f -> indexIdea(f, projectId, ideaId))

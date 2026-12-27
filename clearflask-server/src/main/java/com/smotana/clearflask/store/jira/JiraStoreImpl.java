@@ -739,7 +739,8 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
                 null, // linkedGitHubUrl
                 null, // coverImg
                 null, // visibility
-                null); // adminNotes
+                null, // adminNotes
+                null); // externalUrl
 
         return Optional.of(ideaStore.createIdeaAndUpvote(idea));
     }
@@ -1364,12 +1365,12 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
         String cfUserId = USER_GUID_JIRA_PREFIX + accountId;
 
         Optional<UserModel> existingUser = userStore.getUser(projectId, cfUserId);
-        if (existingUser.isPresent()) {
         if (existingUser.isEmpty() && cfUserId.length() > ID_MAX_LENGTH) {
             // Would not fit in the search index
             cfUserId = USER_GUID_JIRA_PREFIX + Hashing.sha256().hashString(accountId, Charsets.UTF_8).toString().substring(0, 24);
             existingUser = userStore.getUser(projectId, cfUserId);
         }
+        if (existingUser.isPresent()) {
             return existingUser.get();
         }
 
@@ -1405,7 +1406,6 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
         return userStore.createIntegrationUser(user);
     }
 
-    public Optional<JiraIssueRef> extractJiraIssueFromIdeaId(String ideaId) {
     private String getIdeaIdForJiraIssue(String projectId, String issueKey, String cloudId) {
         String ideaId = genDeterministicIdeaIdForJiraIssue(issueKey, cloudId);
         String ideaIdFull = genFullIdeaIdForJiraIssue(issueKey, cloudId);
@@ -1417,6 +1417,7 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
         return ideaId;
     }
 
+    public Optional<JiraIssueRef> extractJiraIssueFromIdeaId(String ideaId) {
         Matcher matcher = JIRA_IDEA_ID_PATTERN.matcher(ideaId);
         if (matcher.matches()) {
             return Optional.of(new JiraIssueRef(matcher.group(1), matcher.group(2)));

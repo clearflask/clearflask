@@ -1828,7 +1828,8 @@ class Post extends Component<Props & ConnectProps & WithTranslation<'app'> & Wit
                         user={author}
                         baseline
                     />
-                    {!!status && (
+                    {/* Author of an existing response may not be who changed the status */}
+                    {!!status && (isEditing || !response) && (
                         <>
                             <Typography variant='body1'>{this.props.t('changed-to')}&nbsp;</Typography>
                             {status}
