@@ -25,8 +25,9 @@ import static io.dataspray.singletable.TableType.Primary;
 
 public interface CommentStore {
 
-    default String genCommentId(String content) {
-        return IdUtil.contentUnique(content);
+    /** Remains visible after the comment is deleted, so it must not contain any of the content. */
+    default String genCommentId() {
+        return IdUtil.randomId();
     }
 
     default String genDeterministicCommentIdForGithubIssueComment(long commentId) {

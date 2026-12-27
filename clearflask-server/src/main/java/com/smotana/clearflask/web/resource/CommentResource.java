@@ -117,7 +117,7 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
         CommentModel commentModel = commentStore.createCommentAndUpvote(new CommentModel(
                         projectId,
                         ideaIdOrMergedIdeaId,
-                        commentStore.genCommentId(sanitizer.richHtmlToPlaintext(content)),
+                        commentStore.genCommentId(),
                         parentCommentIds,
                         parentCommentIds.size(),
                         0,
@@ -200,7 +200,7 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
         CommentModel commentModel = commentStore.createCommentAndUpvote(new CommentModel(
                         projectId,
                         ideaIdOrMergedIdeaId,
-                        commentStore.genCommentId(sanitizer.richHtmlToPlaintext(content)),
+                        commentStore.genCommentId(),
                         parentCommentIds,
                         parentCommentIds.size(),
                         0,

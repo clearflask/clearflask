@@ -233,7 +233,7 @@ public class CommentStoreIT extends AbstractIT {
         return new CommentModel(
                 projectId,
                 ideaId,
-                store.genCommentId(IdUtil.randomId()),
+                store.genCommentId(),
                 parentCommentIds,
                 parentCommentIds.size(),
                 0,

@@ -98,7 +98,7 @@ public class ContentIntegrityTest {
         when(ideaStore.createIdea(any())).thenReturn(Futures.immediateFuture(null));
         when(ideaStore.updateIdea(anyString(), anyString(), any(IdeaUpdate.class))).thenReturn(new IdeaStore.IdeaAndIndexingFuture(idea("open", null), null));
         when(ideaStore.updateIdea(anyString(), anyString(), any(), any())).thenReturn(new IdeaStore.IdeaAndIndexingFuture(idea("open", null), null));
-        when(commentStore.genCommentId(any())).thenReturn("new-comment");
+        when(commentStore.genCommentId()).thenReturn("new-comment");
         when(commentStore.createCommentAndUpvote(any())).thenAnswer(i -> new CommentStore.CommentAndIndexingFuture<>(i.getArgument(0), null));
         when(voteStore.expressSearch(anyString(), anyString(), any())).thenReturn(ImmutableMap.of());
         givenIdea("open", null);
