@@ -437,7 +437,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                     ImmutableSet<String> funderUserIds = getFunderUserIds(idea, ImmutableSet.of());
                     if (repopulateElasticSearch) {
                         try {
-                            elastic.get().index(ideaToEsIndexRequest(idea, funderUserIds, false), RequestOptions.DEFAULT);
+                            elastic.get().index(ideaToEsIndexRequest(idea, funderUserIds), RequestOptions.DEFAULT);
                         } catch (IOException ex) {
                             if (LogUtil.rateLimitAllowLog("dynamoelsaticideastore-reindex-failure")) {
                                 log.warn("Failed to re-index idea {}", idea.getIdeaId(), ex);
@@ -534,12 +534,16 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         ideaRecord.setOrder(idea.getOrder());
         ideaRecord.setVisibility(idea.getVisibility() == null ? null : idea.getVisibility().name());
 
-        List<Query> queries = Lists.newArrayList(mysql.get().insertInto(JooqIdea.IDEA, JooqIdea.IDEA.fields())
-                .values(ideaRecord)
+        InsertValuesStepN<JooqIdeaRecord> ideaInsert = mysql.get().insertInto(JooqIdea.IDEA, JooqIdea.IDEA.fields())
+                .values(ideaRecord);
+        // The post only holds the initial score, the current one is maintained in the index
+        ideaRecord.changed(JooqIdea.IDEA.TRENDSCORE, false);
+        List<Query> queries = Lists.newArrayList(ideaInsert
                 .onDuplicateKeyUpdate()
                 .set(ideaRecord));
         if (!idea.getTagIds().isEmpty()) {
             queries.add(tagsToMysqlInsert(idea.getProjectId(), idea.getIdeaId(), idea.getTagIds()));
+        queries.add(staleTagsToMysqlDelete(idea.getProjectId(), idea.getIdeaId(), idea.getTagIds()));
         }
         funderUserIds.stream()
                 .map(funderUserId -> funderToMysqlInsert(idea.getProjectId(), idea.getIdeaId(), funderUserId))
@@ -549,6 +553,35 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
 
     private Query tagsToMysqlInsert(String projectId, String ideaId, ImmutableSet<String> tagIds) {
         InsertValuesStep3<JooqIdeaTagsRecord, String, String, String> tagsInsert = mysql.get().insertInto(JooqIdeaTags.IDEA_TAGS,
+    private Query staleTagsToMysqlDelete(String projectId, String ideaId, ImmutableSet<String> tagIds) {
+        return mysql.get().deleteFrom(JooqIdeaTags.IDEA_TAGS)
+                .where(JooqIdeaTags.IDEA_TAGS.PROJECTID.eq(projectId)
+                        .and(JooqIdeaTags.IDEA_TAGS.POSTID.eq(ideaId))
+                        .and(JooqIdeaTags.IDEA_TAGS.TAGID.notIn(tagIds)));
+    }
+
+    /**
+     * Edits of the same post are indexed one after another, each with the latest tags.
+     */
+    private CompletionStage<Void> indexTagsMysql(String projectId, String ideaId) {
+        return mysql.get().transactionAsync(configuration -> {
+            DSLContext transaction = DSL.using(configuration);
+            transaction.select(JooqIdea.IDEA.POSTID)
+                    .from(JooqIdea.IDEA)
+                    .where(JooqIdea.IDEA.PROJECTID.eq(projectId)
+                            .and(JooqIdea.IDEA.POSTID.eq(ideaId)))
+                    .forUpdate()
+                    .fetch();
+            ImmutableSet<String> tagIds = findIdeaConsistent(projectId, ideaId)
+                    .map(IdeaModel::getTagIds)
+                    .orElse(ImmutableSet.of());
+            transaction.execute(staleTagsToMysqlDelete(projectId, ideaId, tagIds));
+            if (!tagIds.isEmpty()) {
+                transaction.execute(tagsToMysqlInsert(projectId, ideaId, tagIds));
+            }
+        });
+    }
+
                 JooqIdeaTags.IDEA_TAGS.PROJECTID, JooqIdeaTags.IDEA_TAGS.POSTID, JooqIdeaTags.IDEA_TAGS.TAGID);
         for (String tagId : tagIds) {
             tagsInsert = tagsInsert.values(projectId, ideaId, tagId);
@@ -560,11 +593,18 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
 
     private Query funderToMysqlInsert(String projectId, String ideaId, String userId) {
         return mysql.get().insertInto(JooqIdeaFunders.IDEA_FUNDERS, JooqIdeaFunders.IDEA_FUNDERS.fields())
+    private static Field<Double> trendScoreNextMysql() {
+        return JooqRoutines.expDecay(
+                JooqIdea.IDEA.TRENDSCORE,
+                DSL.val(EXP_DECAY_PERIOD_MILLIS),
+                DSL.val(System.currentTimeMillis()));
+    }
+
                 .values(projectId, ideaId, userId)
                 .onDuplicateKeyIgnore();
     }
 
-    private IndexRequest ideaToEsIndexRequest(IdeaModel idea, ImmutableSet<String> funderUserIds, boolean setRefreshPolicy) {
+    private IndexRequest ideaToEsIndexRequest(IdeaModel idea, ImmutableSet<String> funderUserIds) {
         IndexRequest req = new IndexRequest(elasticUtil.getIndexName(IDEA_INDEX, idea.getProjectId()))
                 .id(idea.getIdeaId())
                 .source(gson.toJson(ImmutableMap.builder()
@@ -600,9 +640,6 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                         .put("order", idea.getOrderOrDefault())
                         .put("visibility", orNull(idea.getVisibility() == null ? null : idea.getVisibility().name()))
                         .build()), XContentType.JSON);
-        if (setRefreshPolicy) {
-            req.setRefreshPolicy(config.elasticForceRefresh() ? WriteRequest.RefreshPolicy.IMMEDIATE : WriteRequest.RefreshPolicy.WAIT_UNTIL);
-        }
         return req;
     }
 
@@ -622,7 +659,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                 elastic.get().bulkAsync(new BulkRequest()
                                 .setRefreshPolicy(config.elasticForceRefresh() ? WriteRequest.RefreshPolicy.IMMEDIATE : WriteRequest.RefreshPolicy.WAIT_UNTIL)
                                 .add(ideasBatch.stream()
-                                        .map(idea -> ideaToEsIndexRequest(idea, getFunderUserIds(idea, ImmutableSet.of()), false))
+                                        .map(idea -> ideaToEsIndexRequest(idea, getFunderUserIds(idea, ImmutableSet.of())))
                                         .collect(ImmutableList.toImmutableList())),
                         RequestOptions.DEFAULT,
                         searchEngine.isReadElastic() ? ActionListeners.fromFuture(indexingFuture)
@@ -1770,7 +1807,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         Map<String, Object> indexUpdatesElastic = Maps.newHashMap();
         SearchEngine searchEngine = projectStore.getSearchEngineForProject(projectId);
         JooqIdeaRecord indexUpdatesMysql = JooqIdea.IDEA.newRecord();
-        List<Query> indexQueriesMysql = Lists.newArrayList();
+        boolean isTagsChangedMysql = false;
 
         if (ideaUpdateAdmin.getCoverImg() != null) {
             updateItemSpec.addAttributeUpdate(new AttributeUpdate("coverImg")
@@ -1882,13 +1919,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                 indexUpdatesElastic.put("tagIds", tagIds);
             }
             if (searchEngine.isWriteMysql()) {
-                indexQueriesMysql.add(mysql.get().deleteFrom(JooqIdeaTags.IDEA_TAGS)
-                        .where(JooqIdeaTags.IDEA_TAGS.PROJECTID.eq(projectId)
-                                .and(JooqIdeaTags.IDEA_TAGS.POSTID.eq(ideaId))
-                                .and(JooqIdeaTags.IDEA_TAGS.TAGID.notIn(tagIds))));
-                if (!tagIds.isEmpty()) {
-                    indexQueriesMysql.add(tagsToMysqlInsert(projectId, ideaId, tagIds));
-                }
+                isTagsChangedMysql = true;
             }
         }
         if (ideaUpdateAdmin.getFundGoal() != null) {
@@ -1962,10 +1993,8 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         }
         if (searchEngine.isWriteMysql()) {
             List<CompletionStage<?>> completionStages = Lists.newArrayList();
-            if (!indexQueriesMysql.isEmpty()) {
-                indexQueriesMysql.stream()
-                        .map(Query::executeAsync)
-                        .forEach(completionStages::add);
+            if (isTagsChangedMysql) {
+                completionStages.add(indexTagsMysql(projectId, ideaId));
             }
             if (indexUpdatesMysql.changed()) {
                 CompletionStage<Integer> completionStage = mysql.get().update(JooqIdea.IDEA)
@@ -2032,10 +2061,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
             updateTrend = true;
             indexUpdatesElastic.put("voteValue", orNull(idea.getVoteValue()));
             indexUpdatesMysql.put(JooqIdea.IDEA.VOTEVALUE, idea.getVoteValue());
-            indexUpdatesMysql.put(JooqIdea.IDEA.TRENDSCORE, JooqRoutines.expDecay(
-                    idea.getTrendScore(),
-                    EXP_DECAY_PERIOD_MILLIS,
-                    System.currentTimeMillis()));
+            indexUpdatesMysql.put(JooqIdea.IDEA.TRENDSCORE, trendScoreNextMysql());
         }
         if (votersCountDiff != 0) {
             indexUpdatesElastic.put("votersCount", orNull(idea.getVotersCount()));
@@ -2149,10 +2175,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         if (expressionsValueDiff != 0d) {
             indexUpdatesElastic.put("expressionsValue", idea.getExpressionsValue());
             indexUpdatesMysql.put(JooqIdea.IDEA.EXPRESSIONSVALUE, idea.getExpressionsValue());
-            indexUpdatesMysql.put(JooqIdea.IDEA.TRENDSCORE, JooqRoutines.expDecay(
-                    idea.getTrendScore(),
-                    EXP_DECAY_PERIOD_MILLIS,
-                    System.currentTimeMillis()));
+            indexUpdatesMysql.put(JooqIdea.IDEA.TRENDSCORE, trendScoreNextMysql());
         }
 
         SettableFuture<Void> indexingFuture = SettableFuture.create();
@@ -2226,10 +2249,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         if (searchEngine.isWriteMysql()) {
             CompletionStage<Integer> completionStage = mysql.get().update(JooqIdea.IDEA)
                     .set(JooqIdea.IDEA.EXPRESSIONSVALUE, idea.getExpressionsValue())
-                    .set(JooqIdea.IDEA.TRENDSCORE, JooqRoutines.expDecay(
-                            idea.getTrendScore(),
-                            EXP_DECAY_PERIOD_MILLIS,
-                            System.currentTimeMillis()))
+                    .set(JooqIdea.IDEA.TRENDSCORE, trendScoreNextMysql())
                     .where(JooqIdea.IDEA.PROJECTID.eq(projectId)
                             .and(JooqIdea.IDEA.POSTID.eq(ideaId)))
                     .executeAsync();
@@ -2286,10 +2306,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         if (searchEngine.isWriteMysql()) {
             CompletionStage<Integer> completionStage = mysql.get().update(JooqIdea.IDEA)
                     .set(JooqIdea.IDEA.EXPRESSIONSVALUE, idea.getExpressionsValue())
-                    .set(JooqIdea.IDEA.TRENDSCORE, JooqRoutines.expDecay(
-                            idea.getTrendScore(),
-                            EXP_DECAY_PERIOD_MILLIS,
-                            System.currentTimeMillis()))
+                    .set(JooqIdea.IDEA.TRENDSCORE, trendScoreNextMysql())
                     .where(JooqIdea.IDEA.PROJECTID.eq(projectId)
                             .and(JooqIdea.IDEA.POSTID.eq(ideaId)))
                     .executeAsync();
@@ -2427,10 +2444,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
             List<CompletionStage<?>> completionStages = Lists.newArrayList();
             completionStages.add(mysql.get().update(JooqIdea.IDEA)
                     .set(indexUpdatesMysql)
-                    .set(JooqIdea.IDEA.TRENDSCORE, JooqRoutines.expDecay(
-                            idea.getTrendScore(),
-                            EXP_DECAY_PERIOD_MILLIS,
-                            System.currentTimeMillis()))
+                    .set(JooqIdea.IDEA.TRENDSCORE, trendScoreNextMysql())
                     .where(JooqIdea.IDEA.PROJECTID.eq(projectId)
                             .and(JooqIdea.IDEA.POSTID.eq(ideaId)))
                     .executeAsync());
@@ -2817,7 +2831,14 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         SearchEngine searchEngine = projectStore.getSearchEngineForProject(idea.getProjectId());
         ImmutableSet<String> funderUserIds = getFunderUserIds(idea, fundersMoved);
         if (searchEngine.isWriteElastic()) {
-            elastic.get().indexAsync(ideaToEsIndexRequest(idea, funderUserIds, true),
+            // The post only holds the initial trend score, the current one is maintained in the index
+            IndexRequest indexRequest = ideaToEsIndexRequest(idea, funderUserIds);
+            Map<String, Object> indexUpdates = indexRequest.sourceAsMap();
+            indexUpdates.remove("trendScore");
+            elastic.get().updateAsync(new UpdateRequest(indexRequest.index(), indexRequest.id())
+                            .doc(indexUpdates)
+                            .upsert(indexRequest)
+                            .setRefreshPolicy(config.elasticForceRefresh() ? WriteRequest.RefreshPolicy.IMMEDIATE : WriteRequest.RefreshPolicy.WAIT_UNTIL),
                     RequestOptions.DEFAULT,
                     searchEngine.isReadElastic()
                             ? ActionListeners.fromFuture(indexingFuture)
