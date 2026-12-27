@@ -415,6 +415,29 @@ public class PostVisibilityTest {
                 .getResults().get(0).getVote().getFundAmount());
     }
 
+    @Test
+    public void ownVotesIncludeSupportMovedByMerge() throws Exception {
+        VoteResource resource = init(new VoteResource());
+        // Bloom filter of this user is empty
+        logIn(USER_ID);
+        ImmutableSet<String> ideaIds = IntStream.range(0, 150).mapToObj(i -> "post" + i).collect(ImmutableSet.toImmutableSet());
+        when(voteStore.voteSearch(eq(PROJECT_ID), eq(USER_ID), any())).thenAnswer(i -> own(i.getArgument(2),
+                new VoteStore.VoteModel(USER_ID, PROJECT_ID, "post149", 1)));
+        when(voteStore.expressSearch(eq(PROJECT_ID), eq(USER_ID), any())).thenAnswer(i -> own(i.getArgument(2),
+                new VoteStore.ExpressModel(USER_ID, PROJECT_ID, "post149", ImmutableSet.of("a"))));
+        when(voteStore.fundSearch(eq(PROJECT_ID), eq(USER_ID), any())).thenAnswer(i -> own(i.getArgument(2),
+                new VoteStore.FundModel(USER_ID, PROJECT_ID, "post149", 500L)));
+        IdeaVoteGetOwnResponse response = resource.ideaVoteGetOwn(PROJECT_ID, ideaIds.asList(), ImmutableList.of());
+        assertEquals(ImmutableMap.of("post149", VoteOption.UPVOTE), response.getVotesByIdeaId());
+        assertEquals(ImmutableMap.of("post149", ImmutableList.of("a")), response.getExpressionByIdeaId());
+        assertEquals(ImmutableMap.of("post149", 500L), response.getFundAmountByIdeaId());
+    }
+
+    private static <T> ImmutableMap<String, T> own(ImmutableSet<String> ideaIds, T model) {
+        assertTrue("Exceeds batch size", ideaIds.size() <= 100);
+        return ideaIds.contains("post149") ? ImmutableMap.of("post149", model) : ImmutableMap.of();
+    }
+
     private void logIn(String userId, String... roles) {
         reset(securityContext);
         for (String role : roles) {

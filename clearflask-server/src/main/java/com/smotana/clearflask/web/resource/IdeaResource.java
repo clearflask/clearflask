@@ -698,7 +698,15 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
             assertDeletableByAuthor(idea);
         });
         ideaStore.markImportedIdeasDeleted(projectId, ImmutableSet.of(ideaId));
-        ideaStore.deleteIdea(projectId, ideaId, false);
+        try {
+            ideaStore.deleteIdea(projectId, ideaId, false);
+        } catch (ApiException ex) {
+            if (Response.Status.CONFLICT.equals(ex.getStatus())) {
+                // Merged in the meantime and still exists
+                ideaStore.unmarkImportedIdeaDeleted(projectId, ideaId);
+            }
+            throw ex;
+        }
         commentStore.deleteCommentsForIdea(projectId, ideaId);
 
         String userId = getExtendedPrincipal()

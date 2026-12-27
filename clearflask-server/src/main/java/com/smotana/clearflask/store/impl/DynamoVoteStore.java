@@ -2,16 +2,26 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.store.impl;
 
+import com.amazonaws.services.dynamodbv2.AmazonDynamoDB;
 import com.amazonaws.services.dynamodbv2.document.*;
 import com.amazonaws.services.dynamodbv2.document.spec.DeleteItemSpec;
+import com.amazonaws.services.dynamodbv2.document.spec.GetItemSpec;
 import com.amazonaws.services.dynamodbv2.document.spec.PutItemSpec;
 import com.amazonaws.services.dynamodbv2.document.spec.QuerySpec;
 import com.amazonaws.services.dynamodbv2.document.spec.UpdateItemSpec;
 import com.amazonaws.services.dynamodbv2.document.utils.NameMap;
 import com.amazonaws.services.dynamodbv2.model.AttributeValue;
+import com.amazonaws.services.dynamodbv2.model.CancellationReason;
 import com.amazonaws.services.dynamodbv2.model.ConditionalCheckFailedException;
+import com.amazonaws.services.dynamodbv2.model.Delete;
+import com.amazonaws.services.dynamodbv2.model.Put;
 import com.amazonaws.services.dynamodbv2.model.ReturnValue;
+import com.amazonaws.services.dynamodbv2.model.TransactWriteItem;
+import com.amazonaws.services.dynamodbv2.model.TransactWriteItemsRequest;
+import com.amazonaws.services.dynamodbv2.model.TransactionCanceledException;
+import com.amazonaws.services.dynamodbv2.model.Update;
 import com.google.common.collect.*;
+import com.google.common.util.concurrent.Uninterruptibles;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.Module;
@@ -20,6 +30,7 @@ import com.google.inject.name.Named;
 import com.kik.config.ice.ConfigSystem;
 import com.kik.config.ice.annotations.DefaultValue;
 import com.smotana.clearflask.api.model.TransactionType;
+import com.smotana.clearflask.store.UserStore.UserModel;
 import com.smotana.clearflask.store.VoteStore;
 import com.smotana.clearflask.util.Extern;
 import com.smotana.clearflask.util.ServerSecret;
@@ -35,6 +46,7 @@ import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.StreamSupport;
 
 import static com.smotana.clearflask.store.dynamo.DefaultDynamoDbProvider.DYNAMO_WRITE_BATCH_MAX_SIZE;
@@ -42,6 +54,8 @@ import static com.smotana.clearflask.store.dynamo.DefaultDynamoDbProvider.DYNAMO
 @Slf4j
 @Singleton
 public class DynamoVoteStore implements VoteStore {
+
+    private static final int REFUND_ATTEMPTS_MAX = 5;
 
     private String apply(Map<String, AttributeValue> m) {
         return fundSchemaByTarget.serializeLastEvaluatedKey(m);
@@ -57,6 +71,8 @@ public class DynamoVoteStore implements VoteStore {
 
     @Inject
     private Config config;
+    @Inject
+    private AmazonDynamoDB dynamo;
     @Inject
     private DynamoDB dynamoDoc;
     @Inject
@@ -74,6 +90,7 @@ public class DynamoVoteStore implements VoteStore {
     private TableSchema<FundModel> fundSchemaByUser;
     private IndexSchema<FundModel> fundSchemaByTarget;
     private IndexSchema<FundModel> fundSchemaByProjectId;
+    private TableSchema<UserModel> userSchema;
     private TableSchema<TransactionModel> transactionSchema;
     private IndexSchema<TransactionModel> transactionByProjectIdSchema;
 
@@ -88,6 +105,7 @@ public class DynamoVoteStore implements VoteStore {
         fundSchemaByUser = singleTable.parseTableSchema(FundModel.class);
         fundSchemaByTarget = singleTable.parseGlobalSecondaryIndexSchema(1, FundModel.class);
         fundSchemaByProjectId = singleTable.parseGlobalSecondaryIndexSchema(2, FundModel.class);
+        userSchema = singleTable.parseTableSchema(UserModel.class);
         transactionSchema = singleTable.parseTableSchema(TransactionModel.class);
         transactionByProjectIdSchema = singleTable.parseGlobalSecondaryIndexSchema(2, TransactionModel.class);
     }
@@ -351,7 +369,15 @@ public class DynamoVoteStore implements VoteStore {
 
     @Override
     public long fundTransferBetweenTargets(String projectId, String userId, String fromTargetId, String toTargetId) {
-        long transferAmount = deleteFund(projectId, userId, fromTargetId);
+        long transferAmount = Optional.ofNullable(fundSchemaByUser.fromItem(fundSchemaByUser.table().deleteItem(new DeleteItemSpec()
+                                .withPrimaryKey(fundSchemaByUser.primaryKey(Map.of(
+                                        "userId", userId,
+                                        "projectId", projectId,
+                                        "targetId", fromTargetId)))
+                                .withReturnValues(ReturnValue.ALL_OLD))
+                        .getItem()))
+                .map(FundModel::getFundAmount)
+                .orElse(0L);
 
         // This is a critical time here where we have withdrawn funds from one target
         // but have not deposited to other one.
@@ -363,41 +389,79 @@ public class DynamoVoteStore implements VoteStore {
         return transferAmount;
     }
 
-    /**
-     * Returns amount that was in the deleted fund
-     */
-    private long deleteFund(String projectId, String userId, String targetId) {
-        return Optional.ofNullable(fundSchemaByUser.fromItem(fundSchemaByUser.table().deleteItem(new DeleteItemSpec()
-                                .withPrimaryKey(fundSchemaByUser.primaryKey(Map.of(
-                                        "userId", userId,
-                                        "projectId", projectId,
-                                        "targetId", targetId)))
-                                .withReturnValues(ReturnValue.ALL_OLD))
-                        .getItem()))
-                .map(FundModel::getFundAmount)
-                .orElse(0L);
-    }
-
     @Override
-    public long fundWithdrawAll(String projectId, String userId, String targetId, String transactionType, String summary) {
-        long amount = deleteFund(projectId, userId, targetId);
-        if (amount != 0L) {
-            createFundTransaction(projectId, userId, targetId, -amount, transactionType, summary);
+    public Optional<Long> fundRefund(String projectId, String userId, String targetId, String transactionType, String summary) {
+        PrimaryKey fundKey = fundSchemaByUser.primaryKey(Map.of(
+                "userId", userId,
+                "projectId", projectId,
+                "targetId", targetId));
+        for (int attempt = 1; ; attempt++) {
+            long amount = Optional.ofNullable(fundSchemaByUser.fromItem(fundSchemaByUser.table().getItem(new GetItemSpec()
+                            .withConsistentRead(true)
+                            .withPrimaryKey(fundKey))))
+                    .map(FundModel::getFundAmount)
+                    .orElse(0L);
+            if (amount <= 0L) {
+                return Optional.of(0L);
+            }
+            try {
+                dynamo.transactWriteItems(new TransactWriteItemsRequest().withTransactItems(
+                        new TransactWriteItem().withUpdate(new Update()
+                                .withTableName(userSchema.tableName())
+                                .withKey(ItemUtils.toAttributeValueMap(userSchema.primaryKey(Map.of(
+                                        "userId", userId,
+                                        "projectId", projectId))))
+                                .withConditionExpression("attribute_exists(#partitionKey)")
+                                .withUpdateExpression("SET #balance = if_not_exists(#balance, :zero) + :amount")
+                                .withExpressionAttributeNames(Map.of(
+                                        "#partitionKey", userSchema.partitionKeyName(),
+                                        "#balance", "balance"))
+                                .withExpressionAttributeValues(ItemUtils.fromSimpleMap(Map.of(
+                                        ":zero", 0L,
+                                        ":amount", amount)))),
+                        new TransactWriteItem().withDelete(new Delete()
+                                .withTableName(fundSchemaByUser.tableName())
+                                .withKey(ItemUtils.toAttributeValueMap(fundKey))
+                                .withConditionExpression("#fundAmount = :amount")
+                                .withExpressionAttributeNames(Map.of("#fundAmount", "fundAmount"))
+                                .withExpressionAttributeValues(ItemUtils.fromSimpleMap(Map.of(":amount", amount)))),
+                        new TransactWriteItem().withPut(new Put()
+                                .withTableName(transactionSchema.tableName())
+                                .withItem(ItemUtils.toAttributeValues(transactionSchema.toItem(
+                                        fundTransaction(projectId, userId, targetId, -amount, transactionType, summary)))))));
+                return Optional.of(amount);
+            } catch (TransactionCanceledException ex) {
+                if ("ConditionalCheckFailed".equals(ex.getCancellationReasons().get(0).getCode())) {
+                    return Optional.empty();
+                }
+                boolean isChanged = ex.getCancellationReasons().stream().map(CancellationReason::getCode)
+                        .anyMatch(code -> "ConditionalCheckFailed".equals(code) || "TransactionConflict".equals(code));
+                if (!isChanged || attempt >= REFUND_ATTEMPTS_MAX) {
+                    throw ex;
+                }
+                Uninterruptibles.sleepUninterruptibly(50L * attempt, TimeUnit.MILLISECONDS);
+            }
         }
-        return amount;
     }
 
     @Extern
     @Override
     public TransactionAndFundPrevious fund(String projectId, String userId, String targetId, long fundDiff, String transactionType, String summary) {
         long fundAmountPrevious = fund(projectId, userId, targetId, fundDiff);
-        return new TransactionAndFundPrevious(
-                createFundTransaction(projectId, userId, targetId, fundDiff, transactionType, summary),
-                fundAmountPrevious);
+        TransactionModel transaction = fundTransaction(projectId, userId, targetId, fundDiff, transactionType, summary);
+        try {
+            transactionSchema.table().putItem(new PutItemSpec()
+                    .withItem(transactionSchema.toItem(transaction))
+                    .withConditionExpression("attribute_not_exists(#partitionKey)")
+                    .withNameMap(new NameMap().with("#partitionKey", transactionSchema.partitionKeyName())));
+        } catch (ConditionalCheckFailedException ex) {
+            throw new ApiException(Response.Status.CONFLICT, "You found an UUID collision, it's better than winning the lottery.", ex);
+        }
+        return new TransactionAndFundPrevious(transaction, fundAmountPrevious);
     }
 
-    private TransactionModel createFundTransaction(String projectId, String userId, String targetId, long fundDiff, String transactionType, String summary) {
-        TransactionModel transaction = new TransactionModel(
+    private TransactionModel fundTransaction(String projectId, String userId, String targetId, long fundDiff, String transactionType, String summary) {
+        return new TransactionModel(
                 userId,
                 projectId,
                 genTransactionId(),
@@ -407,15 +471,6 @@ public class DynamoVoteStore implements VoteStore {
                 targetId,
                 summary,
                 Instant.now().plus(config.transactionExpiry()).getEpochSecond());
-        try {
-            transactionSchema.table().putItem(new PutItemSpec()
-                    .withItem(transactionSchema.toItem(transaction))
-                    .withConditionExpression("attribute_not_exists(#partitionKey)")
-                    .withNameMap(new NameMap().with("#partitionKey", transactionSchema.partitionKeyName())));
-        } catch (ConditionalCheckFailedException ex) {
-            throw new ApiException(Response.Status.CONFLICT, "You found an UUID collision, it's better than winning the lottery.", ex);
-        }
-        return transaction;
     }
 
     /**

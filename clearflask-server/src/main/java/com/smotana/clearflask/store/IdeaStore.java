@@ -131,6 +131,8 @@ public interface IdeaStore {
      */
     void markImportedIdeasDeleted(String projectId, ImmutableCollection<String> ideaIds);
 
+    void unmarkImportedIdeaDeleted(String projectId, String ideaId);
+
     boolean isImportedIdeaDeleted(String projectId, String ideaId);
 
     /**

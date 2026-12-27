@@ -81,9 +81,12 @@ public interface VoteStore {
     long fundTransferBetweenTargets(String projectId, String userId, String fromTargetId, String toTargetId);
 
     /**
-     * Removes the entire fund, returns amount removed. If called concurrently, only one of the calls returns the amount.
+     * Gives the entire fund back to the balance of the user, all or nothing. If called concurrently, only one of the
+     * calls gives the refund.
+     *
+     * @return Amount refunded, or empty if user does not exist and the fund was left alone
      */
-    long fundWithdrawAll(String projectId, String userId, String targetId, String transactionType, String summary);
+    Optional<Long> fundRefund(String projectId, String userId, String targetId, String transactionType, String summary);
 
     TransactionAndFundPrevious fund(String projectId, String userId, String targetId, long fundDiff, String transactionType, String summary);
 

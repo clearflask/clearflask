@@ -96,6 +96,11 @@ public interface UserStore {
 
     UserAndIndexingFuture updateUserBalance(String projectId, String userId, long balanceDiff, Optional<String> updateBloomWithIdeaIdOpt);
 
+    /**
+     * Only needed when the balance was changed outside of this store, see {@link VoteStore#fundRefund}.
+     */
+    ListenableFuture<Void> indexUserBalance(String projectId, String userId);
+
     ListenableFuture<Void> deleteUsers(String projectId, ImmutableCollection<String> userIds);
 
     String createToken(String projectId, String userId, Duration ttl);

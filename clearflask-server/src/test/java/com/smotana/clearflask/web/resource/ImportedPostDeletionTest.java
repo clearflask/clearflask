@@ -11,15 +11,18 @@ import com.smotana.clearflask.store.IdeaStore;
 import com.smotana.clearflask.store.IdeaStore.SearchResponse;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.UserStore.UserSession;
+import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext;
 import com.smotana.clearflask.web.security.Sanitizer;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.InOrder;
 
+import javax.ws.rs.core.Response;
 import java.lang.reflect.Field;
 import java.util.Optional;
 
+import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.*;
@@ -61,6 +64,18 @@ public class ImportedPostDeletionTest {
         InOrder inOrder = inOrder(ideaStore);
         inOrder.verify(ideaStore).markImportedIdeasDeleted(PROJECT_ID, ImmutableSet.of(GITHUB_ID));
         inOrder.verify(ideaStore).deleteIdea(PROJECT_ID, GITHUB_ID, false);
+    }
+
+    @Test
+    public void deleteByAuthorOfPostJustMerged() {
+        when(ideaStore.deleteIdea(PROJECT_ID, GITHUB_ID, false)).thenThrow(new ApiException(Response.Status.CONFLICT, "expected"));
+        assertThrows(ApiException.class, () -> resource.ideaDelete(PROJECT_ID, GITHUB_ID));
+        verify(ideaStore).unmarkImportedIdeaDeleted(PROJECT_ID, GITHUB_ID);
+
+        // Outcome is not known
+        when(ideaStore.deleteIdea(PROJECT_ID, JIRA_ID, false)).thenThrow(new RuntimeException("expected"));
+        assertThrows(RuntimeException.class, () -> resource.ideaDelete(PROJECT_ID, JIRA_ID));
+        verify(ideaStore, never()).unmarkImportedIdeaDeleted(PROJECT_ID, JIRA_ID);
     }
 
     @Test

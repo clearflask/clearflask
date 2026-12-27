@@ -8,7 +8,9 @@ import com.google.common.base.Charsets;
 import com.google.common.base.Strings;
 import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
 import com.google.common.collect.Maps;
 import com.google.common.hash.BloomFilter;
 import com.google.common.hash.Funnels;
@@ -31,6 +33,7 @@ import com.smotana.clearflask.store.UserStore.UserModel;
 import com.smotana.clearflask.store.UserStore.UserSession;
 import com.smotana.clearflask.store.VoteStore.FundModel;
 import com.smotana.clearflask.store.VoteStore.VoteValue;
+import com.smotana.clearflask.store.dynamo.DefaultDynamoDbProvider;
 import com.smotana.clearflask.util.BloomFilters;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
@@ -50,6 +53,7 @@ import javax.ws.rs.core.Response;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 @Slf4j
@@ -148,34 +152,29 @@ public class VoteResource extends AbstractResource implements VoteApi, VoteAdmin
                 .flatMap(userId -> userStore.getUser(projectId, userId))
                 .get();
 
-        Optional<BloomFilter<CharSequence>> voteBloomFilterOpt = Optional.ofNullable(user.getVoteBloom())
-                .map(bytes -> BloomFilters.fromByteArray(bytes, Funnels.stringFunnel(Charsets.UTF_8)));
+        // Bloom filters of the user are not consulted, they miss support moved here by merges in the past
+        ImmutableSet<String> ideaIdsUnique = ImmutableSet.copyOf(ideaIds);
         Map<String, VoteOption> votesByIdeaId = Maps.transformValues(
-                voteStore.voteSearch(projectId, user.getUserId(), ideaIds.stream()
-                        .filter(ideaId -> myOwnIdeaIds.contains(ideaId)
-                                || voteBloomFilterOpt.isPresent() && voteBloomFilterOpt.get().mightContain(ideaId))
-                        .collect(ImmutableSet.toImmutableSet())), voteModel -> VoteValue.fromValue(voteModel.getVote()).toVoteOption());
-
-        Optional<BloomFilter<CharSequence>> expressBloomFilterOpt = Optional.ofNullable(user.getExpressBloom())
-                .map(bytes -> BloomFilters.fromByteArray(bytes, Funnels.stringFunnel(Charsets.UTF_8)));
+                searchInBatches(ideaIdsUnique, batch -> voteStore.voteSearch(projectId, user.getUserId(), batch)),
+                voteModel -> VoteValue.fromValue(voteModel.getVote()).toVoteOption());
         Map<String, List<String>> expressionByIdeaId = Maps.transformValues(
-                voteStore.expressSearch(projectId, user.getUserId(), ideaIds.stream()
-                        .filter(ideaId -> myOwnIdeaIds.contains(ideaId)
-                                || expressBloomFilterOpt.isPresent() && expressBloomFilterOpt.get().mightContain(ideaId))
-                        .collect(ImmutableSet.toImmutableSet())), expressModel -> expressModel.getExpressions().asList());
-
-        Optional<BloomFilter<CharSequence>> fundBloomFilterOpt = Optional.ofNullable(user.getFundBloom())
-                .map(bytes -> BloomFilters.fromByteArray(bytes, Funnels.stringFunnel(Charsets.UTF_8)));
+                searchInBatches(ideaIdsUnique, batch -> voteStore.expressSearch(projectId, user.getUserId(), batch)),
+                expressModel -> expressModel.getExpressions().asList());
         Map<String, Long> fundAmountByIdeaId = Maps.transformValues(
-                voteStore.fundSearch(projectId, user.getUserId(), ideaIds.stream()
-                        .filter(ideaId -> myOwnIdeaIds.contains(ideaId)
-                                || fundBloomFilterOpt.isPresent() && fundBloomFilterOpt.get().mightContain(ideaId))
-                        .collect(ImmutableSet.toImmutableSet())), FundModel::getFundAmount);
+                searchInBatches(ideaIdsUnique, batch -> voteStore.fundSearch(projectId, user.getUserId(), batch)),
+                FundModel::getFundAmount);
 
         return new IdeaVoteGetOwnResponse(
                 votesByIdeaId,
                 expressionByIdeaId,
                 fundAmountByIdeaId);
+    }
+
+    private static <T> ImmutableMap<String, T> searchInBatches(ImmutableSet<String> ideaIds, Function<ImmutableSet<String>, ImmutableMap<String, T>> search) {
+        ImmutableMap.Builder<String, T> results = ImmutableMap.builder();
+        Iterables.partition(ideaIds, DefaultDynamoDbProvider.DYNAMO_READ_BATCH_MAX_SIZE)
+                .forEach(batch -> results.putAll(search.apply(ImmutableSet.copyOf(batch))));
+        return results.build();
     }
 
     @RolesAllowed({Role.PROJECT_USER})

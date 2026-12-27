@@ -1240,11 +1240,28 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             throw new ApiException(Response.Status.BAD_REQUEST, "Not enough credits");
         }
 
+        return new UserAndIndexingFuture(userModel, indexUserBalance(userModel));
+    }
+
+    @Override
+    public ListenableFuture<Void> indexUserBalance(String projectId, String userId) {
+        return Optional.ofNullable(userSchema.fromItem(userSchema.table().getItem(new GetItemSpec()
+                        .withConsistentRead(true)
+                        .withPrimaryKey(userSchema.primaryKey(Map.of(
+                                "projectId", projectId,
+                                "userId", userId))))))
+                .map(this::indexUserBalance)
+                .orElseGet(() -> Futures.immediateFuture(null));
+    }
+
+    private ListenableFuture<Void> indexUserBalance(UserModel user) {
+        String projectId = user.getProjectId();
+        String userId = user.getUserId();
         SettableFuture<Void> indexingFuture = SettableFuture.create();
         SearchEngine searchEngine = projectStore.getSearchEngineForProject(projectId);
         if (searchEngine.isWriteElastic()) {
-            elastic.get().updateAsync(new UpdateRequest(elasticUtil.getIndexName(USER_INDEX, projectId), userModel.getUserId())
-                            .doc(gson.toJson(Map.of("balance", userModel.getBalance())), XContentType.JSON)
+            elastic.get().updateAsync(new UpdateRequest(elasticUtil.getIndexName(USER_INDEX, projectId), userId)
+                            .doc(gson.toJson(Map.of("balance", user.getBalance())), XContentType.JSON)
                             .setRefreshPolicy(config.elasticForceRefresh() ? WriteRequest.RefreshPolicy.IMMEDIATE : WriteRequest.RefreshPolicy.WAIT_UNTIL),
                     RequestOptions.DEFAULT,
                     searchEngine.isReadElastic() ? ActionListeners.onFailureRetry(indexingFuture, f -> indexUser(f, projectId, userId))
@@ -1252,7 +1269,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
         }
         if (searchEngine.isWriteMysql()) {
             CompletionStage<Integer> completionStage = mysql.get().update(JooqUser.USER)
-                    .set(JooqUser.USER.BALANCE, userModel.getBalance())
+                    .set(JooqUser.USER.BALANCE, user.getBalance())
                     .where(JooqUser.USER.PROJECTID.eq(projectId)
                             .and(JooqUser.USER.USERID.eq(userId)))
                     .executeAsync();
@@ -1263,7 +1280,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             }
         }
 
-        return new UserAndIndexingFuture(userModel, indexingFuture);
+        return indexingFuture;
     }
 
     @Override
