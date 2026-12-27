@@ -47,5 +47,9 @@ public class LlmMemoryStoreTest extends AbstractTest {
         assertEquals(List.of(m1, m2), store.messages("c1"));
         assertEquals(List.of(m3), store.messages("c2"));
         assertEquals(List.of(), store.messages("c3"));
+
+        store.delete("c1");
+        assertEquals(List.of(), store.messages("c1"));
+        assertEquals(List.of(m3), store.messages("c2"));
     }
 }

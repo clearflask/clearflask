@@ -26,6 +26,8 @@ public interface LlmMemoryStore {
 
     void addAll(String convoId, List<ChatMessage> messages);
 
+    void delete(String convoId);
+
     @Value
     @Builder(toBuilder = true)
     @AllArgsConstructor

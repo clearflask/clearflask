@@ -4,11 +4,14 @@ package com.smotana.clearflask.store;
 
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
+import com.kik.config.ice.ConfigSystem;
 import com.smotana.clearflask.store.LlmHistoryStore.ConvoModel;
 import com.smotana.clearflask.store.LlmHistoryStore.MessageModel;
 import com.smotana.clearflask.store.dynamo.InMemoryDynamoDbProvider;
 import com.smotana.clearflask.store.dynamo.SingleTableProvider;
 import com.smotana.clearflask.store.impl.DynamoLlmHistoryStore;
+import com.smotana.clearflask.store.impl.DynamoLlmMemoryStore;
+import com.smotana.clearflask.store.impl.LangChainLlmAgentStore;
 import com.smotana.clearflask.testutil.AbstractIT;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.Test;
@@ -30,6 +33,8 @@ public class LlmHistoryStoreIT extends AbstractIT {
         super.configure();
 
         install(DynamoLlmHistoryStore.module());
+        install(DynamoLlmMemoryStore.module());
+        install(ConfigSystem.configModule(LangChainLlmAgentStore.Config.class));
         install(InMemoryDynamoDbProvider.module());
         install(SingleTableProvider.module());
     }
