@@ -55,6 +55,10 @@ public class EmailValidatorTest {
             simple.assertValid(email);
             assertTrue(email, ProjectAccess.isDomainAllowed(companyOnly, email));
         }
+        when(companyOnly.getAllowedDomains()).thenReturn(ImmutableList.of("Microsoft.com", "m\u00fcnchen.de"));
+        assertFalse(ProjectAccess.isDomainAllowed(companyOnly, "ceo@m\u0131crosoft.com"));
+        assertTrue(ProjectAccess.isDomainAllowed(companyOnly, "ceo@MICROSOFT.com"));
+        assertTrue(ProjectAccess.isDomainAllowed(companyOnly, "ceo@M\u00dcNCHEN.de"));
         sanitizer.email("admin@localhost");
         simple.assertValid("admin@localhost");
     }

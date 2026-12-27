@@ -14,6 +14,7 @@ import com.smotana.clearflask.util.EmailUtil;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Decides whether an existing user may still access a private project under its current sign-in rules.
@@ -102,8 +103,10 @@ public class ProjectAccess {
         if (!EmailUtil.isPlainAddress(email)) {
             return false;
         }
-        String domain = email.substring(email.lastIndexOf('@') + 1);
-        return emailSignup.getAllowedDomains().stream().anyMatch(domain::equalsIgnoreCase);
+        // Unlike equalsIgnoreCase, this tells a dotless i from an i, which are different domains
+        String domain = email.substring(email.lastIndexOf('@') + 1).toLowerCase(Locale.ROOT);
+        return emailSignup.getAllowedDomains().stream()
+                .anyMatch(allowedDomain -> domain.equals(allowedDomain.toLowerCase(Locale.ROOT)));
     }
 
     /** Whether a config change makes the project private or narrows who may sign in to a private project. */
