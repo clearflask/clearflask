@@ -147,6 +147,14 @@ public interface Billing {
     }
 
     /**
+     * Same as {@link #cancelAllSubscriptionsImmediately}, but throws if any subscription could not be
+     * cancelled. For callers that must not proceed while the customer is still being billed.
+     */
+    default void cancelAllSubscriptionsOrFail(String accountId) {
+        // No-op for non-Stripe backends.
+    }
+
+    /**
      * Stripe-only: put the account on a fresh Stripe-billed plan with a new 14-day trial,
      * as if the user just signed up. Reuses {@code account.stripeCustomerId} if already
      * set; otherwise creates a new Stripe Customer. Caller is responsible for cancelling

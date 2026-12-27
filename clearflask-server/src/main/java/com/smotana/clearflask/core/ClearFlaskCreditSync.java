@@ -107,6 +107,10 @@ public class ClearFlaskCreditSync extends ManagedService {
         req.setHeader(EXTERNAL_API_AUTH_HEADER_NAME_TOKEN, config.apiKey());
         req.setEntity(new StringEntity(bodyStr, ContentType.APPLICATION_JSON));
         try (CloseableHttpResponse res = client.execute(req)) {
+            if (res.getStatusLine().getStatusCode() == Response.Status.CONFLICT.getStatusCode()) {
+                log.info("Credit already synced for {}", idempotentKey);
+                return;
+            }
             if (res.getStatusLine().getStatusCode() < 200
                     || res.getStatusLine().getStatusCode() > 299) {
                 log.warn("Failed to sync credit, response status {}, request {}",
