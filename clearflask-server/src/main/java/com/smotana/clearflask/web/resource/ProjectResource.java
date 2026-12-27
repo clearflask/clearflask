@@ -492,6 +492,11 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         String email = emailUntrimmed.trim();
         sanitizer.email(email);
         String emailCanonical = AdminEmailIdentity.canonical(email);
+        Account account = accountStore.getAccount(getExtendedPrincipal().flatMap(ExtendedPrincipal::getAuthenticatedAccountIdOpt).get(), true).get();
+        // May have just been removed, which the cached project of the role check doesn't know yet
+        if (projectStore.getProject(projectId, false).filter(project -> project.isAdmin(account.getAccountId())).isEmpty()) {
+            throw new ApiException(Response.Status.FORBIDDEN, "Only project admins can invite teammates");
+        }
         Account projectAccount = projectStore.getProject(projectId, true)
                 .map(Project::getAccountId)
                 .flatMap(accountId -> accountStore.getAccount(accountId, true))
@@ -529,13 +534,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
             }
         }
 
-        Account account = accountStore.getAccount(getExtendedPrincipal().flatMap(ExtendedPrincipal::getAuthenticatedAccountIdOpt).get(), true).get();
-        // A super admin may be inviting on behalf of the project
-        String inviterAccountId = projectStore.getProject(projectId, true)
-                .filter(project -> project.isAdmin(account.getAccountId()))
-                .map(project -> account.getAccountId())
-                .orElse(null);
-        InvitationModel invitation = projectStore.createInvitation(projectId, email, account.getName(), inviterAccountId);
+        InvitationModel invitation = projectStore.createInvitation(projectId, email, account.getName(), account.getAccountId());
 
         notificationService.onTeammateInvite(invitation);
 

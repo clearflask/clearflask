@@ -1099,7 +1099,9 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             userUpdatedBuilder.picUrl(updates.getPicUrl());
         }
         if (updateAuthTokenValidityStart) {
-            Instant authTokenValidityStart = Instant.now();
+            // Tokens are issued in whole seconds, the one sent to invite a new moderator must be valid
+            Instant authTokenValidityStart = updates.getIsMod() == Boolean.TRUE
+                    ? Instant.now().truncatedTo(ChronoUnit.SECONDS) : Instant.now();
             nameMap.put("#authTokenValidityStart", "authTokenValidityStart");
             valMap.put(":authTokenValidityStart", userSchema.toAttrValue("authTokenValidityStart", authTokenValidityStart));
             setUpdates.add("#authTokenValidityStart = :authTokenValidityStart");
@@ -1769,6 +1771,18 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
      */
     private Optional<UserModel> createOrGet(String projectId, String guid, Supplier<Optional<String>> emailOptSupplier, Supplier<Optional<String>> nameOptSupplier, boolean isMod, Predicate<UserModel> canLinkByEmail, @Nullable Boolean emailVerified, Optional<AtomicBoolean> signInAccessReset, boolean isImport) {
         Optional<UserModel> userOpt = getUserByIdentifier(projectId, IdentifierType.GUID, guid);
+        if (signInAccessReset.isPresent() && userOpt.isPresent() && !guid.equals(userOpt.get().getSsoGuid())) {
+            UserModel attachedUser = userOpt.get();
+            // The claim says nothing about any other email
+            boolean isSameEmail = emailOptSupplier.get()
+                    .map(email -> email.equalsIgnoreCase(attachedUser.getEmail()))
+                    .orElse(emailVerified == null);
+            // As long as nobody else is known to own the user, whoever proves the email later evicts this guid again
+            boolean isUnowned = !attachedUser.hasProvenEmail() && !attachedUser.hasSingleSignOn() && attachedUser.getIsMod() != Boolean.TRUE;
+            if (!claimAttachedGuid(attachedUser, guid, isUnowned || (isSameEmail && canLinkByEmail.test(attachedUser)))) {
+                userOpt = Optional.empty();
+            }
+        }
         if (signInAccessReset.isPresent() && userOpt.isPresent()
                 && (Strings.isNullOrEmpty(userOpt.get().getSsoGuid()) || isGuidReplacedByImport(userOpt.get(), guid))) {
             userOpt = Optional.of(restoreSignInGuid(userOpt.get(), guid));
@@ -1843,6 +1857,44 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                     .getUser());
         }
         return userOpt;
+    }
+
+    /**
+     * Call when someone signs in with a guid other than the user's own.
+     *
+     * @param canLink Whether the holder of the guid could have been linked to the user when signing in
+     * @return False if the guid was attached without a login and does not entitle to the user, it is then detached
+     */
+    private boolean claimAttachedGuid(UserModel user, String guid, boolean canLink) {
+        IdentifierUser identifierUser = identifierToUserIdSchema.fromItem(identifierToUserIdSchema.table().getItem(new GetItemSpec()
+                .withPrimaryKey(identifierToUserIdSchema.primaryKey(Map.of(
+                        "projectId", user.getProjectId(),
+                        "type", IdentifierType.GUID.getType(),
+                        "identifierHash", toIdentifierHash(IdentifierType.GUID, guid))))
+                .withConsistentRead(true)));
+        if (identifierUser == null || !user.getUserId().equals(identifierUser.getUserId())) {
+            return false;
+        }
+        if (identifierUser.getAttachedWithoutLogin() != Boolean.TRUE) {
+            return true;
+        }
+        if (!canLink) {
+            deleteDanglingIdentifier(identifierUser);
+            return false;
+        }
+        try {
+            identifierToUserIdSchema.table().updateItem(new UpdateItemSpec()
+                    .withPrimaryKey(identifierToUserIdSchema.primaryKey(identifierUser))
+                    .withConditionExpression("#userId = :userId")
+                    .withUpdateExpression("REMOVE #attachedWithoutLogin")
+                    .withNameMap(Map.of(
+                            "#userId", "userId",
+                            "#attachedWithoutLogin", "attachedWithoutLogin"))
+                    .withValueMap(Map.of(":userId", identifierUser.getUserId())));
+        } catch (ConditionalCheckFailedException ex) {
+            return false;
+        }
+        return true;
     }
 
     private static boolean isGuidReplacedByImport(UserModel user, String guid) {
@@ -1928,7 +1980,8 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             transactionsBuilder.add(new TransactWriteItem().withPut(new Put()
                     .withTableName(identifierToUserIdSchema.tableName())
                     .withItem(identifierToUserIdSchema.toAttrMap(toIdentifierUser(
-                            IdentifierType.GUID, guid, user.getProjectId(), user.getUserId())))
+                            IdentifierType.GUID, guid, user.getProjectId(), user.getUserId()).toBuilder()
+                            .attachedWithoutLogin(signInAccessReset.isEmpty() ? true : null).build()))
                     .withConditionExpression("attribute_not_exists(#partitionKey)")
                     .withExpressionAttributeNames(Map.of(
                             "#partitionKey", identifierToUserIdSchema.partitionKeyName()))));
@@ -2092,15 +2145,10 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
 
     @Override
     public Optional<UserModel> revokeUnprovenAccess(UserModel user) {
-        if (user.hasProvenEmail()) {
+        // With single sign-on an unset flag means unknown
+        if (user.hasProvenEmail() || (user.hasSingleSignOn() && user.getEmailVerified() != Boolean.FALSE)) {
             return Optional.empty();
         }
-        UserModel moderator = user.toBuilder().isMod(true).build();
-        // Unless known to be unverified, the project vouches for the email of its own users
-        if (user.hasSingleSignOn() && user.getEmailVerified() != Boolean.FALSE && isIdentityKept(moderator)) {
-            return Optional.empty();
-        }
-        List<TransactWriteItem> revokeIdentity = revokeUnprovenIdentity(moderator, Optional.empty());
         Map<String, String> nameMap = Maps.newHashMap(Map.of(
                 "#partitionKey", userSchema.partitionKeyName(),
                 "#ssoGuid", "ssoGuid"));
@@ -2109,27 +2157,18 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
         List<String> removeUpdates = Lists.newArrayList();
         // Tokens are issued in whole seconds, the one sent to invite the moderator must be valid
         resetUnprovenAccess(Instant.now().truncatedTo(ChronoUnit.SECONDS), nameMap, valMap, setUpdates, removeUpdates);
-        if (!revokeIdentity.isEmpty()) {
-            removeUpdates.add("#ssoGuid");
-        }
         String conditionExpression = "attribute_exists(#partitionKey) AND " + ssoGuidUnchangedCondition(user, valMap)
                 + " AND " + unchangedCondition("email", user.getEmail(), nameMap, valMap);
         try {
-            dynamo.transactWriteItems(new TransactWriteItemsRequest().withTransactItems(ImmutableList.<TransactWriteItem>builder()
-                    .add(new TransactWriteItem().withUpdate(new Update()
-                            .withTableName(userSchema.tableName())
-                            .withKey(ItemUtils.toAttributeValueMap(userSchema.primaryKey(user)))
-                            .withConditionExpression(conditionExpression)
-                            .withUpdateExpression("SET " + String.join(", ", setUpdates) + " REMOVE " + String.join(", ", removeUpdates))
-                            .withExpressionAttributeNames(nameMap)
-                            .withExpressionAttributeValues(valMap)))
-                    .addAll(revokeIdentity)
-                    .build()));
-        } catch (TransactionCanceledException ex) {
-            if (ex.getCancellationReasons().stream().map(CancellationReason::getCode).anyMatch("ConditionalCheckFailed"::equals)) {
-                throw new ApiException(Response.Status.CONFLICT, "User was changed at the same time, please try again.", ex);
-            }
-            throw ex;
+            dynamo.updateItem(new UpdateItemRequest()
+                    .withTableName(userSchema.tableName())
+                    .withKey(ItemUtils.toAttributeValueMap(userSchema.primaryKey(user)))
+                    .withConditionExpression(conditionExpression)
+                    .withUpdateExpression("SET " + String.join(", ", setUpdates) + " REMOVE " + String.join(", ", removeUpdates))
+                    .withExpressionAttributeNames(nameMap)
+                    .withExpressionAttributeValues(valMap));
+        } catch (ConditionalCheckFailedException ex) {
+            throw new ApiException(Response.Status.CONFLICT, "User was changed at the same time, please try again.", ex);
         }
         releasePushIdentifiers(user);
         revokeSessions(user.getProjectId(), user.getUserId(), Optional.empty());
@@ -2508,7 +2547,8 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                 toIdentifierHash(type, identifier),
                 projectId,
                 userId,
-                type == IdentifierType.GUID ? digestIdentifier(identifier) : null);
+                type == IdentifierType.GUID ? digestIdentifier(identifier) : null,
+                null);
     }
 
     private ImmutableMap<IdentifierType, String> getUserIdentifiers(UserModel user) {

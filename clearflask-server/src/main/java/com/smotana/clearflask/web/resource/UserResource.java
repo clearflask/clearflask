@@ -862,11 +862,16 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             UserModel userWithBalance = userStore.updateUserBalance(projectId, userId, userUpdateAdmin.getTransactionCreate().getAmount(), Optional.empty()).getUser();
             notificationService.onCreditChanged(project.getVersionedConfigAdmin().getConfig(), userWithBalance, transaction);
         }
-        // The admin means the owner of the email, who may not be the one that signed up with it
-        boolean isAccessRevoked = userUpdateAdmin.getIsMod() == Boolean.TRUE
-                && user.getIsMod() != Boolean.TRUE
-                && !(Strings.isNullOrEmpty(user.getEmail()) && Strings.isNullOrEmpty(userUpdateAdmin.getEmail()))
-                && userStore.revokeUnprovenAccess(user).isPresent();
+        boolean isAccessRevoked = false;
+        if (userUpdateAdmin.getIsMod() == Boolean.TRUE && user.getIsMod() != Boolean.TRUE) {
+            // What was proven about the previous email says nothing about the new one
+            UserModel userToAppoint = isEmailChanged(user, userUpdateAdmin.getEmail())
+                    ? userStore.updateUser(projectId, userId, UserUpdateAdmin.builder().email(userUpdateAdmin.getEmail()).build()).getUser()
+                    : user;
+            // The admin means the owner of the email, who may not be the one that signed up with it
+            isAccessRevoked = !Strings.isNullOrEmpty(userToAppoint.getEmail())
+                    && userStore.revokeUnprovenAccess(userToAppoint).isPresent();
+        }
         UserModel userUpdated = userStore.updateUser(
                 projectId,
                 userId,

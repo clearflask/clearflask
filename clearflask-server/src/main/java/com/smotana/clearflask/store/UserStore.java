@@ -131,7 +131,8 @@ public interface UserStore {
 
     /**
      * Call before making an existing user a moderator. The admin only sees an email, so if neither the user nor the
-     * project's SSO ever proved to own it, whoever created the user loses access as in {@link #confirmEmail}. The email
+     * project's SSO ever proved to own it, existing access is lost as in {@link #confirmEmail}, except for the SSO or
+     * OAuth identity: not every provider tells whether an email is verified, so it could not be linked again. The email
      * remains unproven.
      *
      * @return User if access was revoked, empty if there was no need to.
@@ -571,6 +572,12 @@ public interface UserStore {
          * where the user itself has the value to compare with, and for guids stored before this was tracked.
          */
         String identifierDigest;
+
+        /**
+         * True for a guid attached to an existing user by an import or credit income. Whether its holder may use that
+         * user is decided when they first sign in.
+         */
+        Boolean attachedWithoutLogin;
     }
 
     @Value

@@ -702,6 +702,34 @@ public class UserEmailLinkTest extends AbstractTest {
     }
 
     @Test(timeout = 20_000L)
+    public void guidAttachedWithoutLoginIsNoWayAroundLinkingRules() {
+        UserModel member = createUser("member", EMAIL, null, null);
+        for (String guid : new String[]{"unverified", "changed", "none", "verified"}) {
+            assertEquals(member.getUserId(), store.createOrGet(projectId, guid, Optional.of(EMAIL), Optional.empty(), false).getUserId());
+        }
+        store.confirmEmail(member, EMAIL);
+        assertEquals(Optional.empty(), sso("unverified", EMAIL, false));
+        // The claim is about another email
+        assertNotEquals(member.getUserId(), sso("changed", "other@example.com", true).get().getUserId());
+
+        // Another identity in use does not make up for it
+        assertEquals(member.getUserId(), sso("verified", EMAIL, true).get().getUserId());
+        store.updateUser(projectId, member.getUserId(), UserUpdateAdmin.builder().isMod(true).build());
+        assertEquals(Optional.empty(), sso("none", EMAIL, null));
+        assertEquals(Optional.empty(), sso("unverified", EMAIL, false));
+        // Once used it is enough
+        assertEquals(member.getUserId(), sso("verified", EMAIL, false).get().getUserId());
+        assertEquals("verified", reload(member).getSsoGuid());
+    }
+
+    @Test(timeout = 20_000L)
+    public void invitationOfNewModeratorSurvivesPasswordSetAlong() {
+        UserModel user = createUser(false);
+        store.updateUser(projectId, user.getUserId(), UserUpdateAdmin.builder().isMod(true).password("hash").build());
+        assertTrue(store.verifyToken(store.createToken(projectId, user.getUserId(), Duration.ofDays(1))).isPresent());
+    }
+
+    @Test(timeout = 20_000L)
     public void collidingGuidIsDifferentUser() {
         String guid = "alice@victim-corp.com";
         String colliding = "hhudsqiii6i2ms3gxhR'IjPY6Kyz9tkp@attacker.io";
@@ -776,7 +804,7 @@ public class UserEmailLinkTest extends AbstractTest {
     public void leftoverEmailOfAnotherUserIsIgnoredAndReleased() {
         TableSchema<UserStore.IdentifierUser> identifierSchema = singleTable.parseTableSchema(UserStore.IdentifierUser.class);
         UserModel attacker = createUser("attacker", "attacker@example.com", null, true);
-        identifierSchema.table().putItem(identifierSchema.toItem(new UserStore.IdentifierUser("e", EMAIL, projectId, attacker.getUserId(), null)));
+        identifierSchema.table().putItem(identifierSchema.toItem(new UserStore.IdentifierUser("e", EMAIL, projectId, attacker.getUserId(), null, null)));
 
         UserModel teammate = accountLogin("account", EMAIL, true);
         assertNotEquals(attacker.getUserId(), teammate.getUserId());
@@ -838,10 +866,14 @@ public class UserEmailLinkTest extends AbstractTest {
         store.confirmEmail(revoked, EMAIL);
         assertEquals(Optional.empty(), store.revokeUnprovenAccess(reload(user)));
 
-        // Provider does not vouch for the email, the project's own SSO does
-        UserModel oauthUser = oauth("graph.facebook.com", "attacker", "oauth@example.com", false);
-        assertNull(store.revokeUnprovenAccess(oauthUser).get().getSsoGuid());
-        assertIdentityRevoked("oauth:graph.facebook.com:attacker");
+        // A provider that never tells whether the email is verified could not be linked again
+        UserModel oauthUser = oauth("graph.microsoft.com", "member", "oauth@example.com", false);
+        UserSession oauthSession = createSession(oauthUser);
+        store.revokeUnprovenAccess(oauthUser);
+        store.updateUser(projectId, oauthUser.getUserId(), UserUpdateAdmin.builder().isMod(true).build());
+        assertEquals(Optional.empty(), store.getSession(oauthSession.getSessionId()));
+        assertTrue(store.verifyToken(store.createToken(projectId, oauthUser.getUserId(), Duration.ofDays(1))).isPresent());
+        assertEquals(oauthUser.getUserId(), oauth("graph.microsoft.com", "member", "oauth@example.com", false).getUserId());
         assertEquals(Optional.empty(), store.revokeUnprovenAccess(sso("guid", "sso@example.com", null).get()));
     }
 

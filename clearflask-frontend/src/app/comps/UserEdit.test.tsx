@@ -106,6 +106,7 @@ test('admin is told that the email of a future moderator is not verified', async
     other = user;
     await render('other');
     expect(container.textContent!.includes('Email is not verified')).toBe(isShown);
+    expect(container.textContent!.includes('removes their password')).toBe(isShown && !(user as any).isExternal);
     ReactDOM.unmountComponentAtNode(container);
   }
 });

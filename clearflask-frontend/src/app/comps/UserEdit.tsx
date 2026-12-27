@@ -570,7 +570,9 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
                     {isAdminLoggedIn && !user.isMod && !!user.email && (this.state.userAdmin?.isExternal
                       ? this.state.userAdmin.emailVerified === false : !this.state.userAdmin?.emailVerified) && (
                       <FormHelperText>
-                        Email is not verified. Making this user a moderator signs them out, removes their password and emails them an invitation.
+                        {this.state.userAdmin?.isExternal
+                          ? 'Email is not verified. Making this user a moderator signs them out and emails them an invitation. They can still sign in through the same provider, so make sure you know who this is.'
+                          : 'Email is not verified. Making this user a moderator signs them out, removes their password and emails them an invitation. If it does not arrive, set a new password for them.'}
                       </FormHelperText>
                     )}
                   </Grid>

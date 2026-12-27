@@ -21,6 +21,7 @@ import com.smotana.clearflask.web.security.Sanitizer;
 import org.junit.Test;
 import org.mockito.InOrder;
 
+import javax.ws.rs.core.Response;
 import java.lang.reflect.Field;
 import java.util.List;
 import java.util.Optional;
@@ -136,7 +137,7 @@ public class AccountDeletionTest {
         when(project.isAdmin("owner")).thenReturn(true);
         when(project.getModel().getAccountId()).thenReturn("owner");
         when(project.getModel().getAdminsAccountIds()).thenReturn(ImmutableSet.of());
-        when(projectStore.getProject("shared", true)).thenReturn(Optional.of(project));
+        when(projectStore.getProject(eq("shared"), anyBoolean())).thenReturn(Optional.of(project));
         when(projectStore.getInvitations("shared")).thenReturn(ImmutableList.of(), ImmutableList.of(invitation("id", "bob@x.com", null, "owner")));
         when(projectStore.createInvitation(any(), any(), any(), any())).thenReturn(invitation("id", "bob@x.com", null, "owner"));
         inject(resource, "projectStore", projectStore);
@@ -151,6 +152,13 @@ public class AccountDeletionTest {
 
         verify(projectStore).createInvitation("shared", "bob@x.com", "Owner", "owner");
         verify(projectStore).createInvitation("shared", "Bob@x.com", "Owner", "owner");
+
+        // Removed just now, the cache still lists them
+        ProjectStore.Project projectCurrent = mock(ProjectStore.Project.class);
+        when(projectStore.getProject("shared", false)).thenReturn(Optional.of(projectCurrent));
+        assertEquals(Response.Status.FORBIDDEN, assertThrows(ApiException.class, () ->
+                resource.projectAdminsInviteAdmin("shared", "second@x.com")).getStatus());
+        verify(projectStore, times(2)).createInvitation(any(), any(), any(), any());
         verify(plans, times(1)).verifyTeammateInviteMeetsPlanRestrictions(any(), any(), eq(true));
     }
 

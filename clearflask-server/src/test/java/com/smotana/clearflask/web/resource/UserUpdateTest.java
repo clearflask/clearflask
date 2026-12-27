@@ -252,6 +252,21 @@ public class UserUpdateTest {
     }
 
     @Test
+    public void appointingModeratorUnderNewEmailRevokesAfterEmailChange() {
+        loginAs(Role.PROJECT_ADMIN);
+        UserModel changed = userStore.getUser(PROJECT_ID, "other").get().toBuilder().email("new@example.com").build();
+        when(userStore.updateUser(anyString(), anyString(), any(UserUpdateAdmin.class)))
+                .thenReturn(new UserStore.UserAndIndexingFuture(changed, Futures.immediateFuture(null)));
+        when(userStore.revokeUnprovenAccess(changed)).thenReturn(Optional.of(changed));
+        resource.userUpdateAdmin(PROJECT_ID, "other", UserUpdateAdmin.builder().isMod(true).email("new@example.com").password("pw").build());
+        InOrder order = inOrder(userStore, notificationService);
+        order.verify(userStore).updateUser(PROJECT_ID, "other", UserUpdateAdmin.builder().email("new@example.com").build());
+        order.verify(userStore).revokeUnprovenAccess(changed);
+        order.verify(userStore).updateUser(eq(PROJECT_ID), eq("other"), argThat((UserUpdateAdmin u) -> u.getIsMod() == Boolean.TRUE && u.getPassword() != null));
+        order.verify(notificationService).onModInvite(any(), eq(changed));
+    }
+
+    @Test
     public void moderatorCannotDeleteOtherModeratorsOrTeammates() {
         loginAs(Role.PROJECT_MODERATOR);
         UserModel other = userStore.getUser(PROJECT_ID, "other").get();

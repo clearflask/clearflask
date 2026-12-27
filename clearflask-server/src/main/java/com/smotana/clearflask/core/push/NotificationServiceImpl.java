@@ -578,7 +578,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
 
             // Tokens issued by the user store stop working once the email is changed, which is what this one recovers from
             Optional<String> authTokenOpt = canRecover
-                    ? Optional.of(EmailChangeRecovery.createAuthToken(tokenVerifyStore, user.getProjectId(), user.getUserId(), newEmailVerified, config.autoLoginExpiry()))
+                    ? Optional.of(EmailChangeRecovery.createAuthToken(tokenVerifyStore, user.getProjectId(), user.getUserId(), user.getIsMod() == Boolean.TRUE, newEmailVerified, config.autoLoginExpiry()))
                     : Optional.empty();
 
             try {
