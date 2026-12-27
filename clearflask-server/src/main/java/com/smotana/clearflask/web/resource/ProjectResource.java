@@ -52,6 +52,7 @@ import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.security.AuthCookie;
 import com.smotana.clearflask.web.security.AuthenticationFilter;
+import com.smotana.clearflask.web.security.CookieHeader;
 import com.smotana.clearflask.web.security.ProjectAccess;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext.ExtendedPrincipal;
 import com.smotana.clearflask.web.security.Role;
@@ -69,6 +70,7 @@ import javax.inject.Inject;
 import javax.inject.Singleton;
 import javax.ws.rs.Path;
 import javax.ws.rs.core.Context;
+import javax.ws.rs.core.Cookie;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.Response;
 import javax.ws.rs.core.StreamingOutput;
@@ -282,18 +284,20 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                             .map(c -> c.getVersionedConfigAdmin().getConfig().getProjectId()).collect(ImmutableSet.toImmutableSet())));
         }
 
+        ImmutableMap<String, Cookie> cookies = CookieHeader.parse(headers.getRequestHeader(HttpHeaders.COOKIE));
         ImmutableMap<String, ConfigAndBindAllResultByProjectId> byProjectId = projects.stream().collect(ImmutableMap.toImmutableMap(
                 Project::getProjectId,
                 project -> new ConfigAndBindAllResultByProjectId(
                         project.getVersionedConfigAdmin(),
-                        AuthenticationFilter.authenticateUserCookie(userStore, authCookie, headers.getCookies(), project.getProjectId())
+                        AuthenticationFilter.authenticateUserCookie(userStore, authCookie, cookies, project.getProjectId())
                                 .map(UserStore.UserSession::getUserId)
                                 .flatMap(userId -> userStore.getUser(project.getProjectId(), userId))
                                 .filter(user -> ProjectAccess.isAdmitted(project, user))
                                 .orElseGet(() -> {
                                     UserModel user = userStore.accountCreateOrGet(project.getProjectId(), account);
                                     UserStore.UserSession session = userStore.createSession(user,
-                                            Instant.now().plus(configUserResource.sessionExpiry()).getEpochSecond());
+                                            Instant.now().plus(configUserResource.sessionExpiry()).getEpochSecond(),
+                                            authCookie.isHostCookie(USER_AUTH_COOKIE_NAME_PREFIX + project.getProjectId()));
                                     authCookie.setAuthCookie(request, response, USER_AUTH_COOKIE_NAME_PREFIX + project.getProjectId(), session.getSessionId(), session.getTtlInEpochSec());
                                     return user;
                                 })
@@ -557,7 +561,8 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         UserModel accountUser = userStore.accountCreateOrGet(projectId, account);
         UserStore.UserSession session = userStore.createSession(
                 accountUser,
-                Instant.now().plus(configUserResource.sessionExpiry()).getEpochSecond());
+                Instant.now().plus(configUserResource.sessionExpiry()).getEpochSecond(),
+                authCookie.isHostCookie(USER_AUTH_COOKIE_NAME_PREFIX + projectId));
         authCookie.setAuthCookie(request, response, USER_AUTH_COOKIE_NAME_PREFIX + projectId, session.getSessionId(), session.getTtlInEpochSec());
 
         return new NewProjectResult(

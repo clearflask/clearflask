@@ -52,7 +52,7 @@ public class UserSessionResourceTest {
         verify(userStore, never()).claimVerifiedEmail(any(), any(), any());
 
         assertEquals(Boolean.TRUE, resource.userLogin("project", UserLogin.builder().email(EMAIL).token("123456").build()).getEmailVerified());
-        verify(userStore).createSession(any(), anyLong());
+        verify(userStore).createSession(any(), anyLong(), anyBoolean());
     }
 
     @Test
@@ -87,7 +87,7 @@ public class UserSessionResourceTest {
     private void assertUnauthorized(UserResource resource, UserLogin login) {
         ApiException ex = assertThrows(ApiException.class, () -> resource.userLogin("project", login));
         assertEquals(Response.Status.UNAUTHORIZED, ex.getStatus());
-        verify(userStore, never()).createSession(any(), anyLong());
+        verify(userStore, never()).createSession(any(), anyLong(), anyBoolean());
     }
 
     private UserResource userResource(String allowedDomain) throws Exception {
@@ -100,7 +100,7 @@ public class UserSessionResourceTest {
         when(project.getIntercomEmailToIdentityFun()).thenReturn(email -> null);
         when(projectStore.getProject("project", true)).thenReturn(Optional.of(project));
         when(userStore.getUserByIdentifier("project", UserStore.IdentifierType.EMAIL, EMAIL)).thenReturn(Optional.of(user));
-        when(userStore.createSession(any(), anyLong())).thenReturn(new UserSession("hsession", "project", "user", 1L, null));
+        when(userStore.createSession(any(), anyLong(), anyBoolean())).thenReturn(new UserSession("hsession", "project", "user", 1L, null));
         PasswordUtil passwordUtil = mock(PasswordUtil.class);
         when(passwordUtil.verify(any(), any(), any(), any())).thenReturn(true);
         TokenVerifyStore tokenVerifyStore = mock(TokenVerifyStore.class);

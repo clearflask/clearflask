@@ -31,7 +31,9 @@ import org.junit.Test;
 
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
@@ -111,7 +113,7 @@ public class UserEmailLinkTest extends AbstractTest {
         UserModel existing = createUser(false);
         store.updateUser(projectId, existing.getUserId(), UserUpdate.builder().password("attacker").email("renamed@example.com").build());
         store.updateUser(projectId, existing.getUserId(), UserUpdate.builder().email(EMAIL).build());
-        String sessionId = store.createSession(existing, Instant.now().plusSeconds(3600).getEpochSecond()).getSessionId();
+        String sessionId = store.createSession(existing, Instant.now().plusSeconds(3600).getEpochSecond(), true).getSessionId();
 
         UserModel claimed = store.claimVerifiedEmail(projectId, existing.getUserId(), EMAIL);
 
@@ -125,20 +127,87 @@ public class UserEmailLinkTest extends AbstractTest {
         assertThrows(RuntimeException.class, () -> store.claimVerifiedEmail(projectId, existing.getUserId(), "other@example.com"));
     }
 
+    @Test(timeout = 20_000L)
+    public void linkingEvictsWhoeverUsedTheAccountBefore() {
+        for (String method : new String[]{"sso", "account", "claim"}) {
+            String email = method + "@example.com";
+            UserModel existing = store.createUser(createUserModel(false, method + "-before@example.com").toBuilder()
+                    .password("attacker").browserPushToken("push-" + method).build()).getUser();
+            store.updateUser(projectId, existing.getUserId(), UserUpdate.builder().email(email).build());
+            String sessionId = store.createSession(existing, Instant.now().plusSeconds(3600).getEpochSecond(), true).getSessionId();
+            String token = store.createToken(projectId, existing.getUserId(), Duration.ofDays(1));
+            String recoveryToken = store.createToken(projectId, existing.getUserId(), Duration.ofDays(1), false);
+            assertTrue(store.verifyToken(recoveryToken).isPresent());
+
+            UserModel linked;
+            if ("sso".equals(method)) {
+                // Issued long before linking
+                linked = sso("guid-sso", email, null, Instant.now().minusSeconds(3600)).get();
+                // Same page binding once more
+                assertTrue(sso("guid-sso", email, null, Instant.now().minusSeconds(60)).isPresent());
+                assertEquals(Optional.empty(), sso("guid-sso", email, null, Instant.now().minusSeconds(3600)));
+            } else if ("account".equals(method)) {
+                linked = store.createOrGet(projectId, "guid-account", Optional.of(email), Optional.empty(), true);
+            } else {
+                linked = store.claimVerifiedEmail(projectId, existing.getUserId(), email);
+            }
+
+            assertEquals(existing.getUserId(), linked.getUserId());
+            assertNull(linked.getPassword());
+            assertNull(linked.getBrowserPushToken());
+            assertEquals(linked, store.getUser(projectId, existing.getUserId()).get());
+            assertEquals(Optional.empty(), store.getSession(sessionId));
+            assertEquals(Optional.empty(), store.verifyToken(token));
+            assertEquals(Optional.empty(), store.verifyToken(recoveryToken));
+            assertEquals(Optional.empty(), store.getUserByIdentifier(projectId, UserStore.IdentifierType.BROWSER_PUSH, "push-" + method));
+
+            // Signing in again does not evict anyone
+            String sessionIdNew = store.createSession(linked, Instant.now().plusSeconds(3600).getEpochSecond(), true).getSessionId();
+            if (linked.getSsoGuid() != null) {
+                store.createOrGet(projectId, linked.getSsoGuid(), Optional.of(email), Optional.empty(), false);
+            }
+            assertTrue(store.getSession(sessionIdNew).isPresent());
+        }
+    }
+
+    @Test(timeout = 20_000L)
+    public void previousEmailCanStillRecoverAfterSeveralChanges() {
+        UserModel existing = createUser(false);
+        store.updateUser(projectId, existing.getUserId(), UserUpdate.builder().email("one@example.com").build());
+        String recoveryToken = store.createToken(projectId, existing.getUserId(), Duration.ofDays(1), false);
+        store.updateUser(projectId, existing.getUserId(), UserUpdate.builder().email("two@example.com").build());
+        assertTrue(store.verifyToken(recoveryToken).isPresent());
+    }
+
+    @Test
+    public void sessionIsMarkedOnlyForHostCookies() {
+        assertTrue(store.genUserSessionId(true).startsWith(UserStore.HOST_COOKIE_SESSION_ID_PREFIX));
+        assertTrue(store.genUserSessionId(false).matches("[a-f0-9]{32}"));
+    }
+
     private UserModel createUser(boolean isMod) {
-        return store.createUser(new UserModel(
-                projectId, IdUtil.randomId(), null, isMod ? true : null, "victim", EMAIL,
+        return store.createUser(createUserModel(isMod, EMAIL)).getUser();
+    }
+
+    private UserModel createUserModel(boolean isMod, String email) {
+        return new UserModel(
+                projectId, IdUtil.randomId(), null, isMod ? true : null, "victim", email,
                 null, null, null, null, true, 0, null, null, null, Instant.now(),
-                null, null, null, null, null, null, null, ImmutableSet.of())).getUser();
+                null, null, null, null, null, null, null, ImmutableSet.of());
     }
 
     private Optional<UserModel> sso(String guid, String email, Object emailVerified) {
+        return sso(guid, email, emailVerified, null);
+    }
+
+    private Optional<UserModel> sso(String guid, String email, Object emailVerified, Instant issuedAt) {
         Map<String, Object> claims = new HashMap<>(Map.of("guid", guid, "email", email, "name", "someone"));
         if (emailVerified != null) {
             claims.put("email_verified", emailVerified);
         }
         return store.ssoCreateOrGet(projectId, SECRET, Jwts.builder()
                 .setClaims(claims)
+                .setIssuedAt(issuedAt == null ? null : Date.from(issuedAt))
                 .signWith(new SecretKeySpec(SECRET.getBytes(StandardCharsets.UTF_8), "HmacSHA256"), SignatureAlgorithm.HS256)
                 .compact());
     }

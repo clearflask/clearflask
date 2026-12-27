@@ -18,7 +18,6 @@ import org.mockito.ArgumentCaptor;
 
 import javax.servlet.http.HttpServletRequest;
 import javax.ws.rs.container.ContainerRequestContext;
-import javax.ws.rs.core.Cookie;
 import javax.ws.rs.core.MultivaluedHashMap;
 import javax.ws.rs.core.Response;
 import javax.ws.rs.core.SecurityContext;
@@ -28,6 +27,7 @@ import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.stream.Collectors;
 
 import static org.junit.Assert.assertEquals;
 import static org.mockito.ArgumentMatchers.*;
@@ -44,7 +44,7 @@ public class AuthenticationFilterTest {
     private final AccountStore accountStore = mock(AccountStore.class);
     private final ProjectStore projectStore = mock(ProjectStore.class);
     private final UserStore userStore = mock(UserStore.class);
-    private final Map<String, Cookie> cookies = new HashMap<>();
+    private final Map<String, String> cookies = new HashMap<>();
     private final Map<String, String> headers = new HashMap<>();
     private boolean secure = true;
 
@@ -181,8 +181,23 @@ public class AuthenticationFilterTest {
         }
     }
 
+    @Test
+    public void cookieCannotBeSmuggledInsideAnother() throws Exception {
+        String planted = UserStore.HOST_COOKIE_SESSION_ID_PREFIX + "22222222222222222222222222222222";
+        session(planted, "project");
+        UserSession session = session(SESSION, "project");
+        when(accountStore.getSession(any())).thenReturn(Optional.empty());
+
+        cookie("x", "a,__Host-" + USER_COOKIE + "=" + planted + ",__Host-" + ACCOUNT_COOKIE + "=" + LEGACY_SESSION);
+        assertEquals(Optional.empty(), userSession("projectId", "project"));
+        verify(accountStore, never()).getSession(any());
+
+        cookie("__Host-" + USER_COOKIE, SESSION);
+        assertEquals(Optional.of(session), userSession("projectId", "project"));
+    }
+
     private void cookie(String name, String value) {
-        cookies.put(name, new Cookie(name, value));
+        cookies.put(name, value);
     }
 
     private UserSession session(String sessionId, String projectId) {
@@ -225,7 +240,11 @@ public class AuthenticationFilterTest {
         when(uri.getPath()).thenReturn("v1/any");
         when(request.getUriInfo()).thenReturn(uri);
         when(request.getMethod()).thenReturn(method);
-        when(request.getCookies()).thenReturn(cookies);
+        MultivaluedHashMap<String, String> requestHeaders = new MultivaluedHashMap<>();
+        requestHeaders.putSingle("Cookie", cookies.entrySet().stream()
+                .map(cookie -> cookie.getKey() + "=" + cookie.getValue())
+                .collect(Collectors.joining("; ")));
+        when(request.getHeaders()).thenReturn(requestHeaders);
         when(request.getHeaderString(anyString())).thenAnswer(call -> headers.get(call.<String>getArgument(0)));
         return request;
     }

@@ -34,7 +34,11 @@ import static com.smotana.clearflask.web.resource.UserResource.USER_AUTH_COOKIE_
 @Singleton
 public class UserBindUtil {
 
-    private static final Duration SESSION_MIGRATION_GRACE = Duration.ofMinutes(5);
+    /**
+     * The browser may never receive the new cookie and guests have no other way back to their user, so the old session
+     * has to outlive their next visit.
+     */
+    private static final Duration SESSION_MIGRATION_GRACE = Duration.ofDays(30);
 
     @Inject
     private UserResource.Config configUserResource;
@@ -74,13 +78,14 @@ public class UserBindUtil {
         String cookieName = USER_AUTH_COOKIE_NAME_PREFIX + projectId;
         if (userOpt.isPresent()
                 && !userSessionOpt.get().getSessionId().startsWith(UserStore.HOST_COOKIE_SESSION_ID_PREFIX)
-                && !cookieName.equals(authCookie.wireName(cookieName))) {
-            // Session predates the __Host- user cookies, move the user over to one that is only accepted from such cookie.
-            // Leave the old session for a moment, other tabs may be binding with it right now.
+                && authCookie.isHostCookie(cookieName)) {
+            // Session was issued for a cookie without the __Host- prefix, move the user over to one that is only accepted
+            // from a prefixed cookie.
             UserSession sessionOld = userSessionOpt.get();
             userSessionOpt = Optional.of(userStore.createSession(
                     userOpt.get(),
-                    Instant.now().plus(configUserResource.sessionExpiry()).getEpochSecond()));
+                    Instant.now().plus(configUserResource.sessionExpiry()).getEpochSecond(),
+                    true));
             authCookie.setAuthCookie(request, response, cookieName, userSessionOpt.get().getSessionId(), userSessionOpt.get().getTtlInEpochSec());
             userStore.refreshSession(sessionOld, Math.min(
                     sessionOld.getTtlInEpochSec(),
@@ -200,7 +205,8 @@ public class UserBindUtil {
         if (createSession && userOpt.isPresent()) {
             UserSession session = userStore.createSession(
                     userOpt.get(),
-                    Instant.now().plus(configUserResource.sessionExpiry()).getEpochSecond());
+                    Instant.now().plus(configUserResource.sessionExpiry()).getEpochSecond(),
+                    authCookie.isHostCookie(cookieName));
             authCookie.setAuthCookie(request, response, USER_AUTH_COOKIE_NAME_PREFIX + projectId, session.getSessionId(), session.getTtlInEpochSec());
         }
 

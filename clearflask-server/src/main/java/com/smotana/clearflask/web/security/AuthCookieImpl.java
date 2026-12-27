@@ -131,7 +131,7 @@ public class AuthCookieImpl implements AuthCookie {
                 .build()
                 .addToResponse(response);
         // User cookies were also issued host-only under their plain name
-        if (isUserCookie(cookieName) && !cookieName.equals(wireName(cookieName))) {
+        if (isUserCookie(cookieName) && isHostCookie(cookieName)) {
             RealCookie.builder()
                     .name(cookieName)
                     .value("")

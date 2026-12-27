@@ -81,7 +81,7 @@ public class ProjectAccess {
                 ? Admission.EMAIL_UNVERIFIED : Admission.ADMITTED;
     }
 
-    /** Whether a config change makes the project private or narrows who may sign in to a private project by email. */
+    /** Whether a config change makes the project private or narrows who may sign in to a private project. */
     public static boolean isRestricted(ConfigAdmin configOld, ConfigAdmin configNew) {
         if (!isPrivate(configNew)) {
             return false;
@@ -89,8 +89,15 @@ public class ProjectAccess {
         if (!isPrivate(configOld)) {
             return true;
         }
-        EmailSignup emailOld = configOld.getUsers().getOnboarding().getNotificationMethods().getEmail();
-        EmailSignup emailNew = configNew.getUsers().getOnboarding().getNotificationMethods().getEmail();
+        NotificationMethods methodsOld = configOld.getUsers().getOnboarding().getNotificationMethods();
+        NotificationMethods methodsNew = configNew.getUsers().getOnboarding().getNotificationMethods();
+        // Guests and push users may have added an email since, which makes them look like email users
+        if ((methodsOld.getAnonymous() != null && methodsNew.getAnonymous() == null)
+                || (methodsOld.getBrowserPush() == Boolean.TRUE && methodsNew.getBrowserPush() != Boolean.TRUE)) {
+            return true;
+        }
+        EmailSignup emailOld = methodsOld.getEmail();
+        EmailSignup emailNew = methodsNew.getEmail();
         if (emailOld == null) {
             return false;
         }

@@ -20,4 +20,9 @@ public interface AuthCookie {
      * portal.
      */
     String wireName(String cookieName);
+
+    /** Whether the cookie is currently sent with the {@code __Host-} prefix. */
+    default boolean isHostCookie(String cookieName) {
+        return !cookieName.equals(wireName(cookieName));
+    }
 }

@@ -16,7 +16,7 @@ import org.junit.Test;
 import java.time.Instant;
 import java.util.List;
 
-import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.*;
 import static org.mockito.Mockito.*;
 
 public class ProjectAccessTest {
@@ -77,6 +77,25 @@ public class ProjectAccessTest {
                 project(VisibilityEnum.PRIVATE, methods, RESTRICTED_AT), user(AFTER).email("a@a.com").build()));
         assertEquals(Admission.ADMITTED, ProjectAccess.check(
                 project(VisibilityEnum.PRIVATE, methods, null), user(BEFORE).email("a@a.com").build()));
+    }
+
+    @Test
+    public void removingAGuestMethodRestrictsPrivateProjects() {
+        NotificationMethods none = methods(null, false, null);
+        NotificationMethods guests = methods(mock(AnonymousSignup.class), false, null);
+        NotificationMethods push = methods(null, true, null);
+        assertTrue(isRestricted(VisibilityEnum.PRIVATE, guests, none));
+        assertTrue(isRestricted(VisibilityEnum.PRIVATE, push, none));
+        assertFalse(isRestricted(VisibilityEnum.PRIVATE, none, guests));
+        assertFalse(isRestricted(VisibilityEnum.PRIVATE, none, push));
+        assertFalse(isRestricted(VisibilityEnum.PRIVATE, guests, guests));
+        assertFalse(isRestricted(VisibilityEnum.PUBLIC, guests, none));
+    }
+
+    private static boolean isRestricted(VisibilityEnum visibility, NotificationMethods before, NotificationMethods after) {
+        return ProjectAccess.isRestricted(
+                project(visibility, before, null).getVersionedConfigAdmin().getConfig(),
+                project(visibility, after, null).getVersionedConfigAdmin().getConfig());
     }
 
     static UserModel.UserModelBuilder user(Instant created) {

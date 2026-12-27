@@ -11,6 +11,10 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.ControllableSleepingStopwatch;
 import com.google.common.util.concurrent.GuavaRateLimiters;
 import com.google.inject.Inject;
+import com.smotana.clearflask.api.model.ConfigAdmin;
+import com.smotana.clearflask.api.model.EmailSignup;
+import com.smotana.clearflask.api.model.NotificationMethods;
+import com.smotana.clearflask.api.model.Onboarding;
 import com.smotana.clearflask.api.model.TransactionType;
 import com.smotana.clearflask.api.model.VersionedConfigAdmin;
 import com.smotana.clearflask.billing.PlanStore;
@@ -52,16 +56,15 @@ import java.security.KeyPairGenerator;
 import java.security.Security;
 import java.time.Instant;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 
 import static com.smotana.clearflask.testutil.HtmlUtil.textToSimpleHtml;
 import static nl.martijndwars.webpush.Utils.ALGORITHM;
 import static nl.martijndwars.webpush.Utils.CURVE;
 import static org.bouncycastle.jce.provider.BouncyCastleProvider.PROVIDER_NAME;
-import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.*;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.*;
 
 @Slf4j
 public class NotificationServiceTest extends AbstractTest {
@@ -79,6 +82,8 @@ public class NotificationServiceTest extends AbstractTest {
     @Inject
     private IdeaStore mockIdeaStore;
     @Inject
+    private ProjectStore mockProjectStore;
+    @Inject
     private PlanStore mockPlanStore;
     @Inject
     private MockNotificationStore mockNotificationStore;
@@ -94,6 +99,7 @@ public class NotificationServiceTest extends AbstractTest {
         bindMock(ContentStore.class);
         bindMock(IdeaStore.class);
         bindMock(PlanStore.class);
+        bindMock(ProjectStore.class);
 
         install(NotificationServiceImpl.module());
         install(EmailTemplates.module());
@@ -254,6 +260,68 @@ public class NotificationServiceTest extends AbstractTest {
         assertFalse(push.getBody(), push.getBody().contains("__"));
         assertNotNull(inApp);
         assertFalse(inApp.getDescription(), inApp.getDescription().contains("__"));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testPrivateProjectOnlyNotifiesUsersWithAccess() throws Exception {
+        String projectId = "myProject";
+        VersionedConfigAdmin versionedConfigAdmin = ModelUtil.createEmptyConfig(projectId);
+        ConfigAdmin config = versionedConfigAdmin.getConfig();
+        NotificationMethods methods = NotificationMethods.builder()
+                .browserPush(false)
+                .oauth(ImmutableList.of())
+                .email(new EmailSignup(EmailSignup.ModeEnum.SIGNUPANDLOGIN, EmailSignup.PasswordEnum.NONE,
+                        EmailSignup.VerificationEnum.NONE, ImmutableList.of("company.com")))
+                .build();
+        config = config.toBuilder().users(config.getUsers().toBuilder().onboarding(config.getUsers().getOnboarding().toBuilder()
+                .visibility(Onboarding.VisibilityEnum.PRIVATE)
+                .notificationMethods(methods).build()).build()).build();
+        ProjectStore.Project project = mock(ProjectStore.Project.class, RETURNS_DEEP_STUBS);
+        when(project.getVersionedConfigAdmin()).thenReturn(new VersionedConfigAdmin(config, "version"));
+        when(project.getModel().getAccessRestrictedAt()).thenReturn(Instant.now());
+        when(mockProjectStore.getProject(projectId, true)).thenReturn(Optional.of(project));
+        IdeaModel idea = MockModelUtil.getRandomIdea().toBuilder().projectId(projectId)
+                .statusId(config.getContent().getCategories().get(0).getWorkflow().getStatuses().get(0).getStatusId())
+                .categoryId(config.getContent().getCategories().get(0).getCategoryId())
+                .fundersCount(0L).votersCount(3L).expressions(ImmutableMap.of())
+                .build();
+        UserModel refused = MockModelUtil.getRandomUser().toBuilder().projectId(projectId).userId("refused")
+                .isMod(null).ssoGuid(null).emailVerified(null).created(Instant.EPOCH)
+                .email("user@other.com").emailNotify(true).browserPushToken("refusedToken").build();
+        UserModel unverified = refused.toBuilder().userId("unverified").email("user@company.com").browserPushToken("unverifiedToken").build();
+        UserModel sso = refused.toBuilder().userId("sso").ssoGuid("guid").email("sso@other.com").browserPushToken("ssoToken").build();
+        ImmutableMap<String, UserModel> users = ImmutableMap.of("refused", refused, "unverified", unverified, "sso", sso);
+        when(mockUserStore.getUsers(any(), any())).thenReturn(users);
+        when(mockUserStore.getUser(any(), any())).thenAnswer(call -> Optional.of(users.get(call.<String>getArgument(1))));
+        when(mockUserStore.createToken(any(), any(), any())).thenReturn("myAuthToken");
+        when(mockVoteStore.voteListByTarget(any(), any(), any())).thenReturn(new VoteStore.ListResponse<>(users.keySet().stream()
+                .map(userId -> VoteModel.builder().userId(userId).projectId(projectId).targetId(idea.getIdeaId()).vote(1).build())
+                .collect(ImmutableList.toImmutableList()), Optional.empty()));
+
+        // Recipients are handled in order, hence by the time the last one arrives the others were too
+        service.onStatusOrResponseChanged(config, idea, true, false, Optional.empty());
+        assertEquals("user@company.com", mockEmailService.sent.take().getToAddress());
+        assertEquals("sso@other.com", mockEmailService.sent.take().getToAddress());
+        assertEquals("sso", mockBrowserPushService.sent.take().getUserId());
+        assertEquals("unverified", mockNotificationStore.sent.take().getUserId());
+        assertEquals("sso", mockNotificationStore.sent.take().getUserId());
+
+        for (String userId : users.keySet()) {
+            service.onCommentReply(config, idea.toBuilder().authorUserId(userId).build(), Optional.empty(),
+                    MockModelUtil.getRandomComment().toBuilder().projectId(projectId).ideaId(idea.getIdeaId()).build(), sso.toBuilder().userId("sender").build());
+        }
+        assertEquals(ImmutableSet.of("unverified", "sso"), ImmutableSet.of(
+                mockNotificationStore.sent.take().getUserId(), mockNotificationStore.sent.take().getUserId()));
+        assertEquals("sso", mockBrowserPushService.sent.take().getUserId());
+        assertEquals(ImmutableSet.of("user@company.com", "sso@other.com"), ImmutableSet.of(
+                mockEmailService.sent.take().getToAddress(), mockEmailService.sent.take().getToAddress()));
+
+        service.onPostCreatedOnBehalfOf(project, idea, refused);
+        service.onPostCreatedOnBehalfOf(project, idea, sso);
+        assertEquals("sso@other.com", mockEmailService.sent.take().getToAddress());
+        assertNull(mockEmailService.sent.poll(200, TimeUnit.MILLISECONDS));
+        assertEquals("sso", mockBrowserPushService.sent.take().getUserId());
+        assertNull(mockBrowserPushService.sent.poll());
     }
 
     @Test(timeout = 10_000L)

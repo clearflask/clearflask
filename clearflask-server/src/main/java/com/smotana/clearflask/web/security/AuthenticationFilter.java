@@ -31,6 +31,7 @@ import javax.ws.rs.container.ContainerRequestContext;
 import javax.ws.rs.container.ContainerRequestFilter;
 import javax.ws.rs.core.Context;
 import javax.ws.rs.core.Cookie;
+import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.ext.Provider;
 import java.io.IOException;
 import java.net.MalformedURLException;
@@ -155,7 +156,7 @@ public class AuthenticationFilter implements ContainerRequestFilter {
         String accountCookieName = authCookie.wireName(AccountResource.ACCOUNT_AUTH_COOKIE_NAME);
         String superAdminCookieName = authCookie.wireName(AccountResource.SUPER_ADMIN_AUTH_COOKIE_NAME);
         String userCookiePrefix = authCookie.wireName(UserResource.USER_AUTH_COOKIE_NAME_PREFIX);
-        return requestContext.getCookies().keySet().stream().anyMatch(name -> name.equals(accountCookieName)
+        return getCookies(requestContext).keySet().stream().anyMatch(name -> name.equals(accountCookieName)
                 || name.equals(superAdminCookieName)
                 || name.startsWith(userCookiePrefix)
                 || name.startsWith(UserResource.USER_AUTH_COOKIE_NAME_PREFIX));
@@ -205,7 +206,7 @@ public class AuthenticationFilter implements ContainerRequestFilter {
                 .or(() -> getPathParameter(requestContext, "slug")
                         .flatMap(slug -> projectStore.getProjectBySlug(slug, true)
                                 .map(Project::getProjectId)))
-                .flatMap(projectId -> authenticateUserCookie(userStore, authCookie, requestContext.getCookies(), projectId))
+                .flatMap(projectId -> authenticateUserCookie(userStore, authCookie, getCookies(requestContext), projectId))
                 .filter(this::isAdmitted);
 
         return ExtendedSecurityContext.create(
@@ -220,7 +221,7 @@ public class AuthenticationFilter implements ContainerRequestFilter {
     }
 
     private Optional<AccountSession> getAccountSessionForCookieName(ContainerRequestContext requestContext, String cookieName) {
-        return Optional.ofNullable(requestContext.getCookies().get(authCookie.wireName(cookieName)))
+        return Optional.ofNullable(getCookies(requestContext).get(authCookie.wireName(cookieName)))
                 .map(Cookie::getValue)
                 .filter(this::isValidSessionId)
                 .flatMap(accountStore::getSession);
@@ -261,8 +262,9 @@ public class AuthenticationFilter implements ContainerRequestFilter {
         String wireName = authCookie.wireName(cookieName);
         Cookie cookie = cookies.get(wireName);
         if (cookie == null && !cookieName.equals(wireName)) {
-            // Keeps users signed in that hold a cookie from before the __Host- prefix, UserBindUtil moves them over.
-            // Sessions issued since then are refused here as the plain name can be planted by a sibling subdomain.
+            // Keeps users signed in that hold a cookie from before the __Host- prefix, or from before secure cookies were
+            // turned on. UserBindUtil moves them over. Sessions issued for a prefixed cookie are refused here as the
+            // plain name can be planted by a sibling subdomain.
             // TODO Remove once sessions from before have all expired, UserResource.Config.sessionExpiry after release
             cookie = cookies.get(cookieName);
             if (cookie != null && Strings.nullToEmpty(cookie.getValue()).startsWith(UserStore.HOST_COOKIE_SESSION_ID_PREFIX)) {
@@ -508,6 +510,10 @@ public class AuthenticationFilter implements ContainerRequestFilter {
             return Optional.empty();
         }
         return Optional.ofNullable(Strings.emptyToNull(params.get(0)));
+    }
+
+    private Map<String, Cookie> getCookies(ContainerRequestContext requestContext) {
+        return CookieHeader.parse(requestContext.getHeaders().get(HttpHeaders.COOKIE));
     }
 
     private Optional<String> getHeaderParameter(ContainerRequestContext requestContext, String name) {

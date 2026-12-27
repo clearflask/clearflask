@@ -13,7 +13,6 @@ import org.mockito.ArgumentCaptor;
 
 import javax.servlet.http.HttpServletRequest;
 import javax.ws.rs.container.ContainerRequestContext;
-import javax.ws.rs.core.Cookie;
 import javax.ws.rs.core.MultivaluedHashMap;
 import javax.ws.rs.core.SecurityContext;
 import javax.ws.rs.core.UriInfo;
@@ -182,7 +181,7 @@ public class SuperAdminSessionFallbackTest {
         final AccountStore accounts = mock(AccountStore.class);
         final ProjectStore projects = mock(ProjectStore.class);
         final AdminEmailVerification verification = mock(AdminEmailVerification.class);
-        final Map<String, Cookie> cookies = new HashMap<>();
+        final Map<String, String> cookies = new HashMap<>();
 
         Fixture() throws Exception {
             HttpServletRequest request = mock(HttpServletRequest.class);
@@ -204,7 +203,7 @@ public class SuperAdminSessionFallbackTest {
 
         void cookie(String name, String sessionId) {
             String wireName = "__Host-" + name;
-            cookies.put(wireName, new Cookie(wireName, sessionId));
+            cookies.put(wireName, sessionId);
         }
 
         void session(String cookieName, String sessionId, String accountId, String email) {
@@ -226,12 +225,20 @@ public class SuperAdminSessionFallbackTest {
             when(projects.getProject(projectId, true)).thenReturn(Optional.of(project));
         }
 
+        MultivaluedHashMap<String, String> headers() {
+            MultivaluedHashMap<String, String> headers = new MultivaluedHashMap<>();
+            headers.putSingle("Cookie", cookies.entrySet().stream()
+                    .map(cookie -> cookie.getKey() + "=" + cookie.getValue())
+                    .collect(java.util.stream.Collectors.joining("; ")));
+            return headers;
+        }
+
         ContainerRequestContext request(String path) {
             ContainerRequestContext request = mock(ContainerRequestContext.class);
             UriInfo uri = mock(UriInfo.class);
             when(uri.getPathParameters()).thenReturn(new MultivaluedHashMap<>());
             when(uri.getPath()).thenReturn(path); when(request.getMethod()).thenReturn("POST");
-            when(request.getUriInfo()).thenReturn(uri); when(request.getCookies()).thenReturn(cookies);
+            when(request.getUriInfo()).thenReturn(uri); when(request.getHeaders()).thenReturn(headers());
             return request;
         }
 
@@ -242,7 +249,7 @@ public class SuperAdminSessionFallbackTest {
             if (projectId != null) path.putSingle("projectId", projectId);
             when(uri.getPathParameters()).thenReturn(path);
             when(request.getUriInfo()).thenReturn(uri);
-            when(request.getCookies()).thenReturn(cookies);
+            when(request.getHeaders()).thenReturn(headers());
             filter.filter(request);
             ArgumentCaptor<SecurityContext> context = ArgumentCaptor.forClass(SecurityContext.class);
             verify(request).setSecurityContext(context.capture());

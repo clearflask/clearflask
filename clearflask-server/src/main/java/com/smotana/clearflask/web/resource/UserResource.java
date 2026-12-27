@@ -319,7 +319,8 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
 
         UserSession session = userStore.createSession(
                 user,
-                Instant.now().plus(config.sessionExpiry()).getEpochSecond());
+                Instant.now().plus(config.sessionExpiry()).getEpochSecond(),
+                authCookie.isHostCookie(USER_AUTH_COOKIE_NAME_PREFIX + projectId));
         authCookie.setAuthCookie(request, response, USER_AUTH_COOKIE_NAME_PREFIX + projectId, session.getSessionId(), session.getTtlInEpochSec());
 
         if (balance > 0L) {
@@ -490,7 +491,8 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
 
         UserSession session = userStore.createSession(
                 user,
-                Instant.now().plus(config.sessionExpiry()).getEpochSecond());
+                Instant.now().plus(config.sessionExpiry()).getEpochSecond(),
+                authCookie.isHostCookie(USER_AUTH_COOKIE_NAME_PREFIX + projectId));
         authCookie.setAuthCookie(request, response, USER_AUTH_COOKIE_NAME_PREFIX + projectId, session.getSessionId(), session.getTtlInEpochSec());
 
         return user.toUserMeWithBalance(project.getIntercomEmailToIdentityFun());
