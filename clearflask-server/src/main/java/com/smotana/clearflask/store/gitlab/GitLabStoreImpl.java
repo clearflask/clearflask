@@ -666,6 +666,11 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
         String action = issueEvent.getObjectAttributes().getAction();
         switch (action != null ? action : "") {
             case "open":
+                // Same event may be delivered again, long after the post was changed or deleted on the portal
+                if (ideaStore.getIdea(project.getProjectId(), ideaId).isPresent()
+                        || ideaStore.isImportedIdeaDeleted(project.getProjectId(), ideaId)) {
+                    break;
+                }
                 UserModel user = getCfUserFromGlUser(project.getProjectId(), issueEvent.getUser());
                 return Optional.of(ideaStore.createIdeaAndUpvote(new IdeaModel(
                         project.getProjectId(),
@@ -825,7 +830,7 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
         String action = releaseEvent.getAction();
         if ("create".equals(action)) {
             Optional<IdeaModel> ideaOpt = ideaStore.getIdea(project.getProjectId(), ideaId);
-            if (ideaOpt.isEmpty()) {
+            if (ideaOpt.isEmpty() && !ideaStore.isImportedIdeaDeleted(project.getProjectId(), ideaId)) {
                 UserModel user = userStore.createOrGet(
                         project.getProjectId(),
                         USER_GUID_GITLAB_PREFIX + "release",
@@ -896,7 +901,7 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
             log.debug("Not enabled, skipping");
             return Futures.immediateFuture(Optional.empty());
         }
-        if (!idea.isSyncedOutward()) {
+        if (!ideaStore.isSyncedOutward(idea)) {
             return Futures.immediateFuture(Optional.empty());
         }
 
@@ -971,7 +976,7 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
             log.debug("Not enabled, skipping");
             return Futures.immediateFuture(Optional.empty());
         }
-        if (!idea.isSyncedOutward()) {
+        if (!ideaStore.isSyncedOutward(idea)) {
             return Futures.immediateFuture(Optional.empty());
         }
 

@@ -150,6 +150,9 @@ public class UserEmailLinkTest extends AbstractTest {
         assertTrue(untracked.toBuilder().ssoGuid("gl-12").build().isImportedAuthorOnly());
         assertTrue(untracked.toBuilder().userId("slack-U0123ABC").build().isImportedAuthorOnly());
         assertTrue(untracked.toBuilder().userId("jira-712020:0a1b-2c3d").build().isImportedAuthorOnly());
+        assertTrue(untracked.toBuilder().userId("jira-qm:0a1b-2c3d:4e5f_6a").build().isImportedAuthorOnly());
+        assertFalse(untracked.toBuilder().userId("jira-expert-x1y2z").build().isImportedAuthorOnly());
+        assertFalse(untracked.toBuilder().ssoGuid("gh-12").emailLastUpdated(Instant.now()).build().isImportedAuthorOnly());
         assertFalse(untracked.toBuilder().ssoGuid("customer-12").build().isImportedAuthorOnly());
         assertFalse(untracked.toBuilder().userId("slack-fan-x1y2z").build().isImportedAuthorOnly());
         assertFalse(untracked.toBuilder().ssoGuid("gh-12").password("hash").build().isImportedAuthorOnly());

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.store.gitlab;
 
+import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListeningExecutorService;
 import com.smotana.clearflask.api.model.IdeaVisibility;
 import com.smotana.clearflask.store.CommentStore;
@@ -12,7 +13,9 @@ import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.util.MarkdownAndQuillUtil;
 import org.gitlab4j.api.utils.JacksonJson;
+import org.gitlab4j.api.webhook.IssueEvent;
 import org.gitlab4j.api.webhook.NoteEvent;
+import org.gitlab4j.api.webhook.ReleaseEvent;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
@@ -56,8 +59,11 @@ public class GitLabStoreImplTest {
         when(integration.getProjectId()).thenReturn(1L);
         when(integration.getCommentSync()).thenReturn(true);
         when(integration.getResponseSync()).thenReturn(true);
+        when(integration.getCreateWithCategoryId()).thenReturn("category");
+        when(integration.getCreateReleaseWithCategoryId()).thenReturn("releases");
         when(project.getProjectId()).thenReturn("project");
         when(project.getGitLabIntegration()).thenReturn(Optional.of(integration));
+        when(ideaStore.isSyncedOutward(any())).thenCallRealMethod();
         when(ideaStore.genDeterministicIdeaIdForGitlabIssue(anyLong(), anyLong(), anyLong())).thenReturn(POST_ID);
         when(ideaStore.extractGitLabIssueFromIdeaId(POST_ID)).thenReturn(Optional.of(new IdeaStore.GitLabIssueMetadata(7, 70, 1)));
         when(ideaStore.getIdea("project", POST_ID)).thenReturn(Optional.of(MockModelUtil.getRandomIdea()));
@@ -101,6 +107,45 @@ public class GitLabStoreImplTest {
         store.cfCommentCreatedAsync(project, post, MockModelUtil.getRandomComment(), MockModelUtil.getRandomUser());
         store.cfStatusAndOrResponseChangedAsync(project, post, false, true);
         verify(executor, times(2)).submit(any(Callable.class));
+    }
+
+    @Test
+    public void postMergedIntoPrivatePostIsNotSyncedOutward() throws Exception {
+        IdeaModel post = MockModelUtil.getRandomIdea().toBuilder().projectId("project").ideaId(POST_ID).visibility(null).mergedToPostId("parent").build();
+        when(ideaStore.getIdea("project", "parent")).thenReturn(Optional.of(MockModelUtil.getRandomIdea().toBuilder().visibility(IdeaVisibility.PRIVATE).build()));
+        assertEquals(Optional.empty(), store.cfCommentCreatedAsync(project, post, MockModelUtil.getRandomComment(), MockModelUtil.getRandomUser()).get());
+        assertEquals(Optional.empty(), store.cfStatusAndOrResponseChangedAsync(project, post, false, true).get());
+        verifyNoInteractions(executor);
+    }
+
+    @Test
+    public void openedIssueAndReleaseAreImportedOnce() throws Exception {
+        String releaseId = "gitlab-release-3-1";
+        when(ideaStore.genDeterministicIdeaIdForGitlabRelease(anyLong(), anyLong())).thenReturn(releaseId);
+        when(ideaStore.createIdeaAndUpvote(any())).thenReturn(new IdeaStore.IdeaAndIndexingFuture(MockModelUtil.getRandomIdea(), Futures.immediateFuture(null)));
+        when(userStore.createOrGet(any(), any(), any(Supplier.class), any(Supplier.class), eq(false))).thenReturn(MockModelUtil.getRandomUser());
+        when(project.getCategory(any())).thenReturn(Optional.empty());
+
+        when(ideaStore.getIdea("project", releaseId)).thenReturn(Optional.of(MockModelUtil.getRandomIdea()));
+        openIssueAndCreateRelease();
+        for (String ideaId : new String[]{POST_ID, releaseId}) {
+            when(ideaStore.getIdea("project", ideaId)).thenReturn(Optional.empty());
+            when(ideaStore.isImportedIdeaDeleted("project", ideaId)).thenReturn(true);
+        }
+        openIssueAndCreateRelease();
+        verify(ideaStore, never()).createIdeaAndUpvote(any());
+
+        when(ideaStore.isImportedIdeaDeleted(any(), any())).thenReturn(false);
+        openIssueAndCreateRelease();
+        verify(ideaStore, times(2)).createIdeaAndUpvote(any());
+    }
+
+    private void openIssueAndCreateRelease() throws Exception {
+        store.glIssueEvent(project, new JacksonJson().unmarshal(IssueEvent.class, "{\"object_kind\":\"issue\",\"project\":{\"id\":1},"
+                + "\"user\":{\"id\":9,\"name\":\"author\"},"
+                + "\"object_attributes\":{\"id\":70,\"iid\":7,\"title\":\"title\",\"description\":\"text\",\"action\":\"open\"}}"));
+        store.glReleaseEvent(project, new JacksonJson().unmarshal(ReleaseEvent.class, "{\"object_kind\":\"release\",\"id\":3,\"project\":{\"id\":1},"
+                + "\"name\":\"v1\",\"description\":\"text\",\"action\":\"create\"}"));
     }
 
     private void note(String email) throws Exception {

@@ -28,8 +28,8 @@ import static io.dataspray.singletable.TableType.Primary;
 public interface UserStore {
 
     Pattern IMPORTED_SSO_GUID_PATTERN = Pattern.compile("g[hl]-[0-9]+");
-    // Other user ids are generated in lowercase, so a user merely named "Slack ..." doesn't match
-    Pattern IMPORTED_USER_ID_PATTERN = Pattern.compile("slack-[UW][A-Z0-9]+|jira-([0-9a-f]{24}|[0-9]+:[0-9a-f-]+)");
+    // Other user ids are generated in lowercase without a colon, so a user merely named "Slack ..." doesn't match
+    Pattern IMPORTED_USER_ID_PATTERN = Pattern.compile("slack-[UW][A-Z0-9]+|jira-([0-9a-f]{24}|[A-Za-z0-9]+:[A-Za-z0-9:_-]+)");
 
     default String genUserId(Optional<String> nameOpt) {
         return nameOpt.map(IdUtil::contentUnique).orElseGet(IdUtil::randomId);
@@ -115,7 +115,10 @@ public interface UserStore {
      */
     UserModel importCreateOrGet(String projectId, String guid, Supplier<Optional<String>> emailOptSupplier, Supplier<Optional<String>> nameOptSupplier, boolean canLinkModerator);
 
-    /** Call once a user created by an integration signs in under the project's own sign up rules. */
+    /**
+     * Call once a user created by an integration signs in under the project's own sign up rules, or is let in by an
+     * admin.
+     */
     void admitImportedUser(String projectId, String userId);
 
     /** Session ids are bearer secrets: they must be unpredictable, never time-ordered like the other ids. */
@@ -274,7 +277,7 @@ public interface UserStore {
         ImmutableSet<String> subscribedCategoryIds;
 
         /**
-         * True if created by an integration as the author of imported content and never signed in since. Null for users
+         * True if created by an integration as the author of imported content and not admitted since. Null for users
          * created before this was tracked, see {@link #isImportedAuthorOnly()}.
          */
         Boolean importedOnly;
@@ -296,7 +299,9 @@ public interface UserStore {
             }
             return Strings.isNullOrEmpty(password)
                     && emailVerified != Boolean.TRUE
-                    && (ssoGuid != null && IMPORTED_SSO_GUID_PATTERN.matcher(ssoGuid).matches()
+                    // Integrations also link existing members. Once linked only an admin can change the email, before
+                    // that only a member could have.
+                    && (ssoGuid != null && emailLastUpdated == null && IMPORTED_SSO_GUID_PATTERN.matcher(ssoGuid).matches()
                     || IMPORTED_USER_ID_PATTERN.matcher(userId).matches());
         }
 

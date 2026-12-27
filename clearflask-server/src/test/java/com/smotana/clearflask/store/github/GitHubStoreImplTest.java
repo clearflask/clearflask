@@ -3,6 +3,7 @@
 package com.smotana.clearflask.store.github;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.MoreExecutors;
 import com.smotana.clearflask.api.model.AvailableRepo;
 import com.smotana.clearflask.api.model.Category;
@@ -91,6 +92,7 @@ public class GitHubStoreImplTest {
         when(client.getRepositoryById(1L)).thenReturn(repository);
         when(repository.getIssue(7)).thenReturn(issue);
 
+        when(ideaStore.isSyncedOutward(any())).thenCallRealMethod();
         when(ideaStore.extractGitHubIssueFromIdeaId(POST_ID)).thenReturn(Optional.of(new IdeaStore.GitHubIssueMetadata(7, 70, 1)));
         when(ideaStore.genDeterministicIdeaIdForGithubIssue(anyLong(), anyLong(), anyLong())).thenReturn(POST_ID);
         when(ideaStore.genDeterministicIdeaIdForGithubRelease(anyLong(), anyLong())).thenReturn(RELEASE_ID);
@@ -171,6 +173,24 @@ public class GitHubStoreImplTest {
     }
 
     @Test
+    public void openedIssueIsImportedOnce() throws Exception {
+        when(ideaStore.createIdeaAndUpvote(any())).thenReturn(new IdeaStore.IdeaAndIndexingFuture(post(null), Futures.immediateFuture(null)));
+        when(project.getCategory(any())).thenReturn(Optional.empty());
+        when(integration.getCreateWithCategoryId()).thenReturn("category");
+
+        when(ideaStore.getIdea(PROJECT_ID, POST_ID)).thenReturn(Optional.of(post(IdeaVisibility.PRIVATE)));
+        openedEvent();
+        when(ideaStore.getIdea(PROJECT_ID, POST_ID)).thenReturn(Optional.empty());
+        when(ideaStore.isImportedIdeaDeleted(PROJECT_ID, POST_ID)).thenReturn(true);
+        openedEvent();
+        verify(ideaStore, never()).createIdeaAndUpvote(any());
+
+        when(ideaStore.isImportedIdeaDeleted(PROJECT_ID, POST_ID)).thenReturn(false);
+        openedEvent();
+        verify(ideaStore).createIdeaAndUpvote(any());
+    }
+
+    @Test
     public void releaseDeletedOnPortalIsNotImportedAgain() throws Exception {
         when(ideaStore.getIdea(PROJECT_ID, RELEASE_ID)).thenReturn(Optional.empty());
         when(ideaStore.isImportedIdeaDeleted(PROJECT_ID, RELEASE_ID)).thenReturn(true);
@@ -187,6 +207,19 @@ public class GitHubStoreImplTest {
         assertEquals(Optional.empty(), store.cfCommentCreatedAsync(project, post, MockModelUtil.getRandomComment(), MockModelUtil.getRandomUser()).get());
         assertEquals(Optional.empty(), store.cfStatusAndOrResponseChangedAsync(project, post, true, true).get());
         verifyNoInteractions(clientProvider);
+    }
+
+    @Test
+    public void postMergedIntoPrivatePostIsNotSyncedOutward() throws Exception {
+        IdeaModel post = post(null).toBuilder().mergedToPostId("parent").build();
+        when(ideaStore.getIdea(PROJECT_ID, "parent")).thenReturn(Optional.of(post(IdeaVisibility.PRIVATE)));
+        assertEquals(Optional.empty(), store.cfCommentCreatedAsync(project, post, MockModelUtil.getRandomComment(), MockModelUtil.getRandomUser()).get());
+        assertEquals(Optional.empty(), store.cfStatusAndOrResponseChangedAsync(project, post, false, true).get());
+        verifyNoInteractions(clientProvider);
+
+        when(ideaStore.getIdea(PROJECT_ID, "parent")).thenReturn(Optional.of(post(IdeaVisibility.PUBLIC)));
+        store.cfCommentCreatedAsync(project, post, MockModelUtil.getRandomComment(), MockModelUtil.getRandomUser());
+        verify(issue).comment(any());
     }
 
     @Test
@@ -259,6 +292,12 @@ public class GitHubStoreImplTest {
                 .ideaId(POST_ID)
                 .visibility(visibility)
                 .build();
+    }
+
+    private void openedEvent() throws Exception {
+        String payload = "{\"action\":\"opened\",\"repository\":{\"id\":1},"
+                + "\"issue\":{\"number\":7,\"id\":70,\"title\":\"title\",\"body\":\"text\",\"html_url\":\"https://github.com/o/r/issues/7\",\"user\":{\"id\":9,\"login\":\"author\"}}}";
+        store.ghIssueEvent(project, GitHub.offline().parseEventPayload(new StringReader(payload), GHEventPayload.Issue.class));
     }
 
     private void commentEvent(String action) throws Exception {

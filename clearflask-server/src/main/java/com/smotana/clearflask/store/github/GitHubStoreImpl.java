@@ -428,6 +428,11 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
         String ideaId = ideaStore.genDeterministicIdeaIdForGithubIssue(ghIssue.getIssue().getNumber(), ghIssue.getIssue().getId(), ghIssue.getRepository().getId());
         switch (ghIssue.getAction()) {
             case "opened":
+                // Same event may be delivered again, long after the post was changed or deleted on the portal
+                if (ideaStore.getIdea(project.getProjectId(), ideaId).isPresent()
+                        || ideaStore.isImportedIdeaDeleted(project.getProjectId(), ideaId)) {
+                    break;
+                }
                 UserModel user = getCfUserFromGhUser(project.getProjectId(), ghIssue.getIssue().getUser());
                 return Optional.of(ideaStore.createIdeaAndUpvote(new IdeaModel(
                         project.getProjectId(),
@@ -682,7 +687,7 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
             log.debug("Not enabled, skipping");
             return Futures.immediateFuture(Optional.empty());
         }
-        if (!idea.isSyncedOutward()) {
+        if (!ideaStore.isSyncedOutward(idea)) {
             return Futures.immediateFuture(Optional.empty());
         }
 
@@ -740,7 +745,7 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
             log.debug("Not enabled, skipping");
             return Futures.immediateFuture(Optional.empty());
         }
-        if (!idea.isSyncedOutward()) {
+        if (!ideaStore.isSyncedOutward(idea)) {
             return Futures.immediateFuture(Optional.empty());
         }
 

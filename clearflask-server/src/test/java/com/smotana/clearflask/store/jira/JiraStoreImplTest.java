@@ -42,6 +42,7 @@ public class JiraStoreImplTest {
         inject("userStore", userStore);
         inject("executor", executor);
         when(project.getProjectId()).thenReturn("project");
+        when(ideaStore.isSyncedOutward(any())).thenCallRealMethod();
         com.smotana.clearflask.api.model.Jira jira = mock(com.smotana.clearflask.api.model.Jira.class);
         when(jira.getCloudId()).thenReturn("cloud");
         when(jira.getCommentSync()).thenReturn(true);
@@ -79,6 +80,15 @@ public class JiraStoreImplTest {
         store.cfStatusAndOrResponseChangedAsync(project, imported.toBuilder().visibility(null).build(), false, true);
         store.cfPostCreatedAsync(project, created.toBuilder().visibility(null).build(), MockModelUtil.getRandomUser());
         verify(executor, times(3)).submit(any(Callable.class));
+    }
+
+    @Test
+    public void postMergedIntoPrivatePostIsNotSyncedOutward() throws Exception {
+        IdeaModel post = MockModelUtil.getRandomIdea().toBuilder().projectId("project").ideaId("jira-AB-1-cloud").visibility(null).mergedToPostId("parent").build();
+        when(ideaStore.getIdea("project", "parent")).thenReturn(Optional.of(MockModelUtil.getRandomIdea().toBuilder().visibility(IdeaVisibility.PRIVATE).build()));
+        assertEquals(Optional.empty(), store.cfCommentCreatedAsync(project, post, MockModelUtil.getRandomComment(), MockModelUtil.getRandomUser()).get());
+        assertEquals(Optional.empty(), store.cfStatusAndOrResponseChangedAsync(project, post, false, true).get());
+        verifyNoInteractions(executor);
     }
 
     private JiraIssueEvent issue(String event, String key) {

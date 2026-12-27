@@ -349,6 +349,15 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             sanitizer.email(userCreateAdmin.getEmail());
         }
 
+        if (!Strings.isNullOrEmpty(userCreateAdmin.getEmail())
+                && Strings.isNullOrEmpty(userCreateAdmin.getSsoGuid())) {
+            Optional<UserModel> importedUserOpt = userStore.getUserByIdentifier(projectId, UserStore.IdentifierType.EMAIL, userCreateAdmin.getEmail())
+                    .filter(UserModel::isImportedAuthorOnly);
+            if (importedUserOpt.isPresent()) {
+                return admitImportedUserAdmin(projectId, importedUserOpt.get(), userCreateAdmin);
+            }
+        }
+
         String userId = userStore.genUserId(Optional.ofNullable(Strings.emptyToNull(userCreateAdmin.getName())));
         Optional<String> passwordHashed = Optional.empty();
         if (!Strings.isNullOrEmpty(userCreateAdmin.getPassword())) {
@@ -391,6 +400,29 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         }
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
+        return user.toUserAdmin(project.getIntercomEmailToIdentityFun());
+    }
+
+    /** The person already exists as an author of imported content, so there is no other way for an admin to add them. */
+    private UserAdmin admitImportedUserAdmin(String projectId, UserModel importedUser, UserCreateAdmin userCreateAdmin) {
+        String userId = importedUser.getUserId();
+        UserModel user = userStore.updateUser(projectId, userId, UserUpdateAdmin.builder()
+                        .name(Strings.emptyToNull(userCreateAdmin.getName()))
+                        .password(Strings.isNullOrEmpty(userCreateAdmin.getPassword())
+                                ? null : passwordUtil.saltHashPassword(PasswordUtil.Type.USER, userCreateAdmin.getPassword(), userId))
+                        .isMod(userCreateAdmin.getIsMod() == Boolean.TRUE ? true : null)
+                        .build())
+                .getUser();
+        if (userCreateAdmin.getBalance() != null && userCreateAdmin.getBalance() != 0L) {
+            user = userStore.updateUserBalance(projectId, userId, userCreateAdmin.getBalance(), Optional.empty()).getUser();
+        }
+        userStore.admitImportedUser(projectId, userId);
+
+        Project project = projectStore.getProject(projectId, true)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
+        if (user.getIsMod() == Boolean.TRUE) {
+            notificationService.onModInvite(project.getVersionedConfigAdmin().getConfig(), user);
+        }
         return user.toUserAdmin(project.getIntercomEmailToIdentityFun());
     }
 
@@ -572,9 +604,14 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         }
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
-        return userStore.updateUser(projectId, userId, userUpdateAdmin)
-                .getUser()
-                .toUserAdmin(project.getIntercomEmailToIdentityFun());
+        UserModel userUpdated = userStore.updateUser(projectId, userId, userUpdateAdmin).getUser();
+        if (!Strings.isNullOrEmpty(userUpdateAdmin.getEmail())
+                || !Strings.isNullOrEmpty(userUpdateAdmin.getPassword())
+                || userUpdateAdmin.getIsMod() == Boolean.TRUE) {
+            // Setting up how someone signs in lets them in, even if so far only known as an author of imported content
+            userStore.admitImportedUser(projectId, userId);
+        }
+        return userUpdated.toUserAdmin(project.getIntercomEmailToIdentityFun());
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN, Role.PROJECT_MODERATOR})

@@ -120,6 +120,18 @@ public interface IdeaStore {
 
     boolean isImportedIdeaDeleted(String projectId, String ideaId);
 
+    /**
+     * Private posts must not leave the portal, a linked issue may well be public. A merged post is discussed inside its
+     * parent, so it is as private as the parent.
+     */
+    default boolean isSyncedOutward(IdeaModel idea) {
+        return idea.getVisibility() != IdeaVisibility.PRIVATE
+                && (Strings.isNullOrEmpty(idea.getMergedToPostId())
+                || getIdea(idea.getProjectId(), idea.getMergedToPostId())
+                .map(parentIdea -> parentIdea.getVisibility() != IdeaVisibility.PRIVATE)
+                .orElse(true));
+    }
+
     ListenableFuture<Void> deleteAllForProject(String projectId);
 
     @Value
@@ -326,11 +338,6 @@ public interface IdeaStore {
          * Private notes visible only to admins and moderators.
          */
         String adminNotes;
-
-        /** Private posts must not leave the portal, a linked issue may well be public. */
-        public boolean isSyncedOutward() {
-            return visibility != IdeaVisibility.PRIVATE;
-        }
 
         public String getDescriptionSanitized(Sanitizer sanitizer) {
             return sanitizer.richHtml(getDescription(), "idea", getIdeaId(), getProjectId(), false);
