@@ -66,17 +66,62 @@ public class EmailServiceImplTest extends AbstractTest {
         service.send(email("ADMIN_FORGOT_PASSWORD", "account", "admin@example.test"));
         service.send(email("ADMIN_EMAIL_VERIFICATION", "account", "admin@example.test"));
         assertEquals(2, sentTo("admin@example.test"));
+        service.send(email("FORGOT_PASSWORD", "project", "member@example.test"));
+        assertEquals(1, sentTo("member@example.test"));
+    }
+
+    @Test(timeout = 30_000L)
+    public void testExhaustedSignupsOfProjectLeavePasswordResetWorking() throws Exception {
+        for (int i = 0; i < 200; i++) {
+            service.send(email("EMAIL_VERIFY", "project", "user" + i + "@example.test"));
+        }
+        assertTrue("Sent " + sent().size(), sent().size() < 60);
+        service.send(email("FORGOT_PASSWORD", "project", "member@example.test"));
+        assertEquals(1, sentTo("member@example.test"));
+    }
+
+    @Test(timeout = 30_000L)
+    public void testSingleProjectCannotUseWholeAllowanceAfterStartup() throws Exception {
+        assertProjectLeavesAllowanceForOthers();
+    }
+
+    @Test(timeout = 30_000L)
+    public void testSingleProjectCannotUseWholeAllowanceAfterConfigChange() throws Exception {
+        configSet(EmailServiceImpl.Config.class, "rateLimitCapacity", "PT12H");
+        configSet(EmailServiceImpl.Config.class, "projectBroadcastDailyLimit", "9999");
+        configSet(EmailServiceImpl.Config.class, "projectRateLimitShare", "0.4");
+        configSet(EmailServiceImpl.Config.class, "rateLimitPerSecond", "0.2");
+        assertProjectLeavesAllowanceForOthers();
+    }
+
+    private void assertProjectLeavesAllowanceForOthers() {
+        for (String type : new String[]{"EMAIL_VERIFY", "COMMENT_REPLY"}) {
+            for (int i = 0; i < 200; i++) {
+                service.send(email(type, "project", type + i + "@example.test"));
+            }
+            service.send(email(type, "other", type + "-other@example.test"));
+            assertEquals(1, sentTo(type + "-other@example.test"));
+        }
     }
 
     @Test(timeout = 30_000L)
     public void testLoginEmailsPerRecipientAreCapped() throws Exception {
         configSet(EmailServiceImpl.Config.class, "rateLimitPerSecond", "1000");
         for (int i = 0; i < 50; i++) {
-            service.send(email("EMAIL_VERIFY", "project" + i, i % 2 == 0 ? "victim@example.test" : "VICTIM@example.test"));
+            service.send(email("EMAIL_VERIFY", "attacker", i % 2 == 0 ? "victim@example.test" : "VICTIM@example.test"));
         }
-        assertTrue("Sent " + sent().size(), sent().size() >= 10 && sent().size() <= 11);
-        service.send(email("EMAIL_VERIFY", "project", "other@example.test"));
+        assertTrue("Sent " + sent().size(), sent().size() >= 15 && sent().size() <= 17);
+        service.send(email("EMAIL_VERIFY", "attacker", "other@example.test"));
         assertEquals(1, sentTo("other@example.test"));
+
+        // Requests made on one project do not hold back the emails of another
+        long before = sentTo("victim@example.test");
+        service.send(email("EMAIL_VERIFY", "project", "victim@example.test"));
+        assertEquals(before + 1, sentTo("victim@example.test"));
+        for (int i = 0; i < 50; i++) {
+            service.send(email("EMAIL_VERIFY", "project", "victim@example.test"));
+        }
+        assertTrue("Sent " + sentTo("victim@example.test"), sentTo("victim@example.test") <= before + 7);
     }
 
     @Test(timeout = 30_000L)
@@ -88,6 +133,10 @@ public class EmailServiceImplTest extends AbstractTest {
         }
         assertTrue("Sent " + sent().size(), sent().size() >= 5 && sent().size() <= 6);
         service.send(email("POST_CREATED", "other", "other@example.test"));
+        for (int i = 0; i < 20; i++) {
+            service.send(email("CREDIT_CHANGE", "project", "credit@example.test"));
+        }
+        assertTrue("Sent " + sentTo("credit@example.test"), sentTo("credit@example.test") >= 5 && sentTo("credit@example.test") <= 6);
         service.send(email("COMMENT_REPLY", "project", "reply@example.test"));
         assertEquals(1, sentTo("other@example.test"));
         assertEquals(1, sentTo("reply@example.test"));

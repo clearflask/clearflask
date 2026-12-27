@@ -19,12 +19,15 @@ import com.amazonaws.services.simpleemailv2.model.SendEmailRequest;
 import com.amazonaws.services.simpleemailv2.model.SendEmailResult;
 import com.amazonaws.services.simpleemailv2.model.SendingPausedException;
 import com.amazonaws.services.simpleemailv2.model.TooManyRequestsException;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Charsets;
 import com.google.common.base.Enums;
+import com.google.common.base.Stopwatch;
 import com.google.common.base.Strings;
 import com.google.common.base.Throwables;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.GuavaRateLimiters;
@@ -54,6 +57,7 @@ import rx.Observable;
 import javax.mail.internet.InternetAddress;
 import java.io.UnsupportedEncodingException;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -67,10 +71,29 @@ import java.util.concurrent.TimeUnit;
 @Singleton
 public class EmailServiceImpl extends ManagedService implements EmailService {
 
-    private static final Set<String> ADMIN_SECURITY_TYPES = ImmutableSet.of("ADMIN_EMAIL_VERIFICATION", "ADMIN_FORGOT_PASSWORD");
-    private static final String PORTAL_LOGIN_TYPE = "EMAIL_VERIFY";
-    private static final Set<String> PORTAL_SECURITY_TYPES = ImmutableSet.of(PORTAL_LOGIN_TYPE, "FORGOT_PASSWORD");
-    private static final String BROADCAST_TYPE = "POST_CREATED";
+    private static final Duration STARTUP_PRECHARGE = Duration.ofMinutes(10);
+    /** Emails with free text written by the project's admins */
+    private static final Set<String> PROJECT_AUTHORED_TYPES = ImmutableSet.of("POST_CREATED", "CREDIT_CHANGE");
+
+    /** Kinds of email that each have the whole rate limit for themselves */
+    @VisibleForTesting
+    enum Allowance {
+        ADMIN_SECURITY("ADMIN_EMAIL_VERIFICATION", "ADMIN_FORGOT_PASSWORD"),
+        /** Anyone can request these for any address, so nothing else may depend on this allowance */
+        PORTAL_LOGIN("EMAIL_VERIFY"),
+        PORTAL_RECOVERY("FORGOT_PASSWORD"),
+        OTHER;
+
+        private final ImmutableSet<String> typeTags;
+
+        Allowance(String... typeTags) {
+            this.typeTags = ImmutableSet.copyOf(typeTags);
+        }
+
+        static Allowance of(String typeTag) {
+            return Arrays.stream(values()).filter(a -> a.typeTags.contains(typeTag)).findAny().orElse(OTHER);
+        }
+    }
 
     public interface Config {
         @DefaultValue("true")
@@ -92,8 +115,8 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
         String emailDisplayName();
 
         /**
-         * Applies separately to admin security emails, portal login emails and all other emails, so that none of them can
-         * use up the allowance of another.
+         * Applies separately to admin security emails, portal login emails, portal password resets and all other emails, so
+         * that none of them can use up the allowance of another.
          */
         @DefaultValue("0.1")
         double rateLimitPerSecond();
@@ -114,7 +137,8 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
         Observable<Double> projectRateLimitShareObservable();
 
         /**
-         * New post notifications a single project may send per day; zero to disable. Not applied when self-hosting.
+         * New post notifications, and separately credit change notifications, a single project may send per day; zero to
+         * disable. Not applied when self-hosting.
          */
         @DefaultValue("10000")
         int projectBroadcastDailyLimit();
@@ -122,12 +146,22 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
         Observable<Integer> projectBroadcastDailyLimitObservable();
 
         /**
-         * Portal login and signup emails a single recipient may receive per hour across all projects; zero to disable.
+         * Portal login and signup emails a single recipient may receive per hour across all projects, on top of
+         * recipientProjectLoginHourlyLimit; zero to disable both limits.
          */
         @DefaultValue("10")
         int recipientLoginHourlyLimit();
 
         Observable<Integer> recipientLoginHourlyLimitObservable();
+
+        /**
+         * Portal login and signup emails a single recipient may receive per hour from each project regardless of other
+         * projects. The default sends one often enough that a recipient always has a code that is not expired.
+         */
+        @DefaultValue("5")
+        int recipientProjectLoginHourlyLimit();
+
+        Observable<Integer> recipientProjectLoginHourlyLimitObservable();
 
         @DefaultValue(value = "TRIAL_ENDING,TRIAL_ENDED,ACCOUNT_SIGNUP,INVOICE_PAYMENT_SUCCESS,PAYMENT_FAILURE,WEEKLY_DIGEST,PROJECT_DELETION_IMMINENT", innerType = String.class)
         List<String> bccOnTagTypes();
@@ -180,30 +214,27 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
     @Inject
     private Environment env;
 
-    private volatile RateLimiter rateLimiter;
-    private volatile RateLimiter adminSecurityRateLimiter;
-    private volatile RateLimiter portalSecurityRateLimiter;
-    private final Cache<String, RateLimiter> keyedRateLimiters = CacheBuilder.newBuilder()
-            .expireAfterAccess(1, TimeUnit.DAYS)
-            .maximumSize(100_000)
-            .build();
+    private volatile ImmutableMap<Allowance, RateLimiter> rateLimiters;
+    private final Cache<String, RateLimiter> projectRateLimiters = createRateLimiterCache();
+    private final Cache<String, RateLimiter> keyedRateLimiters = createRateLimiterCache();
+    private volatile Duration projectPrecharge;
+    private volatile Stopwatch sinceProjectPrecharge;
     private final ThreadPoolExecutor smtpExecutor = createSmtpExecutor();
     private volatile Optional<Mailer> smtpOpt = Optional.empty();
 
     @Inject
     private void setup() {
         config.rateLimitCapacityObservable().subscribe(c -> createRateLimiters(Duration.ofMinutes(1)));
-        createRateLimiters(Duration.ofMinutes(10));
+        createRateLimiters(STARTUP_PRECHARGE);
 
         config.rateLimitPerSecondObservable().subscribe(rateLimitPerSecond -> {
-            rateLimiter.setRate(rateLimitPerSecond);
-            adminSecurityRateLimiter.setRate(rateLimitPerSecond);
-            portalSecurityRateLimiter.setRate(rateLimitPerSecond);
-            keyedRateLimiters.invalidateAll();
+            rateLimiters.values().forEach(rateLimiter -> rateLimiter.setRate(rateLimitPerSecond));
+            setProjectRate(rateLimitPerSecond * config.projectRateLimitShare());
         });
-        config.projectRateLimitShareObservable().subscribe(v -> keyedRateLimiters.invalidateAll());
+        config.projectRateLimitShareObservable().subscribe(share -> setProjectRate(config.rateLimitPerSecond() * share));
         config.projectBroadcastDailyLimitObservable().subscribe(v -> keyedRateLimiters.invalidateAll());
         config.recipientLoginHourlyLimitObservable().subscribe(v -> keyedRateLimiters.invalidateAll());
+        config.recipientProjectLoginHourlyLimitObservable().subscribe(v -> keyedRateLimiters.invalidateAll());
 
         config.smtpHostObservable().subscribe(host -> smtpOpt = Optional.empty());
         config.smtpPortObservable().subscribe(port -> smtpOpt = Optional.empty());
@@ -214,10 +245,25 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
     }
 
     private void createRateLimiters(Duration precharged) {
-        rateLimiter = createRateLimiter(precharged);
-        adminSecurityRateLimiter = createRateLimiter(precharged);
-        portalSecurityRateLimiter = createRateLimiter(precharged);
-        keyedRateLimiters.invalidateAll();
+        rateLimiters = Arrays.stream(Allowance.values())
+                .collect(ImmutableMap.toImmutableMap(allowance -> allowance, allowance -> createRateLimiter(precharged)));
+        projectPrecharge = precharged;
+        sinceProjectPrecharge = Stopwatch.createStarted();
+        projectRateLimiters.invalidateAll();
+    }
+
+    private void setProjectRate(double permitsPerSecond) {
+        // Scales what each project has left, starting over would give a project more than the whole allowance has left
+        if (permitsPerSecond > 0) {
+            projectRateLimiters.asMap().values().forEach(rateLimiter -> rateLimiter.setRate(permitsPerSecond));
+        }
+    }
+
+    private static Cache<String, RateLimiter> createRateLimiterCache() {
+        return CacheBuilder.newBuilder()
+                .expireAfterAccess(1, TimeUnit.DAYS)
+                .maximumSize(100_000)
+                .build();
     }
 
     private RateLimiter createRateLimiter(Duration precharged) {
@@ -244,34 +290,60 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
     }
 
     private boolean tryAcquire(Email email) {
-        if (ADMIN_SECURITY_TYPES.contains(email.getTypeTag())) {
-            return adminSecurityRateLimiter.tryAcquire();
+        Allowance allowance = Allowance.of(email.getTypeTag());
+        RateLimiter rateLimiter = rateLimiters.get(allowance);
+        if (allowance == Allowance.ADMIN_SECURITY) {
+            return rateLimiter.tryAcquire();
         }
-        boolean portalSecurity = PORTAL_SECURITY_TYPES.contains(email.getTypeTag());
 
-        int recipientLimit = config.recipientLoginHourlyLimit();
-        if (PORTAL_LOGIN_TYPE.equals(email.getTypeTag()) && recipientLimit > 0
-                && !tryAcquireKeyed("recipient-" + email.getToAddress().toLowerCase(Locale.ROOT), recipientLimit / 3600d, Duration.ofHours(1))) {
+        if (allowance == Allowance.PORTAL_LOGIN && !tryAcquireRecipient(email)) {
             return false;
         }
         int broadcastLimit = config.projectBroadcastDailyLimit();
-        if (BROADCAST_TYPE.equals(email.getTypeTag()) && broadcastLimit > 0 && !env.isSelfHostLike()
-                && !tryAcquireKeyed("broadcast-" + email.getProjectOrAccountId(), broadcastLimit / 86400d, Duration.ofDays(1))) {
+        if (PROJECT_AUTHORED_TYPES.contains(email.getTypeTag()) && broadcastLimit > 0 && !env.isSelfHostLike()
+                && !tryAcquireKeyed("broadcast-" + email.getTypeTag() + "-" + email.getProjectOrAccountId(), broadcastLimit / 86400d, Duration.ofDays(1))) {
             return false;
         }
         double projectShare = config.projectRateLimitShare();
         if (projectShare > 0 && !env.isSelfHostLike()
-                && !tryAcquireKeyed((portalSecurity ? "portal-" : "project-") + email.getProjectOrAccountId(),
-                config.rateLimitPerSecond() * projectShare, config.rateLimitCapacity())) {
+                && !tryAcquire(projectRateLimiters, allowance + "-" + email.getProjectOrAccountId(),
+                config.rateLimitPerSecond() * projectShare, config.rateLimitCapacity(), availableProjectPrecharge())) {
             return false;
         }
-        return (portalSecurity ? portalSecurityRateLimiter : rateLimiter).tryAcquire();
+        return rateLimiter.tryAcquire();
+    }
+
+    private boolean tryAcquireRecipient(Email email) {
+        int recipientLimit = config.recipientLoginHourlyLimit();
+        if (recipientLimit <= 0) {
+            return true;
+        }
+        String recipient = email.getToAddress().toLowerCase(Locale.ROOT);
+        int recipientProjectLimit = config.recipientProjectLoginHourlyLimit();
+        // Checked first, so that requests made on other projects cannot withhold these
+        return (recipientProjectLimit > 0
+                && tryAcquireKeyed("recipientProject-" + email.getProjectOrAccountId() + "-" + recipient, recipientProjectLimit / 3600d, Duration.ofHours(1)))
+                || tryAcquireKeyed("recipient-" + recipient, recipientLimit / 3600d, Duration.ofHours(1));
+    }
+
+    /**
+     * A project seen for the first time starts with its share of what the whole allowance can have accumulated by now.
+     * Starting with a full day's worth would let it use up all of the allowance until the difference is spent.
+     */
+    private Duration availableProjectPrecharge() {
+        Duration available = projectPrecharge.plus(sinceProjectPrecharge.elapsed());
+        Duration capacity = config.rateLimitCapacity();
+        return available.compareTo(capacity) < 0 ? available : capacity;
     }
 
     private boolean tryAcquireKeyed(String key, double permitsPerSecond, Duration capacity) {
+        return tryAcquire(keyedRateLimiters, key, permitsPerSecond, capacity, capacity);
+    }
+
+    private boolean tryAcquire(Cache<String, RateLimiter> cache, String key, double permitsPerSecond, Duration capacity, Duration precharged) {
         try {
-            return keyedRateLimiters.get(key, () -> guavaRateLimiters.create(
-                    permitsPerSecond, capacity.getSeconds(), capacity.getSeconds())).tryAcquire();
+            return cache.get(key, () -> guavaRateLimiters.create(
+                    permitsPerSecond, capacity.getSeconds(), precharged.getSeconds())).tryAcquire();
         } catch (ExecutionException ex) {
             throw new RuntimeException(ex);
         }

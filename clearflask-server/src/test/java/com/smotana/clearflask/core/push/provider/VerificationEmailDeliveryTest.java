@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.core.push.provider;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.RateLimiter;
 import com.smotana.clearflask.web.Application;
 import org.junit.Test;
@@ -21,8 +22,8 @@ public class VerificationEmailDeliveryTest {
         EmailServiceImpl service = new EmailServiceImpl();
         EmailServiceImpl.Config config = mock(EmailServiceImpl.Config.class);
         RateLimiter limiter = mock(RateLimiter.class);
-        inject(service, "config", config); inject(service, "rateLimiter", limiter);
-        inject(service, "adminSecurityRateLimiter", limiter);
+        inject(service, "config", config);
+        inject(service, "rateLimiters", ImmutableMap.of(EmailServiceImpl.Allowance.ADMIN_SECURITY, limiter, EmailServiceImpl.Allowance.OTHER, limiter));
         for (boolean enabled : new boolean[]{false, true}) {
             when(config.enabled()).thenReturn(enabled);
             try { service.send(message("ADMIN_EMAIL_VERIFICATION")); fail("Delivery must fail explicitly"); }
@@ -59,7 +60,7 @@ public class VerificationEmailDeliveryTest {
                 when(config.smtpStrategy()).thenReturn("SMTP"); when(config.smtpTlsProtocols()).thenReturn("TLSv1.2");
                 when(config.smtpUser()).thenReturn(""); when(config.smtpPassword()).thenReturn("");
                 when(config.emailDisplayName()).thenReturn("ClearFlask"); when(config.fromEmailLocalPart()).thenReturn("support"); when(config.fromEmailDomainOverride()).thenReturn("example.test");
-                inject(service, "config", config); inject(service, "configApp", app); inject(service, "adminSecurityRateLimiter", limiter);
+                inject(service, "config", config); inject(service, "configApp", app); inject(service, "rateLimiters", ImmutableMap.of(EmailServiceImpl.Allowance.ADMIN_SECURITY, limiter));
                 service.send(message("ADMIN_EMAIL_VERIFICATION"));
                 assertTrue("SMTP must accept the message before signup records it as sent", received.isDone());
                 assertTrue(received.get().contains("Confirm ownership"));
