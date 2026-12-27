@@ -8,7 +8,7 @@ import { connect } from 'react-redux';
 import { RouteComponentProps, withRouter } from 'react-router';
 import { Link } from 'react-router-dom';
 import * as Client from '../../api/client';
-import { ReduxState, Server } from '../../api/server';
+import { ReduxState, Server, Status } from '../../api/server';
 import { Orientation, contentScrollApplyStyles } from '../../common/ContentScroll';
 import ErrorMsg from '../ErrorMsg';
 import TimeAgoI18n from '../utils/TimeAgoI18n';
@@ -43,6 +43,7 @@ interface ConnectProps {
   userId?: string;
   notifications?: Client.Notification[];
   getNextNotifications?: () => void;
+  isLoading?: boolean;
 }
 
 class NotificationList extends Component<Props & ConnectProps & WithTranslation<'app'> & WithStyles<typeof styles, true> & RouteComponentProps> {
@@ -51,6 +52,11 @@ class NotificationList extends Component<Props & ConnectProps & WithTranslation<
     super(props);
 
     props.callOnMount?.();
+  }
+
+  componentDidUpdate(prevProps: ConnectProps) {
+    // Dropped when someone else signs in
+    if (!prevProps.callOnMount) this.props.callOnMount?.();
   }
 
   render() {
@@ -92,7 +98,7 @@ class NotificationList extends Component<Props & ConnectProps & WithTranslation<
           </Button>
         )}
         {this.props.getNextNotifications && (
-          <Button fullWidth className={this.props.classes.button} onClick={() => this.props.getNextNotifications && this.props.getNextNotifications()}>
+          <Button fullWidth className={this.props.classes.button} disabled={this.props.isLoading} onClick={() => this.props.getNextNotifications && this.props.getNextNotifications()}>
             {this.props.t('show-more')}
           </Button>
         )}
@@ -147,6 +153,7 @@ export default connect<ConnectProps, {}, Props, ReduxState>((state, ownProps) =>
     userId: userId,
     notifications: state.notifications.notificationSearch.notifications,
     getNextNotifications: getNextNotifications,
+    isLoading: state.notifications.notificationSearch.status === Status.PENDING,
   };
   return connectProps;
 }, null, null, { forwardRef: true })(withStyles(styles, { withTheme: true })(withRouter(withTranslation('app', { withRef: true })(NotificationList))));

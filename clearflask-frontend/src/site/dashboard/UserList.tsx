@@ -66,6 +66,11 @@ class UserList extends Component<Props & ConnectProps & WithTranslation<'site'> 
     props.callOnMount?.();
   }
 
+  componentDidUpdate(prevProps: ConnectProps) {
+    // Results are dropped after a user is created
+    if (!prevProps.callOnMount) this.props.callOnMount?.();
+  }
+
   render() {
     switch (this.props.searchResult.status) {
       default:

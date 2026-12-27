@@ -70,3 +70,17 @@ describe('account changes without an explicit sign out', () => {
     expect(reload).not.toHaveBeenCalled();
   });
 });
+
+test('conversations are listed newest first', () => {
+  ServerAdmin.instance = undefined;
+  ServerAdmin.get().getStore().dispatch({
+    type: Admin.convoListAdminActionStatus.Fulfilled,
+    meta: { action: Admin.Action.convoListAdmin, request: { projectId: 'project' } },
+    payload: { results: [
+      { convoId: 'old', title: '', created: new Date(1) },
+      { convoId: 'new', title: '', created: new Date(3) },
+      { convoId: 'middle', title: '', created: new Date(2) },
+    ] },
+  } as any);
+  expect(convos()['project'].convoList?.convos?.map(c => c.convoId)).toEqual(['new', 'middle', 'old']);
+});

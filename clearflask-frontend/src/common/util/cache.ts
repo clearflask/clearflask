@@ -31,6 +31,10 @@ export default class Cache<T = any> {
 		});
 	}
 
+	clear(): void {
+		this._cache.clear();
+	}
+
 	cleanup(): void {
 		const now = new Date().getTime();
 		this._cache.forEach((value, key) => {

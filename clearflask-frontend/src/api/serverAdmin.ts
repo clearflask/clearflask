@@ -251,7 +251,7 @@ export default class ServerAdmin {
     return !!state.account.account.account?.accountId;
   }
 
-  _onForbidenAttemptRebindDebounced = debounce(async () => {
+  _onForbidenAttemptRebindDebounced = debounce(async (server?: Server) => {
     if (this.store.getState().account.account.account) {
       const dispatcherAdmin = await this.dispatchAdmin();
       const result = await dispatcherAdmin.accountBindAdmin({ accountBindAdmin: {} });
@@ -259,17 +259,18 @@ export default class ServerAdmin {
         await dispatcherAdmin.configGetAllAndUserBindAllAdmin();
       }
     } else {
-      for (const server of this.getServers()) {
-        const slug = server.getStore().getState().conf.conf?.slug;
+      // A portal has its own server which is not among the projects of a dashboard
+      for (const s of new Set([...this.getServers(), ...(server ? [server] : [])])) {
+        const slug = s.getStore().getState().conf.conf?.slug;
         if (slug) {
-          await (await server.dispatch()).configAndUserBindSlug({ slug, userBind: {} });
+          await (await s.dispatch()).configAndUserBindSlug({ slug, userBind: {} });
         }
       }
     }
   }, 10000, true);
 
-  onForbidenAttemptRebind() {
-    this._onForbidenAttemptRebindDebounced();
+  onForbidenAttemptRebind(server?: Server) {
+    this._onForbidenAttemptRebindDebounced(server);
   }
 }
 
@@ -717,7 +718,8 @@ function reducerLlm(state: StateLlm = stateLlmDefault, action: AllActionsAdmin):
             ...state.byProjectId[action.meta.request.projectId],
             convoList: {
               status: Status.FULFILLED,
-              convos: action.payload.results.sort((l, r) => l.created.valueOf() - r.created.valueOf()),
+              // Newest first, same as where new ones are added
+              convos: action.payload.results.sort((l, r) => r.created.valueOf() - l.created.valueOf()),
             },
           },
         },

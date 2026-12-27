@@ -31,6 +31,11 @@ class NotificationButton extends Component<Props & ConnectProps, State> {
     props.callOnMount?.();
   }
 
+  componentDidUpdate(prevProps: ConnectProps) {
+    // Dropped when someone else signs in
+    if (!prevProps.callOnMount) this.props.callOnMount?.();
+  }
+
   render() {
     if (!this.props.isLoggedIn) return null;
 
