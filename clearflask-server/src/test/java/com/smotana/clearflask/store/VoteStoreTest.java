@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.store;
 
+import com.amazonaws.services.dynamodbv2.AmazonDynamoDB;
+import com.amazonaws.services.dynamodbv2.model.CancellationReason;
+import com.amazonaws.services.dynamodbv2.model.TransactionCanceledException;
 import com.amazonaws.services.dynamodbv2.model.ConditionalCheckFailedException;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -31,7 +34,10 @@ import javax.ws.rs.core.Response;
 import java.util.*;
 
 import static com.smotana.clearflask.store.VoteStore.VoteValue.*;
+import static com.smotana.clearflask.testutil.InjectUtil.inject;
 import static org.junit.Assert.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.*;
 
 @Slf4j
 public class VoteStoreTest extends AbstractTest {
@@ -40,6 +46,8 @@ public class VoteStoreTest extends AbstractTest {
     private VoteStore store;
     @Inject
     private SingleTable singleTable;
+    @Inject
+    private AmazonDynamoDB dynamo;
 
     @Override
     protected void configure() {
@@ -351,6 +359,30 @@ public class VoteStoreTest extends AbstractTest {
         } while (cursorOpt.isPresent());
         Collections.sort(amounts);
         assertEquals(ImmutableList.of(-15L, 5L), amounts);
+    }
+
+    @Test(timeout = 20_000L)
+    public void testBalanceAdjustIsRepeatedOnConflict() throws Exception {
+        String projectId = IdUtil.randomId();
+        TableSchema<UserStore.UserModel> userSchema = singleTable.parseTableSchema(UserStore.UserModel.class);
+        userSchema.table().putItem(userSchema.toItem(MockModelUtil.getRandomUser().toBuilder()
+                .projectId(projectId).userId("user").balance(10L).build()));
+        TransactionCanceledException conflict = new TransactionCanceledException("expected").withCancellationReasons(
+                new CancellationReason().withCode("None"), new CancellationReason().withCode("TransactionConflict"));
+        AmazonDynamoDB conflicting = mock(AmazonDynamoDB.class);
+        when(conflicting.transactWriteItems(any())).thenThrow(conflict).thenThrow(conflict)
+                .thenAnswer(call -> dynamo.transactWriteItems(call.getArgument(0)));
+        inject(store, "dynamo", conflicting);
+
+        store.balanceAdjust(projectId, "user", 5L, "summary", Optional.of("key"));
+        assertEquals(15L, userSchema.fromItem(userSchema.table().getItem(userSchema.primaryKey(Map.of(
+                "projectId", projectId, "userId", "user")))).getBalance());
+        verify(conflicting, times(3)).transactWriteItems(any());
+
+        doThrow(conflict).when(conflicting).transactWriteItems(any());
+        assertStatus(Response.Status.SERVICE_UNAVAILABLE, () -> store.balanceAdjust(projectId, "user", 5L, "summary", Optional.of("key2")));
+        inject(store, "dynamo", dynamo);
+        store.balanceAdjust(projectId, "user", 5L, "summary", Optional.of("key2"));
     }
 
     private static void assertStatus(Response.Status status, Runnable call) {

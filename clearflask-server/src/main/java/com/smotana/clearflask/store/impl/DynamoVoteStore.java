@@ -46,6 +46,7 @@ import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.StreamSupport;
 
@@ -56,6 +57,7 @@ import static com.smotana.clearflask.store.dynamo.DefaultDynamoDbProvider.DYNAMO
 public class DynamoVoteStore implements VoteStore {
 
     private static final int REFUND_ATTEMPTS_MAX = 5;
+    private static final int BALANCE_ADJUST_ATTEMPTS_MAX = 10;
 
     private String apply(Map<String, AttributeValue> m) {
         return fundSchemaByTarget.serializeLastEvaluatedKey(m);
@@ -369,43 +371,49 @@ public class DynamoVoteStore implements VoteStore {
         if (balanceDiff < 0L) {
             valMap.put(":balanceDiffAbs", -balanceDiff);
         }
-        try {
-            dynamo.transactWriteItems(new TransactWriteItemsRequest().withTransactItems(
-                    new TransactWriteItem().withPut(new Put()
-                            .withTableName(transactionSchema.tableName())
-                            .withItem(ItemUtils.toAttributeValues(transactionSchema.toItem(transaction)))
-                            .withConditionExpression("attribute_not_exists(#partitionKey)")
-                            .withExpressionAttributeNames(Map.of("#partitionKey", transactionSchema.partitionKeyName()))),
-                    new TransactWriteItem().withUpdate(new Update()
-                            .withTableName(userSchema.tableName())
-                            .withKey(ItemUtils.toAttributeValueMap(userSchema.primaryKey(Map.of(
-                                    "userId", userId,
-                                    "projectId", projectId))))
-                            .withConditionExpression("attribute_exists(#partitionKey)"
-                                    + (balanceDiff < 0L ? " AND #balance >= :balanceDiffAbs" : ""))
-                            .withUpdateExpression("SET #balance = if_not_exists(#balance, :zero) + :balanceDiff")
-                            .withExpressionAttributeNames(Map.of(
-                                    "#partitionKey", userSchema.partitionKeyName(),
-                                    "#balance", "balance"))
-                            .withExpressionAttributeValues(ItemUtils.fromSimpleMap(valMap)))));
-        } catch (TransactionCanceledException ex) {
-            ImmutableList<Boolean> isConditionFailed = ex.getCancellationReasons().stream()
-                    .map(reason -> "ConditionalCheckFailed".equals(reason.getCode()))
-                    .collect(ImmutableList.toImmutableList());
-            if (isConditionFailed.get(0)) {
-                throw new ApiException(Response.Status.CONFLICT, "Transaction already exists", ex);
+        TransactWriteItemsRequest request = new TransactWriteItemsRequest().withTransactItems(
+                new TransactWriteItem().withPut(new Put()
+                        .withTableName(transactionSchema.tableName())
+                        .withItem(ItemUtils.toAttributeValues(transactionSchema.toItem(transaction)))
+                        .withConditionExpression("attribute_not_exists(#partitionKey)")
+                        .withExpressionAttributeNames(Map.of("#partitionKey", transactionSchema.partitionKeyName()))),
+                new TransactWriteItem().withUpdate(new Update()
+                        .withTableName(userSchema.tableName())
+                        .withKey(ItemUtils.toAttributeValueMap(userSchema.primaryKey(Map.of(
+                                "userId", userId,
+                                "projectId", projectId))))
+                        .withConditionExpression("attribute_exists(#partitionKey)"
+                                + (balanceDiff < 0L ? " AND #balance >= :balanceDiffAbs" : ""))
+                        .withUpdateExpression("SET #balance = if_not_exists(#balance, :zero) + :balanceDiff")
+                        .withExpressionAttributeNames(Map.of(
+                                "#partitionKey", userSchema.partitionKeyName(),
+                                "#balance", "balance"))
+                        .withExpressionAttributeValues(ItemUtils.fromSimpleMap(valMap))));
+        for (int attempt = 1; ; attempt++) {
+            try {
+                dynamo.transactWriteItems(request);
+                return transaction;
+            } catch (TransactionCanceledException ex) {
+                ImmutableList<Boolean> isConditionFailed = ex.getCancellationReasons().stream()
+                        .map(reason -> "ConditionalCheckFailed".equals(reason.getCode()))
+                        .collect(ImmutableList.toImmutableList());
+                if (isConditionFailed.get(0)) {
+                    throw new ApiException(Response.Status.CONFLICT, "Transaction already exists", ex);
+                }
+                if (isConditionFailed.get(1)) {
+                    throw balanceDiff < 0L
+                            ? new ApiException(Response.Status.BAD_REQUEST, "Not enough credits", ex)
+                            : new ApiException(Response.Status.NOT_FOUND, "User not found", ex);
+                }
+                if (ex.getCancellationReasons().stream().map(CancellationReason::getCode).noneMatch("TransactionConflict"::equals)) {
+                    throw ex;
+                }
+                if (attempt >= BALANCE_ADJUST_ATTEMPTS_MAX) {
+                    throw new ApiException(Response.Status.SERVICE_UNAVAILABLE, "User was changed at the same time, please try again.", ex);
+                }
+                Uninterruptibles.sleepUninterruptibly(Duration.ofMillis(ThreadLocalRandom.current().nextLong(20L * attempt)));
             }
-            if (isConditionFailed.get(1)) {
-                throw balanceDiff < 0L
-                        ? new ApiException(Response.Status.BAD_REQUEST, "Not enough credits", ex)
-                        : new ApiException(Response.Status.NOT_FOUND, "User not found", ex);
-            }
-            if (ex.getCancellationReasons().stream().map(CancellationReason::getCode).anyMatch("TransactionConflict"::equals)) {
-                throw new ApiException(Response.Status.SERVICE_UNAVAILABLE, "User was changed at the same time, please try again.", ex);
-            }
-            throw ex;
         }
-        return transaction;
     }
 
     @Override
