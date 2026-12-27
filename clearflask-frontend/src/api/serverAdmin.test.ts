@@ -70,3 +70,29 @@ describe('account changes without an explicit sign out', () => {
     expect(reload).not.toHaveBeenCalled();
   });
 });
+
+describe('conversation details', () => {
+  const message = (messageId: string, created: number) => ({ messageId, created: new Date(created), content: messageId, authorType: Admin.ConvoMessageAuthorTypeEnum.USER });
+  const dispatch = (action: any) => ServerAdmin.get().getStore().dispatch({ meta: { request: { projectId: 'project', convoId: 'convo' } }, ...action });
+  const loaded = (payload: any) => dispatch({ type: Admin.convoDetailsAdminActionStatus.Fulfilled, payload });
+  const details = () => {
+    const { messages, upcomingMessageId } = convos()['project']!.convoDetailsByConvoId!['convo'];
+    return [messages?.map(m => m.messageId), upcomingMessageId];
+  };
+  beforeEach(() => { ServerAdmin.instance = undefined; });
+
+  test('answer that is still pending is picked up until it is stored', () => {
+    loaded({ results: [message('question', 1)], pendingMessageId: 'answer' });
+    expect(details()).toEqual([['question'], 'answer']);
+    loaded({ results: [message('question', 1), message('answer', 2)] });
+    expect(details()).toEqual([['question', 'answer'], undefined]);
+    dispatch({ type: 'llmSetMessage', payload: { projectId: 'project', convoId: 'convo', message: message('answer', 2) } });
+    expect(details()).toEqual([['question', 'answer'], undefined]);
+  });
+
+  test('question asked while loading is kept', () => {
+    dispatch({ type: Admin.messageCreateAdminActionStatus.Fulfilled, payload: { convoId: 'convo', message: message('new', 3), responseMessageId: 'answer' } });
+    loaded({ results: [message('old', 1)] });
+    expect(details()).toEqual([['old', 'new'], 'answer']);
+  });
+});
