@@ -14,12 +14,14 @@ import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.Module;
+import com.google.inject.Provider;
 import com.google.inject.Singleton;
 import com.google.inject.multibindings.Multibinder;
 import com.kik.config.ice.ConfigSystem;
 import com.kik.config.ice.annotations.DefaultValue;
 import com.smotana.clearflask.api.model.ConfigAdmin;
 import com.smotana.clearflask.api.model.IdeaStatus;
+import com.smotana.clearflask.api.model.IdeaVisibility;
 import com.smotana.clearflask.api.model.NotifySubscribers;
 import com.smotana.clearflask.core.ManagedService;
 import com.smotana.clearflask.core.push.message.*;
@@ -32,6 +34,7 @@ import com.smotana.clearflask.store.CommentStore.CommentModel;
 import com.smotana.clearflask.store.IdeaStore.IdeaModel;
 import com.smotana.clearflask.store.NotificationStore;
 import com.smotana.clearflask.store.NotificationStore.NotificationModel;
+import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.ProjectStore.InvitationModel;
 import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.UserStore;
@@ -56,6 +59,7 @@ import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -102,6 +106,8 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
     private VoteStore voteStore;
     @Inject
     private UserStore userStore;
+    @Inject
+    private Provider<ProjectStore> projectStoreProvider;
     @Inject
     private OnCommentReply onCommentReply;
     @Inject
@@ -196,8 +202,13 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
 
             String link = "https://" + Project.getHostname(configAdmin, configApp) + "/post/" + idea.getIdeaId();
 
+            // Moving a post to a hidden status is not announced to anyone but staff
+            Predicate<UserModel> canReceive = getRecipientFilter(idea, !statusChanged);
             Set<String> userSeen = Sets.newHashSet();
             BiConsumer<SubscriptionAction, UserModel> sendToUser = (subscriptionAction, user) -> {
+                if (!canReceive.test(user)) {
+                    return;
+                }
                 if (!userSeen.add(user.getUserId())) {
                     return;
                 }
@@ -323,6 +334,10 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                 return;
             }
             UserModel user = userOpt.get();
+            if (!getRecipientFilter(idea, true).test(user)) {
+                log.trace("Not sending notification, user cannot view the post");
+                return;
+            }
             AuthorType userAuthorType = parentCommentOpt.isPresent()
                     ? AuthorType.COMMENT_REPLY
                     : AuthorType.IDEA_REPLY;
@@ -581,19 +596,27 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                     + "/post/"
                     + idea.getIdeaId();
 
+            Predicate<UserModel> canReceive = getRecipientFilter(idea, true);
             Optional<String> cursor = Optional.empty();
             do {
                 ListResponse<VoteStore.VoteModel> subscriptionsBatch = voteStore.voteListByTarget(projectId, idea.getCategoryId(), cursor);
                 cursor = subscriptionsBatch.getCursorOpt();
 
-                ImmutableMap<String, UserModel> subscribersBatch = userStore.getUsers(
-                        projectId,
-                        subscriptionsBatch.getItems().stream()
-                                .map(VoteStore.VoteModel::getUserId)
-                                .collect(ImmutableList.toImmutableList()));
+                ImmutableList<UserModel> subscribersBatch = userStore.getUsers(
+                                projectId,
+                                subscriptionsBatch.getItems().stream()
+                                        .map(VoteStore.VoteModel::getUserId)
+                                        .collect(ImmutableList.toImmutableList()))
+                        .values()
+                        .stream()
+                        .filter(canReceive)
+                        .collect(ImmutableList.toImmutableList());
+                if (subscribersBatch.isEmpty()) {
+                    continue;
+                }
 
                 try {
-                    notificationStore.notificationsCreate(subscribersBatch.values().stream()
+                    notificationStore.notificationsCreate(subscribersBatch.stream()
                             .map(user -> new NotificationModel(
                                     projectId,
                                     user.getUserId(),
@@ -608,7 +631,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                     log.warn("Failed to send in-app notification", ex);
                 }
 
-                subscribersBatch.values().forEach(user -> {
+                subscribersBatch.forEach(user -> {
                     Optional<String> authTokenOpt = Optional.empty();
                     try {
                         if (user.isEmailNotify() && !Strings.isNullOrEmpty(user.getEmail())) {
@@ -643,6 +666,10 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             return;
         }
         submit(() -> {
+            if (!getRecipientFilter(idea, true).test(author)) {
+                log.trace("Not sending notification, author cannot view the post");
+                return;
+            }
             ConfigAdmin configAdmin = project.getVersionedConfigAdmin().getConfig();
             String link = "https://"
                     + Project.getHostname(configAdmin, configApp)
@@ -753,6 +780,26 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                 log.warn("Failed to send email notification", ex);
             }
         });
+    }
+
+    /**
+     * Posts that are private or in a status hidden from public view must only be announced to users who can open them.
+     *
+     * @param includeAuthor Whether to include the author of a post in a hidden status, who can still read it
+     */
+    private Predicate<UserModel> getRecipientFilter(IdeaModel idea, boolean includeAuthor) {
+        Optional<Project> projectOpt = projectStoreProvider.get().getProject(idea.getProjectId(), true);
+        boolean isPrivate = IdeaVisibility.PRIVATE.equals(idea.getVisibility());
+        boolean isStatusHidden = projectOpt
+                .filter(project -> project.isStatusHidden(idea.getCategoryId(), idea.getStatusId()))
+                .isPresent();
+        if (!isPrivate && !isStatusHidden) {
+            return user -> true;
+        }
+        return user -> user.getIsMod() == Boolean.TRUE
+                // Project admins may be linked to a user that was not created as a moderator
+                || projectOpt.filter(project -> !Strings.isNullOrEmpty(user.getSsoGuid()) && project.isAdmin(user.getSsoGuid())).isPresent()
+                || includeAuthor && !isPrivate && user.getUserId().equals(idea.getAuthorUserId());
     }
 
     private Subscribers getSubscribers(IdeaModel idea, Optional<UserModel> senderOpt) {
