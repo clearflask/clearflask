@@ -24,6 +24,7 @@ import connectConfig from './config';
 import httpx from './httpx';
 import reactRenderer, {replaceParentDomain} from './renderer';
 import ServerConnect from './serverConnect';
+import {createRequestBodyReceiver} from './requestBody';
 import {getBanClient, isBanned, isHostNotFound, isProbePath, isStrikeable, recordHostNotFound, recordStrike} from './banlist';
 
 Sentry.init({
@@ -47,6 +48,7 @@ function createApiProxy() {
     xfwd: true,
     preserveHeaderKeyCase: true,
   });
+  const receiveBody = createRequestBodyReceiver();
 
   serverHttpp.on('proxyReq', (proxyReq, req, res, options) => {
     if (req.headers.accept === 'text/event-stream') {
@@ -75,7 +77,8 @@ function createApiProxy() {
   return {
     web: (req: http.IncomingMessage, res: http.ServerResponse) => {
       delete req.headers[connectTokenHeader];
-      serverHttpp.web(req, res, { target: connectConfig.apiBasePath });
+      receiveBody(req, res, buffer =>
+        serverHttpp.web(req, res, { target: connectConfig.apiBasePath, buffer }));
     },
     ws: (req: http.IncomingMessage, socket: Socket, head: Buffer) => {
       delete req.headers[connectTokenHeader];
