@@ -117,6 +117,11 @@ public class CaptchaChallenger implements Challenger {
         this.challenge = gson.toJson(new CaptchaChallenge(Version.RECAPTCHA_V2, siteKey));
     }
 
+    @Override
+    public boolean isEnabled() {
+        return config.enabled();
+    }
+
     @Extern
     @Override
     public String issue(String remoteIp, String target) {

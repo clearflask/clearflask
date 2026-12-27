@@ -4,6 +4,11 @@ package com.smotana.clearflask.security.limiter.challenge;
 
 public interface Challenger {
 
+    /** If false, there is no point in asking for a solution as any would be accepted. */
+    default boolean isEnabled() {
+        return true;
+    }
+
     /**
      * Issue challenge
      *

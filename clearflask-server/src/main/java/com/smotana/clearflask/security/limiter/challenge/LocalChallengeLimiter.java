@@ -52,28 +52,31 @@ public class LocalChallengeLimiter implements ChallengeLimiter {
     }
 
     @Override
-    public Optional<String> process(long challengeAfter, String remoteIp, String target, Optional<String> challengeResponse) {
-        if (!config.enabled()) {
+    public boolean attempt(long challengeAfter, String target) {
+        if (!isEnabled()) {
             log.debug("Not enabled, skipping");
+            return false;
+        }
+        return challengeAfter == 0
+                || attemptsCounter.compute(target, (k, ac) -> ac == null ? 1 : ac + 1) > challengeAfter;
+    }
+
+    @Override
+    public boolean isNextChallenged(long challengeAfter, String target) {
+        return isEnabled() && attemptsCounter.getOrDefault(target, 0) >= challengeAfter;
+    }
+
+    @Override
+    public Optional<String> challenge(String remoteIp, String target, Optional<String> challengeResponse) {
+        if (!isEnabled()
+                || (challengeResponse.isPresent() && challenger.verify(remoteIp, target, challengeResponse.get()))) {
             return Optional.empty();
         }
+        return Optional.of(challenger.issue(remoteIp, target));
+    }
 
-        if (challengeAfter != 0) {
-            int attemptsCount = attemptsCounter.compute(target, (k, ac) -> ac == null ? 1 : ac + 1);
-            if (attemptsCount <= challengeAfter) {
-                return Optional.empty();
-            }
-        }
-
-        if (!challengeResponse.isPresent()) {
-            return Optional.of(challenger.issue(remoteIp, target));
-        }
-
-        if (!challenger.verify(remoteIp, target, challengeResponse.get())) {
-            return Optional.of(challenger.issue(remoteIp, target));
-        }
-
-        return Optional.empty();
+    private boolean isEnabled() {
+        return config.enabled() && challenger.isEnabled();
     }
 
     public static Module module() {

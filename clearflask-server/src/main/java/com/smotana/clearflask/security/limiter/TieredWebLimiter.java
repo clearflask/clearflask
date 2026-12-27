@@ -21,6 +21,7 @@ import com.smotana.clearflask.web.security.Role;
 import lombok.extern.slf4j.Slf4j;
 import rx.Observable;
 
+import javax.servlet.http.HttpServletRequest;
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.container.ContainerRequestContext;
 import javax.ws.rs.container.ResourceInfo;
@@ -72,6 +73,12 @@ public class TieredWebLimiter implements Limiter {
     static final String CHALLENGE_HEADER = "x-cf-challenge";
     @VisibleForTesting
     static final String SOLUTION_HEADER = "x-cf-solution";
+    /**
+     * Set on a request once its solution was accepted. The provider accepts a solution only once, while a request may be
+     * subject to several limits. Request properties and servlet request attributes are the same thing.
+     */
+    @VisibleForTesting
+    static final String SOLVED_PROPERTY = TieredWebLimiter.class.getName() + ".solved";
 
     @Inject
     private Config config;
@@ -184,18 +191,33 @@ public class TieredWebLimiter implements Limiter {
         if (limit.challengeAfter() >= 0) {
             // Append request context to targe to make attempts resource independent
             String challengeTarget = target + "-" + resourceKey(requestContext, resourceInfo, limit);
-            Optional<String> solutionOpt = Optional.ofNullable(Strings.emptyToNull(requestContext.getHeaderString(SOLUTION_HEADER)));
-            Optional<String> newChallengeOpt = challengeLimiter.process(limit.challengeAfter(), remoteIp, challengeTarget, solutionOpt);
-            if (newChallengeOpt.isPresent()) {
-                throw new WebApplicationException(
-                        "Request challenged",
-                        Response.status(Response.Status.TOO_MANY_REQUESTS)
-                                .type(MediaType.APPLICATION_JSON)
-                                .header(CHALLENGE_HEADER, newChallengeOpt.get())
-                                .entity(new ErrorResponse(config.challengedUserFacingMessage()))
-                                .build());
+            if (challengeLimiter.attempt(limit.challengeAfter(), challengeTarget)
+                    && !Boolean.TRUE.equals(requestContext.getProperty(SOLVED_PROPERTY))) {
+                requireSolution(remoteIp, challengeTarget, requestContext.getHeaderString(SOLUTION_HEADER));
+                requestContext.setProperty(SOLVED_PROPERTY, Boolean.TRUE);
             }
         }
+    }
+
+    @Override
+    public void requireSolution(HttpServletRequest request, String remoteIp, String target) {
+        if (!config.enabled() || Boolean.TRUE.equals(request.getAttribute(SOLVED_PROPERTY))) {
+            return;
+        }
+        requireSolution(remoteIp, target, request.getHeader(SOLUTION_HEADER));
+        request.setAttribute(SOLVED_PROPERTY, Boolean.TRUE);
+    }
+
+    private void requireSolution(String remoteIp, String target, String solution) {
+        challengeLimiter.challenge(remoteIp, target, Optional.ofNullable(Strings.emptyToNull(solution))).ifPresent(challenge -> {
+            throw new WebApplicationException(
+                    "Request challenged",
+                    Response.status(Response.Status.TOO_MANY_REQUESTS)
+                            .type(MediaType.APPLICATION_JSON)
+                            .header(CHALLENGE_HEADER, challenge)
+                            .entity(new ErrorResponse(config.challengedUserFacingMessage()))
+                            .build());
+        });
     }
 
     /**

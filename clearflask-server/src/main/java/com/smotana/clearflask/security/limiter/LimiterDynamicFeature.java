@@ -49,12 +49,12 @@ public class LimiterDynamicFeature implements DynamicFeature {
         Limit limit = limitOpt.get();
 
         configuration.register(
-                new LimiterFilter(TargetType.IP_RATE, resourceInfo, limit),
+                new IpRateFilter(resourceInfo, limit),
                 // Execute before authentication
                 Priorities.AUTHENTICATION - 10);
 
         configuration.register(
-                new LimiterFilter(TargetType.IP_CHALLENGE, resourceInfo, limit),
+                new IpChallengeFilter(resourceInfo, limit),
                 // CAPTCHA needs verified authentication; IP rate limiting still runs before auth.
                 Priorities.AUTHENTICATION + 5);
 
@@ -64,7 +64,7 @@ public class LimiterDynamicFeature implements DynamicFeature {
         }
 
         configuration.register(
-                new LimiterFilter(TargetType.SESSION_PRINCIPAL, resourceInfo, limit),
+                new SessionPrincipalFilter(resourceInfo, limit),
                 // Execute after authentication
                 Priorities.AUTHENTICATION + 10);
     }
@@ -85,7 +85,27 @@ public class LimiterDynamicFeature implements DynamicFeature {
         return Optional.empty();
     }
 
-    public class LimiterFilter implements ContainerRequestFilter {
+    // Jersey ignores all but the first registration of a class, so each phase needs a class of its own
+
+    public class IpRateFilter extends LimiterFilter {
+        private IpRateFilter(ResourceInfo resourceInfo, Limit limit) {
+            super(TargetType.IP_RATE, resourceInfo, limit);
+        }
+    }
+
+    public class IpChallengeFilter extends LimiterFilter {
+        private IpChallengeFilter(ResourceInfo resourceInfo, Limit limit) {
+            super(TargetType.IP_CHALLENGE, resourceInfo, limit);
+        }
+    }
+
+    public class SessionPrincipalFilter extends LimiterFilter {
+        private SessionPrincipalFilter(ResourceInfo resourceInfo, Limit limit) {
+            super(TargetType.SESSION_PRINCIPAL, resourceInfo, limit);
+        }
+    }
+
+    public abstract class LimiterFilter implements ContainerRequestFilter {
 
         private final TargetType targetType;
         private final ResourceInfo resourceInfo;
@@ -113,6 +133,10 @@ public class LimiterDynamicFeature implements DynamicFeature {
                         return;
                     }
                     target = userPrincipal.getName();
+                    if (remoteIp.equals(target)) {
+                        // Neither an account nor a user, already limited by IP
+                        return;
+                    }
                     break;
                 default:
                     throw new InternalServerErrorException("Unknown target type: " + targetType);
