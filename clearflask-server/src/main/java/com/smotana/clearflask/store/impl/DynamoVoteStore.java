@@ -406,8 +406,11 @@ public class DynamoVoteStore implements VoteStore {
         nameMap.put("#fundAmount", "fundAmount");
         valueMap.put(":zero", 0L);
         valueMap.put(":fundDiff", fundDiff);
+        if (fundDiff == Long.MIN_VALUE) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Amount is too large");
+        }
         if (fundDiff < 0) {
-            valueMap.put(":minFundAmount", Math.abs(fundDiff));
+            valueMap.put(":minFundAmount", Math.negateExact(fundDiff));
             conditionExpressionOpt = Optional.of("attribute_exists(#fundAmount) AND #fundAmount >= :minFundAmount");
         }
         String updateExpression = fundSchemaByUser.upsertExpression(new FundModel(userId, projectId, targetId, 0L), nameMap, valueMap,

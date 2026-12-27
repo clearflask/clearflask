@@ -29,6 +29,10 @@ import java.util.Optional;
 @SuppressWarnings("RestResourceMethodInspection")
 public abstract class AbstractResource {
 
+    /** Largest integer represented exactly by JavaScript clients */
+    @VisibleForTesting
+    static final long CREDIT_AMOUNT_MAX = 1L << 53;
+
     @VisibleForTesting
     @Context
     HttpServletRequest request;
@@ -65,6 +69,12 @@ public abstract class AbstractResource {
         if (!sessionUserId.equals(userId)) {
             log.warn("User {} attempted to act on user {}", sessionUserId, userId);
             throw new ApiException(Response.Status.FORBIDDEN, "Cannot act on behalf of another user");
+        }
+    }
+
+    protected void assertCreditAmountInRange(long amount) {
+        if (amount > CREDIT_AMOUNT_MAX || amount < -CREDIT_AMOUNT_MAX) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Amount is too large");
         }
     }
 
