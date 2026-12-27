@@ -863,6 +863,12 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
         return Optional.of(new CommentAndIndexingFuture<>(comment, indexingFuture));
     }
 
+    private void updateVoteBloom(CommentModel comment, String userId, VoteValue vote) {
+        if (vote != VoteValue.None && !userId.equals(comment.getAuthorUserId())) {
+            userStore.userCommentVoteUpdateBloom(comment.getProjectId(), userId, comment.getCommentId());
+        }
+    }
+
     @Override
     public CommentAndIndexingFuture<Void> voteComment(String projectId, String ideaId, String commentId, String userId, VoteValue vote) {
         // Votes on posts, comments and categories share the same key space,
@@ -875,6 +881,8 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
 
         VoteValue votePrev = voteStore.vote(projectId, userId, commentId, vote);
         if (vote == votePrev) {
+            // It may have failed the first time
+            updateVoteBloom(commentPrev, userId, vote);
             return new CommentAndIndexingFuture<>(commentPrev, Futures.immediateFuture(null));
         }
 
@@ -922,9 +930,7 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
                 .withNameMap(expression.nameMap().orElse(null))
                 .withValueMap(expression.valMap().orElse(null)));
 
-        if (!userId.equals(comment.getAuthorUserId())) {
-            userStore.userCommentVoteUpdateBloom(projectId, userId, commentId);
-        }
+        updateVoteBloom(comment, userId, vote);
 
         SettableFuture<Void> indexingFuture = SettableFuture.create();
         SearchEngine searchEngine = projectStore.getSearchEngineForProject(projectId);

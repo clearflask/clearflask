@@ -1976,11 +1976,27 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         return new IdeaAndIndexingFuture(idea, indexingFuture);
     }
 
+    /** Not when a vote is taken back, by then the user may be deleted */
+    private void updateVoteBloom(IdeaModel idea, String userId, VoteValue vote) {
+        if (vote != VoteValue.None && !userId.equals(idea.getAuthorUserId())) {
+            userStore.userVoteUpdateBloom(idea.getProjectId(), userId, idea.getIdeaId());
+        }
+    }
+
+    private void updateExpressBloom(IdeaModel idea, String userId, ImmutableSet<String> expressions) {
+        if (!expressions.isEmpty() && !userId.equals(idea.getAuthorUserId())) {
+            userStore.userExpressUpdateBloom(idea.getProjectId(), userId, idea.getIdeaId());
+        }
+    }
+
     @Override
     public IdeaAndIndexingFuture voteIdea(String projectId, String ideaId, String userId, VoteValue vote) {
         VoteValue votePrev = voteStore.vote(projectId, userId, ideaId, vote);
         if (vote == votePrev) {
-            return new IdeaAndIndexingFuture(getIdea(projectId, ideaId).orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Idea not found")), Futures.immediateFuture(null));
+            IdeaModel idea = getIdea(projectId, ideaId).orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Idea not found"));
+            // It may have failed the first time
+            updateVoteBloom(idea, userId, vote);
+            return new IdeaAndIndexingFuture(idea, Futures.immediateFuture(null));
         }
 
         HashMap<String, String> nameMap = Maps.newHashMap();
@@ -2008,9 +2024,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         IdeaModel idea = updateExistingIdea(projectId, ideaId, updateExpression, nameMap, valMap,
                 () -> voteStore.vote(projectId, userId, ideaId, VoteValue.None));
 
-        if (!userId.equals(idea.getAuthorUserId())) {
-            userStore.userVoteUpdateBloom(projectId, userId, ideaId);
-        }
+        updateVoteBloom(idea, userId, vote);
 
         boolean updateTrend = false;
         Map<String, Object> indexUpdatesElastic = Maps.newHashMap();
@@ -2076,7 +2090,9 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         ImmutableSet<String> expressions = expressionOpt.map(ImmutableSet::of).orElse(ImmutableSet.of());
 
         if (expressionsPrev.equals(expressions)) {
-            return new IdeaAndExpressionsAndIndexingFuture(expressions, getIdea(projectId, ideaId).orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Idea not found")), Futures.immediateFuture(null));
+            IdeaModel idea = getIdea(projectId, ideaId).orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Idea not found"));
+            updateExpressBloom(idea, userId, expressions);
+            return new IdeaAndExpressionsAndIndexingFuture(expressions, idea, Futures.immediateFuture(null));
         }
 
         SetView<String> expressionsAdded = Sets.difference(expressions, expressionsPrev);
@@ -2118,9 +2134,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         IdeaModel idea = removeUnusedExpressions(updateExistingIdea(projectId, ideaId, updateExpression, nameMap, valMap,
                 () -> voteStore.express(projectId, userId, ideaId, Optional.empty())), expressionsRemoved);
 
-        if (!userId.equals(idea.getAuthorUserId())) {
-            userStore.userExpressUpdateBloom(projectId, userId, ideaId);
-        }
+        updateExpressBloom(idea, userId, expressions);
 
         Map<String, Object> indexUpdatesElastic = Maps.newHashMap();
         Map<Object, Object> indexUpdatesMysql = Maps.newHashMap();
@@ -2172,7 +2186,9 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         ImmutableSet<String> expressionsPrev = voteStore.expressMultiAdd(projectId, userId, ideaId, ImmutableSet.of(expression));
 
         if (expressionsPrev.contains(expression)) {
-            return new IdeaAndExpressionsAndIndexingFuture(expressionsPrev, getIdea(projectId, ideaId).orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Idea not found")), Futures.immediateFuture(null));
+            IdeaModel idea = getIdea(projectId, ideaId).orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Idea not found"));
+            updateExpressBloom(idea, userId, expressionsPrev);
+            return new IdeaAndExpressionsAndIndexingFuture(expressionsPrev, idea, Futures.immediateFuture(null));
         }
 
         double expressionValueDiff = expressionToWeightMapper.apply(expression);
@@ -2182,9 +2198,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                 Map.of(":val", Math.abs(expressionValueDiff), ":one", 1, ":zero", 0),
                 () -> voteStore.express(projectId, userId, ideaId, Optional.empty()));
 
-        if (!userId.equals(idea.getAuthorUserId())) {
-            userStore.userExpressUpdateBloom(projectId, userId, ideaId);
-        }
+        updateExpressBloom(idea, userId, ImmutableSet.of(expression));
 
         SettableFuture<Void> indexingFuture = SettableFuture.create();
         SearchEngine searchEngine = projectStore.getSearchEngineForProject(projectId);
@@ -2241,10 +2255,6 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                 Map.of("#exprRem", expression),
                 Map.of(":val", Math.abs(expressionValueDiff), ":one", 1, ":zero", 0),
                 () -> voteStore.express(projectId, userId, ideaId, Optional.empty())), ImmutableSet.of(expression));
-
-        if (!userId.equals(idea.getAuthorUserId())) {
-            userStore.userExpressUpdateBloom(projectId, userId, ideaId);
-        }
 
         SettableFuture<Void> indexingFuture = SettableFuture.create();
         SearchEngine searchEngine = projectStore.getSearchEngineForProject(projectId);
