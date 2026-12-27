@@ -10,13 +10,12 @@ import express from 'express';
 import fs from 'fs';
 import http from 'http';
 import https from 'https';
-import i18nextMiddleware from 'i18next-http-middleware';
 import path from 'path';
 import process from 'process';
 import serveStatic from 'serve-static';
 import v8 from 'v8';
 import {isSelfHostLike} from '../common/util/detectEnv';
-import {getI18n} from '../i18n-ssr';
+import {createI18nHandler} from '../i18n-ssr';
 import acmeChallenge from './acmeChallenge';
 import { getClientKey } from './banlist';
 import {injectClientGlobals} from './clientGlobals';
@@ -25,6 +24,7 @@ import httpx from './httpx';
 import reactRenderer, {replaceParentDomain} from './renderer';
 import ServerConnect from './serverConnect';
 import sniCallback from './sniCallback';
+import {onClientError} from './cookies';
 import {connectTokenHeader, createApiProxy} from './apiProxy';
 import {getRequestBodyLimits} from './requestBody';
 import requestGuard from './requestGuard';
@@ -174,13 +174,17 @@ function createApp(serverApi: ReturnType<typeof createApiProxy>) {
     },
   }));
 
+  // A file of another build, the page renderer would answer with a page instead
+  serverApp.use(/^\/static\/(js|css|media)\//, (req, res) => {
+    res.header('Cache-Control', 'no-store');
+    res.sendStatus(404);
+  });
+
   serverApp.all(/^\/api\/./, function (req, res) {
     serverApi.web(req, res);
   });
 
-  serverApp.use(
-    i18nextMiddleware.handle(getI18n())
-  );
+  serverApp.use(createI18nHandler());
 
   serverApp.all('/*', asyncHandler(reactRender));
 
@@ -352,7 +356,7 @@ if (!connectConfig.disableAutoFetchCertificate) {
       server.on('connection', socket => socket.on('error', () => { }));
       server.on('secureConnection', socket => socket.on('error', () => { }));
       server.on('tlsClientError', () => { });
-      server.on('clientError', (err, socket) => socket.destroy());
+      server.on('clientError', (err, socket) => onClientError(err, socket));
       server.on('error', err => console.error('Listener error', err));
     });
     serverHttpx.listen(connectConfig.listenPort, () => {

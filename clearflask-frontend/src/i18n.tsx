@@ -96,6 +96,9 @@ export const supportedLanguages: Array<SupportedLanguage>
   ];
 export const supportedLanguagesSet = new Set(supportedLanguages.map(l => l.code));
 
+/** Browsers ask for Norwegian under the codes of its two written forms. */
+export const resolveLanguageAlias = (tag: string): string => /^n[bn](-|$)/i.test(tag) ? 'no' : tag;
+
 export const getI18n = (
   prepare: (i: typeof i18n) => typeof i18n,
   opts?: InitOptions,
@@ -153,6 +156,12 @@ var langIsUserSelected = false;
 export const setLangIsUserSelected = (): void => { langIsUserSelected = true };
 export const getLangIsUserSelected = (): boolean => langIsUserSelected;
 
+/**
+ * The server shares this module between all requests, so there the choice is kept on the i18n instance of the request.
+ */
+type RequestI18n = typeof i18n & { isLangUserSelected?: boolean };
+export const setRequestLangIsUserSelected = (requestI18n: RequestI18n): void => { requestI18n.isLangUserSelected = true };
+
 // For type-checking standalone strings without the use of t function
 export const T = <N extends Namespace>(key: TFuncKey<N>): string => key;
 
@@ -163,7 +172,8 @@ export const ProjectForcedLanguageDetection = () => {
   if (!!langDefault
     && supportedLanguagesSet.has(langDefault)
     && translation.i18n.language !== langDefault
-    && !getLangIsUserSelected()) {
+    && !getLangIsUserSelected()
+    && !(translation.i18n as RequestI18n).isLangUserSelected) {
     translation.i18n.changeLanguage(langDefault);
   }
 
