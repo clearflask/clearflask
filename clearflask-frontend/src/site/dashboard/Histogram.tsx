@@ -59,7 +59,7 @@ export const fillHistogramDays = (
   if (!startDate) return data;
   const endDate: Date = xAxis?.max || points[points.length - 1]!.ts;
   var pointsIndex = 0;
-  for (var currDate = moment.utc(startDate); !currDate.isAfter(endDate); currDate.add(1, 'days')) {
+  for (var currDate = moment.utc(startDate); !currDate.isAfter(endDate, 'day'); currDate.add(1, 'days')) {
     while (points[pointsIndex] && moment.utc(points[pointsIndex].ts).isBefore(currDate, 'day')) pointsIndex++;
     var cnt = 0;
     const currPoint = points[pointsIndex];
