@@ -72,7 +72,10 @@ export default connect<ConnectProps, {}, Props, ReduxState>((state, ownProps) =>
     suppressSetTitle: !!ownProps.suppressPageTitle || !!state.settings.suppressSetTitle,
     titleText: ownProps.pageTitle,
   };
-  if (!connectProps.titleText && !!ownProps.customPageSlug) {
+  if (!connectProps.titleText && ownProps.customPageSlug === '') {
+    // Home page defaults to only the project name
+    connectProps.titleText = state.conf.conf?.layout.pages[0]?.pageTitle;
+  } else if (!connectProps.titleText && ownProps.customPageSlug !== undefined) {
     const page = state.conf.conf?.layout.pages.find(p => p.slug === ownProps.customPageSlug);
     connectProps.titleText = page?.pageTitle || page?.name;
   }

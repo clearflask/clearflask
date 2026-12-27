@@ -86,7 +86,7 @@ interface Props extends WithStyles<typeof styles, true> {
   className?: string;
   key?: Key;
   icon?: React.ReactNode,
-  label?: string;
+  label: string;
   links: Array<{
     name: string;
     val: string;
@@ -94,7 +94,6 @@ interface Props extends WithStyles<typeof styles, true> {
   }>;
   value?: string; // Only here to satisfy outer Tabs component to determine if tab is selected
   selectedValue?: string;
-  onDropdownTabSelect: (val: string) => void;
 }
 
 class DropdownTab extends Component<Props> {
@@ -105,7 +104,7 @@ class DropdownTab extends Component<Props> {
       return (
         <MenuItem
           component={Link as any}
-          to={link.val}
+          to={`/${link.val}`}
           key={link.name + link.val}
           value={link.val}
         >
@@ -125,7 +124,6 @@ class DropdownTab extends Component<Props> {
             }}
             value={anySelected ? this.props.selectedValue : '__NOT_SELECTED__'}
             key={this.props.key}
-            onChange={e => this.props.onDropdownTabSelect(e.target.value as string)}
             inputProps={{
               className: classNames(
                 this.props.classes.tabButton,
@@ -147,10 +145,10 @@ class DropdownTab extends Component<Props> {
               anchorReference: 'anchorEl',
             }}
           >
-            {this.props.label && (<MenuItem style={{ display: 'none' }} divider disabled value='__NOT_SELECTED__'>
+            <MenuItem style={{ display: 'none' }} divider disabled value='__NOT_SELECTED__'>
               {this.props.icon}
               {this.props.label}
-            </MenuItem>)}
+            </MenuItem>
             {items}
           </Select>
         </FormControl>

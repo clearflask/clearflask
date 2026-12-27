@@ -21,6 +21,10 @@ export const safeWebUrl = (url?: string): string | undefined => filterUrl(url, W
 /** Project-supplied URL for a link. Undefined unless it leads to a web page, email address or phone number. */
 export const safeLinkUrl = (url?: string): string | undefined => filterUrl(url, LINK_PROTOCOLS);
 
+/** Project logo, which may be entered without a scheme. */
+export const logoImageUrl = (logoUrl: string): string => (logoUrl.startsWith('https://') || logoUrl.startsWith('http://'))
+  ? logoUrl : `https://${logoUrl}`;
+
 /** Project website, which is commonly entered without a scheme. */
 export const websiteUrl = (website?: string): string | undefined => {
   const trimmed = website?.trim();

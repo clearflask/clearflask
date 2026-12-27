@@ -16,7 +16,8 @@ interface Props {
 interface ConnectProps {
   isLoggedIn: boolean;
   notifications?: Client.Notification[];
-  hasMore: boolean;
+  cursor?: string;
+  getNextNotifications?: () => void;
   callOnMount?: () => void,
 }
 interface State {
@@ -31,12 +32,19 @@ class NotificationButton extends Component<Props & ConnectProps, State> {
     props.callOnMount?.();
   }
 
+  componentDidUpdate(prevProps: ConnectProps) {
+    if (this.props.notifications?.length === 0 && this.props.getNextNotifications
+      && (!!prevProps.notifications?.length || prevProps.cursor !== this.props.cursor)) {
+      this.props.getNextNotifications();
+    }
+  }
+
   render() {
     if (!this.props.isLoggedIn) return null;
 
     return (
       <Collapse
-        in={!!this.props.notifications?.length}
+        in={!!this.props.notifications?.length || !!this.props.cursor}
         className={this.props.className}
       >
         <IconButton
@@ -64,10 +72,17 @@ class NotificationButton extends Component<Props & ConnectProps, State> {
 
 export default connect<ConnectProps, {}, Props, ReduxState>((state, ownProps) => {
   const userId = state.users.loggedIn.status === Status.FULFILLED && state.users.loggedIn.user && state.users.loggedIn.user.userId || undefined;
+  const cursor = state.notifications.notificationSearch.cursor;
   return {
     isLoggedIn: !!userId,
     notifications: state.notifications.notificationSearch.notifications,
-    hasMore: !!state.notifications.notificationSearch.cursor,
+    cursor,
+    getNextNotifications: (userId && cursor) ? () => {
+      ownProps.server.dispatch().then(d => d.notificationSearch({
+        projectId: ownProps.server.getProjectId(),
+        cursor,
+      }));
+    } : undefined,
     callOnMount: (userId && state.notifications.notificationSearch.status === undefined) ? () => {
       ownProps.server.dispatch().then(d => d.notificationSearch({
         projectId: ownProps.server.getProjectId(),

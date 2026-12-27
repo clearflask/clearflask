@@ -69,7 +69,7 @@ class TemplateLiquid extends Component<Props & ConnectProps> {
             }}
             render={(renderedTemplate) => {
               if (!renderedTemplate?.__html) return null;
-              return (<DangerouslySetInnerHtmlWithScriptExecution html={renderedTemplate.__html} />);
+              return (<DangerouslySetInnerHtmlWithScriptExecution allowRerender html={renderedTemplate.__html} />);
             }}
           />
         </ErrorBoundary>
@@ -80,7 +80,7 @@ class TemplateLiquid extends Component<Props & ConnectProps> {
 
 export default connect<ConnectProps, {}, Props, ReduxState>((state, ownProps) => {
   var page: Client.Page | undefined = undefined;
-  if (ownProps.customPageSlug && state.conf.status === Status.FULFILLED && state.conf.conf) {
+  if (ownProps.customPageSlug !== undefined && state.conf.status === Status.FULFILLED && state.conf.conf) {
     const pages = state.conf.conf.layout.pages;
     page = pages.find(p => p.slug === ownProps.customPageSlug);
     if (!page && pages.length > 0) {

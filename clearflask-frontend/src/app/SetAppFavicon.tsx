@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 import { shallowEqual, useSelector } from 'react-redux';
 import { ReduxState } from '../api/server';
+import { logoImageUrl } from '../common/util/safeUrl';
 import windowIso from '../common/windowIso';
 
 const SetAppFavicon = () => {
-  const faviconUrl = useSelector<ReduxState, string | undefined>(state => state.conf.conf?.logoUrl, shallowEqual);
+  const faviconUrl = useSelector<ReduxState, string | undefined>(state => state.conf.conf?.logoUrl && logoImageUrl(state.conf.conf.logoUrl), shallowEqual);
   if (faviconUrl) {
     if (windowIso.isSsr) {
       windowIso.setFaviconUrl(faviconUrl);

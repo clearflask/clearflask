@@ -422,7 +422,7 @@ export const LandingLink = (props: {
     linkToSlug = undefined;
   }
   var linkProps: object | undefined;
-  if (linkToSlug) {
+  if (linkToSlug !== undefined) {
     linkProps = {
       component: Link,
       to: preserveEmbed(`/${linkToSlug}`),
