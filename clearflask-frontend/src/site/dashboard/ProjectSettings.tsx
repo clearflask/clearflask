@@ -112,7 +112,7 @@ import { notEmpty } from '../../common/util/arrayUtil';
 import { Bag } from '../../common/util/bag';
 import debounce, { SearchTypeDebounceTime } from '../../common/util/debounce';
 import { isSelfHostLike, detectEnv, Environment } from '../../common/util/detectEnv';
-import { OAUTH_CODE_PARAM_NAME, OAuthFlow } from '../../common/util/oauthUtil';
+import { isGitHubAppConfigured, OAUTH_CODE_PARAM_NAME, OAuthFlow } from '../../common/util/oauthUtil';
 import { getEmbedPath, getProjectLink } from '../../common/util/projectUtil';
 import randomUuid from '../../common/util/uuid';
 import windowIso from '../../common/windowIso';
@@ -3447,7 +3447,14 @@ export const ProjectSettingsGitHub = (props: {
                   )} />
                 </p>
               </Collapse>
-              <Collapse in={!repos && !hasUnsavedChanges}>
+              {!isGitHubAppConfigured() && (
+                <p>
+                  <Message
+                    message="Create your own GitHub App and set githubAppClientId and githubAppName in connect.config.json to enable this integration"
+                    severity="warning" />
+                </p>
+              )}
+              <Collapse in={!repos && !hasUnsavedChanges && isGitHubAppConfigured()}>
                 <p>
                   <Button
                     variant="contained"

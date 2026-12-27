@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2019-2022 Matus Faro <matus@smotana.com>
 // SPDX-License-Identifier: Apache-2.0
 import windowIso from '../windowIso';
-import { isProd } from './detectEnv';
+import { isProd, isSelfHostLike } from './detectEnv';
 import { safeWebUrl } from './safeUrl';
 import randomUuid from './uuid';
 
@@ -20,6 +20,8 @@ interface OAuthConfig {
 declare global {
   interface Window {
     __OAUTH_CONFIG__?: OAuthConfig;
+  githubAppClientId?: string;
+  githubAppName?: string;
   }
 }
 
@@ -28,8 +30,19 @@ const getOAuthConfig = (): OAuthConfig => {
   return windowIso.__OAUTH_CONFIG__ || {};
 };
 
-const GitHubAppProvider = {
-  clientId: isProd() ? 'Iv1.4c1c98e9e6c71cae' : 'github-client-id',
+// NOTE: These must match the backend GitHub App configuration
+const getGitHubApp = (): { clientId?: string, name?: string } => {
+  const { githubAppClientId, githubAppName } = getOAuthConfig();
+  // Only our own server can use our App
+  return isSelfHostLike()
+    ? { clientId: githubAppClientId, name: githubAppName }
+    : {
+      clientId: githubAppClientId || (isProd() ? 'Iv1.4c1c98e9e6c71cae' : 'github-client-id'),
+      name: githubAppName || 'clearflask',
+    };
+};
+const getGitHubAppProvider = (): OAuthProvider => ({
+  clientId: getGitHubApp().clientId || '',
   authorizeUrl: 'https://github.com/login/oauth/authorize',
 };
 
@@ -39,6 +52,10 @@ const GitHubAppProvider = {
 const GitLabProvider: OAuthProvider = {
   clientId: isProd()
     ? (getOAuthConfig().gitlabClientId || 'gitlab-client-id')
+});
+export const isGitHubAppConfigured = (): boolean => {
+  const { clientId, name } = getGitHubApp();
+  return !!clientId && !!name;
     : 'gitlab-client-id',
   authorizeUrl: 'https://gitlab.com/oauth/authorize',
   scope: 'api read_user',
@@ -129,15 +146,15 @@ export class OAuthFlow {
   }
 
   openForGitHubApp() {
-    this.open(GitHubAppProvider, 'self');
+    this.open(getGitHubAppProvider(), 'self');
   }
 
   openForGitHubAppInstall() {
     if (windowIso.isSsr) return;
 
-    const oauthStateStr = this.setState(GitHubAppProvider);
+    const oauthStateStr = this.setState(getGitHubAppProvider());
 
-    windowIso.location.href = `https://github.com/apps/clearflask?`
+    windowIso.location.href = `https://github.com/apps/${encodeURIComponent(getGitHubApp().name || '')}?`
       + `${OAUTH_STATE_PARAM_NAME}=${oauthStateStr}`;
   }
 
