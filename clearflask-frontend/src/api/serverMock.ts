@@ -520,6 +520,8 @@ class ServerMock implements Client.ApiInterface, Admin.ApiInterface {
       teamId: 'T01234567',
       teamName: 'Mock Workspace',
       botUserId: 'U01234567',
+      selectedChannelId: 'C02345678',
+      selectedChannelName: '#feedback',
       channels: [
         { channelId: 'C01234567', channelName: 'general', isPrivate: false, isMember: true },
         { channelId: 'C02345678', channelName: 'feedback', isPrivate: false, isMember: true },
