@@ -56,6 +56,13 @@ public class ExtendedSecurityContext implements SecurityContext {
          */
         @NonNull
         Optional<AccountSession> superAccountSessionOpt;
+
+        /** Whether the account was identified by its API key, the only way other than a session */
+        public boolean isAccountApiKey() {
+            return authenticatedAccountIdOpt.isPresent()
+                    && accountSessionOpt.isEmpty()
+                    && superAccountSessionOpt.isEmpty();
+        }
     }
 
     ExtendedPrincipal userPrincipal;

@@ -4,6 +4,7 @@ package com.smotana.clearflask.security.limiter;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.hash.Hasher;
 import com.google.common.hash.Hashing;
 import com.google.inject.AbstractModule;
@@ -21,6 +22,7 @@ import com.smotana.clearflask.web.security.Role;
 import lombok.extern.slf4j.Slf4j;
 import rx.Observable;
 
+import javax.annotation.security.RolesAllowed;
 import javax.servlet.http.HttpServletRequest;
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.container.ContainerRequestContext;
@@ -79,6 +81,11 @@ public class TieredWebLimiter implements Limiter {
      */
     @VisibleForTesting
     static final String SOLVED_PROPERTY = TieredWebLimiter.class.getName() + ".solved";
+
+    private static final Set<String> ACCOUNT_ROLES = ImmutableSet.of(
+            Role.ADMINISTRATOR, Role.ADMINISTRATOR_ACTIVE,
+            Role.PROJECT_ADMIN, Role.PROJECT_ADMIN_ACTIVE,
+            Role.PROJECT_OWNER, Role.PROJECT_OWNER_ACTIVE);
 
     @Inject
     private Config config;
@@ -188,7 +195,7 @@ public class TieredWebLimiter implements Limiter {
         }
 
         // Challenge
-        if (limit.challengeAfter() >= 0) {
+        if (limit.challengeAfter() >= 0 && !isIntegration(requestContext, resourceInfo)) {
             // Append request context to targe to make attempts resource independent
             String challengeTarget = target + "-" + resourceKey(requestContext, resourceInfo, limit);
             if (challengeLimiter.attempt(limit.challengeAfter(), challengeTarget)
@@ -197,6 +204,23 @@ public class TieredWebLimiter implements Limiter {
                 requestContext.setProperty(SOLVED_PROPERTY, Boolean.TRUE);
             }
         }
+    }
+
+    /**
+     * Integrations cannot solve a CAPTCHA and one that never pauses would be locked out for good, their rate is still
+     * limited. Applies only to what the key itself gives access to, otherwise anyone with a key could use it to skip the
+     * CAPTCHA of public endpoints such as login.
+     */
+    private static boolean isIntegration(ContainerRequestContext requestContext, ResourceInfo resourceInfo) {
+        if (!(requestContext.getSecurityContext() instanceof ExtendedSecurityContext)) {
+            return false;
+        }
+        ExtendedSecurityContext security = (ExtendedSecurityContext) requestContext.getSecurityContext();
+        RolesAllowed rolesAllowed = resourceInfo.getResourceMethod().getAnnotation(RolesAllowed.class);
+        return security.getUserPrincipal() != null
+                && security.getUserPrincipal().isAccountApiKey()
+                && rolesAllowed != null
+                && Stream.of(rolesAllowed.value()).filter(ACCOUNT_ROLES::contains).anyMatch(security::isUserInRole);
     }
 
     @Override

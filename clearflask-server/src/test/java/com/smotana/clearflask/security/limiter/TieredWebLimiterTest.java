@@ -13,6 +13,7 @@ import com.kik.config.ice.convert.ConfigSystems;
 import com.smotana.clearflask.security.limiter.challenge.LocalChallengeLimiter;
 import com.smotana.clearflask.security.limiter.challenge.MockChallenger;
 import com.smotana.clearflask.security.limiter.rate.LocalRateLimiter;
+import com.smotana.clearflask.store.AccountStore;
 import com.smotana.clearflask.testutil.AbstractTest;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext;
@@ -26,6 +27,7 @@ import org.junit.Before;
 import org.junit.Test;
 import org.mockito.Mockito;
 
+import javax.annotation.security.RolesAllowed;
 import javax.servlet.http.HttpServletRequest;
 import javax.ws.rs.POST;
 import javax.ws.rs.Path;
@@ -70,6 +72,16 @@ public class TieredWebLimiterTest extends AbstractTest {
         @POST
         @Path("login")
         public Response login() {
+            return Response.ok().build();
+        }
+
+        @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE, Role.PROJECT_USER})
+        public Response adminOrUser() {
+            return Response.ok().build();
+        }
+
+        @RolesAllowed(Role.PROJECT_USER)
+        public Response userOnly() {
             return Response.ok().build();
         }
 
@@ -218,6 +230,51 @@ public class TieredWebLimiterTest extends AbstractTest {
         } catch (ApiException expected) {
             assertEquals(429, expected.getStatus().getStatusCode());
         }
+    }
+
+    @Test(timeout = 10_000L)
+    public void integrationSkipsCaptchaOnlyWhereItsKeyGivesAccess() throws Exception {
+        Limit limit = createLimit(Optional.empty(), Optional.of(3));
+        AccountStore.AccountSession session = new AccountStore.AccountSession("session", "account", "a@example.test", 1L);
+        ContainerRequestContext apiKey = accountContext(Optional.empty(), Role.PROJECT_ADMIN_ACTIVE);
+
+        Mockito.when(resourceInfo.getResourceMethod()).thenReturn(RoutedResource.class.getMethod("adminOrUser"));
+        for (int i = 0; i < 10; i++) {
+            limiter.filter(apiKey, resourceInfo, limit, "127.0.0.1", "127.0.0.1");
+        }
+        for (int i = 0; i < 3; i++) {
+            limiter.filter(accountContext(Optional.of(session), Role.PROJECT_ADMIN_ACTIVE), resourceInfo, limit, "127.0.0.1", "127.0.0.1");
+        }
+        assertChallenged(accountContext(Optional.of(session), Role.PROJECT_ADMIN_ACTIVE), limit);
+        // Key of an account that has no access to the project
+        assertChallenged(accountContext(Optional.empty(), Role.ADMINISTRATOR), limit);
+
+        for (String method : new String[]{"login", "userOnly"}) {
+            Mockito.when(resourceInfo.getResourceMethod()).thenReturn(RoutedResource.class.getMethod(method));
+            for (int i = 0; i < 3; i++) {
+                limiter.filter(accountContext(Optional.empty(), Role.PROJECT_USER), resourceInfo, limit, "127.0.0.1", "127.0.0.1");
+            }
+            assertChallenged(accountContext(Optional.empty(), Role.PROJECT_USER), limit);
+        }
+    }
+
+    @Test(timeout = 10_000L)
+    public void integrationStillRateLimited() throws Exception {
+        Mockito.when(resourceInfo.getResourceMethod()).thenReturn(RoutedResource.class.getMethod("adminOrUser"));
+        Limit limit = createLimit(Optional.of(Integer.MAX_VALUE), Optional.of(0));
+        ContainerRequestContext context = accountContext(Optional.empty(), Role.PROJECT_ADMIN_ACTIVE);
+        org.junit.Assert.assertThrows(ApiException.class, () -> {
+            limiter.filter(context, resourceInfo, limit, "127.0.0.1", "account");
+            limiter.filter(context, resourceInfo, limit, "127.0.0.1", "account");
+        });
+    }
+
+    private ContainerRequestContext accountContext(Optional<AccountStore.AccountSession> sessionOpt, String heldRole) {
+        ContainerRequestContext context = createRequestContext(Optional.empty());
+        ExtendedSecurityContext security = ExtendedSecurityContext.create("127.0.0.1",
+                Optional.of("account"), Optional.empty(), Optional.empty(), sessionOpt, Optional.empty(), heldRole::equals, context);
+        Mockito.when(context.getSecurityContext()).thenReturn(security);
+        return context;
     }
 
     private ContainerRequestContext authenticatedContext(Optional<String> superAccountId, boolean hasSuperRole) {
