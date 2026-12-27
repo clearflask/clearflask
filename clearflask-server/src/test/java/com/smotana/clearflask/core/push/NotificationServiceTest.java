@@ -50,6 +50,7 @@ import org.junit.Test;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.Security;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
 
@@ -59,8 +60,10 @@ import static nl.martijndwars.webpush.Utils.CURVE;
 import static org.bouncycastle.jce.provider.BouncyCastleProvider.PROVIDER_NAME;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @Slf4j
@@ -77,6 +80,8 @@ public class NotificationServiceTest extends AbstractTest {
     @Inject
     private UserStore mockUserStore;
     @Inject
+    private TokenVerifyStore mockTokenVerifyStore;
+    @Inject
     private IdeaStore mockIdeaStore;
     @Inject
     private PlanStore mockPlanStore;
@@ -91,6 +96,7 @@ public class NotificationServiceTest extends AbstractTest {
 
         bindMock(VoteStore.class);
         bindMock(UserStore.class);
+        bindMock(TokenVerifyStore.class);
         bindMock(ContentStore.class);
         bindMock(IdeaStore.class);
         bindMock(PlanStore.class);
@@ -391,7 +397,8 @@ public class NotificationServiceTest extends AbstractTest {
                 .emailNotify(true)
                 .build();
         when(this.mockUserStore.getUser(any(), any())).thenReturn(Optional.of(user));
-        when(this.mockUserStore.createToken(any(), any(), any())).thenReturn("myAuthToken");
+        when(this.mockTokenVerifyStore.createTokenWithExpiry(any(Duration.class), any()))
+                .thenReturn(new TokenVerifyStore.Token("target", "myRecoveryToken", 1L));
 
         service.onEmailChanged(
                 versionedConfigAdmin.getConfig(),
@@ -404,6 +411,19 @@ public class NotificationServiceTest extends AbstractTest {
         assertFalse(email.getSubject(), email.getSubject().contains("__"));
         assertFalse(email.getContentHtml(), email.getContentHtml().contains("__"));
         assertFalse(email.getContentText(), email.getContentText().contains("__"));
+        assertTrue(email.getContentText(), email.getContentText().contains("authToken=emailchange." + user.getUserId() + ".myRecoveryToken"));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testOnEmailLogin() throws Exception {
+        VersionedConfigAdmin versionedConfigAdmin = ModelUtil.createEmptyConfig("myProject");
+        UserModel user = MockModelUtil.getRandomUser().toBuilder().email("user@email.com").build();
+        when(this.mockUserStore.createToken(any(), any(), any())).thenReturn("myAuthToken");
+
+        service.onEmailLogin(versionedConfigAdmin.getConfig(), user, "myCode");
+
+        assertNotNull(mockEmailService.sent.take());
+        verify(this.mockUserStore).createToken(user.getProjectId(), user.getUserId(), Duration.ofMinutes(15));
     }
 
     @Test(timeout = 10_000L)

@@ -11,6 +11,7 @@ import com.smotana.clearflask.api.model.UserBindOauthToken;
 import com.smotana.clearflask.store.AccountStore;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.ProjectStore.Project;
+import com.smotana.clearflask.store.TokenVerifyStore;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.store.UserStore.UserModel;
 import com.smotana.clearflask.store.UserStore.UserSession;
@@ -43,6 +44,8 @@ public class UserBindUtil {
     private ProjectStore projectStore;
     @Inject
     private AuthCookie authCookie;
+    @Inject
+    private TokenVerifyStore tokenVerifyStore;
 
     public Optional<UserModel> userBind(
             HttpServletRequest request,
@@ -79,7 +82,10 @@ public class UserBindUtil {
         // account holder following the dashboard's portal link may already have an anonymous session on the portal
         // and would otherwise stay anonymous.
         if (authTokenOpt.isPresent()) {
-            Optional<UserModel> tokenUserOpt = userStore.verifyToken(authTokenOpt.get())
+            Optional<UserModel> tokenUserOpt = (EmailChangeRecovery.isRecovery(authTokenOpt.get())
+                    ? EmailChangeRecovery.use(tokenVerifyStore, projectId, authTokenOpt.get())
+                    .flatMap(userId -> userStore.getUser(projectId, userId))
+                    : userStore.verifyToken(authTokenOpt.get()))
                     // All projects share the signing key, a token is only good for the project it was issued for
                     .filter(tokenUser -> projectId.equals(tokenUser.getProjectId()));
             if (tokenUserOpt.isPresent()

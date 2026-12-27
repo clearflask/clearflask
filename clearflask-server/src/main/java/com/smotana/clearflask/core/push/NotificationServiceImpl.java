@@ -34,12 +34,14 @@ import com.smotana.clearflask.store.NotificationStore;
 import com.smotana.clearflask.store.NotificationStore.NotificationModel;
 import com.smotana.clearflask.store.ProjectStore.InvitationModel;
 import com.smotana.clearflask.store.ProjectStore.Project;
+import com.smotana.clearflask.store.TokenVerifyStore;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.store.UserStore.UserModel;
 import com.smotana.clearflask.store.VoteStore;
 import com.smotana.clearflask.store.VoteStore.ListResponse;
 import com.smotana.clearflask.store.VoteStore.TransactionModel;
 import com.smotana.clearflask.web.Application;
+import com.smotana.clearflask.web.security.EmailChangeRecovery;
 import com.smotana.clearflask.web.security.Sanitizer;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
@@ -83,6 +85,10 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
 
         @DefaultValue("P7D")
         Duration autoLoginExpiry();
+
+        /** Matches the expiry of the code sent in the same email */
+        @DefaultValue("PT15M")
+        Duration emailLoginExpiry();
 
         @DefaultValue("false")
         boolean notifyPaymentFailedBecauseNoPaymentMethod();
@@ -138,6 +144,8 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
     private EmailLogin emailLogin;
     @Inject
     private Sanitizer sanitizer;
+    @Inject
+    private TokenVerifyStore tokenVerifyStore;
     @Inject
     private OnDigest onDigest;
     @Inject
@@ -517,7 +525,8 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             String link = "https://" + Project.getHostname(configAdmin, configApp) + "/account";
             checkState(!Strings.isNullOrEmpty(user.getEmail()));
 
-            String authToken = userStore.createToken(user.getProjectId(), user.getUserId(), config.autoLoginExpiry(), false);
+            // Tokens issued by the user store stop working once the email is changed, which is what this one recovers from
+            String authToken = EmailChangeRecovery.createAuthToken(tokenVerifyStore, user.getProjectId(), user.getUserId(), config.autoLoginExpiry());
 
             try {
                 emailService.send(onEmailChanged.email(configAdmin, user, oldEmail, link, authToken));
@@ -552,7 +561,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             String link = "https://" + Project.getHostname(configAdmin, configApp);
             checkState(!Strings.isNullOrEmpty(user.getEmail()));
 
-            String authToken = userStore.createToken(user.getProjectId(), user.getUserId(), config.autoLoginExpiry(), false);
+            String authToken = userStore.createToken(user.getProjectId(), user.getUserId(), config.emailLoginExpiry());
 
             try {
                 emailService.send(emailLogin.email(configAdmin, user.getEmail(), token, link, authToken));
