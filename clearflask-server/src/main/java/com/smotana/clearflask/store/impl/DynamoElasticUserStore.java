@@ -8,6 +8,7 @@ import com.amazonaws.services.dynamodbv2.document.spec.*;
 import com.amazonaws.services.dynamodbv2.document.utils.NameMap;
 import com.amazonaws.services.dynamodbv2.document.utils.ValueMap;
 import com.amazonaws.services.dynamodbv2.model.*;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Charsets;
 import com.google.common.base.Strings;
 import com.google.common.collect.*;
@@ -49,6 +50,7 @@ import com.smotana.clearflask.util.BoundedCompressionCodecResolver;
 import com.smotana.clearflask.util.Extern;
 import com.smotana.clearflask.util.LogUtil;
 import com.smotana.clearflask.util.OAuthUtil;
+import com.smotana.clearflask.util.OAuthUtil.OAuthResult;
 import com.smotana.clearflask.util.OutboundUrlGuard;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
@@ -93,6 +95,7 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.SecretKeySpec;
 import javax.ws.rs.core.Response;
 import java.io.IOException;
+import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
@@ -1401,17 +1404,49 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                         oauthProvider.getClientId(),
                         clientSecret,
                         code)
-                .map(result -> createOrGet(
-                        projectId,
-                        result.getGuid(),
-                        result::getEmailOpt,
-                        result::getNameOpt,
-                        false,
-                        existingUser -> result.isEmailVerified(),
-                        result.isEmailVerified(),
-                        true)
-                        .orElseThrow(() -> new ApiException(Response.Status.CONFLICT,
-                                "User with your email already exists, please sign in using your email instead")));
+                .map(result -> oauthCreateOrGet(projectId, oauthProvider, result));
+    }
+
+    @VisibleForTesting
+    public UserModel oauthCreateOrGet(String projectId, NotificationMethodsOauth oauthProvider, OAuthResult result) {
+        // Ids are only unique within a provider. The host identifies it even after the provider is set up anew.
+        String guid = "oauth:" + Strings.nullToEmpty(URI.create(oauthProvider.getUserProfileUrl().trim()).getHost()).toLowerCase()
+                + ":" + result.getGuid();
+        if (getUserByIdentifier(projectId, IdentifierType.GUID, guid).isEmpty()) {
+            // Users created before ids were kept apart by provider
+            Optional<UserModel> unscopedUserOpt = getUserByIdentifier(projectId, IdentifierType.GUID, result.getGuid())
+                    .filter(user -> isSameOauthUser(projectId, user, result));
+            if (unscopedUserOpt.isPresent()) {
+                return unscopedUserOpt.get();
+            }
+        }
+        return createOrGet(
+                projectId,
+                guid,
+                result::getEmailOpt,
+                result::getNameOpt,
+                false,
+                existingUser -> result.isEmailVerified(),
+                result.isEmailVerified(),
+                true)
+                .orElseThrow(() -> new ApiException(Response.Status.CONFLICT,
+                        "User with your email already exists, please sign in using your email instead"));
+    }
+
+    /**
+     * Whether a user stored under an id that does not tell its source is the one signing in. If the project has several
+     * sources, a different email means that another source happens to use the same id.
+     */
+    private boolean isSameOauthUser(String projectId, UserModel user, OAuthResult result) {
+        if (Strings.isNullOrEmpty(user.getEmail())
+                || result.getEmailOpt().isEmpty()
+                || user.getEmail().equalsIgnoreCase(result.getEmailOpt().get())) {
+            return true;
+        }
+        return projectStore.getProject(projectId, true)
+                .map(project -> project.getVersionedConfigAdmin().getConfig().getUsers().getOnboarding().getNotificationMethods())
+                .filter(methods -> methods.getSso() == null && methods.getOauth().size() == 1)
+                .isPresent();
     }
 
     @Extern

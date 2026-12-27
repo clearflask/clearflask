@@ -12,6 +12,9 @@ import com.google.inject.Inject;
 import com.google.inject.name.Names;
 import com.google.inject.util.Modules;
 import com.kik.config.ice.ConfigSystem;
+import com.smotana.clearflask.api.model.NotificationMethods;
+import com.smotana.clearflask.api.model.NotificationMethodsOauth;
+import com.smotana.clearflask.api.model.SsoSignup;
 import com.smotana.clearflask.api.model.UserUpdate;
 import com.smotana.clearflask.api.model.UserUpdateAdmin;
 import com.smotana.clearflask.store.ProjectStore.SearchEngine;
@@ -25,6 +28,7 @@ import com.smotana.clearflask.store.impl.DynamoElasticUserStore;
 import com.smotana.clearflask.store.mysql.MysqlUtil;
 import com.smotana.clearflask.testutil.AbstractTest;
 import com.smotana.clearflask.util.IdUtil;
+import com.smotana.clearflask.util.OAuthUtil.OAuthResult;
 import com.smotana.clearflask.util.ServerSecret;
 import com.smotana.clearflask.util.StringableSecretKey;
 import com.smotana.clearflask.web.util.WebhookService;
@@ -45,6 +49,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.Map;
@@ -251,6 +256,48 @@ public class UserEmailLinkTest extends AbstractTest {
         session = store.createSession(confirmed, Instant.now().plusSeconds(1000).getEpochSecond());
         assertTrue(store.verifyToken(token).isPresent());
         assertTrue(store.getSession(session.getSessionId()).isPresent());
+    }
+
+    @Test(timeout = 20_000L)
+    public void sameIdFromDifferentSourcesIsDifferentUser() {
+        UserModel ssoUser = sso("123", "sso@example.com", null).get();
+        mockSources(true, 2);
+        UserModel github = oauth("api.github.com", "123", "github@example.com", true);
+        UserModel gitlab = oauth("gitlab.com", "123", "gitlab@example.com", true);
+        assertEquals(3, ImmutableSet.of(ssoUser.getUserId(), github.getUserId(), gitlab.getUserId()).size());
+        assertEquals(true, github.getEmailVerified());
+
+        // Each keeps its own user, even if the email changes at the provider
+        assertEquals(github.getUserId(), oauth("api.github.com", "123", "other@example.com", false).getUserId());
+        assertEquals(gitlab.getUserId(), oauth("gitlab.com", "123", null, false).getUserId());
+        assertEquals(ssoUser.getUserId(), sso("123", "sso@example.com", null).get().getUserId());
+    }
+
+    @Test(timeout = 20_000L)
+    public void oauthUserStoredWithoutSourceKeepsAccount() {
+        UserModel existing = store.createOrGet(projectId, "123", Optional.of(EMAIL), Optional.empty(), false);
+        mockSources(true, 2);
+        assertEquals(existing.getUserId(), oauth("api.github.com", "123", EMAIL, false).getUserId());
+        assertNotEquals(existing.getUserId(), oauth("gitlab.com", "123", "stranger@example.com", true).getUserId());
+        // Only one source, the email must have changed
+        mockSources(false, 1);
+        assertEquals(existing.getUserId(), oauth("api.github.com", "123", "changed@example.com", false).getUserId());
+    }
+
+    private void mockSources(boolean hasSso, int oauthCount) {
+        ProjectStore.Project project = mock(ProjectStore.Project.class, RETURNS_DEEP_STUBS);
+        NotificationMethods methods = mock(NotificationMethods.class);
+        when(methods.getSso()).thenReturn(hasSso ? mock(SsoSignup.class) : null);
+        when(methods.getOauth()).thenReturn(Collections.nCopies(oauthCount, mock(NotificationMethodsOauth.class)));
+        when(project.getVersionedConfigAdmin().getConfig().getUsers().getOnboarding().getNotificationMethods()).thenReturn(methods);
+        when(projectStore.getProject(projectId, true)).thenReturn(Optional.of(project));
+    }
+
+    private UserModel oauth(String host, String id, String email, boolean emailVerified) {
+        NotificationMethodsOauth provider = mock(NotificationMethodsOauth.class);
+        when(provider.getUserProfileUrl()).thenReturn("https://" + host + "/user");
+        return ((DynamoElasticUserStore) store).oauthCreateOrGet(projectId, provider,
+                new OAuthResult(id, Optional.empty(), Optional.ofNullable(email), emailVerified));
     }
 
     private UserModel accountLogin(String accountId, String email, Boolean emailVerified) {
