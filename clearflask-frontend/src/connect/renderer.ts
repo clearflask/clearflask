@@ -192,6 +192,13 @@ export default function render(): Handler {
         return;
       }
 
+      // Without a project of its own, www stands for the bare domain
+      if (staticRouterContext.projectNotFound && hostname?.startsWith('www.')
+        && hostname !== connectConfig.parentDomain.toLowerCase()) {
+        staticRouterContext.statusCode = 302;
+        staticRouterContext.url = `${req.protocol}://${hostname.substring('www.'.length)}${req.url}`;
+      }
+
       // A redirect has nowhere to put a body, and assembling one means running
       // page post-processing over a render that deliberately produced nothing.
       // Answer with the Location and stop.
@@ -256,6 +263,9 @@ export default function render(): Handler {
       });
       html = html.replace(PH_I18N_INIT_STORE, () => htmlDataCreate('__SSR_I18N_INIT_STORE__', i18nStore));
 
+      // Language is chosen from these
+      res.vary('Cookie');
+      res.vary('Accept-Language');
       const cacheControl = hostCacheControl(req.headers,
         renderResult.maxAge !== undefined ? 'public, max-age=' + renderResult.maxAge : undefined);
       res.writeHead(staticRouterContext.statusCode || 200, {

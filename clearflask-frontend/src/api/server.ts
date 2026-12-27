@@ -2356,6 +2356,7 @@ function reducerNotifications(state: StateNotifications = stateNotificationsDefa
         notificationSearch: {
           ...state.notificationSearch,
           notifications: [],
+          cursor: undefined,
         },
       };
     default:

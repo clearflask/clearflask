@@ -8,7 +8,7 @@ import { shallowEqual, useSelector } from 'react-redux';
 import * as Client from '../../api/client';
 import { ReduxState } from '../../api/server';
 import { useForceUpdate } from '../../common/util/reactUtil';
-import { trackingConsent, trackingImplicitConsent, trackingIsConsented, trackingReject } from '../../common/util/trackingDelay';
+import { trackingConsent, trackingExternalConsent, trackingImplicitConsent, trackingIsConsented, trackingReject } from '../../common/util/trackingDelay';
 import windowIso from '../../common/windowIso';
 
 const styles = (theme: Theme) => createStyles({
@@ -28,8 +28,14 @@ const styles = (theme: Theme) => createStyles({
 const useStyles = makeStyles(styles);
 
 export const CookieConsenter = () => {
+  // Not known until signed in to a private project
+  const isConfigLoaded = useSelector<ReduxState, boolean>(state => !!state.conf.conf);
   const cookieConsentBuiltIn = useSelector<ReduxState, Client.BuiltIn | undefined>(state => state.conf.conf?.cookieConsent?.builtIn, shallowEqual);
   const cookieConsentCookieYes = useSelector<ReduxState, Client.CookieYes | undefined>(state => state.conf.conf?.cookieConsent?.cookieYes, shallowEqual);
+  const isConsentNotRequired = isConfigLoaded && !cookieConsentBuiltIn && !cookieConsentCookieYes;
+  useEffect(() => {
+    if (isConsentNotRequired) trackingImplicitConsent();
+  }, [isConsentNotRequired]);
   if (cookieConsentBuiltIn) {
     return (
       <BannerBuiltIn form={cookieConsentBuiltIn} />
@@ -39,7 +45,6 @@ export const CookieConsenter = () => {
       <BannerCookieYes opts={cookieConsentCookieYes} />
     );
   } else {
-    trackingImplicitConsent();
     return null;
   }
 }
@@ -108,7 +113,7 @@ export const BannerCookieYes = (props: {
         // accepts all cookie types as we have no control
         // over filtering which cookies get set.
         if (e.detail.rejected.length === 0) {
-          trackingImplicitConsent();
+          trackingExternalConsent();
           !windowIso.isSsr && windowIso.document.removeEventListener(ConsentUpdateEventName, consentUpdateHandler);
         }
       };

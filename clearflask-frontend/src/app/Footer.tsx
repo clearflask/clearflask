@@ -92,7 +92,7 @@ export default connect<ConnectProps, {}, Props, ReduxState>((state: ReduxState, 
     isMod: !!state.users.loggedIn.user?.isMod,
   };
 
-  if (!!ownProps.pageSlug && state.conf.status === Status.FULFILLED && !!state.conf.conf) {
+  if (ownProps.pageSlug !== undefined && state.conf.status === Status.FULFILLED && !!state.conf.conf) {
     if (ownProps.pageSlug === '') {
       if (state.conf.conf.layout.pages.length > 0) {
         newProps.page = state.conf.conf.layout.pages[0];

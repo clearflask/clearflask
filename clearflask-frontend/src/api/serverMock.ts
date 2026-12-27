@@ -996,6 +996,8 @@ class ServerMock implements Client.ApiInterface, Admin.ApiInterface {
             || (idea.ideaId !== request.ideaSearchAdmin.similarToIdeaId))
           .filter(idea => request.ideaSearchAdmin.filterCreatedEnd === undefined
             || (idea.created <= request.ideaSearchAdmin.filterCreatedEnd))
+          .filter(idea => !request.ideaSearchAdmin.restrictTagIds?.length
+            || request.ideaSearchAdmin.restrictTagIds.some(tagId => idea.tagIds?.includes(tagId)))
           .filter(idea => !request.ideaSearchAdmin.filterTagIds
             || request.ideaSearchAdmin.filterTagIds.length === 0
             || (request.ideaSearchAdmin.filterTagIds.filter(tagId => idea.tagIds && idea.tagIds.includes(tagId)).length > 0

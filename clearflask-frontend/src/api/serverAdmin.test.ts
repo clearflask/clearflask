@@ -121,3 +121,14 @@ test('conversations are listed newest first', () => {
   } as any);
   expect(convos()['project'].convoList?.convos?.map(c => c.convoId)).toEqual(['new', 'middle', 'old']);
 });
+
+test('billing stays loaded when only account attributes change', () => {
+  ServerAdmin.instance = undefined;
+  const store = ServerAdmin.get().getStore();
+  store.dispatch({ type: Admin.accountLoginAdminActionStatus.Fulfilled, payload: { accountId: 'a' } } as any);
+  store.dispatch({ type: Admin.accountBillingAdminActionStatus.Fulfilled, payload: { plan: { basePlanId: 'plan' }, subscriptionStatus: 'Active' } } as any);
+  store.dispatch({ type: Admin.accountAttrsUpdateAdminActionStatus.Fulfilled, payload: { accountId: 'a', attrs: { key: 'value' } } } as any);
+  const { account, billing } = store.getState().account;
+  expect(account.account?.attrs).toEqual({ key: 'value' });
+  expect(billing.billing?.plan.basePlanId).toBe('plan');
+});

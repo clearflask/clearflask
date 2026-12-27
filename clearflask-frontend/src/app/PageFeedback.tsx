@@ -186,6 +186,28 @@ const PageFeedback = (props: {
           </SubmitButton>
         </div>
       </Collapse>
+      {!!similarText && !!props.pageFeedback.help && (
+        <Collapse in={!createdPostId}>
+          <div className={classes.related}>
+            <PanelPost
+              direction={Direction.Vertical}
+              panel={props.pageFeedback.help.panel}
+              overrideTitle={!props.pageFeedback.help.panel.title ? undefined : (
+                <PanelTitle
+                  text={t(props.pageFeedback.help.panel.title as any)}
+                  color={props.pageFeedback.help.panel.color}
+                />
+              )}
+              searchOverride={{
+                searchText: similarText,
+              }}
+              widthExpand
+              server={props.server}
+              onClickPostExpand
+            />
+          </div>
+        </Collapse>
+      )}
       <Collapse in={!!createdPostId}>
         <div className={classes.thankyou}>
           <ErrorMsg msg='Thank you' variant='success' action={(

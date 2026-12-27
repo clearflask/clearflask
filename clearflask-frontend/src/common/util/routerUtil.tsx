@@ -16,6 +16,9 @@ export function RouteWithStatus(props: { httpCode: number, children }) {
   );
 }
 
+// Literal text to use inside a Route path, which otherwise treats some characters as a pattern
+export const escapeRoutePath = (text: string): string => text.replace(/[\\():*?+]/g, '\\$&');
+
 // React-Router Redirect component (within domain)
 export function RedirectIso(props: { to: string, httpCode?: number }) {
   return (

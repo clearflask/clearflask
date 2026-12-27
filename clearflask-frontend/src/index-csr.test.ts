@@ -6,7 +6,7 @@ const load = (env: string) => {
   jest.isolateModules(() => {
     jest.doMock('@sentry/react', () => ({ init }));
     jest.doMock('@loadable/component', () => ({ loadableReady: jest.fn() }));
-    jest.doMock('./i18n-csr', () => ({ getI18n: jest.fn() }));
+    jest.doMock('./i18n-csr', () => ({ getI18n: jest.fn(), applyUserSelection: jest.fn() }));
     jest.doMock('./Main', () => () => null);
     require('./index-csr');
   });

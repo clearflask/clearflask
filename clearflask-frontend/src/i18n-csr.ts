@@ -46,6 +46,15 @@ export const getI18n = () => {
   return instance;
 };
 
+// The page may have been cached before the visitor chose a language. Call only
+// after hydration, which has to match the language the page was rendered in.
+export const applyUserSelection = (): void => {
+  const language = getUserSelection();
+  if (instance && language && supportedLanguagesSet.has(language) && instance.language !== language) {
+    instance.changeLanguage(language);
+  }
+};
+
 const isContributeOnlyCode = (code?: string): boolean =>
   !!code && !!supportedLanguages.find(l => l.code === code)?.isContribute;
 

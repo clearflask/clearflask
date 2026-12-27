@@ -419,4 +419,15 @@ public class VoteStoreTest extends AbstractTest {
     private static void assertStatus(Response.Status status, Runnable call) {
         assertEquals(status, assertThrows(ApiException.class, call::run).getStatus());
     }
+
+    @Test(timeout = 10_000L)
+    public void testTransactionTypeOfVoteInAnyCase() {
+        VoteStore.TransactionModel transaction = MockModelUtil.getRandomTransaction();
+        for (String type : new String[]{"vote", "VOTE"}) {
+            assertEquals(TransactionType.VOTE,
+                    transaction.toBuilder().transactionType(type).build().toTransaction().getTransactionType());
+        }
+        assertEquals(TransactionType.ADJUSTMENT,
+                transaction.toBuilder().transactionType("unknown").build().toTransaction().getTransactionType());
+    }
 }

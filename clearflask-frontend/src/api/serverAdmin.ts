@@ -352,7 +352,6 @@ function reducerAccount(state: StateAccount = stateAccountDefault, action: AllAc
     case Admin.accountVerifyEmailAdminActionStatus.Fulfilled:
     case Admin.accountResendVerificationAdminActionStatus.Fulfilled:
     case Admin.accountUpdateAdminActionStatus.Fulfilled:
-    case Admin.accountAttrsUpdateAdminActionStatus.Fulfilled:
     case Admin.accountAcceptCouponAdminActionStatus.Fulfilled:
     case Admin.accountUpdateSuperAdminActionStatus.Fulfilled:
       return {
@@ -413,6 +412,14 @@ function reducerAccount(state: StateAccount = stateAccountDefault, action: AllAc
       return {
         ...stateAccountDefault,
         isSuperAdmin: state.isSuperAdmin,
+      };
+    case Admin.accountAttrsUpdateAdminActionStatus.Fulfilled:
+      return {
+        ...state,
+        account: {
+          status: Status.FULFILLED,
+          account: action.payload,
+        },
       };
     case 'accountChanged':
       return {

@@ -15,7 +15,7 @@ import DropdownTab, { tabHoverApplyStyles } from '../common/DropdownTab';
 import DynamicMuiIcon from '../common/icon/DynamicMuiIcon';
 import InViewObserver from '../common/InViewObserver';
 import { notEmpty } from '../common/util/arrayUtil';
-import { websiteUrl } from '../common/util/safeUrl';
+import { logoImageUrl, websiteUrl } from '../common/util/safeUrl';
 import { translateName } from '../common/util/translateName';
 import { LanguageSelect } from '../LanguageSelect';
 import { animateWrapper } from '../site/landing/animateUtil';
@@ -256,16 +256,17 @@ class Header extends Component<Props & ConnectProps & WithTranslation<'app'> & W
           };
         })
           .filter(notEmpty);
+        if (!dropdownItems.length) return null;
+        const menuIcon = menu.icon || dropdownItems[0].icon;
         return (
           <DropdownTab
             key={menu.menuId}
             className={this.props.classes.tab}
             value={menu.menuId}
             selectedValue={this.props.page && this.props.page.slug}
-            label={translateName(this.props.t, menu.name || '')}
-            icon={!menu.icon ? undefined : (<DynamicMuiIcon name={menu.icon} />)}
+            label={menu.name ? translateName(this.props.t, menu.name) : dropdownItems[0].name}
+            icon={!menuIcon ? undefined : (<DynamicMuiIcon name={menuIcon} />)}
             links={dropdownItems}
-            onDropdownTabSelect={value => this.props.pageChanged(value)}
           />
         );
       });
@@ -281,7 +282,6 @@ class Header extends Component<Props & ConnectProps & WithTranslation<'app'> & W
                 indicator: this.props.classes.indicator,
               }}
               value={currentTabValue}
-              onChange={(event, value) => this.props.pageChanged(value)}
               indicatorColor="primary"
               textColor="primary"
             // Shorten indicator size
@@ -417,11 +417,9 @@ export const HeaderLogoLogo = (props: {
   large?: boolean;
 }) => {
   const classes = useStyles();
-  const logoUrl = (props.logoUrl.startsWith('https://') || props.logoUrl.startsWith('http://'))
-    ? props.logoUrl : `https://${props.logoUrl}`;
 
   return (
-    <img alt=' ' src={logoUrl} className={classNames(
+    <img alt=' ' src={logoImageUrl(props.logoUrl)} className={classNames(
       classes.logoImg,
       props.large && classes.logoImgLarge,
     )} />

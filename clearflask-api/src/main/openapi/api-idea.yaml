@@ -69,6 +69,12 @@ components:
         similarToIdeaId:
           x-clearflask-hide: true
           type: string
+        restrictTagIds:
+          x-clearflask-hide: true
+          description: Posts must also have one of these tags, in addition to matching filterTagIds.
+          type: array
+          items:
+            type: string
     IdeaSearchAdmin:
       allOf:
         - $ref: 'api-idea.yaml#/components/schemas/IdeaSearch'

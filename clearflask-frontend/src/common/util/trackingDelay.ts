@@ -41,11 +41,17 @@ export function trackingBlock(doTrackingStuff: () => void) {
 // Call when user explicitly accepted cookie consent
 export function trackingConsent() {
   setConsentToCookie(true);
-  trackingImplicitConsent();
+  trackingExternalConsent();
 }
 
 // Call when there is no cookie consent required
 export function trackingImplicitConsent() {
+  if (getConsentFromCookie() === false) return;
+  trackingExternalConsent();
+}
+
+// Call when user accepted through a third-party banner, which remembers the choice itself
+export function trackingExternalConsent() {
   isConsented = true;
 
   if (!isTracking()) return;

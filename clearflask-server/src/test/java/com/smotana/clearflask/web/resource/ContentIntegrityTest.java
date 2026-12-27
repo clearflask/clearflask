@@ -488,13 +488,15 @@ public class ContentIntegrityTest {
                 IdeaSearch.builder().filterCategoryIds(many).build(),
                 IdeaSearch.builder().filterStatusIds(many).build(),
                 IdeaSearch.builder().filterTagIds(many).build(),
+                IdeaSearch.builder().restrictTagIds(many).build(),
                 IdeaSearch.builder().filterAuthorId("a".repeat(256)).build())) {
             assertStatus(Response.Status.BAD_REQUEST, () -> ideaResource.ideaSearch(PROJECT_ID, search, null));
         }
         for (IdeaSearchAdmin search : ImmutableList.of(
                 IdeaSearchAdmin.builder().filterCategoryIds(many).build(),
                 IdeaSearchAdmin.builder().filterStatusIds(many).build(),
-                IdeaSearchAdmin.builder().filterTagIds(many).build())) {
+                IdeaSearchAdmin.builder().filterTagIds(many).build(),
+                IdeaSearchAdmin.builder().restrictTagIds(many).build())) {
             assertStatus(Response.Status.BAD_REQUEST, () -> ideaResource.ideaSearchAdmin(PROJECT_ID, search, null));
             assertStatus(Response.Status.BAD_REQUEST, () -> ideaResource.ideaDeleteBulkAdmin(PROJECT_ID, search));
         }

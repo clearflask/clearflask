@@ -6,7 +6,7 @@ import { Integrations } from "@sentry/tracing";
 import ReactDOM from 'react-dom';
 import { detectEnv, Environment, isProd, isSelfHostLike } from './common/util/detectEnv';
 import { captureUrlTokens, redactSentryEvent } from './common/util/urlSecrets';
-import { getI18n } from './i18n-csr';
+import { applyUserSelection, getI18n } from './i18n-csr';
 import Main from './Main';
 
 // Suppress third-party library warnings and errors
@@ -53,7 +53,7 @@ if (!isSelfHostLike()) {
 
 if (detectEnv() !== Environment.DEVELOPMENT_FRONTEND) {
   loadableReady(() => {
-    ReactDOM.hydrate((<Main i18n={getI18n()} />), document.getElementById('mainScreen'));
+    ReactDOM.hydrate((<Main i18n={getI18n()} />), document.getElementById('mainScreen'), applyUserSelection);
   })
 } else {
   ReactDOM.render((<Main i18n={getI18n()} />), document.getElementById('mainScreen'));

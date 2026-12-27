@@ -70,7 +70,7 @@ test.each<[string, () => string]>([
     Object.assign(require('./config').default, { publicPath, parentDomain: 'example.com' });
     const req = { app: { settings: {} }, protocol: 'http', headers: { host: 'example.com' }, socket: { remoteAddress: '127.0.0.1' }, path: '/', url: '/', i18n: { language: 'en', services: { resourceStore: { data: {} } } } };
     await new Promise<void>((resolve, reject) => {
-      const res: any = { locals: {}, header: jest.fn(), status: jest.fn(), writeHead: jest.fn(), end: () => resolve() };
+      const res: any = { locals: {}, header: jest.fn(), vary: jest.fn(), status: jest.fn(), writeHead: jest.fn(), end: () => resolve() };
       require('./renderer').default()(req, res, reject);
     });
     expect(added.length).toBeGreaterThan(0);
@@ -91,7 +91,7 @@ test('page is served in the language of the visitor', async () => {
       const i18n = { language: 'ar', services: { resourceStore: { data: {} } } };
       const req = { app: { settings: {} }, protocol: 'http', headers: { host: 'example.com' }, socket: { remoteAddress: '127.0.0.1' }, path: '/', url: '/', i18n, isLangUserSelected };
       const html = await new Promise<string>((resolve, reject) => {
-        const res: any = { locals: {}, header: jest.fn(), status: jest.fn(), writeHead: jest.fn(), end: resolve };
+        const res: any = { locals: {}, header: jest.fn(), vary: jest.fn(), status: jest.fn(), writeHead: jest.fn(), end: resolve };
         require('./renderer').default()(req, res, reject);
       });
       return { html, isSelected: getLangIsUserSelected(i18n) };
@@ -123,4 +123,41 @@ test('over capacity page on the hosted service keeps the defaults', async () => 
   expect(html).not.toContain('window.ENV');
   expect(html).not.toContain('window.parentDomain');
   expect(html).toContain('https://clearflask.com/main.js');
+});
+
+describe('rendered page', () => {
+  const requestPage = async (host: string, renderIndexSsr: (props: any) => string, parentDomain = 'example.com') => {
+    jest.useRealTimers();
+    jest.spyOn(console, 'info').mockImplementation(() => { });
+    mockRenderIndexSsr = renderIndexSsr;
+    try {
+      process.env.ENV = 'selfhost';
+      Object.assign(require('./config').default, { publicPath, parentDomain });
+      const req = { app: { settings: {} }, protocol: 'https', headers: { host }, socket: { remoteAddress: '127.0.0.1' }, path: '/post/x', url: '/post/x?a=b', i18n: { language: 'en', services: { resourceStore: { data: {} } } } };
+      return await new Promise<any>((resolve, reject) => {
+        const res: any = { locals: {}, header: jest.fn(), vary: jest.fn(), status: jest.fn(), writeHead: jest.fn(), end: () => resolve(res) };
+        require('./renderer').default()(req, res, reject);
+      });
+    } finally {
+      mockRenderIndexSsr = mockPileUp;
+    }
+  };
+  const notFound = ({ staticRouterContext }) => { Object.assign(staticRouterContext, { statusCode: 404, projectNotFound: true }); return ''; };
+
+  test('is not reused for another language', async () => {
+    const res = await requestPage('feedback.example.com', () => '');
+    expect(res.vary.mock.calls).toEqual([['Cookie'], ['Accept-Language']]);
+  });
+  test('without a project leads from www to the bare domain', async () => {
+    const res = await requestPage('www.acme.com', notFound);
+    expect(res.writeHead).toHaveBeenCalledWith(302, { Location: 'https://acme.com/post/x?a=b', 'Cache-Control': 'no-store' });
+  });
+  test.each<[string, (props: any) => string, string]>([
+    ['www.acme.com', () => '', 'example.com'],
+    ['acme.com', notFound, 'example.com'],
+    ['www.example.com', notFound, 'www.example.com'],
+  ])('is served on %s', async (host, renderIndexSsr, parentDomain) => {
+    const res = await requestPage(host, renderIndexSsr, parentDomain);
+    expect(res.writeHead.mock.calls[0][1]).not.toHaveProperty('Location');
+  });
 });

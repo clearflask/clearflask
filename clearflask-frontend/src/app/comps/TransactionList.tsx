@@ -50,9 +50,9 @@ class TransactionList extends Component<Props & ConnectProps & WithStyles<typeof
     props.callOnMount?.();
   }
 
-  componentDidUpdate(prevProps: ConnectProps) {
-    // Dropped when the balance changes
-    if (!prevProps.callOnMount) this.props.callOnMount?.();
+  componentDidUpdate(prevProps: Props & ConnectProps) {
+    // Cleared when a new transaction was made
+    if (this.props.callOnMount && !prevProps.callOnMount) this.props.callOnMount();
   }
 
   render() {
@@ -80,7 +80,9 @@ class TransactionList extends Component<Props & ConnectProps & WithStyles<typeof
             <TableBody>
               {this.props.credits !== undefined && this.props.balance !== undefined && this.props.transactions !== undefined && this.props.transactions.map(transaction => {
                 const transactionBalance = cumulativeBalance;
-                cumulativeBalance += transaction.amount;
+                // Amount of a vote is what the post received, others are what the user received
+                const balanceDiff = transaction.transactionType === Client.TransactionType.Vote ? -transaction.amount : transaction.amount;
+                cumulativeBalance -= balanceDiff;
                 return (
                   <TableRow key={transaction.transactionId}>
                     <TableCell key='date'>
@@ -101,7 +103,7 @@ class TransactionList extends Component<Props & ConnectProps & WithStyles<typeof
                       )}
                     </TableCell>
                     <TableCell key='amount'>
-                      <CreditView val={transaction.amount} credits={this.props.credits!} />
+                      <CreditView val={balanceDiff} credits={this.props.credits!} />
                     </TableCell>
                     <TableCell key='balance'>
                       <CreditView val={transactionBalance} credits={this.props.credits!} />

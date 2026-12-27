@@ -220,6 +220,8 @@ class BillingPage extends Component<Props & ConnectProps & WithStyles<typeof sty
   };
   refreshBillingAfterPaymentClose?: boolean;
   paymentActionMessageListener?: any;
+  reloadBillingTimeout?: any;
+  paymentGuideCompleted?: boolean;
 
   constructor(props) {
     super(props);
@@ -233,6 +235,7 @@ class BillingPage extends Component<Props & ConnectProps & WithStyles<typeof sty
     // The webhook also calls finalizeCheckoutSession defensively; this client call gives
     // immediate feedback without waiting for webhook delivery.
     if (windowIso.isSsr) return;
+    this.completePaymentGuide();
     try {
       const params = new URLSearchParams(windowIso.location.search);
       const sessionId = params.get('checkout_session_id');
@@ -252,7 +255,25 @@ class BillingPage extends Component<Props & ConnectProps & WithStyles<typeof sty
     }
   }
 
+  componentDidUpdate(prevProps: Props & ConnectProps) {
+    if (this.props.accountBillingStatus === undefined && prevProps.accountBillingStatus !== undefined) {
+      // Billing was cleared, load it again unless whoever cleared it is about to
+      clearTimeout(this.reloadBillingTimeout);
+      this.reloadBillingTimeout = setTimeout(() => {
+        if (this.props.account && this.props.accountBillingStatus === undefined) this.props.callOnMount?.();
+      }, 1);
+    }
+    this.completePaymentGuide();
+  }
+
+  completePaymentGuide() {
+    if (this.paymentGuideCompleted || !this.props.accountBilling?.payment) return;
+    this.paymentGuideCompleted = true;
+    tourSetGuideState('add-payment', TourDefinitionGuideState.Completed);
+  }
+
   componentWillUnmount() {
+    clearTimeout(this.reloadBillingTimeout);
     this.paymentActionMessageListener && !windowIso.isSsr && windowIso.removeEventListener('message', this.paymentActionMessageListener);
   }
 

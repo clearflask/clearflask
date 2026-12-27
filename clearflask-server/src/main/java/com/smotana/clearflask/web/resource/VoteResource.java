@@ -272,7 +272,7 @@ public class VoteResource extends AbstractResource implements VoteApi, VoteAdmin
             }
             boolean isIdeaAuthor = userId.equals(idea.getAuthorUserId());
             Optional<String> updateBloomWithIdeaIdOpt = isIdeaAuthor ? Optional.empty() : Optional.of(ideaId);
-            String transactionType = TransactionType.VOTE.name().toLowerCase();
+            String transactionType = TransactionType.VOTE.name();
             String summary = "Funding for " + StringUtils.abbreviate(idea.getTitle(), 40);
             UserStore.UserAndIndexingFuture updateUserBalanceResponse;
             IdeaTransactionAndIndexingFuture fundIdeaResponse;

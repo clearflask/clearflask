@@ -9,7 +9,7 @@ import { connect } from 'react-redux';
 import * as Client from '../../api/client';
 import { ReduxState, Server, StateSettings } from '../../api/server';
 import InViewObserver from '../../common/InViewObserver';
-import { applyPostLabels, isFilterControllable, PostFilterType, postSearchToLabels } from '../../common/search/searchUtil';
+import { applyPostLabels, isFilterControllable, PostFilterType, postSearchToLabels, restrictSearchToExplorerTags } from '../../common/search/searchUtil';
 import { SearchTypeDebounceTime } from '../../common/util/debounce';
 import minmax from '../../common/util/mathutil';
 import { initialWidth } from '../../common/util/screenUtil';
@@ -111,11 +111,11 @@ class PanelSearch extends Component<Props & ConnectProps & WithTranslation<'app'
             disableCloseOnSelect
             disableClearOnValueChange
             onValueChange={labels => {
-              this.props.onSearchChanged(applyPostLabels(
+              this.props.onSearchChanged(restrictSearchToExplorerTags(this.props.explorer, applyPostLabels(
                 this.props.config,
                 this.props.explorer,
                 this.props.search,
-                labels.map(l => l.value)));
+                labels.map(l => l.value))));
             }}
             formatHeader={inputValue => !!inputValue ? `Searching for "${inputValue}"` : `Type to search`}
             dropdownIcon={FilterIcon}

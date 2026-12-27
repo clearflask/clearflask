@@ -13,7 +13,7 @@ import WebNotification, { Status as WebNotificationStatus } from '../common/noti
 import { isSelfHostLike, Environment, detectEnv } from '../common/util/detectEnv';
 import { IframeBroadcastPathname } from '../common/util/iframeUrlSync';
 import { getOAuthStartId, OAuthFlow } from '../common/util/oauthUtil';
-import { RedirectIso, RouteWithStatus } from '../common/util/routerUtil';
+import { escapeRoutePath, RedirectIso, RouteWithStatus } from '../common/util/routerUtil';
 import randomUuid from '../common/util/uuid';
 import { takeUrlToken } from '../common/util/urlSecrets';
 import windowIso from '../common/windowIso';
@@ -269,7 +269,7 @@ class App extends Component<Props> {
               <AnimatedPageSwitch
                 key='app-switch'
                 render={(pageSlug: string) => (
-                  <Route exact key={pageSlug} path={`/:embed(embed)?/${pageSlug}`} render={props => (
+                  <Route exact key={pageSlug} path={`/:embed(embed)?/${escapeRoutePath(pageSlug)}`} render={props => (
                     <BasePage
                       showFooter={!this.props.settings?.forceEmbed && !props.match.params['embed']}
                       customPageSlug={pageSlug}

@@ -533,7 +533,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
                     .filter(fund -> fund.getFundAmount() > 0L)
                     .forEach(fund -> withdrawFromIdea(projectId, fund.getTargetId(), idea ->
                             ideaStore.fundIdea(projectId, idea.getIdeaId(), userId, -fund.getFundAmount(),
-                                    TransactionType.VOTE.name().toLowerCase(), "Account deleted")));
+                                    TransactionType.VOTE.name(), "Account deleted")));
             cursorOpt = funds.getCursorOpt();
         } while (cursorOpt.isPresent());
     }

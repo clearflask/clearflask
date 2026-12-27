@@ -182,6 +182,10 @@ export const postSearchToLabels = (
           && (tagGroup.minRequired || 0) <= matchingCount
           && (tagGroup.maxRequired || tagGroup.tagIds.length) >= matchingCount;
         tagGroup.tagIds.forEach(tagId => {
+          // Excluded tags, and tags a post cannot have together with the page's tags, would never match
+          if (!permanent && matchingCount > 0 && (explorer.search.invertTag
+            ? filterTagIds.has(tagId)
+            : tagGroup.maxRequired === 1 && !filterTagIds.has(tagId))) return;
           const tag = category.tagging.tags.find(t => t.tagId === tagId);
           if (!tag) return;
           const label: Label = getLabel(PostFilterType.Tag, tag.tagId, translate(tag.name), tag.color);
@@ -246,7 +250,7 @@ export const applyPostLabels = (
   labelValues: string[],
   forceSingleCategory?: boolean,
 ): Partial<Client.IdeaSearch> => {
-  const { filterCategoryIds, filterStatusIds, filterTagIds, sortBy, ...rest } = search || {};
+  const { filterCategoryIds, filterStatusIds, filterTagIds, restrictTagIds, sortBy, ...rest } = search || {};
   // Statuses and tags of a category that is no longer selected are not offered, so they could not be cleared
   const applicableValues = new Set(postSearchToLabels(
     config,
@@ -257,6 +261,19 @@ export const applyPostLabels = (
     ...rest,
     ...postLabelsToSearch([...applicableValues], forceSingleCategory),
   };
+}
+/**
+ * A page's own tag limit must hold on top of the tags selected by a visitor.
+ */
+export const restrictSearchToExplorerTags = (
+  explorer: Client.PageExplorer,
+  partialSearch: Partial<Client.IdeaSearch>,
+): Partial<Client.IdeaSearch> => {
+  const pageTagIds = explorer.search.filterTagIds;
+  if (!pageTagIds?.length || !partialSearch.filterTagIds?.length) return partialSearch;
+  return explorer.search.invertTag
+    ? { ...partialSearch, filterTagIds: Array.from(new Set([...pageTagIds, ...partialSearch.filterTagIds])) }
+    : { ...partialSearch, restrictTagIds: pageTagIds };
 }
 export const isFilterControllable = (explorer: Client.PageExplorer, type: PostFilterType | string): boolean => {
   switch (type) {

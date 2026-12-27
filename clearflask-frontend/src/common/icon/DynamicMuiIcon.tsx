@@ -42,7 +42,7 @@ const DynamicMuiIcon = (props: {
   name: string;
 } & React.ComponentProps<typeof SvgIcon>) => {
   var { name, ...iconProps } = props;
-  if (!name.match(/^[a-zA-Z]+$/)) return null;
+  if (!name.match(/^[a-zA-Z0-9]+$/)) return null;
 
   // Special icons not found in Mui
   var IconOverride = IconOverrides[name];
