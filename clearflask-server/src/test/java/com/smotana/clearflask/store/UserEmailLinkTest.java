@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.store;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
+import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
@@ -20,6 +24,9 @@ import com.smotana.clearflask.util.IdUtil;
 import com.smotana.clearflask.util.ServerSecret;
 import com.smotana.clearflask.util.StringableSecretKey;
 import com.smotana.clearflask.web.util.WebhookService;
+import io.jsonwebtoken.CompressionCodec;
+import io.jsonwebtoken.CompressionCodecs;
+import io.jsonwebtoken.JwtBuilder;
 import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.SignatureAlgorithm;
 import io.jsonwebtoken.security.Keys;
@@ -27,20 +34,25 @@ import org.elasticsearch.client.RestHighLevelClient;
 import org.jooq.DSLContext;
 import org.junit.Before;
 import org.junit.Test;
+import org.slf4j.LoggerFactory;
 
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.Base64;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.*;
 
-/** Which logins may take over an existing user that has the same email. */
+/** Login tokens and which logins may take over an existing user that has the same email. */
 public class UserEmailLinkTest extends AbstractTest {
 
     private static final String SECRET = "0123456789012345678901234567890123456789";
@@ -106,6 +118,56 @@ public class UserEmailLinkTest extends AbstractTest {
         assertNotEquals(existing.getUserId(), sso("guid", "new@example.com", null).get().getUserId());
     }
 
+    @Test(timeout = 20_000L)
+    public void issuedAndCompressedTokensAreAccepted() {
+        UserModel user = createUser(false);
+        assertEquals(user.getUserId(), store.verifyToken(store.createToken(projectId, user.getUserId(), Duration.ofDays(1))).get().getUserId());
+        for (CompressionCodec codec : new CompressionCodec[]{CompressionCodecs.GZIP, CompressionCodecs.DEFLATE}) {
+            assertEquals(user.getUserId(), store.ssoCreateOrGet(projectId, SECRET, ssoBuilder(Map.of("guid", "guid", "email", EMAIL))
+                    .compressWith(codec).compact()).get().getUserId());
+        }
+    }
+
+    @Test(timeout = 20_000L)
+    public void oversizedTokensAreRefused() {
+        createUser(false);
+        // Signed with the right key, so it is only refused because of the size
+        String padding = Strings.repeat("a", 100_000);
+        for (CompressionCodec codec : new CompressionCodec[]{CompressionCodecs.GZIP, CompressionCodecs.DEFLATE}) {
+            String inflatesTooMuch = ssoBuilder(Map.of("guid", "guid", "email", EMAIL, "padding", padding)).compressWith(codec).compact();
+            assertTrue(inflatesTooMuch.length() < 1_000);
+            assertEquals(Optional.empty(), store.ssoCreateOrGet(projectId, SECRET, inflatesTooMuch));
+            assertEquals(Optional.empty(), store.verifyToken(inflatesTooMuch));
+        }
+        String tooLong = ssoBuilder(Map.of("guid", "guid", "email", EMAIL, "padding", padding)).compact();
+        assertEquals(Optional.empty(), store.ssoCreateOrGet(projectId, SECRET, tooLong));
+        assertEquals(Optional.empty(), store.verifyToken(tooLong));
+    }
+
+    @Test(timeout = 20_000L)
+    public void malformedTokensAreRefused() {
+        for (String token : new String[]{"a", "a.b.c", "e30.!.c", Base64.getUrlEncoder().encodeToString("{\"alg\":\"HS256\",\"zip\":\"GZIP\"}".getBytes(StandardCharsets.UTF_8)) + ".AAAA.AAAA"}) {
+            assertEquals(Optional.empty(), store.verifyToken(token));
+            assertEquals(Optional.empty(), store.ssoCreateOrGet(projectId, SECRET, token));
+        }
+    }
+
+    @Test(timeout = 20_000L)
+    public void expiredSsoTokenIsNotLogged() {
+        String token = ssoBuilder(Map.of("guid", "guid", "email", EMAIL)).setExpiration(new Date(1)).compact();
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        Logger logger = (Logger) LoggerFactory.getLogger(DynamoElasticUserStore.class);
+        logger.addAppender(appender);
+        try {
+            assertEquals(Optional.empty(), store.ssoCreateOrGet(projectId, SECRET, token));
+        } finally {
+            logger.detachAppender(appender);
+        }
+        assertTrue(appender.list.stream().noneMatch(event -> event.getFormattedMessage().contains(token)));
+        assertTrue(appender.list.stream().anyMatch(event -> event.getFormattedMessage().contains("past expiration")));
+    }
+
     private UserModel createUser(boolean isMod) {
         return store.createUser(new UserModel(
                 projectId, IdUtil.randomId(), null, isMod ? true : null, "victim", EMAIL,
@@ -118,9 +180,12 @@ public class UserEmailLinkTest extends AbstractTest {
         if (emailVerified != null) {
             claims.put("email_verified", emailVerified);
         }
-        return store.ssoCreateOrGet(projectId, SECRET, Jwts.builder()
-                .setClaims(claims)
-                .signWith(new SecretKeySpec(SECRET.getBytes(StandardCharsets.UTF_8), "HmacSHA256"), SignatureAlgorithm.HS256)
-                .compact());
+        return store.ssoCreateOrGet(projectId, SECRET, ssoBuilder(claims).compact());
+    }
+
+    private JwtBuilder ssoBuilder(Map<String, Object> claims) {
+        return Jwts.builder()
+                .setClaims(new HashMap<>(claims))
+                .signWith(new SecretKeySpec(SECRET.getBytes(StandardCharsets.UTF_8), "HmacSHA256"), SignatureAlgorithm.HS256);
     }
 }

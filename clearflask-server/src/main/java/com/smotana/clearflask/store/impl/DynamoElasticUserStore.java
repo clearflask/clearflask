@@ -45,6 +45,7 @@ import com.smotana.clearflask.store.mysql.MysqlUtil;
 import com.smotana.clearflask.store.mysql.model.tables.JooqUser;
 import com.smotana.clearflask.store.mysql.model.tables.records.JooqUserRecord;
 import com.smotana.clearflask.util.BloomFilters;
+import com.smotana.clearflask.util.BoundedCompressionCodecResolver;
 import com.smotana.clearflask.util.Extern;
 import com.smotana.clearflask.util.LogUtil;
 import com.smotana.clearflask.util.OAuthUtil;
@@ -173,6 +174,8 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
     }
 
     private static final String USER_INDEX = "user";
+    /** Tokens are parsed before they are authenticated, legitimate ones are far below this. */
+    private static final int MAX_TOKEN_LENGTH = 16 * 1024;
 
     private final HashFunction hashFunction = Hashing.murmur3_128(-223823442);
 
@@ -1220,24 +1223,29 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
         if (Strings.isNullOrEmpty(token)) {
             return Optional.empty();
         }
+        if (token.length() > MAX_TOKEN_LENGTH) {
+            log.trace("Token is too long, length {}", token.length());
+            return Optional.empty();
+        }
 
         Claims claims;
         try {
             claims = Jwts.parser()
                     .setSigningKey(config.tokenSignerPrivKey())
+                    .setCompressionCodecResolver(new BoundedCompressionCodecResolver())
                     .parseClaimsJws(token)
                     .getBody();
-        } catch (UnsupportedJwtException | MalformedJwtException ex) {
-            // Malformed/unsupported tokens are expected on this public endpoint (stale or corrupted
-            // client-supplied tokens); log quietly without the token value or stack trace.
-            log.trace("Failed to parse token: {}", ex.getMessage());
-            return Optional.empty();
         } catch (SignatureException ex) {
             // A well-formed but wrongly-signed token is more interesting (possible tampering).
             log.warn("Token signature verification failed: {}", ex.getMessage());
             return Optional.empty();
         } catch (ExpiredJwtException ex) {
             log.trace("Token is past expiration, length {}", token.length());
+            return Optional.empty();
+        } catch (JwtException ex) {
+            // Malformed/unsupported tokens are expected on this public endpoint (stale or corrupted
+            // client-supplied tokens); log quietly without the token value or stack trace.
+            log.trace("Failed to parse token: {}", ex.getMessage());
             return Optional.empty();
         }
 
@@ -1283,21 +1291,29 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
         if (Strings.isNullOrEmpty(token) || Strings.isNullOrEmpty(secretKey)) {
             return Optional.empty();
         }
+        if (token.length() > MAX_TOKEN_LENGTH) {
+            if (LogUtil.rateLimitAllowLog("ssoCreateOrGet-too-long")) {
+                log.warn("SSO token is too long (length {}), projectId {}", token.length(), projectId);
+            }
+            return Optional.empty();
+        }
 
         Claims claims;
         try {
             claims = Jwts.parser()
+                    .setCompressionCodecResolver(new BoundedCompressionCodecResolver())
                     .setSigningKey(new SecretKeySpec(secretKey.getBytes(Charsets.UTF_8), SignatureAlgorithm.HS256.getJcaName()))
                     .parseClaimsJws(token)
                     .getBody();
-        } catch (UnsupportedJwtException | MalformedJwtException | SignatureException ex) {
-            if (LogUtil.rateLimitAllowLog("ssoCreateOrGet-failed-parse")) {
-                log.warn("Failed to parse token (length {})", token.length(), ex);
-            }
-            return Optional.empty();
         } catch (ExpiredJwtException ex) {
             if (LogUtil.rateLimitAllowLog("ssoCreateOrGet-expired-token")) {
-                log.warn("Token is past expiration {}", token);
+                log.warn("Token is past expiration (length {}), projectId {}", token.length(), projectId);
+            }
+            return Optional.empty();
+        } catch (JwtException ex) {
+            if (LogUtil.rateLimitAllowLog("ssoCreateOrGet-failed-parse")) {
+                // The message may contain parts of the token
+                log.warn("Failed to parse token (length {}), projectId {}: {}", token.length(), projectId, ex.getClass().getSimpleName());
             }
             return Optional.empty();
         }
