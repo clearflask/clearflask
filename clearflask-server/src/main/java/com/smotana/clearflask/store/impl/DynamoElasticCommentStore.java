@@ -32,7 +32,6 @@ import com.smotana.clearflask.store.IdeaStore.IdeaAndIndexingFuture;
 import com.smotana.clearflask.store.ProjectStore.SearchEngine;
 import com.smotana.clearflask.store.VoteStore.VoteValue;
 import com.smotana.clearflask.store.elastic.ActionListeners;
-import com.smotana.clearflask.store.elastic.ElasticScript;
 import com.smotana.clearflask.store.elastic.ElasticUtil;
 import com.smotana.clearflask.store.mysql.*;
 import com.smotana.clearflask.store.mysql.model.routines.JooqVoteWilson;
@@ -629,15 +628,19 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
                         .map(JooqComment.COMMENT.AUTHORUSERID::eq);
 
                 Optional<Condition> conditionSearchTextOpt = Optional.ofNullable(Strings.emptyToNull(commentSearchAdmin.getSearchText()))
-                        .map(searchText -> JooqComment.COMMENT.CONTENT.like("%" + searchText + "%")
-                                .or(JooqComment.COMMENT.AUTHORNAME.like("%" + searchText + "%")));
+                        .map(searchText -> JooqComment.COMMENT.CONTENT.contains(searchText)
+                                .or(JooqComment.COMMENT.AUTHORNAME.contains(searchText)));
                 primaryKeys = mysql.get().select(JooqComment.COMMENT.POSTID, JooqComment.COMMENT.COMMENTID)
                         .from(JooqComment.COMMENT)
                         .where(mysqlUtil.and(mysqlUtil.and(
                                         conditionSearchTextOpt,
                                         conditionFilterAuthorIdOpt),
                                 JooqComment.COMMENT.PROJECTID.eq(projectId)))
-                        .orderBy(sortFieldsMysql)
+                        // Offset-based paging skips rows unless ordering is unambiguous
+                        .orderBy(ImmutableList.<SortField<?>>builder()
+                                .addAll(sortFieldsMysql)
+                                .add(JooqComment.COMMENT.POSTID.asc(), JooqComment.COMMENT.COMMENTID.asc())
+                                .build())
                         .offset(mysqlUtil.offset(cursorOpt))
                         .limit(mysqlUtil.pageSizeMax(configSearch, Optional.empty()))
                         .stream()
@@ -765,7 +768,7 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
                 conditions = conditions.and(JooqComment.COMMENT.LEVEL.lt((long) searchInitialDepthLimit));
             }
 
-            mysql.get().selectDistinct(selectFields)
+            mysql.get().select(selectFields)
                     .from(table)
                     .where(conditions)
                     .orderBy(
@@ -880,16 +883,12 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
 
         ExpressionBuilder expressionBuilder = commentSchema.expressionBuilder()
                 .conditionExists();
-        int upvoteDiff = 0;
-        int downvoteDiff = 0;
         switch (votePrev) {
             case Upvote:
                 expressionBuilder.setIncrement("upvotes", -1);
-                upvoteDiff--;
                 break;
             case Downvote:
                 expressionBuilder.setIncrement("downvotes", -1);
-                downvoteDiff--;
                 break;
             case None:
                 break;
@@ -899,11 +898,9 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
         switch (vote) {
             case Upvote:
                 expressionBuilder.setIncrement("upvotes", 1);
-                upvoteDiff++;
                 break;
             case Downvote:
                 expressionBuilder.setIncrement("downvotes", 1);
-                downvoteDiff++;
                 break;
             case None:
                 break;
@@ -930,10 +927,10 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
         SearchEngine searchEngine = projectStore.getSearchEngineForProject(projectId);
         if (searchEngine.isWriteElastic()) {
             elastic.get().updateAsync(new UpdateRequest(elasticUtil.getIndexName(COMMENT_INDEX, projectId), commentId)
-                            .script(ElasticScript.WILSON.toScript(ImmutableMap.of(
-                                    "upvoteDiff", upvoteDiff,
-                                    "downvoteDiff", downvoteDiff,
-                                    "z", wilsonScoreInterval.getZ())))
+                            .doc(gson.toJson(ImmutableMap.of(
+                                    "upvotes", comment.getUpvotes(),
+                                    "downvotes", comment.getDownvotes(),
+                                    "score", computeCommentScore(comment.getUpvotes(), comment.getDownvotes()))), XContentType.JSON)
                             .setRefreshPolicy(config.elasticForceRefresh() ? WriteRequest.RefreshPolicy.IMMEDIATE : WriteRequest.RefreshPolicy.WAIT_UNTIL),
                     RequestOptions.DEFAULT,
                     searchEngine.isReadElastic() ? ActionListeners.onFailureRetry(indexingFuture, f -> indexComment(f, comment.getProjectId(), comment.getIdeaId(), comment.getCommentId()))
