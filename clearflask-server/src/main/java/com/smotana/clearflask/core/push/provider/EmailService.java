@@ -14,6 +14,9 @@ public interface EmailService {
 
     default boolean isEnabled() { return true; }
 
+    /** False if no outgoing mail server was ever set up, a mail server on the same host counts as not set up. */
+    default boolean isConfigured() { return isEnabled(); }
+
     @Value
     @Builder(toBuilder = true)
     @AllArgsConstructor

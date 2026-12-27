@@ -9,6 +9,7 @@ import com.google.inject.Singleton;
 import com.kik.config.ice.ConfigSystem;
 import com.kik.config.ice.annotations.DefaultValue;
 import com.smotana.clearflask.api.model.ErrorResponse;
+import com.smotana.clearflask.core.ServiceInjector.Environment;
 import com.smotana.clearflask.core.push.message.OnAdminEmailVerification;
 import com.smotana.clearflask.core.push.provider.EmailService;
 import com.smotana.clearflask.store.AccountStore;
@@ -40,11 +41,16 @@ public class AdminEmailVerification {
     @Inject private AccountStore accounts;
     @Inject private TokenVerifyStore tokens;
     @Inject private EmailService emailService;
+    @Inject private Environment env;
     @Inject private OnAdminEmailVerification email;
 
     @Inject private void validate() { mode(); }
 
-    public Mode mode() { return Mode.valueOf(config.mode().toLowerCase(Locale.ROOT)); }
+    public Mode mode() {
+        Mode mode = Mode.valueOf(config.mode().toLowerCase(Locale.ROOT));
+        // One-click installs start without a mail server and only let their administrator sign up
+        return mode == Mode.mandatory && env.isPlatform() && !emailService.isConfigured() ? Mode.optional : mode;
+    }
 
     public boolean requiresVerification(Account account) {
         // Only accounts created under mandatory policy are gated; config changes preserve existing access.
@@ -73,7 +79,9 @@ public class AdminEmailVerification {
         } catch (Exception ex) {
             accounts.finishEmailVerificationSend(account.getAccountId(), next, false);
             log.warn("Unable to send admin verification email for account {} ({})", account.getAccountId(), ex.getClass().getSimpleName());
-            throw new ApiException(Response.Status.SERVICE_UNAVAILABLE, "We could not send the verification email. Please try again.");
+            throw new ApiException(Response.Status.SERVICE_UNAVAILABLE, emailService.isConfigured()
+                    ? "We could not send the verification email. Please try again."
+                    : "We could not send the verification email, outgoing email is not configured on this installation.");
         }
         return accounts.getAccount(account.getAccountId(), false)
                 .orElseThrow(() -> new ApiException(Response.Status.UNAUTHORIZED));
