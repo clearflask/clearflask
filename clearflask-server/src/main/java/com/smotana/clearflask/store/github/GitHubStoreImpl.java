@@ -508,7 +508,8 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                         ghIssue.getIssue().getHtmlUrl().toExternalForm(),
                         null,
                         null,  // visibility
-                        null))); // adminNotes
+                        null, // adminNotes
+                        null))); // externalUrl
             case "reopened":
             case "closed":
                 Optional<String> switchToStatusOpt = Optional.ofNullable(integration.getStatusSync())
@@ -684,7 +685,8 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                             ghRelease.getRelease().getHtmlUrl().toExternalForm(),
                             null,
                             null,  // visibility
-                            null)); // adminNotes
+                            null, // adminNotes
+                            null)); // externalUrl
                     if (Boolean.TRUE.equals(integration.getReleaseNotifyAll())) {
                         notificationService.onPostCreated(
                                 project,

@@ -59,6 +59,34 @@ public interface VoteStore {
      */
     ImmutableSet<String> expressMultiRemove(String projectId, String userId, String targetId, ImmutableSet<String> removeExpressions);
 
+    /**
+     * Carries a vote over to the post it is merged into. A vote the user gave there directly takes precedence.
+     *
+     * @return Whether the vote was added
+     */
+    boolean voteMerge(String projectId, String userId, String fromTargetId, String toTargetId, VoteValue vote);
+
+    /**
+     * Takes back a vote carried over by a merge, unless the user has voted directly since or another merged post still
+     * accounts for it.
+     *
+     * @return Vote removed
+     */
+    VoteValue voteUnmerge(String projectId, String userId, String fromTargetId, String toTargetId);
+
+    /**
+     * Same as votes, expressions given directly take precedence.
+     *
+     * @param expressionsMax Limit of expressions the user may have on the target
+     * @return Expressions added
+     */
+    ImmutableSet<String> expressMerge(String projectId, String userId, String fromTargetId, String toTargetId, ImmutableSet<String> expressions, int expressionsMax);
+
+    /**
+     * @return Expressions removed
+     */
+    ImmutableSet<String> expressUnmerge(String projectId, String userId, String fromTargetId, String toTargetId);
+
     ImmutableMap<String, ExpressModel> expressSearch(String projectId, String userId, ImmutableSet<String> targetIds);
 
     /**
@@ -75,10 +103,7 @@ public interface VoteStore {
 
     TransactionModel balanceAdjustTransaction(String projectId, String userId, long balanceDiff, String summary, Optional<String> idempotentKey);
 
-    /**
-     * Returns fund amount transferred
-     */
-    long fundTransferBetweenTargets(String projectId, String userId, String fromTargetId, String toTargetId);
+    FundTransfer fundTransferBetweenTargets(String projectId, String userId, String fromTargetId, String toTargetId);
 
     /**
      * Gives the entire fund back to the balance of the user, all or nothing. If called concurrently, only one of the
@@ -116,6 +141,13 @@ public interface VoteStore {
     }
 
     @Value
+    class FundTransfer {
+        long amountTransferred;
+        /** What the user had on the target before */
+        long targetAmountPrevious;
+    }
+
+    @Value
     @Builder(toBuilder = true)
     @AllArgsConstructor
     class ListResponse<T> {
@@ -141,6 +173,16 @@ public interface VoteStore {
 
         @NonNull
         int vote; // Vote enum
+
+        /**
+         * Posts merged into this one that the vote came from. Empty if the user voted here directly.
+         */
+        @NonNull
+        ImmutableSet<String> mergedFromPostIds;
+
+        public VoteModel(String userId, String projectId, String targetId, int vote) {
+            this(userId, projectId, targetId, vote, ImmutableSet.of());
+        }
     }
 
     @Value
@@ -161,6 +203,27 @@ public interface VoteStore {
 
         @NonNull
         ImmutableSet<String> expressions;
+
+        /**
+         * Expressions that came from posts merged into this one, see {@link #mergedExpression}. Those not included were
+         * given here directly.
+         */
+        @NonNull
+        ImmutableSet<String> mergedExpressions;
+
+        public ExpressModel(String userId, String projectId, String targetId, ImmutableSet<String> expressions) {
+            this(userId, projectId, targetId, expressions, ImmutableSet.of());
+        }
+
+        public static String mergedExpression(String postId, String expression) {
+            return postId + " " + expression;
+        }
+
+        public ImmutableSet<String> getMergedExpressionsOf(String expression) {
+            return getMergedExpressions().stream()
+                    .filter(mergedExpression -> mergedExpression.endsWith(" " + expression))
+                    .collect(ImmutableSet.toImmutableSet());
+        }
     }
 
     @Value

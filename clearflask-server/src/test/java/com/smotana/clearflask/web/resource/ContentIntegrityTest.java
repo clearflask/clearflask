@@ -432,6 +432,30 @@ public class ContentIntegrityTest {
                 .authorUserId(USER_ID).title("title").categoryId(categoryId).tagIds(ImmutableList.copyOf(tagIds)).build());
     }
 
+    // ---- External URL
+
+    @Test
+    public void ideaUpdate_externalUrlOnlyByModerators() throws Exception {
+        givenStatus("active", false, false);
+        givenIdea("open", "active");
+        IdeaResource resource = init(new IdeaResource());
+        IdeaUpdate update = IdeaUpdate.builder().externalUrl("https://example.com").build();
+        assertStatus(Response.Status.FORBIDDEN, () -> resource.ideaUpdate(PROJECT_ID, IDEA_ID, update));
+        verify(ideaStore, never()).updateIdea(anyString(), anyString(), any(IdeaUpdate.class));
+        resource.ideaUpdate(PROJECT_ID, IDEA_ID, IdeaUpdate.builder().title("title").externalUrl("").build());
+        givenModerator();
+        resource.ideaUpdate(PROJECT_ID, IDEA_ID, update);
+        verify(ideaStore, times(2)).updateIdea(anyString(), anyString(), any(IdeaUpdate.class));
+    }
+
+    @Test
+    public void ideaDeleteBulkAdmin_blankSearchText() throws Exception {
+        mocks.put(Sanitizer.class, new Sanitizer());
+        IdeaResource resource = init(new IdeaResource());
+        assertStatus(Response.Status.BAD_REQUEST, () -> resource.ideaDeleteBulkAdmin(PROJECT_ID, IdeaSearchAdmin.builder().searchText(" ").build()));
+        verifyNoInteractions(ideaStore);
+    }
+
     // ---- Frozen statuses
 
     @Test

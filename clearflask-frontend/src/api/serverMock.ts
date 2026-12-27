@@ -1411,7 +1411,7 @@ class ServerMock implements Client.ApiInterface, Admin.ApiInterface {
       idea => idea.ideaId === request.ideaId);
     if (request.ideaUpdateAdmin.title !== undefined) idea.title = request.ideaUpdateAdmin.title;
     if (request.ideaUpdateAdmin.description !== undefined) idea.description = request.ideaUpdateAdmin.description;
-    if (request.ideaUpdateAdmin.response !== undefined || request.ideaUpdateAdmin.statusId !== undefined) {
+    if (request.ideaUpdateAdmin.response !== undefined || (request.ideaUpdateAdmin.statusId !== undefined && !idea.response)) {
       const user = request.ideaUpdateAdmin.responseAuthorUserId
         && this.getProject(request.projectId).users.find(user => user.userId === request.ideaUpdateAdmin.responseAuthorUserId)
         || this.getProject(request.projectId).loggedInUser;
@@ -1425,6 +1425,7 @@ class ServerMock implements Client.ApiInterface, Admin.ApiInterface {
     if (request.ideaUpdateAdmin.statusId !== undefined) idea.statusId = request.ideaUpdateAdmin.statusId;
     if (request.ideaUpdateAdmin.tagIds !== undefined) idea.tagIds = request.ideaUpdateAdmin.tagIds;
     if (request.ideaUpdateAdmin.fundGoal !== undefined) idea.fundGoal = request.ideaUpdateAdmin.fundGoal;
+    if (request.ideaUpdateAdmin.externalUrl !== undefined) idea.externalUrl = request.ideaUpdateAdmin.externalUrl || undefined;
     if (!request.ideaUpdateAdmin.suppressNotifications) {
       // Should send notifications here
     }

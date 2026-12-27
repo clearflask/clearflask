@@ -169,7 +169,8 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                 null,
                 null,  // coverImg
                 null,  // visibility - always public for user-created ideas
-                null); // adminNotes
+                null, // adminNotes
+                null); // externalUrl
         boolean votingAllowed = project.isVotingAllowed(VoteValue.Upvote, ideaModel.getCategoryId(), Optional.ofNullable(ideaModel.getStatusId()));
         if (votingAllowed) {
             ideaModel = ideaStore.createIdeaAndUpvote(ideaModel).getIdea();
@@ -307,7 +308,8 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                 null,
                 ideaCreateAdmin.getCoverImg(),
                 ideaCreateAdmin.getVisibility(),
-                Strings.emptyToNull(ideaCreateAdmin.getAdminNotes()));
+                Strings.emptyToNull(ideaCreateAdmin.getAdminNotes()),
+                null); // externalUrl
         boolean votingAllowed = project.isVotingAllowed(VoteValue.Upvote, ideaModel.getCategoryId(), Optional.ofNullable(ideaModel.getStatusId()));
         try {
             if (votingAllowed) {
@@ -651,6 +653,14 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
             throw new ApiException(Response.Status.FORBIDDEN, "Editing is not allowed");
         }
 
+        if (ideaUpdate.getExternalUrl() != null
+                && !ideaUpdate.getExternalUrl().equals(Strings.nullToEmpty(idea.getExternalUrl()))) {
+            if (!isProjectModOrAdmin()) {
+                throw new ApiException(Response.Status.FORBIDDEN, "Only admins and moderators can set an external URL");
+            }
+            sanitizer.externalUrl(ideaUpdate.getExternalUrl());
+        }
+
         return withReadableReferences(project, ideaStore, ideaStore.updateIdea(projectId, ideaId, ideaUpdate).getIdea())
                 .toIdea(sanitizer);
     }
@@ -666,6 +676,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                 .build();
         sanitizer.postTitle(ideaUpdateAdmin.getTitle());
         sanitizer.coverImg(ideaUpdateAdmin.getCoverImg());
+        sanitizer.externalUrl(ideaUpdateAdmin.getExternalUrl());
         sanitizer.id(ideaUpdateAdmin.getStatusId());
         sanitizer.postTagIds(ideaUpdateAdmin.getTagIds());
 
@@ -830,6 +841,8 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     @Override
     public void ideaDeleteBulkAdmin(String projectId, IdeaSearchAdmin ideaSearchAdmin) {
         sanitizeSearch(ideaSearchAdmin);
+
+        sanitizer.searchTextForDelete(ideaSearchAdmin.getSearchText());
 
         // Limit is the maximum number of posts to delete. Without a limit, all matching posts are deleted.
         long limit = ideaSearchAdmin.getLimit() == null ? Long.MAX_VALUE : Math.max(0L, ideaSearchAdmin.getLimit());

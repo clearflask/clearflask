@@ -366,6 +366,11 @@ public interface IdeaStore {
          */
         String adminNotes;
 
+        /**
+         * Link to an external issue tracker.
+         */
+        String externalUrl;
+
         public String getAuthorName() {
             return Sanitizer.limitStoredName(authorName);
         }
@@ -439,7 +444,7 @@ public interface IdeaStore {
                     getOrder(),
                     getLinkedGitHubUrl(),
                     null, // linkedGitLabUrl - not used yet
-                    null, // externalUrl - not used yet
+                    getExternalUrl(),
                     sanitizer.signCoverImg(projectId, getCoverImg()).orElse(null),
                     getVisibility(),
                     null); // adminNotes - not returned for non-admin endpoints
@@ -482,7 +487,7 @@ public interface IdeaStore {
                     getOrder(),
                     getLinkedGitHubUrl(),
                     null, // linkedGitLabUrl - not used yet
-                    null, // externalUrl - not used yet
+                    getExternalUrl(),
                     sanitizer.signCoverImg(projectId, getCoverImg()).orElse(null),
                     getVisibility(),
                     getAdminNotes());
@@ -525,7 +530,7 @@ public interface IdeaStore {
                     getOrder(),
                     getLinkedGitHubUrl(),
                     null, // linkedGitLabUrl - not used yet
-                    null, // externalUrl - not used yet
+                    getExternalUrl(),
                     sanitizer.signCoverImg(projectId, getCoverImg()).orElse(null),
                     getVisibility(),
                     null, // adminNotes - not returned for non-admin endpoints

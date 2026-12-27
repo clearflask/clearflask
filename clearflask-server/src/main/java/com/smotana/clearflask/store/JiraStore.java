@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.store;
 
+import com.google.common.base.Charsets;
+import com.google.common.hash.Hashing;
+import com.google.common.io.BaseEncoding;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.smotana.clearflask.api.model.AvailableJiraProjects;
 import com.smotana.clearflask.api.model.ConfigAdmin;
@@ -21,6 +24,7 @@ import lombok.Value;
 
 import java.util.Optional;
 
+import static com.smotana.clearflask.store.mysql.DefaultMysqlProvider.ID_MAX_LENGTH;
 import static io.dataspray.singletable.TableType.Primary;
 
 /**
@@ -143,13 +147,25 @@ public interface JiraStore {
 
     /**
      * Generate a deterministic ClearFlask idea ID for a Jira issue.
-     * Format: "jira-{issueKey}-{cloudId}"
+     * Format: "jira-{issueKey}-{cloudId}", with a shortened cloudId if the ID would not fit in the search index
      *
      * @param issueKey Jira issue key (e.g., "PROJ-123")
      * @param cloudId  Jira Cloud instance ID
      * @return Deterministic idea ID
      */
     default String genDeterministicIdeaIdForJiraIssue(String issueKey, String cloudId) {
+        String ideaId = genFullIdeaIdForJiraIssue(issueKey, cloudId);
+        if (ideaId.length() <= ID_MAX_LENGTH) {
+            return ideaId;
+        }
+        return "jira-" + issueKey + "-" + BaseEncoding.base64Url().omitPadding().encode(
+                Hashing.murmur3_128().hashString(cloudId, Charsets.UTF_8).asBytes());
+    }
+
+    /**
+     * Used to be the format for all issues.
+     */
+    default String genFullIdeaIdForJiraIssue(String issueKey, String cloudId) {
         return "jira-" + issueKey + "-" + cloudId;
     }
 

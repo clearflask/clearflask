@@ -107,6 +107,7 @@ public class Sanitizer {
     private static final long PIC_MAX_LENGTH = 50;
     /** Uploaded pictures are stored with their presigned URL, which includes a session token of a few thousand characters */
     private static final long PIC_URL_MAX_LENGTH = 4096;
+    private static final Pattern EXTERNAL_URL_PATTERN = Pattern.compile("https?://[^\\s/]\\S*", Pattern.CASE_INSENSITIVE);
     private static final long PUSH_TOKEN_MAX_LENGTH = 4096;
     /**
      * If changed, also change in api-project.yaml
@@ -273,6 +274,18 @@ public class Sanitizer {
         }
     }
 
+    public void externalUrl(String externalUrl) {
+        if (Strings.isNullOrEmpty(externalUrl)) {
+            return;
+        }
+        if (externalUrl.length() > PIC_URL_MAX_LENGTH) {
+            throw new ApiException(BAD_REQUEST, "External URL is too long, must be at most " + PIC_URL_MAX_LENGTH + " characters");
+        }
+        if (!EXTERNAL_URL_PATTERN.matcher(externalUrl).matches()) {
+            throw new ApiException(BAD_REQUEST, "External URL must start with http:// or https://");
+        }
+    }
+
     public static String limitStoredName(String name) {
         return truncate(name, NAME_STORED_MAX_LENGTH);
     }
@@ -351,6 +364,13 @@ public class Sanitizer {
     public void searchText(String searchText) {
         if (searchText != null && searchText.length() > SEARCH_TEXT_MAX_LENGTH) {
             throw new ApiException(BAD_REQUEST, "Search text is too long, must be at most " + SEARCH_TEXT_MAX_LENGTH + " characters");
+        }
+    }
+
+    /** Text without anything to search for must not end up deleting everything. */
+    public void searchTextForDelete(String searchText) {
+        if (!Strings.isNullOrEmpty(searchText) && (searchText.isBlank() || searchText.trim().isEmpty())) {
+            throw new ApiException(BAD_REQUEST, "Search text is blank");
         }
     }
 

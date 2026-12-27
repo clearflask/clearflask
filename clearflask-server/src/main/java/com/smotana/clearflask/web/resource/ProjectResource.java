@@ -1232,7 +1232,8 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                         null,
                         null,
                         null,  // visibility
-                        null); // adminNotes
+                        null, // adminNotes
+                        null); // externalUrl
             }).collect(Collectors.toList())).get();
         } catch (ApiException ex) {
             throw ex;

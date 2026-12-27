@@ -25,7 +25,6 @@ import static com.google.common.base.Preconditions.checkState;
 @Slf4j
 @Getter
 public enum ElasticScript {
-    WILSON("elastic/comment-vote-wilson.painless", 1),
     EXP_DECAY("elastic/exp-decay.painless", 2);
 
     private final String name;

@@ -714,7 +714,8 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                         null, // linkedGitHubUrl
                         null, // coverImg
                         null, // visibility
-                        null))); // adminNotes
+                        null, // adminNotes
+                        null))); // externalUrl
             case "reopen":
             case "close":
                 Optional<String> switchToStatusOpt = Optional.ofNullable(integration.getStatusSync())
@@ -874,7 +875,8 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                         null, // linkedGitHubUrl
                         null, // coverImg
                         null, // visibility
-                        null)); // adminNotes
+                        null, // adminNotes
+                        null)); // externalUrl
 
                 if (Boolean.TRUE.equals(integration.getReleaseNotifyAll())) {
                     notificationService.onPostCreated(

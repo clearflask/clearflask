@@ -535,6 +535,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
     @Override
     public void userDeleteBulkAdmin(String projectId, UserSearchAdmin userSearchAdmin) {
         sanitizer.searchText(userSearchAdmin.getSearchText());
+        sanitizer.searchTextForDelete(userSearchAdmin.getSearchText());
 
         // Find all matches before deleting, deleting between pages shifts offset-based cursors
         Set<String> userIds = Sets.newLinkedHashSet();

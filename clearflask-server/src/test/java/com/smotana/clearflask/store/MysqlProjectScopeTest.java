@@ -120,6 +120,25 @@ public class MysqlProjectScopeTest extends AbstractTest {
     }
 
     @Test(timeout = 30_000L)
+    public void ideaSearchFiltersAndOrder() {
+        ideaStore.searchIdeas(projectId, IdeaSearchAdmin.builder()
+                .filterTagIds(ImmutableList.of("tag1", "tag2"))
+                .invertTag(true)
+                .filterStatusIds(ImmutableList.of("status"))
+                .invertStatus(true)
+                .build(), false, Optional.empty());
+        // Posts without a status or with other tags too
+        assertTrue(selects.get(0), selects.get(0).contains("`idea`.`statusId` is null"));
+        assertTrue(selects.get(0), selects.get(0).replaceAll("\\s+", " ").contains("not (exists ("));
+        assertFalse(selects.get(0), selects.get(0).contains("distinct"));
+
+        ideaStore.searchIdeas(projectId, IdeaSearchAdmin.builder().searchText("100%").build(), false, Optional.empty());
+        ideaStore.searchIdeas(projectId, IdeaSearchAdmin.builder().sortBy(IdeaSearchAdmin.SortByEnum.RANDOM).build(), false, Optional.of("seed1.next"));
+        assertTrue(selects.get(2), selects.get(2).contains("'seed1'"));
+        selects.forEach(sql -> assertTrue(sql, sql.replaceAll("(?s).*order by", "").contains("`idea`.`postId`")));
+    }
+
+    @Test(timeout = 30_000L)
     public void commentsForPostAreLimitedToProject() {
         commentStore.getCommentsForPost(projectId, "post", ImmutableSet.of(), Optional.empty(), ImmutableSet.of());
         commentStore.getCommentsForPost(projectId, "post", ImmutableSet.of("merged"), Optional.of("merged"), ImmutableSet.of());

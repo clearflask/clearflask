@@ -120,7 +120,8 @@ public class MockModelUtil {
                 null,
                 null,  // coverImg
                 null,  // visibility
-                null); // adminNotes
+                null, // adminNotes
+                null); // externalUrl
     }
 
     public static CommentModel getRandomComment() {
