@@ -2058,17 +2058,17 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
         if (userGuid.startsWith(OAUTH_GUID_PREFIX)) {
             return guid.startsWith(userGuid.substring(0, userGuid.indexOf(':', OAUTH_GUID_PREFIX.length()) + 1));
         }
-        if (guid.startsWith(OAUTH_GUID_PREFIX)) {
-            // Ids from before they told the provider
-            return isOauthOnlySource(user.getProjectId());
-        }
         boolean isUserOfAccount = projectStore.getProject(user.getProjectId(), true)
                 .filter(project -> project.isAdmin(userGuid))
                 .isPresent();
         if (isAccount) {
             return isUserOfAccount;
         }
-        return !isUserOfAccount && !userGuid.equals(user.getFormerAccountId());
+        if (isUserOfAccount || userGuid.equals(user.getFormerAccountId())) {
+            return false;
+        }
+        // OAuth ids from before they told the provider
+        return !guid.startsWith(OAUTH_GUID_PREFIX) || isOauthOnlySource(user.getProjectId());
     }
 
     /**

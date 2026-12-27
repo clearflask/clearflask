@@ -1418,4 +1418,22 @@ public class UserEmailLinkTest extends AbstractTest {
         when(project.isAdmin("teammate")).thenReturn(true);
         assertTrue(sso("teammate", "teammate@example.com", null).isPresent());
     }
+
+    @Test(timeout = 20_000L)
+    public void teammateSigningInThroughProviderStaysModerator() {
+        mockSources(false, 1);
+        ProjectStore.Project project = projectStore.getProject(projectId, true).get();
+        when(project.isAdmin("owner")).thenReturn(true);
+        UserModel owner = accountLogin("owner", EMAIL, true);
+
+        UserModel linked = oauth("api.github.com", "1", EMAIL, true);
+        assertEquals(owner.getUserId(), linked.getUserId());
+        assertEquals(true, reload(owner).getIsMod());
+        assertEquals(EMAIL, reload(owner).getEmail());
+        assertEquals(owner.getUserId(), accountLogin("owner", EMAIL, true).getUserId());
+
+        // Id from before they told the provider
+        UserModel member = store.createUser(createUserModel(false, null).toBuilder().emailVerified(true).ssoGuid("2").email("member@example.com").build()).getUser();
+        assertNotEquals(member.getUserId(), oauth("api.github.com", "3", "member@example.com", true).getUserId());
+    }
 }
