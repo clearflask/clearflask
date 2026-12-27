@@ -251,6 +251,8 @@ class PostCreateForm extends Component<Props & ConnectProps & WithTranslation<'a
         body: this.state.draftFieldNotifyBody,
       } : {}),
     };
+    // Subscribers cannot open a private post
+    if (draft.visibility === Admin.IdeaVisibility.Private) draft.notifySubscribers = undefined;
     return [draft, categoryOptions, selectedCategory];
   }
 
@@ -726,7 +728,7 @@ class PostCreateForm extends Component<Props & ConnectProps & WithTranslation<'a
       || !selectedCategory?.subscription) return null;
     return (
       <FormControlLabel
-        disabled={this.state.isSubmitting}
+        disabled={this.state.isSubmitting || draft.visibility === Admin.IdeaVisibility.Private}
         control={(
           <Switch
             checked={!!draft.notifySubscribers}
@@ -1127,6 +1129,7 @@ class PostCreateForm extends Component<Props & ConnectProps & WithTranslation<'a
             categoryId: draft.categoryId!,
             statusId: draft.statusId,
             notifySubscribers: draft.notifySubscribers,
+            visibility: draft.visibility,
             tagIds: draft.tagIds || [],
             linkedFromPostIds: draft.linkedFromPostIds,
             coverImg: draft.coverImg,
