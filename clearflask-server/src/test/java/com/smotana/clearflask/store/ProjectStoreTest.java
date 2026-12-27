@@ -575,15 +575,10 @@ public class ProjectStoreTest extends AbstractTest {
 
     @Test(timeout = 10_000L)
     public void testSelfHostDomainUnderOwnDomain() throws Exception {
-        java.lang.reflect.Field storeEnv = DynamoProjectStore.class.getDeclaredField("env");
-        storeEnv.setAccessible(true);
-        storeEnv.set(store, ServiceInjector.Environment.PRODUCTION_SELF_HOST);
-        java.lang.reflect.Field sanitizerEnv = Sanitizer.class.getDeclaredField("env");
-        sanitizerEnv.setAccessible(true);
-        sanitizerEnv.set(sanitizer, ServiceInjector.Environment.PRODUCTION_SELF_HOST);
+        setSelfHost();
 
         store.createProject("account", "first", config("first", "feedback", null, "v1"));
-        store.createProject("other", "second", config("second", "bar", "feedback.localhost:8080", "v1"));
+        store.createProject("account", "second", config("second", "bar", "feedback.localhost:8080", "v1"));
         assertResolves("second", "feedback.localhost:8080");
         assertResolves("first", "feedback");
         assertResolves("second", "bar.localhost:8080");
@@ -595,6 +590,74 @@ public class ProjectStoreTest extends AbstractTest {
         assertResolves("first", "feedback.localhost:8080");
         store.updateConfig("first", Optional.empty(), config("first", "bar", "feedback.localhost:8080", "v2"), false);
         assertResolves("first", "bar");
+    }
+
+    @Test(timeout = 10_000L)
+    public void testSelfHostOwnDomainIsForInstallationOwner() throws Exception {
+        setSelfHost();
+        AccountStore.Account owner = account("owner", "owner@example.com", 1);
+        AccountStore.Account later = account("later", "later@example.com", 2);
+        AccountStore.Account admin = account("super", "super@example.com", 3);
+        doAnswer(invocation -> {
+            java.util.function.Consumer<AccountStore.Account> consumer = invocation.getArgument(0);
+            ImmutableSet.of(later, owner, admin).forEach(consumer);
+            return null;
+        }).when(accounts).listAllAccounts(any());
+
+        for (VersionedConfigAdmin config : new VersionedConfigAdmin[]{
+                config("later", "later", "localhost:8080", "v1"),
+                config("later", "localhost:8080", null, "v1")}) {
+            assertEquals(400, assertThrows(ApiException.class, () -> store.createProject("later", "later", config))
+                    .getStatus().getStatusCode());
+        }
+        store.createProject("later", "later", config("later", "later", "roadmap.localhost:8080", "v1"));
+        assertThrows(ApiException.class, () -> store.updateConfig("later", Optional.empty(), config("later", "later", "localhost:8080", "v2"), false));
+        assertResolves(null, "localhost:8080");
+
+        store.createProject("owner", "owner", config("owner", "owner", "localhost:8080", "v1"));
+        assertResolves("owner", "localhost:8080");
+        store.deleteProject("owner");
+        when(admin.getEmailVerified()).thenReturn(false);
+        assertThrows(ApiException.class, () -> store.createProject("super", "admin", config("admin", "admin", "localhost:8080", "v1")));
+        when(admin.getEmailVerified()).thenReturn(true);
+        store.createProject("super", "admin", config("admin", "admin", "localhost:8080", "v1"));
+        store.deleteProject("admin");
+
+        // Changed on behalf of the account by a super admin, who then may switch back and forth
+        store.updateConfig("later", Optional.empty(), config("later", "later", "localhost:8080", "v2"), true);
+        store.updateConfig("later", Optional.empty(), config("later", "later", null, "v3"), false);
+        store.updateConfig("later", Optional.empty(), config("later", "later", "localhost:8080", "v4"), false);
+        assertResolves("later", "localhost:8080");
+    }
+
+    @Test(timeout = 10_000L)
+    public void testSelfHostDomainCannotShadowSlugOfAnotherAccount() throws Exception {
+        setSelfHost();
+        store.createProject("account", "victim", config("victim", "victim", null, "v1"));
+        assertConflict(() -> store.createProject("other", "other", config("other", "other", "victim.localhost:8080", "v1")));
+        store.createProject("other", "other", config("other", "other", null, "v1"));
+        assertConflict(() -> store.updateConfig("other", Optional.empty(), config("other", "other", "victim.localhost:8080", "v2"), false));
+        assertResolves("victim", "victim.localhost:8080");
+        store.updateConfig("victim", Optional.empty(), config("victim", "victim", "victim.localhost:8080", "v2"), false);
+        assertResolves("victim", "victim.localhost:8080");
+    }
+
+    private AccountStore.Account account(String accountId, String email, long createdEpochSec) {
+        AccountStore.Account account = mock(AccountStore.Account.class);
+        when(account.getAccountId()).thenReturn(accountId);
+        when(account.getEmail()).thenReturn(email);
+        when(account.getCreated()).thenReturn(Instant.ofEpochSecond(createdEpochSec));
+        when(accounts.getAccount(accountId, false)).thenReturn(Optional.of(account));
+        return account;
+    }
+
+    private void setSelfHost() throws Exception {
+        java.lang.reflect.Field storeEnv = DynamoProjectStore.class.getDeclaredField("env");
+        storeEnv.setAccessible(true);
+        storeEnv.set(store, ServiceInjector.Environment.PRODUCTION_SELF_HOST);
+        java.lang.reflect.Field sanitizerEnv = Sanitizer.class.getDeclaredField("env");
+        sanitizerEnv.setAccessible(true);
+        sanitizerEnv.set(sanitizer, ServiceInjector.Environment.PRODUCTION_SELF_HOST);
     }
 
     private static VersionedConfigAdmin config(String projectId, String slug, String domain, String version) {

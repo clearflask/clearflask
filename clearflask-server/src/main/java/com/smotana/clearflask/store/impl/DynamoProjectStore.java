@@ -51,6 +51,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -291,6 +292,9 @@ public class DynamoProjectStore implements ProjectStore {
                 valMap.put(":releasedProjectId", new AttributeValue(existing.getProjectId()));
                 valMap.put(":releasedTtl", new AttributeValue().withN(existing.getTtlInEpochSec().toString()));
             }
+            if (env.isSelfHostLike() && !isSuperAdmin) {
+                verifyMayClaimUnderOwnDomain(slug, accountId);
+            }
             if (isCustomDomain(slug) && isDomainUsedByAnotherAccount(slug, accountId)) {
                 sanitizer.domainOwnership(slug, accountId, isSuperAdmin);
             }
@@ -308,6 +312,51 @@ public class DynamoProjectStore implements ProjectStore {
                 .withConditionExpression(condition)
                 .withExpressionAttributeNames(nameMap.build())
                 .withExpressionAttributeValues(valMap.build());
+    }
+
+    /**
+     * When self-hosting, the installation's own hostname serves both the dashboard and the portal of the project
+     * claiming it, and a full hostname takes precedence over the slug it would otherwise resolve to.
+     */
+    private void verifyMayClaimUnderOwnDomain(String hostname, String accountId) {
+        String ownDomain = configApp.domain().toLowerCase(Locale.ROOT);
+        if (hostname.equals(ownDomain)) {
+            if (!isOwnedByAccount(hostname, accountId) && !isInstallationOwner(accountId)) {
+                throw new ApiException(Response.Status.BAD_REQUEST, "'" + hostname + "' is reserved for the administrator of this installation, please choose another");
+            }
+        } else if (hostname.endsWith("." + ownDomain)) {
+            String subdomain = hostname.substring(0, hostname.length() - ownDomain.length() - 1);
+            if (getSlugModel(subdomain, false)
+                    .filter(slugModel -> !isPast(slugModel.getTtlInEpochSec()))
+                    .isPresent()
+                    && !isOwnedByAccount(subdomain, accountId)) {
+                throw new ApiException(Response.Status.CONFLICT, SLUG_TAKEN_MESSAGE);
+            }
+        }
+    }
+
+    private boolean isOwnedByAccount(String slug, String accountId) {
+        return getSlugModel(slug, false)
+                .flatMap(slugModel -> getProject(slugModel.getProjectId(), false))
+                .map(Project::getAccountId)
+                .filter(accountId::equals)
+                .isPresent();
+    }
+
+    /**
+     * The super admin email may have been left at its default, so the first account is trusted as well.
+     */
+    private boolean isInstallationOwner(String accountId) {
+        if (accountStore.getAccount(accountId, false)
+                .filter(account -> !Boolean.FALSE.equals(account.getEmailVerified()))
+                .filter(account -> superAdminPredicate.isEmailSuperAdmin(account.getEmail()))
+                .isPresent()) {
+            return true;
+        }
+        AtomicReference<com.smotana.clearflask.store.AccountStore.Account> firstAccount = new AtomicReference<>();
+        accountStore.listAllAccounts(account -> firstAccount.accumulateAndGet(account, (first, other) ->
+                first == null || other.getCreated().isBefore(first.getCreated()) ? other : first));
+        return firstAccount.get() != null && firstAccount.get().getAccountId().equals(accountId);
     }
 
     private static boolean isHeldOrReserved(SlugModel slugModel) {
