@@ -26,12 +26,15 @@ import org.junit.Test;
 import java.util.Optional;
 
 import static org.junit.Assert.*;
+import static org.mockito.Mockito.*;
 
 @Slf4j
 public class ProjectStoreTest extends AbstractTest {
 
     @Inject
     private ProjectStore store;
+    @Inject
+    private AccountStore accounts;
     @Inject
     private SingleTable singleTable;
 
@@ -126,17 +129,31 @@ public class ProjectStoreTest extends AbstractTest {
 
         assertEquals(ImmutableSet.of(), store.getProject(projectId, true).get().getModel().getAdminsAccountIds());
         String admin1AccountId = IdUtil.randomId();
+        AccountStore.Account acceptingAccount = mock(AccountStore.Account.class);
+        when(accounts.getAccount(admin1AccountId, false)).thenReturn(Optional.of(acceptingAccount));
+        when(acceptingAccount.getEmail()).thenReturn("attacker@example.com");
+        when(acceptingAccount.getEmailVerified()).thenReturn(true);
         try {
-            store.acceptInvitation(invitation.getInvitationId(), admin1AccountId, "attacker@example.com");
+            store.acceptInvitation(invitation.getInvitationId(), admin1AccountId);
             fail("An unrelated email must not redeem an invitation");
         } catch (com.smotana.clearflask.web.ApiException expected) {
             assertEquals(403, expected.getStatus().getStatusCode());
         }
         assertEquals(Optional.of(invitationExpected), store.getInvitation(invitation.getInvitationId()));
         assertEquals(ImmutableSet.of(), store.getProject(projectId, true).get().getModel().getAdminsAccountIds());
-        assertEquals(projectId, store.acceptInvitation(invitation.getInvitationId(), admin1AccountId, "Sandy@example.com"));
+        when(acceptingAccount.getEmail()).thenReturn("Sandy@example.com");
+        when(acceptingAccount.getEmailVerified()).thenReturn(false);
         try {
-            store.acceptInvitation(invitation.getInvitationId(), IdUtil.randomId(), "sandy@example.com");
+            store.acceptInvitation(invitation.getInvitationId(), admin1AccountId);
+            fail("A self-supplied matching email must not grant access without proof");
+        } catch (com.smotana.clearflask.web.ApiException expected) {
+            assertEquals(403, expected.getStatus().getStatusCode());
+        }
+        assertEquals(Optional.of(invitationExpected), store.getInvitation(invitation.getInvitationId()));
+        when(acceptingAccount.getEmailVerified()).thenReturn(true);
+        assertEquals(projectId, store.acceptInvitation(invitation.getInvitationId(), admin1AccountId));
+        try {
+            store.acceptInvitation(invitation.getInvitationId(), IdUtil.randomId());
             fail("An invitation must only be accepted once");
         } catch (com.smotana.clearflask.web.ApiException expected) {
             assertEquals(404, expected.getStatus().getStatusCode());

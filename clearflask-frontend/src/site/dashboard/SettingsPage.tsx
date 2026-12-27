@@ -8,6 +8,7 @@ import {
   DialogContentText,
   DialogTitle,
   Grid,
+  Chip,
   Typography,
 } from '@material-ui/core';
 import { createStyles, Theme, withStyles, WithStyles } from '@material-ui/core/styles';
@@ -38,10 +39,17 @@ interface State {
   name?: string;
   isSubmitting?: boolean;
   showDeleteDialog?: boolean;
+  verificationSubmitting?: boolean;
+  verificationNotice?: string;
+  verificationError?: string;
 }
 
-class SettingsPage extends Component<Props & ConnectProps & WithStyles<typeof styles, true> & RouteComponentProps, State> {
+export class SettingsPage extends Component<Props & ConnectProps & WithStyles<typeof styles, true> & RouteComponentProps, State> {
   state: State = {};
+  private verificationInFlight = false;
+  private verificationClock?: ReturnType<typeof setInterval>;
+  componentDidMount() { this.verificationClock = setInterval(() => this.forceUpdate(), 1000); }
+  componentWillUnmount() { if (this.verificationClock) clearInterval(this.verificationClock); }
 
   render() {
     if (!this.props.account) {
@@ -57,6 +65,32 @@ class SettingsPage extends Component<Props & ConnectProps & WithStyles<typeof st
                 <Grid item xs={12} sm={4}><Typography>Email</Typography></Grid>
                 <Grid item xs={12} sm={8}>
                   <Typography>{this.props.account.email}</Typography>
+                  <div style={{ marginTop: 12 }}>
+                    <Chip size="small" color={this.props.account.emailVerified ? 'primary' : 'default'}
+                      label={this.props.account.emailVerified ? 'Email verified' : 'Not verified'} />
+                    {!this.props.account.emailVerified && <>
+                      <Typography variant="body2" color="textSecondary" style={{ marginTop: 12 }}>
+                        Verify this address to confirm it belongs to you and accept project invitations.
+                      </Typography>
+                      <Button color="primary" variant="outlined" style={{ marginTop: 12 }}
+                        disabled={this.state.verificationSubmitting || (this.props.account.emailVerificationResendAfter || 0) > Date.now() / 1000}
+                        onClick={async () => {
+                          if (this.verificationInFlight) return;
+                          this.verificationInFlight = true;
+                          this.setState({ verificationSubmitting: true, verificationNotice: undefined, verificationError: undefined });
+                          try {
+                            await (await ServerAdmin.get().dispatchAdmin()).accountResendVerificationAdmin();
+                            this.setState({ verificationNotice: 'Verification email sent. Check your inbox and spam folder.' });
+                          } catch (_) { this.setState({ verificationError: 'We could not send the email. Please wait a moment and try again.' }); }
+                          finally { this.verificationInFlight = false; this.setState({ verificationSubmitting: false }); }
+                        }}>
+                        {this.state.verificationSubmitting ? 'Sending…' : (this.props.account.emailVerificationResendAfter || 0) > Date.now() / 1000
+                          ? 'Please wait before resending' : this.props.account.emailVerificationSent ? 'Resend verification email' : 'Send verification email'}
+                      </Button>
+                    </>}
+                    {this.state.verificationNotice && <Typography role="status" variant="body2" style={{ marginTop: 12 }}>{this.state.verificationNotice}</Typography>}
+                    {this.state.verificationError && <Typography role="alert" color="error" variant="body2" style={{ marginTop: 12 }}>{this.state.verificationError}</Typography>}
+                  </div>
                   {/* TODO Fix bug in email update requires password to be rehashed
               <UpdatableField
                 value={this.props.account.email}

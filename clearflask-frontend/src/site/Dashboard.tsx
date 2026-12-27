@@ -23,6 +23,7 @@ import VisibilityIcon from '@material-ui/icons/Visibility';
 import { Elements } from '@stripe/react-stripe-js';
 import { Stripe } from '@stripe/stripe-js';
 import { loadStripe } from '@stripe/stripe-js/pure';
+import { Alert } from '@material-ui/lab';
 import { VariantType, withSnackbar, WithSnackbarProps } from 'notistack';
 import { Component } from 'react';
 import { DragDropContext, SensorAPI } from 'react-beautiful-dnd';
@@ -380,7 +381,7 @@ export class Dashboard extends Component<Props & ConnectProps & WithTranslation<
   componentDidMount() {
     if (this.props.accountStatus === undefined) {
       this.bind();
-    } else if (!this.props.configsStatus) {
+    } else if (!this.props.account?.emailVerificationRequired && !this.props.configsStatus) {
       ServerAdmin.get().dispatchAdmin().then(d => d.configGetAllAndUserBindAllAdmin());
     }
   }
@@ -411,7 +412,7 @@ export class Dashboard extends Component<Props & ConnectProps & WithTranslation<
       }
       const dispatcher = await ServerAdmin.get().dispatchAdmin();
       const result = await dispatcher.accountBindAdmin({ accountBindAdmin: {} });
-      if (result.account) {
+      if (result.account && !result.account.emailVerificationRequired) {
         await dispatcher.configGetAllAndUserBindAllAdmin();
       }
       this.forceUpdate();
@@ -426,6 +427,7 @@ export class Dashboard extends Component<Props & ConnectProps & WithTranslation<
   }
 
   render() {
+    if (this.props.account?.emailVerificationRequired) return <Redirect to="/verify-email" />;
     if (this.props.accountStatus === Status.FULFILLED && !this.props.account) {
       return (<Redirect to={{
         pathname: '/login',
@@ -688,6 +690,12 @@ export class Dashboard extends Component<Props & ConnectProps & WithTranslation<
       context.showCreateProjectWarning && this.props.history.replace('/dashboard/welcome');
     }
 
+    const verificationNotice = this.props.account.emailVerificationMode === 'optional' && !this.props.account.emailVerified ? (
+      <Alert square severity="info" action={<Button color="inherit" component={Link} to="/verify-email">Verify email</Button>}>
+        {this.props.account.emailVerificationSent ? 'We sent you a verification email. You can continue using ClearFlask while you verify.' : 'You can continue using ClearFlask. Verify your email to protect your account.'}
+      </Alert>
+    ) : undefined;
+
     const activeProjectConf = activeProject?.server.getStore().getState().conf.conf;
     const projectLink = (!!activeProjectConf && !!context.showProjectLink)
       ? getProjectLink(activeProjectConf) : undefined;
@@ -704,6 +712,7 @@ export class Dashboard extends Component<Props & ConnectProps & WithTranslation<
           <SubscriptionStatusNotifier account={this.props.account} />
         )}
         <Layout
+          banner={verificationNotice}
           toolbarShow={!context.isOnboarding}
           toolbarLeft={(
             <div className={this.props.classes.toolbarLeft}>

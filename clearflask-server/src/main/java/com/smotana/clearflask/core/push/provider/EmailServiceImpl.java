@@ -154,13 +154,19 @@ public class EmailServiceImpl implements EmailService {
     }
 
     @Override
+    public boolean isEnabled() { return config.enabled(); }
+
+    @Override
     public void send(Email email) {
+        boolean verification = "ADMIN_EMAIL_VERIFICATION".equals(email.getTypeTag());
         if (!config.enabled()) {
+            if (verification) throw new IllegalStateException("Email delivery is disabled");
             log.debug("Not enabled, skipping");
             return;
         }
 
         if (!rateLimiter.tryAcquire()) {
+            if (verification) throw new IllegalStateException("Email delivery is rate limited");
             if (LogUtil.rateLimitAllowLog("emailpush-ratelimited")) {
                 log.warn("Email service self rate limited, project/account id {} toAddress {} subject {}",
                         email.getProjectOrAccountId(), email.getToAddress(), email.getSubject());
@@ -205,23 +211,27 @@ public class EmailServiceImpl implements EmailService {
                                                 .withCharset(Charsets.UTF_8.name())
                                                 .withData(email.getContentText()))))));
             } catch (TooManyRequestsException | SendingPausedException | LimitExceededException ex) {
+                if (verification) throw new IllegalStateException("Verification email delivery failed", ex);
                 if (LogUtil.rateLimitAllowLog("emailpush-toomanyreqs")) {
                     log.warn("Email service limited, project/account id {} toAddress {} subject {}",
                             email.getProjectOrAccountId(), email.getToAddress(), email.getSubject(), ex);
                 }
                 return;
             } catch (AccountSuspendedException ex) {
+                if (verification) throw new IllegalStateException("Verification email delivery failed", ex);
                 if (LogUtil.rateLimitAllowLog("emailpush-accountsuspended")) {
                     log.warn("Email service account suspended", ex);
                 }
                 return;
             } catch (MessageRejectedException | MailFromDomainNotVerifiedException | NotFoundException |
                      BadRequestException ex) {
+                if (verification) throw new IllegalStateException("Verification email delivery failed", ex);
                 if (LogUtil.rateLimitAllowLog("emailpush-misconfigured")) {
                     log.warn("Email service misconfigured", ex);
                 }
                 return;
             } catch (Exception ex) {
+                if (verification) throw new IllegalStateException("Verification email delivery failed", ex);
                 if (LogUtil.rateLimitAllowLog("emailpush-exception")) {
                     log.warn("Email cannot be delivered", ex);
                 }
@@ -255,7 +265,13 @@ public class EmailServiceImpl implements EmailService {
                     emailBuilder.bcc(String.join(",", bccEmails));
                 }
             }
-            this.smtpOpt.get().sendMail(emailBuilder.buildEmail(), true);
+            Mailer sender = this.smtpOpt.get();
+            if (verification) {
+                sender = MailerBuilder.withSMTPServer(config.smtpHost(), config.smtpPort(), config.smtpUser(), config.smtpPassword())
+                        .withTransportStrategy(Enums.getIfPresent(TransportStrategy.class, config.smtpStrategy()).or(TransportStrategy.SMTP_TLS))
+                        .withSessionTimeout(10_000).buildMailer();
+            }
+            sender.sendMail(emailBuilder.buildEmail(), !verification);
             log.info("Sending email to {} subject '{}' project/account id {} ",
                     email.getToAddress(), email.getProjectOrAccountId(), email.getSubject());
         }

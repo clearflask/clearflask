@@ -93,6 +93,36 @@ public class DynamoTokenVerifyStoreTest extends AbstractTest {
     }
 
     @Test(timeout = 10_000L)
+    public void verificationPurposeAccountAndEmailCannotBeSubstituted() {
+        Token token = store.createToken("adminEmailVerification", "owner", "owner@example.com");
+        assertFalse(store.useToken(token.getToken(), "passwordReset", "owner", "owner@example.com"));
+        assertFalse(store.useToken(token.getToken(), "adminEmailVerification", "another", "owner@example.com"));
+        assertFalse(store.useToken(token.getToken(), "adminEmailVerification", "owner", "changed@example.com"));
+        assertTrue(store.useToken(token.getToken(), "adminEmailVerification", "owner", "owner@example.com"));
+        assertFalse(store.useToken(token.getToken(), "adminEmailVerification", "owner", "owner@example.com"));
+    }
+
+    @Test(timeout = 10_000L)
+    public void expiredVerificationTokenIsRejectedBeforeDatabaseTtlCleanup() throws Exception {
+        configSet(DynamoTokenVerifyStore.Config.class, "tokenExpiry", "-PT1M");
+        Token token = store.createToken("adminEmailVerification", "owner", "owner@example.com");
+        assertFalse(store.useToken(token.getToken(), "adminEmailVerification", "owner", "owner@example.com"));
+    }
+
+    @Test(timeout = 10_000L)
+    public void concurrentVerificationRedemptionSucceedsOnlyOnce() throws Exception {
+        Token token = store.createToken("adminEmailVerification", "owner", "owner@example.com");
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(4);
+        try {
+            java.util.List<java.util.concurrent.Callable<Boolean>> attempts = new java.util.ArrayList<>();
+            for (int i = 0; i < 8; i++) attempts.add(() -> store.useToken(token.getToken(), "adminEmailVerification", "owner", "owner@example.com"));
+            int successes = 0;
+            for (java.util.concurrent.Future<Boolean> result : pool.invokeAll(attempts)) if (result.get()) successes++;
+            assertEquals(1, successes);
+        } finally { pool.shutdownNow(); }
+    }
+
+    @Test(timeout = 10_000L)
     public void testUseTokenRejectsEmptyAndNull() {
         String targetId = IdUtil.randomId();
         assertFalse(store.useToken(null, targetId));

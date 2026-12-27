@@ -101,6 +101,8 @@ public class DynamoProjectStore implements ProjectStore {
     @Inject
     private ProjectUtil projectUtil;
     @Inject
+    private com.smotana.clearflask.store.AccountStore accountStore;
+    @Inject
     private ConfigSchemaUpgrader configSchemaUpgrader;
     @Inject
     private ProjectUpgrader projectUpgrader;
@@ -566,12 +568,18 @@ public class DynamoProjectStore implements ProjectStore {
     }
 
     @Override
-    public String acceptInvitation(String invitationId, String accepteeAccountId, String accepteeEmail) {
+    public String acceptInvitation(String invitationId, String accepteeAccountId) {
         InvitationModel invitation = getInvitation(invitationId)
                 .filter(Predicate.not(InvitationModel::isAccepted))
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Invitation expired"));
-        // Bind the invitation capability to its intended email on both acceptance paths.
-        if (accepteeEmail == null || !invitation.getInvitedEmail().equalsIgnoreCase(accepteeEmail)) {
+        com.smotana.clearflask.store.AccountStore.Account acceptingAccount = accountStore.getAccount(accepteeAccountId, false)
+                .orElseThrow(() -> new ApiException(Response.Status.UNAUTHORIZED));
+        if (!Boolean.TRUE.equals(acceptingAccount.getEmailVerified())) {
+            throw new ApiException(Response.Status.FORBIDDEN, "Verify your email address before accepting a project invitation.");
+        }
+        // Read the proven identity from storage; never trust a caller-supplied email claim.
+        if (!com.smotana.clearflask.util.AdminEmailIdentity.canonical(invitation.getInvitedEmail())
+                .equals(com.smotana.clearflask.util.AdminEmailIdentity.canonical(acceptingAccount.getEmail()))) {
             throw new ApiException(Response.Status.FORBIDDEN, "Sign in with the invited email address");
         }
         dynamo.transactWriteItems(new TransactWriteItemsRequest().withTransactItems(ImmutableList.<TransactWriteItem>builder()

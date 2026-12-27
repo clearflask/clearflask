@@ -86,12 +86,16 @@ public class DynamoTokenVerifyStore implements TokenVerifyStore {
         }
         String targetId = String.join("-", targetIdParts);
         String hashed = hashToken(tokenStr);
-        Token deletedToken = tokenSchema.fromItem(tokenSchema.table().deleteItem(new DeleteItemSpec()
-                        .withPrimaryKey(tokenSchema.primaryKey(ImmutableMap.of(
-                                "targetId", targetId,
-                                "token", hashed)))
-                        .withReturnValues(ReturnValue.ALL_OLD))
-                .getItem());
+        Token deletedToken;
+        try {
+            deletedToken = tokenSchema.fromItem(tokenSchema.table().deleteItem(new DeleteItemSpec()
+                    .withPrimaryKey(tokenSchema.primaryKey(ImmutableMap.of("targetId", targetId, "token", hashed)))
+                    .withConditionExpression("attribute_exists(#pk)")
+                    .withNameMap(ImmutableMap.of("#pk", tokenSchema.partitionKeyName()))
+                    .withReturnValues(ReturnValue.ALL_OLD)).getItem());
+        } catch (com.amazonaws.services.dynamodbv2.model.ConditionalCheckFailedException ex) {
+            return false;
+        }
 
         if (deletedToken == null) {
             return false;

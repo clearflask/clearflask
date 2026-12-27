@@ -237,6 +237,7 @@ public class AccountStoreIT extends AbstractIT {
         String oldEmail = account.getEmail();
         account = account.toBuilder()
                 .email("new@email.com")
+                .emailVerified(false)
                 .build();
         store.updateEmail(account.getAccountId(), account.getEmail(), "").getIndexingFuture().get();
         assertEquals(Optional.empty(), store.getAccountByEmail(oldEmail));

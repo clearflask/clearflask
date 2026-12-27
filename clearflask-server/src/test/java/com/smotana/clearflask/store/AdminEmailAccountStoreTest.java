@@ -1,0 +1,110 @@
+// SPDX-FileCopyrightText: 2026 Matus Faro <matus@matus.io>
+// SPDX-License-Identifier: Apache-2.0
+package com.smotana.clearflask.store;
+
+import com.amazonaws.services.dynamodbv2.AmazonDynamoDB;
+import com.google.common.collect.ImmutableSet;
+import com.google.inject.Inject;
+import com.smotana.clearflask.api.model.SubscriptionStatus;
+import com.smotana.clearflask.store.dynamo.InMemoryDynamoDbProvider;
+import com.smotana.clearflask.store.dynamo.SingleTableProvider;
+import com.smotana.clearflask.store.impl.DynamoElasticAccountStore;
+import com.smotana.clearflask.testutil.AbstractTest;
+import com.smotana.clearflask.web.ApiException;
+import com.smotana.clearflask.web.Application;
+import io.dataspray.singletable.SingleTable;
+import org.junit.Before;
+import org.junit.Test;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.time.Duration;
+import java.time.Instant;
+import static org.junit.Assert.*;
+import static org.mockito.Mockito.*;
+
+public class AdminEmailAccountStoreTest extends AbstractTest {
+    @Inject private SingleTable singleTable;
+    @Inject private AmazonDynamoDB dynamo;
+    private DynamoElasticAccountStore store;
+    @Override protected void configure() {
+        super.configure(); install(InMemoryDynamoDbProvider.module()); install(SingleTableProvider.module());
+    }
+    @Before @Override public void setup() throws Exception {
+        super.setup();
+        store = new DynamoElasticAccountStore();
+        DynamoElasticAccountStore.Config config = mock(DynamoElasticAccountStore.Config.class);
+        when(config.configCacheExpireAfterWrite()).thenReturn(Duration.ofMinutes(1));
+        inject(store, "config", config); inject(store, "configApp", mock(Application.Config.class));
+        inject(store, "singleTable", singleTable); inject(store, "dynamo", dynamo);
+        Method start = DynamoElasticAccountStore.class.getDeclaredMethod("serviceStart"); start.setAccessible(true); start.invoke(store);
+    }
+    private AccountStore.Account seed(String id, String email, Boolean verified) {
+        AccountStore.Account account = AccountStore.Account.builder().accountId(id).email(email)
+                .status(SubscriptionStatus.ACTIVE).planid("test-plan").created(Instant.now()).name("Test admin")
+                .projectIds(ImmutableSet.of()).externalProjectIds(ImmutableSet.of()).digestOptOutForProjectIds(ImmutableSet.of())
+                .emailVerified(verified).build();
+        var schema = singleTable.parseTableSchema(AccountStore.Account.class);
+        schema.table().putItem(schema.toItem(account)); return account;
+    }
+    @Test public void flagAndCanonicalOwnershipPersistTogether() {
+        AccountStore.Account account = seed("owner", "Owner@Example.com", false);
+        AccountStore.Account verified = store.verifyEmail("owner", account.getEmail());
+        assertEquals(Boolean.TRUE, verified.getEmailVerified());
+        assertEquals(Boolean.TRUE, store.getAccount("owner", false).orElseThrow().getEmailVerified());
+        assertEquals("owner", store.getAccountByEmail("OWNER@example.com").orElseThrow().getAccountId());
+    }
+    @Test public void signupRequirementPersistsWithoutBeingInferredFromVerificationFlag() {
+        AccountStore.Account account = seed("owner", "owner@example.com", false).toBuilder()
+                .emailVerificationRequiredAtSignup(false).build();
+        var schema = singleTable.parseTableSchema(AccountStore.Account.class);
+        schema.table().putItem(schema.toItem(account));
+        assertEquals(Boolean.FALSE, store.getAccount("owner", false).orElseThrow().getEmailVerificationRequiredAtSignup());
+        AccountStore.Account verified = store.verifyEmail("owner", "owner@example.com");
+        assertEquals(Boolean.TRUE, verified.getEmailVerified());
+        assertEquals(Boolean.FALSE, verified.getEmailVerificationRequiredAtSignup());
+    }
+    @Test public void competingCanonicalIdentityCannotBeVerified() {
+        seed("owner", "Owner@Example.com", false); seed("another", "owner@example.com", true);
+        var schema = singleTable.parseTableSchema(AccountStore.AccountEmail.class);
+        schema.table().putItem(schema.toItem(new AccountStore.AccountEmail("owner@example.com", "another")));
+        try { store.verifyEmail("owner", "Owner@Example.com"); fail(); }
+        catch (ApiException ex) { assertEquals(409, ex.getStatus().getStatusCode()); }
+        assertEquals(Boolean.FALSE, store.getAccount("owner", false).orElseThrow().getEmailVerified());
+        assertEquals("another", store.getAccountByEmail("owner@example.com").orElseThrow().getAccountId());
+    }
+    @Test public void staleAddressCannotSetVerifiedOrCreateAlias() {
+        seed("owner", "current@example.com", false);
+        try { store.verifyEmail("owner", "previous@example.com"); fail(); }
+        catch (ApiException ex) { assertEquals(409, ex.getStatus().getStatusCode()); }
+        assertEquals(Boolean.FALSE, store.getAccount("owner", false).orElseThrow().getEmailVerified());
+        assertFalse(store.getAccountByEmail("previous@example.com").isPresent());
+    }
+    @Test public void cooldownIsDurableAndFailedDeliveryCanRetry() {
+        seed("owner", "owner@example.com", false); long now = Instant.now().getEpochSecond();
+        assertTrue(store.claimEmailVerificationSend("owner", "owner@example.com", now, now + 60).isPresent());
+        assertFalse(store.claimEmailVerificationSend("owner", "owner@example.com", now, now + 60).isPresent());
+        store.finishEmailVerificationSend("owner", now + 60, false);
+        assertTrue(store.claimEmailVerificationSend("owner", "owner@example.com", now, now + 70).isPresent());
+        store.finishEmailVerificationSend("owner", now + 70, true);
+        assertNotNull(store.getAccount("owner", false).orElseThrow().getEmailVerificationSentAt());
+    }
+    @Test public void oldDeliveryFailureCannotReleaseNewerCooldown() {
+        seed("owner", "owner@example.com", false); long now = Instant.now().getEpochSecond();
+        store.claimEmailVerificationSend("owner", "owner@example.com", now, now + 60);
+        store.finishEmailVerificationSend("owner", now + 30, false);
+        assertFalse(store.claimEmailVerificationSend("owner", "owner@example.com", now, now + 90).isPresent());
+    }
+    @Test public void verifiedAccountCannotIssueAnotherEmail() {
+        seed("owner", "owner@example.com", true); long now = Instant.now().getEpochSecond();
+        assertFalse(store.claimEmailVerificationSend("owner", "owner@example.com", now, now + 60).isPresent());
+    }
+    @Test public void legacyFlagRemainsUnknownUntilMailboxProof() {
+        seed("legacy", "Legacy@Example.com", null);
+        assertNull(store.getAccount("legacy", false).orElseThrow().getEmailVerified());
+        assertTrue(store.claimEmailVerificationSend("legacy", "Legacy@Example.com", 1, 60).isPresent());
+        assertEquals(Boolean.TRUE, store.verifyEmail("legacy", "Legacy@Example.com").getEmailVerified());
+    }
+    private static void inject(Object target, String field, Object value) throws Exception {
+        Field f = target.getClass().getDeclaredField(field); f.setAccessible(true); f.set(target, value);
+    }
+}

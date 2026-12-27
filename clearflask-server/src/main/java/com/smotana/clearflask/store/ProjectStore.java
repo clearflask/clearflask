@@ -76,7 +76,7 @@ public interface ProjectStore {
     /**
      * @return projectId
      */
-    String acceptInvitation(String invitationId, String accepteeAccountId, String accepteeEmail);
+    String acceptInvitation(String invitationId, String accepteeAccountId);
 
     void revokeInvitation(String projectId, String invitationId);
 

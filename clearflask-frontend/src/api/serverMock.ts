@@ -440,6 +440,14 @@ class ServerMock implements Client.ApiInterface, Admin.ApiInterface {
     return this.returnLater(undefined);
   }
 
+  accountVerifyEmailAdmin(request: Admin.AccountVerifyEmailAdminRequest): Promise<Admin.AccountAdmin> {
+    return Promise.reject(new Error('Email verification requires the real local server and SMTP inbox.'));
+  }
+
+  accountResendVerificationAdmin(): Promise<Admin.AccountAdmin> {
+    return Promise.reject(new Error('Email verification requires the real local server and SMTP inbox.'));
+  }
+
   accountSignupAdmin(request: Admin.AccountSignupAdminRequest): Promise<Admin.AccountAdmin> {
     const account: Admin.AccountAdmin = {
       accountId: randomUuid(),

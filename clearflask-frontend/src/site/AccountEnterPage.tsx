@@ -324,6 +324,9 @@ class AccountEnterPage extends Component<Props & WithTranslation<'site'> & Route
         if (this.props.accountStatus === Status.FULFILLED && !!this.props.account
             // Only redirect once submission is over (and redirectTo and accountWasCreated is set appropriately)
             && !this.state.isSubmitting) {
+            if (this.props.account.emailVerificationRequired || (!this.props.account.emailVerified && this.props.account.pendingInvitationId)) {
+                return <RedirectIso to="/verify-email" />;
+            }
             if (this.props.cfJwt && this.cfReturnUrl) {
                 windowIso.location.href = `${this.cfReturnUrl}?${SSO_TOKEN_PARAM_NAME}=${this.props.cfJwt}`;
                 return (<ErrorPage msg={this.props.t('redirecting-you-back')} variant='success'/>);
@@ -614,6 +617,13 @@ class AccountEnterPage extends Component<Props & WithTranslation<'site'> & Route
                     } else if (!!this.props.invitationId) {
                         this.setState({isSubmitting: true});
                         try {
+                            const dispatcher = await ServerAdmin.get().dispatchAdmin();
+                            const current = await dispatcher.accountBindAdmin({ accountBindAdmin: {} });
+                            if (!current.account?.emailVerified) {
+                                try { await dispatcher.accountResendVerificationAdmin(); } catch (_) { /* The verification page offers delivery retry. */ }
+                                this.props.history.push(`/verify-email?invitation=${encodeURIComponent(this.props.invitationId!)}`);
+                                return;
+                            }
                             const acceptedInvitation = await (await ServerAdmin.get().dispatchAdmin()).accountAcceptInvitationAdmin({
                                 invitationId: this.props.invitationId,
                             });

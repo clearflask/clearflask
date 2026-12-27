@@ -90,9 +90,9 @@ echo "CLEARFLASK_CONNECT_TOKEN=$(openssl rand -hex 16)" > .env
 docker-compose --profile with-deps up
 ```
 
-Point your browser at [http://localhost](http://localhost) and create an account using email `admin@localhost`.
+Configure outgoing mail using the [Email section](#email), and choose a deliverable admin address using the [Dashboard account section](#dashboard-account). Then open [http://localhost](http://localhost), create the account and confirm its verification email. New admin signups require verification by default.
 
-You also want to setup outgoing mail, read the [Email section](#email).
+For disposable local exploration without mail delivery, set `com.smotana.clearflask.web.security.AdminEmailVerification$Config.mode=off` in the server config. Account settings still offer manual verification; project invitations and new superadmin privileges require mailbox ownership proof in every mode.
 
 If you wish to host it on your domain other than `localhost`, read the [DNS section](#dns) and then
 setup [SSL/TLS certificates](#certificate-management).
@@ -355,6 +355,25 @@ and `CLEARFLASK_FORCE_REDIRECT_HTTPS`, overriding `connect.config.json`.
 By default, email is configured for AWS SES pointing to your Localstack (which doesn't do anything).
 
 You can choose to setup your own SMTP server or use AWS SES.
+
+##### Admin signup email verification
+
+Admin signup verification is controlled by
+`com.smotana.clearflask.web.security.AdminEmailVerification$Config.mode` in `server/config.cfg`:
+
+| Value | New admin signup behaviour |
+| --- | --- |
+| `off` | No automatic email; signup continues. Manual verification is available in Account settings. |
+| `optional` | Sends a verification email; signup and dashboard access continue immediately. |
+| `mandatory` (default) | Sends a verification email; dashboard administration requires confirmation first. |
+
+Configure working SMTP or SES before enabling mandatory verification. Where the configuration file cannot be edited, set the property with the `CLEARFLASK_EXTRA_PROPS` environment variable. Failed delivery preserves the account and offers a retry. Existing admin accounts retain access and remain labelled unverified until they confirm their address. The requirement is recorded at signup, so accounts created in off or optional mode also retain access if mandatory mode is later enabled. New password and OAuth accounts both start unverified. Portal user signup is unchanged.
+
+Account settings show verification status and provide send/resend controls. Links require signing into the same account and explicitly confirming verification. Resends have a persisted one-minute cooldown, configurable with `com.smotana.clearflask.web.security.AdminEmailVerification$Config.resendCooldown=PT1M`.
+
+Every project invitation requires verified email ownership, in all three modes and for existing accounts. Entering the invited address at signup does not grant project access. Case variants cannot register a second new admin identity; pre-existing conflicting identities require administrator resolution and are never merged automatically.
+
+Email links use the configured application domain. For a different trusted application origin (such as local testing), set `com.smotana.clearflask.web.security.AdminEmailVerification$Config.origin=http://localhost:9080`. Use the public HTTPS origin in production.
 
 ##### Email using SMTP
 

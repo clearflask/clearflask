@@ -97,6 +97,15 @@ public interface AccountStore {
 
     Account updateApiKey(String accountId, String apiKey);
 
+    Account verifyEmail(String accountId, String expectedEmail);
+
+    Optional<Account> claimEmailVerificationSend(String accountId, String expectedEmail, long now, long next);
+
+    void finishEmailVerificationSend(String accountId, long claim, boolean sent);
+
+    Account clearPendingInvitation(String accountId);
+
+
     AccountAndIndexingFuture updateStatus(String accountId, SubscriptionStatus status);
 
     Account updateAttrs(String accountId, Map<String, String> attrs, boolean overwriteMap);
@@ -254,6 +263,29 @@ public interface AccountStore {
         /** Changes on password reset. Absent for accounts using the initial reset-token scope. */
         String passwordResetGeneration;
 
+        /** Null identifies a legacy account; only true represents proved mailbox ownership. */
+        Boolean emailVerified;
+
+        /** Capture signup policy so enabling mandatory mode never gates existing accounts. */
+        Boolean emailVerificationRequiredAtSignup;
+
+        String pendingInvitationId;
+        Long emailVerificationResendAfter;
+        Instant emailVerificationSentAt;
+
+        public Account(String accountId, String email, SubscriptionStatus status, String apiKey,
+                String planid, Instant created, String name, String password,
+                ImmutableSet<String> projectIds, ImmutableSet<String> externalProjectIds,
+                String oauthGuid, ImmutableMap<String, String> attrs, ImmutableMap<String, String> addons,
+                Long requestedRecurringPrice, ImmutableSet<String> digestOptOutForProjectIds,
+                Boolean trialEndingReminderSent, Instant projectDeletionReminderSent,
+                String stripeCustomerId, Instant statusChangedAt, String passwordResetGeneration) {
+            this(accountId, email, status, apiKey, planid, created, name, password, projectIds,
+                    externalProjectIds, oauthGuid, attrs, addons, requestedRecurringPrice,
+                    digestOptOutForProjectIds, trialEndingReminderSent, projectDeletionReminderSent,
+                    stripeCustomerId, statusChangedAt, passwordResetGeneration, null, null, null, null, null);
+        }
+
         /**
          * Workaround for Self-Hosted ClearFlask to get the status of the subscription on-deman
          */
@@ -290,7 +322,13 @@ public interface AccountStore {
                     getStatus(),
                     getName(),
                     getEmail(),
-                    cfSso.generateToken(this),
+                    Boolean.TRUE.equals(getEmailVerified()),
+                    null,
+                    null,
+                    getEmailVerificationResendAfter(),
+                    getEmailVerificationSentAt() != null,
+                    getPendingInvitationId(),
+                    Boolean.FALSE.equals(getEmailVerified()) ? "" : cfSso.generateToken(this),
                     intercomUtil.getIdentity(getEmail()).orElse(null),
                     chatwootUtil.getIdentity(getEmail()).orElse(null),
                     getApiKey(),

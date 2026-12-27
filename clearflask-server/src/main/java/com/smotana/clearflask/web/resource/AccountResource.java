@@ -24,6 +24,7 @@ import com.smotana.clearflask.api.PlanAdminApi;
 import com.smotana.clearflask.api.PlanSuperAdminApi;
 import com.smotana.clearflask.api.model.AccountAcceptInvitationResponse;
 import com.smotana.clearflask.api.model.AccountAdmin;
+import com.smotana.clearflask.api.model.AccountVerifyEmailAdmin;
 import com.smotana.clearflask.api.model.RegistrationAbuseSettings;
 import com.smotana.clearflask.web.security.RegistrationAbusePolicy;
 import com.smotana.clearflask.api.model.AccountAttrsUpdateAdmin;
@@ -237,6 +238,8 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
     private RegistrationCaptcha registrationCaptcha;
     @Inject
     private RegistrationAbusePolicy registrationAbusePolicy;
+    @Inject
+    private com.smotana.clearflask.web.security.AdminEmailVerification adminEmailVerification;
 
     @PermitAll
     @Limit(requiredPermits = 10)
@@ -316,7 +319,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                     nameJsonPath = "name";
                     emailJsonPath = "email";
                     clientSecret = config.oauthGoogleClientSecret();
-                    trustEmailVerified = true; // Verified due to being email provider itself
+                    trustEmailVerified = true; // Only once Google asserts it in the response, see below
                 } else {
                     throw new ApiException(Response.Status.BAD_REQUEST, "OAuth provider not supported");
                 }
@@ -335,6 +338,8 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                         clientSecret,
                         accountBindAdmin.getOauthToken().getCode());
             }
+            // An email field alone does not say that the provider has verified it
+            trustEmailVerified = trustEmailVerified && oauthResult.map(OAuthUtil.OAuthResult::isEmailVerified).orElse(false);
             if (oauthResult.isPresent()) {
                 accountOpt = accountStore.getAccountByOauthGuid(oauthResult.get().getGuid());
                 if (accountOpt.isEmpty()) {
@@ -342,6 +347,9 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                             "OAuth provider did not give us your email, please sign up using an email directly."));
                     if (trustEmailVerified) {
                         accountOpt = accountStore.getAccountByEmail(email);
+                        if (accountOpt.isPresent() && !Boolean.TRUE.equals(accountOpt.get().getEmailVerified())) {
+                            throw new ApiException(Response.Status.CONFLICT, "Sign in with your password and verify your email before linking another sign-in method.");
+                        }
                         if (accountOpt.isPresent()) {
                             log.debug("Associating OAuth login with verified email {} with an existing account {}",
                                     email, accountOpt.get().getAccountId());
@@ -373,7 +381,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                             accountOpt.get(),
                             Instant.now().plus(config.sessionExpiry()).getEpochSecond());
                     authCookie.setAuthCookie(request, response, ACCOUNT_AUTH_COOKIE_NAME, accountSession.getSessionId(), accountSession.getTtlInEpochSec());
-                    if (superAdminPredicate.isEmailSuperAdmin(accountOpt.get().getEmail())) {
+                    if (superAdminPredicate.isEmailSuperAdmin(accountOpt.get().getEmail()) && !Boolean.FALSE.equals(accountOpt.get().getEmailVerified())) {
                         authCookie.setAuthCookie(request, response, SUPER_ADMIN_AUTH_COOKIE_NAME, accountSession.getSessionId(), accountSession.getTtlInEpochSec());
                     }
                 }
@@ -382,7 +390,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
 
         return new AccountBindAdminResponse(
                 accountOpt.or(() -> superAccountOpt)
-                        .map(account -> account.toAccountAdmin(intercomUtil, chatwootUtil, planStore, cfSso, superAdminPredicate))
+                        .map(account -> toAccountAdmin(account))
                         .orElse(null),
                 superAccountOpt.isPresent(),
                 created);
@@ -421,11 +429,11 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                 account,
                 Instant.now().plus(config.sessionExpiry()).getEpochSecond());
         authCookie.setAuthCookie(request, response, ACCOUNT_AUTH_COOKIE_NAME, accountSession.getSessionId(), accountSession.getTtlInEpochSec());
-        if (superAdminPredicate.isEmailSuperAdmin(account.getEmail())) {
+        if (superAdminPredicate.isEmailSuperAdmin(account.getEmail()) && !Boolean.FALSE.equals(account.getEmailVerified())) {
             authCookie.setAuthCookie(request, response, SUPER_ADMIN_AUTH_COOKIE_NAME, accountSession.getSessionId(), accountSession.getTtlInEpochSec());
         }
 
-        return account.toAccountAdmin(intercomUtil, chatwootUtil, planStore, cfSso, superAdminPredicate);
+        return toAccountAdmin(account);
     }
 
     @PermitAll
@@ -507,11 +515,11 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                 account,
                 Instant.now().plus(config.sessionExpiry()).getEpochSecond());
         authCookie.setAuthCookie(request, response, ACCOUNT_AUTH_COOKIE_NAME, accountSession.getSessionId(), accountSession.getTtlInEpochSec());
-        if (superAdminPredicate.isEmailSuperAdmin(account.getEmail())) {
+        if (superAdminPredicate.isEmailSuperAdmin(account.getEmail()) && !Boolean.FALSE.equals(account.getEmailVerified())) {
             authCookie.setAuthCookie(request, response, SUPER_ADMIN_AUTH_COOKIE_NAME, accountSession.getSessionId(), accountSession.getTtlInEpochSec());
         }
 
-        return account.toAccountAdmin(intercomUtil, chatwootUtil, planStore, cfSso, superAdminPredicate);
+        return toAccountAdmin(account);
     }
 
     private static String[] passwordResetScope(Account account) {
@@ -566,7 +574,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                 Optional.ofNullable(signup.getRequestedPrice())
         );
 
-        return account.toAccountAdmin(intercomUtil, chatwootUtil, planStore, cfSso, superAdminPredicate);
+        return toAccountAdmin(account);
     }
 
     private Account createAccount(
@@ -609,12 +617,18 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
             }
         }
 
-        // Accept invitation
-        ImmutableSet<String> externalProjectIds = invitationIdOpt
-                .map(invitationId -> projectStore.acceptInvitation(invitationId, accountId, email))
-                .stream()
-                .collect(ImmutableSet.toImmutableSet());
-        boolean isTeammate = !externalProjectIds.isEmpty();
+        // Validate the intended identity now, but grant no project access until mailbox proof.
+        invitationIdOpt.ifPresent(invitationId -> {
+            ProjectStore.InvitationModel invitation = projectStore.getInvitation(invitationId)
+                    .filter(value -> !value.isAccepted())
+                    .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Invitation expired"));
+            if (!com.smotana.clearflask.util.AdminEmailIdentity.canonical(invitation.getInvitedEmail())
+                    .equals(com.smotana.clearflask.util.AdminEmailIdentity.canonical(email))) {
+                throw new ApiException(Response.Status.FORBIDDEN, "Sign up with the invited email address.");
+            }
+        });
+        ImmutableSet<String> externalProjectIds = ImmutableSet.of();
+        boolean isTeammate = invitationIdOpt.isPresent();
 
         // Find preferred plan, otherwise find a first plan we find
         String planId;
@@ -659,7 +673,9 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                 null,
                 null,
                 Instant.now(),
-                null);
+                null).toBuilder().emailVerified(false)
+                .emailVerificationRequiredAtSignup(adminEmailVerification.mode() == com.smotana.clearflask.web.security.AdminEmailVerification.Mode.mandatory)
+                .pendingInvitationId(invitationIdOpt.orElse(null)).build();
         account = accountStore.createAccount(account).getAccount();
         log.info("REGISTRATION_CREATED accountId={} ip={}", account.getAccountId(), IpUtil.getRemoteIp(request, env));
 
@@ -673,13 +689,13 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                 account,
                 Instant.now().plus(config.sessionExpiry()).getEpochSecond());
         authCookie.setAuthCookie(request, response, ACCOUNT_AUTH_COOKIE_NAME, accountSession.getSessionId(), accountSession.getTtlInEpochSec());
-        if (superAdminPredicate.isEmailSuperAdmin(account.getEmail())) {
+        if (superAdminPredicate.isEmailSuperAdmin(account.getEmail()) && !Boolean.FALSE.equals(account.getEmailVerified())) {
             authCookie.setAuthCookie(request, response, SUPER_ADMIN_AUTH_COOKIE_NAME, accountSession.getSessionId(), accountSession.getTtlInEpochSec());
         }
 
+        Account result = adminEmailVerification.afterSignup(account);
         notificationService.onAccountSignup(account);
-
-        return account;
+        return result;
     }
 
     @RolesAllowed({Role.ADMINISTRATOR})
@@ -825,7 +841,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                     account.getAccountId(), account.getEmail(), accountUpdateAdmin.getDigestOptOutForProjectIds());
             account = accountStore.setWeeklyDigestOptOut(account.getAccountId(), ImmutableSet.copyOf(accountUpdateAdmin.getDigestOptOutForProjectIds()));
         }
-        return account.toAccountAdmin(intercomUtil, chatwootUtil, planStore, cfSso, superAdminPredicate);
+        return toAccountAdmin(account);
     }
 
     /** The license belongs to the whole instance, not to whichever account happens to be signed up on it. */
@@ -1020,8 +1036,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
             accountStore.updateAddons(account.getAccountId(), accountUpdateAdmin.getAddons(), account.getAddons() == null || account.getAddons().isEmpty());
         }
 
-        return accountStore.getAccount(account.getAccountId(), false).get()
-                .toAccountAdmin(intercomUtil, chatwootUtil, planStore, cfSso, superAdminPredicate);
+        return toAccountAdmin(accountStore.getAccount(account.getAccountId(), false).get());
     }
 
     @RolesAllowed({Role.SUPER_ADMIN})
@@ -1207,7 +1222,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
 
         account = changePlan(account, planWithAddons.getPlan().getBasePlanId(), planWithAddons.getAddons(), Optional.empty());
 
-        return account.toAccountAdmin(intercomUtil, chatwootUtil, planStore, cfSso, superAdminPredicate);
+        return toAccountAdmin(account);
     }
 
     @RolesAllowed({Role.ADMINISTRATOR})
@@ -1220,9 +1235,10 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
 
         Account account = accountStore.getAccount(accountId, false)
                 .orElseThrow(() -> new ApiException(Response.Status.UNAUTHORIZED));
-        String projectId = projectStore.acceptInvitation(invitationId, accountId, account.getEmail());
+        String projectId = projectStore.acceptInvitation(invitationId, accountId);
         // This is a critical time, if something happens here, admin may be partially added
         accountStore.addExternalProject(accountId, projectId);
+        accountStore.clearPendingInvitation(accountId);
 
         return new AccountAcceptInvitationResponse(projectId);
     }
@@ -1240,7 +1256,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
             account = accountStore.updateAttrs(account.getAccountId(), accountAttrsUpdateAdmin.getAttrs(), account.getAttrs() == null || account.getAttrs().isEmpty());
         }
 
-        return account.toAccountAdmin(intercomUtil, chatwootUtil, planStore, cfSso, superAdminPredicate);
+        return toAccountAdmin(account);
     }
 
     @RolesAllowed({Role.ADMINISTRATOR})
@@ -1480,7 +1496,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         accountStore.updateStatus(accountId, newStatus);
 
         Account out = accountStore.getAccount(accountId, false).orElse(refreshed);
-        return out.toAccountAdmin(intercomUtil, chatwootUtil, planStore, cfSso, superAdminPredicate);
+        return toAccountAdmin(out);
     }
 
     @RolesAllowed({Role.SUPER_ADMIN})
@@ -1500,7 +1516,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                 Instant.now().plus(config.sessionExpiry()).getEpochSecond());
         authCookie.setAuthCookie(request, response, ACCOUNT_AUTH_COOKIE_NAME, accountSession.getSessionId(), accountSession.getTtlInEpochSec());
 
-        return account.toAccountAdmin(intercomUtil, chatwootUtil, planStore, cfSso, superAdminPredicate);
+        return toAccountAdmin(account);
     }
 
     @RolesAllowed({Role.SUPER_ADMIN})
@@ -1580,11 +1596,54 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
         return account;
     }
 
+    private AccountAdmin toAccountAdmin(Account account) {
+        AccountAdmin result = account.toAccountAdmin(intercomUtil, chatwootUtil, planStore, cfSso, superAdminPredicate);
+        AccountAdmin.AccountAdminBuilder builder = result.toBuilder()
+                .emailVerified(Boolean.TRUE.equals(account.getEmailVerified()))
+                .emailVerificationRequired(adminEmailVerification.requiresVerification(account))
+                .emailVerificationMode(AccountAdmin.EmailVerificationModeEnum.valueOf(adminEmailVerification.mode().name().toUpperCase(java.util.Locale.ROOT)));
+        if (Boolean.FALSE.equals(account.getEmailVerified())) {
+            builder.cfJwt("").isSuperAdmin(false);
+            if (adminEmailVerification.requiresVerification(account)) builder.apiKey(null);
+        }
+        return builder.build();
+    }
+
+    private Account verificationAccount() {
+        String accountId = getExtendedPrincipal()
+                .flatMap(ExtendedPrincipal::getAccountSessionOpt)
+                .map(AccountStore.AccountSession::getAccountId)
+                .orElseThrow(() -> new ApiException(Response.Status.UNAUTHORIZED, "Sign in to verify your email."));
+        return accountStore.getAccount(accountId, false)
+                .orElseThrow(() -> new ApiException(Response.Status.UNAUTHORIZED));
+    }
+
+    @PermitAll
+    @Limit(requiredPermits = 10)
+    @Override
+    public AccountAdmin accountResendVerificationAdmin() {
+        return toAccountAdmin(adminEmailVerification.send(verificationAccount()));
+    }
+
+    @PermitAll
+    @Limit(requiredPermits = 10)
+    @Override
+    public AccountAdmin accountVerifyEmailAdmin(AccountVerifyEmailAdmin verification) {
+        if (verification == null) throw new ApiException(Response.Status.BAD_REQUEST, "Verification token is required.");
+        Account account = adminEmailVerification.verify(verificationAccount(), verification.getToken());
+        if (superAdminPredicate.isEmailSuperAdmin(account.getEmail())) {
+            AccountStore.AccountSession session = getExtendedPrincipal().flatMap(ExtendedPrincipal::getAccountSessionOpt).get();
+            authCookie.setAuthCookie(request, response, SUPER_ADMIN_AUTH_COOKIE_NAME, session.getSessionId(), session.getTtlInEpochSec());
+        }
+        return toAccountAdmin(account);
+    }
+
     public static Module module() {
         return new AbstractModule() {
             @Override
             protected void configure() {
                 bind(AccountResource.class);
+                install(com.smotana.clearflask.web.security.AdminEmailVerification.module());
                 install(ConfigSystem.configModule(Config.class));
                 Multibinder.newSetBinder(binder(), Object.class, Names.named(Application.RESOURCE_NAME)).addBinding()
                         .to(AccountResource.class);

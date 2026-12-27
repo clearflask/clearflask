@@ -72,15 +72,42 @@ public class AuthenticationFilter implements ContainerRequestFilter {
     private ProjectStore projectStore;
     @Inject
     private AuthCookie authCookie;
+    @Inject
+    private AdminEmailVerification adminEmailVerification;
 
     @Override
     public void filter(ContainerRequestContext requestContext) throws IOException {
         try {
-            requestContext.setSecurityContext(authenticate(requestContext));
+            ExtendedSecurityContext securityContext = authenticate(requestContext);
+            requestContext.setSecurityContext(securityContext);
+            Optional<String> accountId = Optional.ofNullable(securityContext.getUserPrincipal())
+                    .flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedAccountIdOpt);
+            if (accountId.isPresent()) {
+                Optional<Account> account = accountStore.getAccount(accountId.get(), false);
+                if (account.isPresent() && adminEmailVerification.requiresVerification(account.get())
+                        && !allowsUnverifiedAccount(requestContext.getMethod(), requestContext.getUriInfo().getPath())) {
+                    requestContext.abortWith(javax.ws.rs.core.Response.status(403)
+                            .type(javax.ws.rs.core.MediaType.APPLICATION_JSON)
+                            .entity(new com.smotana.clearflask.api.model.ErrorResponse("Verify your email address to continue."))
+                            .build());
+                }
+            }
         } catch (Exception ex) {
             log.warn("Uncaught exception in Auth Filter", ex);
             throw ex;
         }
+    }
+
+    static boolean allowsUnverifiedAccount(String method, String path) {
+        String normalized = path.replaceFirst("^/", "").replaceFirst("^api/", "").replaceFirst("/$", "");
+        if ("GET".equals(method)) {
+            // Viewing an invitation is public and grants nothing, accepting it is not allowed
+            return java.util.Set.of("v1/admin/plan", "v1/legal", "v1/admin/account/invitation").contains(normalized);
+        }
+        if (!"POST".equals(method)) return false;
+        return java.util.Set.of("v1/admin/account/bind", "v1/admin/account/login", "v1/admin/account/logout",
+                "v1/admin/account/forgot", "v1/admin/account/password-reset",
+                "v1/admin/account/email/verification", "v1/admin/account/email/verification/resend").contains(normalized);
     }
 
     private ExtendedSecurityContext authenticate(ContainerRequestContext requestContext) throws IOException {
@@ -89,10 +116,13 @@ public class AuthenticationFilter implements ContainerRequestFilter {
         Optional<AccountSession> superAccountSessionOpt = getAccountSessionForCookieName(requestContext, AccountResource.SUPER_ADMIN_AUTH_COOKIE_NAME);
 
         Optional<String> authenticatedSuperAccountIdOpt = accountByApiKey
+                .filter(account -> !Boolean.FALSE.equals(account.getEmailVerified()))
                 .filter(account -> superAdminPredicate.isEmailSuperAdmin(account.getEmail()))
                 .map(Account::getAccountId)
                 .or(() -> superAccountSessionOpt
                         .filter(session -> superAdminPredicate.isEmailSuperAdmin(session.getEmail()))
+                        .filter(session -> accountStore.getAccount(session.getAccountId(), false)
+                                .map(account -> !Boolean.FALSE.equals(account.getEmailVerified())).orElse(false))
                         .map(AccountSession::getAccountId));
         // A deleted impersonated account can leave only the verified superadmin session.
         // Keep a valid regular identity first so impersonation retains its project scope.

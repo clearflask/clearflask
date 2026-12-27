@@ -326,6 +326,9 @@ public abstract class AbstractBlackboxIT extends AbstractIT {
                 install(ConfigSystem.overrideModule(DefaultServerSecret.Config.class, Names.named("cursor"), om -> {
                     om.override(om.id().sharedKey()).withValue(ServerSecretTest.getRandomSharedKey());
                 }));
+                install(ConfigSystem.overrideModule(com.smotana.clearflask.web.security.AdminEmailVerification.Config.class, om -> {
+                    om.override(om.id().mode()).withValue("off");
+                }));
                 install(ConfigSystem.overrideModule(AccountResource.Config.class, om -> {
                     om.override(om.id().enableNonPublicPlans()).withValue(Boolean.TRUE);
                 }));

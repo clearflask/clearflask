@@ -63,6 +63,7 @@ const Invoice = loadable(() => import(/* webpackChunkName: "invoice" */'./site/I
 const PostStatus = loadable(() => import(/* webpackChunkName: "postStatus" */'./app/PostStatus').then(importSuccess).catch(importFailed), {
   fallback: (<Loading />),
 });
+const EmailVerificationPage = loadable(() => import(/* webpackChunkName: "email-verification" */'./site/EmailVerificationPage'));
 const AccountEnterPage = loadable(() => import(/* webpackChunkName: "AccountEnterPage", webpackPreload: true */'./site/AccountEnterPage').then(importSuccess).catch(importFailed), {
   fallback: (<Loading />),
 });
@@ -248,6 +249,14 @@ class Main extends Component<Props> {
                                 <SentryIdentifyAccount />
                                 <SetMaxAge val={0} />
                                 <Invoice invoiceId={props.match.params['invoiceId']} />
+                              </Provider>
+                            )} />
+                          ), (
+                            <Route key="verify-email" exact path="/verify-email" render={() => (
+                              <Provider store={ServerAdmin.get().getStore()}>
+                                <SetMaxAge val={0} />
+                                <SetTitle title="Verify email" />
+                                <NoSsr><EmailVerificationPage /></NoSsr>
                               </Provider>
                             )} />
                           ), (

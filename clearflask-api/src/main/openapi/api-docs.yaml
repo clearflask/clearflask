@@ -22,6 +22,10 @@ security:
   - ApiKeyAuth: [ ]
 
 paths:
+  /admin/account/email/verification:
+    $ref: 'api-account.yaml#/~1admin~1account~1email~1verification'
+  /admin/account/email/verification/resend:
+    $ref: 'api-account.yaml#/~1admin~1account~1email~1verification~1resend'
   /superadmin/abuse/registration:
     $ref: 'api-account.yaml#/~1superadmin~1abuse~1registration'
   # api-client.yaml

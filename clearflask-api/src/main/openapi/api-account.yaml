@@ -235,6 +235,22 @@ components:
           type: string
         email:
           type: string
+        emailVerified:
+          type: boolean
+          description: True only after ownership of this admin account's current email is proved.
+        emailVerificationRequired:
+          type: boolean
+        emailVerificationMode:
+          type: string
+          enum: ['off', optional, mandatory]
+        emailVerificationResendAfter:
+          type: integer
+          format: int64
+          description: Earliest resend time in Unix seconds.
+        emailVerificationSent:
+          type: boolean
+        pendingInvitationId:
+          type: string
         cfJwt:
           type: string
         intercomIdentity:
@@ -1426,3 +1442,35 @@ components:
           application/json:
             schema:
               $ref: '#/components/schemas/RegistrationAbuseSettings'
+
+/admin/account/email/verification:
+  post:
+    operationId: accountVerifyEmailAdmin
+    tags: [ AccountAdmin ]
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            title: AccountVerifyEmailAdmin
+            type: object
+            required: [token]
+            properties:
+              token:
+                type: string
+    responses:
+      '200':
+        content:
+          application/json:
+            schema:
+              $ref: 'api-account.yaml#/components/schemas/AccountAdmin'
+/admin/account/email/verification/resend:
+  post:
+    operationId: accountResendVerificationAdmin
+    tags: [ AccountAdmin ]
+    responses:
+      '200':
+        content:
+          application/json:
+            schema:
+              $ref: 'api-account.yaml#/components/schemas/AccountAdmin'

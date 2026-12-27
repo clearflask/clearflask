@@ -149,6 +149,9 @@ const styles = (theme: Theme) => createStyles({
     marginRight: 20,
   },
   toolbarSpacer: theme.mixins.toolbar,
+  banner: {
+    flexShrink: 0,
+  },
   page: {
     height: '100vh',
     maxHeight: '100vh',
@@ -261,6 +264,8 @@ interface Props {
   toolbarShow: boolean;
   toolbarLeft: React.ReactNode;
   toolbarRight?: React.ReactNode;
+  /** Full-width notice between the toolbar and the sections, independent of how the sections are arranged */
+  banner?: React.ReactNode;
   previewShow?: boolean;
   previewForceShowClose?: boolean;
   previewShowNot: () => void;
@@ -579,6 +584,7 @@ class Layout extends Component<Props & WithMediaQueries<any> & WithStyles<typeof
         )}
         <div className={classNames(this.props.classes.page, this.props.classes.flexVertical)}>
           {!!this.props.toolbarShow && (<div className={this.props.classes.toolbarSpacer} />)}
+          {!!this.props.banner && (<div className={this.props.classes.banner}>{this.props.banner}</div>)}
           <div className={classNames(
             this.props.classes.sections,
             layoutState.enableBoxLayout ? this.props.classes.sectionsBox : this.props.classes.sectionsNobox,

@@ -129,6 +129,42 @@ public class SuperAdminSessionFallbackTest {
         assertFalse(foreign.isUserInRole(Role.PROJECT_ADMIN_ACTIVE));
     }
 
+    @Test public void pendingSessionIsBlockedFromAdministrativeWritesButCanVerify() throws Exception {
+        Fixture f = new Fixture();
+        f.session(AccountResource.ACCOUNT_AUTH_COOKIE_NAME, REGULAR_SESSION, "pending", "pending@example.com");
+        when(f.verification.requiresVerification(any())).thenReturn(true);
+        for (String path : new String[]{"v1/admin/account/update", "v1/project/admin", "v1/superadmin/abuse/registration"}) {
+            ContainerRequestContext request = f.request(path);
+            f.filter.filter(request);
+            ArgumentCaptor<javax.ws.rs.core.Response> response = ArgumentCaptor.forClass(javax.ws.rs.core.Response.class);
+            verify(request).abortWith(response.capture()); assertEquals(403, response.getValue().getStatus());
+        }
+        ContainerRequestContext verifyRequest = f.request("v1/admin/account/email/verification");
+        f.filter.filter(verifyRequest); verify(verifyRequest, never()).abortWith(any());
+    }
+
+    @Test public void pendingApiKeyCannotBypassMandatoryGateOrGainSuperRole() throws Exception {
+        Fixture f = new Fixture();
+        AccountStore.Account account = mock(AccountStore.Account.class);
+        when(account.getAccountId()).thenReturn("pending"); when(account.getEmail()).thenReturn(SUPER_EMAIL);
+        when(account.getEmailVerified()).thenReturn(false);
+        when(f.accounts.getAccountByApiKey("pending-key")).thenReturn(Optional.of(account));
+        when(f.accounts.getAccount("pending", false)).thenReturn(Optional.of(account));
+        when(f.verification.requiresVerification(account)).thenReturn(true);
+        ContainerRequestContext request = f.request("v1/admin/account/update");
+        when(request.getHeaderString("x-cf-token")).thenReturn("pending-key");
+        f.filter.filter(request);
+        verify(request).abortWith(any());
+        ArgumentCaptor<SecurityContext> context = ArgumentCaptor.forClass(SecurityContext.class);
+        verify(request).setSecurityContext(context.capture()); assertFalse(context.getValue().isUserInRole(Role.SUPER_ADMIN));
+    }
+
+    @Test public void newlyUnverifiedSuperEmailCannotUseSuperCookieAlone() throws Exception {
+        Fixture f = new Fixture(); f.session(AccountResource.SUPER_ADMIN_AUTH_COOKIE_NAME, SUPER_SESSION, "owner", SUPER_EMAIL);
+        when(f.accounts.getAccount("owner", false).orElseThrow().getEmailVerified()).thenReturn(false);
+        assertUnauthenticated(f.authenticate(null));
+    }
+
     private static void assertIdentity(ExtendedSecurityContext context, String accountId, String superAccountId) {
         assertEquals(Optional.ofNullable(accountId), context.getUserPrincipal().getAuthenticatedAccountIdOpt());
         assertEquals(Optional.ofNullable(superAccountId), context.getUserPrincipal().getAuthenticatedSuperAccountIdOpt());
@@ -145,6 +181,7 @@ public class SuperAdminSessionFallbackTest {
         final AuthenticationFilter filter = new AuthenticationFilter();
         final AccountStore accounts = mock(AccountStore.class);
         final ProjectStore projects = mock(ProjectStore.class);
+        final AdminEmailVerification verification = mock(AdminEmailVerification.class);
         final Map<String, Cookie> cookies = new HashMap<>();
 
         Fixture() throws Exception {
@@ -162,6 +199,7 @@ public class SuperAdminSessionFallbackTest {
             inject(filter, "userStore", mock(UserStore.class));
             inject(filter, "authCookie", authCookie);
             inject(filter, "superAdminPredicate", superAdmin);
+            inject(filter, "adminEmailVerification", verification);
         }
 
         void cookie(String name, String sessionId) {
@@ -176,6 +214,7 @@ public class SuperAdminSessionFallbackTest {
             AccountStore.Account account = mock(AccountStore.Account.class);
             when(account.getAccountId()).thenReturn(accountId);
             when(account.getEmail()).thenReturn(email);
+            when(account.getEmailVerified()).thenReturn(null); // Existing accounts retain their access.
             when(account.getStatus()).thenReturn(SubscriptionStatus.ACTIVE);
             when(accounts.getAccount(eq(accountId), anyBoolean())).thenReturn(Optional.of(account));
         }
@@ -185,6 +224,15 @@ public class SuperAdminSessionFallbackTest {
             when(project.getAccountId()).thenReturn(accountId);
             when(project.isAdmin(anyString())).thenAnswer(call -> accountId.equals(call.getArgument(0)));
             when(projects.getProject(projectId, true)).thenReturn(Optional.of(project));
+        }
+
+        ContainerRequestContext request(String path) {
+            ContainerRequestContext request = mock(ContainerRequestContext.class);
+            UriInfo uri = mock(UriInfo.class);
+            when(uri.getPathParameters()).thenReturn(new MultivaluedHashMap<>());
+            when(uri.getPath()).thenReturn(path); when(request.getMethod()).thenReturn("POST");
+            when(request.getUriInfo()).thenReturn(uri); when(request.getCookies()).thenReturn(cookies);
+            return request;
         }
 
         ExtendedSecurityContext authenticate(String projectId) throws Exception {

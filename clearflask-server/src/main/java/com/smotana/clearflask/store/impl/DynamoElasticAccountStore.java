@@ -44,6 +44,7 @@ import com.smotana.clearflask.store.mysql.MysqlUtil;
 import com.smotana.clearflask.store.mysql.model.tables.JooqAccount;
 import com.smotana.clearflask.store.mysql.model.tables.records.JooqAccountRecord;
 import com.smotana.clearflask.util.Extern;
+import com.smotana.clearflask.util.AdminEmailIdentity;
 import com.smotana.clearflask.util.LogUtil;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
@@ -236,19 +237,25 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
     @Override
     public AccountAndIndexingFuture createAccount(Account account) {
         try {
-            accountIdByEmailSchema.table().putItem(new PutItemSpec()
-                    .withItem(accountIdByEmailSchema.toItem(new AccountEmail(
-                            account.getEmail(),
-                            account.getAccountId())))
-                    .withConditionExpression("attribute_not_exists(#partitionKey)")
-                    .withNameMap(new NameMap().with("#partitionKey", accountIdByEmailSchema.partitionKeyName())));
-        } catch (ConditionalCheckFailedException ex) {
-            throw new ApiException(Response.Status.CONFLICT, "Email already in use, please choose another.", ex);
+            dynamo.transactWriteItems(new TransactWriteItemsRequest().withTransactItems(
+                    new TransactWriteItem().withPut(new Put()
+                            .withTableName(accountIdByEmailSchema.tableName())
+                            .withItem(accountIdByEmailSchema.toAttrMap(new AccountEmail(
+                                    AdminEmailIdentity.canonical(account.getEmail()), account.getAccountId())))
+                            .withConditionExpression("attribute_not_exists(#pk)")
+                            .withExpressionAttributeNames(Map.of("#pk", accountIdByEmailSchema.partitionKeyName()))),
+                    new TransactWriteItem().withPut(new Put()
+                            .withTableName(accountSchema.tableName())
+                            .withItem(accountSchema.toAttrMap(account))
+                            .withConditionExpression("attribute_not_exists(#pk)")
+                            .withExpressionAttributeNames(Map.of("#pk", accountSchema.partitionKeyName())))));
+        } catch (TransactionCanceledException ex) {
+            if (ex.getCancellationReasons() != null && ex.getCancellationReasons().stream()
+                    .anyMatch(reason -> "ConditionalCheckFailed".equals(reason.getCode()))) {
+                throw new ApiException(Response.Status.CONFLICT, "Email already in use, please sign in or reset your password.", ex);
+            }
+            throw ex;
         }
-        accountSchema.table().putItem(new PutItemSpec()
-                .withItem(accountSchema.toItem(account))
-                .withConditionExpression("attribute_not_exists(#partitionKey)")
-                .withNameMap(new NameMap().with("#partitionKey", accountSchema.partitionKeyName())));
 
         SettableFuture<Void> indexingFuture = SettableFuture.create();
         indexAccount(indexingFuture, account);
@@ -393,11 +400,16 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
     @Extern
     @Override
     public Optional<Account> getAccountByEmail(String email) {
-        return Optional.ofNullable(accountIdByEmailSchema.fromItem(accountIdByEmailSchema.table().getItem(new GetItemSpec()
-                        .withPrimaryKey(accountIdByEmailSchema.primaryKey(Map.of(
-                                "email", email))))))
-                .map(accountEmail -> getAccount(accountEmail.getAccountId(), false)
-                        .orElseThrow(() -> new IllegalStateException("AccountEmail entry exists but Account doesn't for email " + email)));
+        // Preserve exact legacy identities; all new registrations use a canonical unique key.
+        AccountEmail index = accountIdByEmailSchema.fromItem(accountIdByEmailSchema.table().getItem(new GetItemSpec()
+                .withPrimaryKey(accountIdByEmailSchema.primaryKey(Map.of("email", email)))
+                .withConsistentRead(true)));
+        if (index == null && !email.equals(AdminEmailIdentity.canonical(email))) {
+            index = accountIdByEmailSchema.fromItem(accountIdByEmailSchema.table().getItem(new GetItemSpec()
+                    .withPrimaryKey(accountIdByEmailSchema.primaryKey(Map.of("email", AdminEmailIdentity.canonical(email))))
+                    .withConsistentRead(true)));
+        }
+        return Optional.ofNullable(index).flatMap(entry -> getAccount(entry.getAccountId(), false));
     }
 
     @Extern
@@ -438,9 +450,7 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
 
     @Override
     public boolean isEmailAvailable(String email) {
-        return Optional.ofNullable(accountIdByEmailSchema.fromItem(accountIdByEmailSchema.table().getItem(new GetItemSpec()
-                .withPrimaryKey(accountIdByEmailSchema.primaryKey(Map.of(
-                        "email", email)))))).isEmpty();
+        return getAccountByEmail(email).isEmpty();
     }
 
     @Override
@@ -990,35 +1000,44 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
     @Override
     public AccountAndIndexingFuture updateEmail(String accountId, String emailNew, String sessionIdToLeave) {
         Account accountOld = getAccount(accountId, false).get();
-        dynamo.transactWriteItems(new TransactWriteItemsRequest().withTransactItems(ImmutableList.<TransactWriteItem>builder()
-                .add(new TransactWriteItem().withPut(new Put()
+        String canonicalNew = AdminEmailIdentity.canonical(emailNew);
+        ImmutableList.Builder<TransactWriteItem> writes = ImmutableList.builder();
+        writes.add(new TransactWriteItem().withPut(new Put()
+                .withTableName(accountIdByEmailSchema.tableName())
+                .withItem(accountIdByEmailSchema.toAttrMap(new AccountEmail(canonicalNew, accountId)))
+                .withConditionExpression("attribute_not_exists(#pk) OR #owner = :owner")
+                .withExpressionAttributeNames(Map.of("#pk", accountIdByEmailSchema.partitionKeyName(), "#owner", "accountId"))
+                .withExpressionAttributeValues(Map.of(":owner", accountIdByEmailSchema.toAttrValue("accountId", accountId)))));
+        for (String previous : new LinkedHashSet<>(List.of(accountOld.getEmail(), AdminEmailIdentity.canonical(accountOld.getEmail())))) {
+            if (previous.equals(canonicalNew)) continue;
+            AccountEmail entry = accountIdByEmailSchema.fromItem(accountIdByEmailSchema.table().getItem(new GetItemSpec()
+                    .withPrimaryKey(accountIdByEmailSchema.primaryKey(Map.of("email", previous))).withConsistentRead(true)));
+            if (entry != null && accountId.equals(entry.getAccountId())) {
+                writes.add(new TransactWriteItem().withDelete(new Delete()
                         .withTableName(accountIdByEmailSchema.tableName())
-                        .withItem(accountIdByEmailSchema.toAttrMap(new AccountEmail(
-                                emailNew, accountId)))))
-                .add(new TransactWriteItem().withDelete(new Delete()
-                        .withTableName(accountIdByEmailSchema.tableName())
-                        .withKey(ItemUtils.toAttributeValueMap(accountIdByEmailSchema.primaryKey(Map.of(
-                                "email", accountOld.getEmail()))))
-                        .withConditionExpression("attribute_exists(#partitionKey) AND #accountId = :accountId")
-                        .withExpressionAttributeNames(Map.of(
-                                "#accountId", "accountId",
-                                "#partitionKey", accountSchema.partitionKeyName()))
-                        .withExpressionAttributeValues(Map.of(
-                                ":accountId", accountIdByEmailSchema.toAttrValue("accountId", accountId)))))
-                .add(new TransactWriteItem().withUpdate(new Update()
-                        .withTableName(accountSchema.tableName())
-                        .withKey(ItemUtils.toAttributeValueMap(accountSchema.primaryKey(Map.of(
-                                "accountId", accountId))))
-                        .withConditionExpression("attribute_exists(#partitionKey)")
-                        .withUpdateExpression("SET #email = :email")
-                        .withExpressionAttributeNames(Map.of(
-                                "#email", "email",
-                                "#partitionKey", accountSchema.partitionKeyName()))
-                        .withExpressionAttributeValues(Map.of(
-                                ":email", accountSchema.toAttrValue("email", emailNew)))))
-                .build()));
+                        .withKey(ItemUtils.toAttributeValueMap(accountIdByEmailSchema.primaryKey(Map.of("email", previous))))
+                        .withConditionExpression("#owner = :owner")
+                        .withExpressionAttributeNames(Map.of("#owner", "accountId"))
+                        .withExpressionAttributeValues(Map.of(":owner", accountIdByEmailSchema.toAttrValue("accountId", accountId)))));
+            }
+        }
+        writes.add(new TransactWriteItem().withUpdate(new Update()
+                .withTableName(accountSchema.tableName())
+                .withKey(ItemUtils.toAttributeValueMap(accountSchema.primaryKey(Map.of("accountId", accountId))))
+                .withConditionExpression("#email = :previous")
+                .withUpdateExpression("SET #email = :email, #verified = :no REMOVE #pending, #sent, #next")
+                .withExpressionAttributeNames(Map.of("#email", "email", "#verified", "emailVerified", "#pending", "pendingInvitationId",
+                        "#sent", "emailVerificationSentAt", "#next", "emailVerificationResendAfter"))
+                .withExpressionAttributeValues(Map.of(":email", accountSchema.toAttrValue("email", emailNew),
+                        ":previous", accountSchema.toAttrValue("email", accountOld.getEmail()), ":no", accountSchema.toAttrValue("emailVerified", false)))));
+        try {
+            dynamo.transactWriteItems(new TransactWriteItemsRequest().withTransactItems(writes.build()));
+        } catch (TransactionCanceledException ex) {
+            throw new ApiException(Response.Status.CONFLICT, "Email is already in use or the account changed. Please try again.", ex);
+        }
         revokeSessions(accountId, sessionIdToLeave);
-        Account account = accountOld.toBuilder().email(emailNew).build();
+        Account account = accountOld.toBuilder().email(emailNew).emailVerified(false).pendingInvitationId(null)
+                .emailVerificationSentAt(null).emailVerificationResendAfter(null).build();
         accountCache.put(accountId, Optional.of(account));
 
         SettableFuture<Void> indexingFuture = SettableFuture.create();
@@ -1049,6 +1068,89 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
     }
 
     @Extern
+    @Override
+    public Account verifyEmail(String accountId, String expectedEmail) {
+        try {
+            dynamo.transactWriteItems(new TransactWriteItemsRequest().withTransactItems(
+                    new TransactWriteItem().withPut(new Put()
+                            .withTableName(accountIdByEmailSchema.tableName())
+                            .withItem(accountIdByEmailSchema.toAttrMap(new AccountEmail(
+                                    AdminEmailIdentity.canonical(expectedEmail), accountId)))
+                            .withConditionExpression("attribute_not_exists(#pk) OR #owner = :owner")
+                            .withExpressionAttributeNames(Map.of("#pk", accountIdByEmailSchema.partitionKeyName(), "#owner", "accountId"))
+                            .withExpressionAttributeValues(Map.of(":owner", accountIdByEmailSchema.toAttrValue("accountId", accountId)))),
+                    new TransactWriteItem().withUpdate(new Update()
+                            .withTableName(accountSchema.tableName())
+                            .withKey(ItemUtils.toAttributeValueMap(accountSchema.primaryKey(Map.of("accountId", accountId))))
+                            .withConditionExpression("attribute_exists(#pk) AND #email = :email")
+                            .withUpdateExpression("SET #verified = :verified")
+                            .withExpressionAttributeNames(Map.of("#pk", accountSchema.partitionKeyName(), "#email", "email", "#verified", "emailVerified"))
+                            .withExpressionAttributeValues(Map.of(":email", accountSchema.toAttrValue("email", expectedEmail),
+                                    ":verified", accountSchema.toAttrValue("emailVerified", true))))));
+        } catch (TransactionCanceledException ex) {
+            if (ex.getCancellationReasons() != null && ex.getCancellationReasons().stream()
+                    .anyMatch(reason -> "ConditionalCheckFailed".equals(reason.getCode()))) {
+                throw new ApiException(Response.Status.CONFLICT, "This email is associated with another account or has changed. Contact support to resolve the account identity.");
+            }
+            throw ex;
+        }
+        accountCache.invalidate(accountId);
+        return getAccount(accountId, false).orElseThrow(() -> new ApiException(Response.Status.UNAUTHORIZED));
+    }
+
+    @Override
+    public Optional<Account> claimEmailVerificationSend(String accountId, String expectedEmail, long now, long next) {
+        try {
+            Account account = accountSchema.fromItem(accountSchema.table().updateItem(new UpdateItemSpec()
+                    .withPrimaryKey(accountSchema.primaryKey(Map.of("accountId", accountId)))
+                    .withConditionExpression("attribute_exists(#pk) AND #email = :email AND (attribute_not_exists(#verified) OR #verified = :no) AND (attribute_not_exists(#next) OR #next <= :now)")
+                    .withUpdateExpression("SET #next = :next")
+                    .withNameMap(Map.of("#pk", accountSchema.partitionKeyName(), "#email", "email", "#verified", "emailVerified", "#next", "emailVerificationResendAfter"))
+                    .withValueMap(new ValueMap().withString(":email", expectedEmail).withBoolean(":no", false)
+                            .withLong(":now", now).withLong(":next", next))
+                    .withReturnValues(ReturnValue.ALL_NEW)).getItem());
+            accountCache.put(accountId, Optional.of(account));
+            return Optional.of(account);
+        } catch (ConditionalCheckFailedException ex) {
+            return Optional.empty();
+        }
+    }
+
+    @Override
+    public void finishEmailVerificationSend(String accountId, long claim, boolean sent) {
+        try {
+            UpdateItemSpec update = new UpdateItemSpec()
+                    .withPrimaryKey(accountSchema.primaryKey(Map.of("accountId", accountId)))
+                    .withConditionExpression("attribute_exists(#pk) AND #next = :claim");
+            ValueMap values = new ValueMap().withLong(":claim", claim);
+            NameMap names = new NameMap().with("#pk", accountSchema.partitionKeyName()).with("#next", "emailVerificationResendAfter");
+            if (sent) {
+                update.withUpdateExpression("SET #sent = :sent");
+                names.with("#sent", "emailVerificationSentAt");
+                values.with(":sent", accountSchema.toDynamoValue("emailVerificationSentAt", Instant.now()));
+            } else {
+                update.withUpdateExpression("SET #next = :zero");
+                values.withLong(":zero", 0);
+            }
+            accountSchema.table().updateItem(update.withNameMap(names).withValueMap(values));
+        } catch (ConditionalCheckFailedException ignored) {
+            // A newer delivery attempt owns the cooldown; leave it intact.
+        }
+        accountCache.invalidate(accountId);
+    }
+
+    @Override
+    public Account clearPendingInvitation(String accountId) {
+        Account account = accountSchema.fromItem(accountSchema.table().updateItem(new UpdateItemSpec()
+                .withPrimaryKey(accountSchema.primaryKey(Map.of("accountId", accountId)))
+                .withConditionExpression("attribute_exists(#pk)")
+                .withUpdateExpression("REMOVE #pending")
+                .withNameMap(Map.of("#pk", accountSchema.partitionKeyName(), "#pending", "pendingInvitationId"))
+                .withReturnValues(ReturnValue.ALL_NEW)).getItem());
+        accountCache.put(accountId, Optional.of(account));
+        return account;
+    }
+
     @Override
     public Account updateApiKey(String accountId, String apiKey) {
         Expression expression = accountSchema.expressionBuilder()
@@ -1241,14 +1343,26 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
     @Override
     public ListenableFuture<Void> deleteAccount(String accountId) {
         String email = getAccount(accountId, false).orElseThrow().getEmail();
-        accountIdByEmailSchema.table().deleteItem(new DeleteItemSpec()
-                .withConditionExpression("attribute_exists(#partitionKey)")
-                .withNameMap(Map.of(
-                        "#partitionKey", accountIdByEmailSchema.partitionKeyName()))
-                .withPrimaryKey(accountIdByEmailSchema.primaryKey(Map.of(
-                        "email", email))));
-        accountSchema.table().deleteItem(new DeleteItemSpec()
-                .withPrimaryKey(accountSchema.primaryKey(Map.of("accountId", accountId))));
+        ImmutableList.Builder<TransactWriteItem> deletes = ImmutableList.builder();
+        for (String key : new LinkedHashSet<>(List.of(email, AdminEmailIdentity.canonical(email)))) {
+            AccountEmail entry = accountIdByEmailSchema.fromItem(accountIdByEmailSchema.table().getItem(new GetItemSpec()
+                    .withPrimaryKey(accountIdByEmailSchema.primaryKey(Map.of("email", key))).withConsistentRead(true)));
+            if (entry != null && accountId.equals(entry.getAccountId())) {
+                deletes.add(new TransactWriteItem().withDelete(new Delete()
+                        .withTableName(accountIdByEmailSchema.tableName())
+                        .withKey(ItemUtils.toAttributeValueMap(accountIdByEmailSchema.primaryKey(Map.of("email", key))))
+                        .withConditionExpression("#owner = :owner")
+                        .withExpressionAttributeNames(Map.of("#owner", "accountId"))
+                        .withExpressionAttributeValues(Map.of(":owner", accountIdByEmailSchema.toAttrValue("accountId", accountId)))));
+            }
+        }
+        deletes.add(new TransactWriteItem().withDelete(new Delete()
+                .withTableName(accountSchema.tableName())
+                .withKey(ItemUtils.toAttributeValueMap(accountSchema.primaryKey(Map.of("accountId", accountId))))
+                .withConditionExpression("#email = :email")
+                .withExpressionAttributeNames(Map.of("#email", "email"))
+                .withExpressionAttributeValues(Map.of(":email", accountSchema.toAttrValue("email", email)))));
+        dynamo.transactWriteItems(new TransactWriteItemsRequest().withTransactItems(deletes.build()));
         accountCache.invalidate(accountId);
         revokeSessions(accountId);
 

@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.web.resource;
 
+import com.smotana.clearflask.api.model.AccountAdmin;
 import com.smotana.clearflask.api.model.AccountUpdateAdmin;
 import com.smotana.clearflask.billing.Billing;
 import com.smotana.clearflask.core.ServiceInjector.Environment;
 import com.smotana.clearflask.store.AccountStore;
 import com.smotana.clearflask.store.RemoteLicenseStore;
 import com.smotana.clearflask.web.ApiException;
+import com.smotana.clearflask.web.security.AdminEmailVerification;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext.ExtendedPrincipal;
 import org.junit.Test;
@@ -45,6 +47,8 @@ public class AccountLicenseTest {
 
     private AccountResource create(boolean isSuperAdmin) throws Exception {
         AccountStore.Account account = mock(AccountStore.Account.class);
+        AccountAdmin accountAdmin = mock(AccountAdmin.class, RETURNS_DEEP_STUBS);
+        when(account.toAccountAdmin(any(), any(), any(), any(), any())).thenReturn(accountAdmin);
         AccountStore accounts = mock(AccountStore.class);
         when(accounts.getAccount("account", false)).thenReturn(Optional.of(account));
         ExtendedPrincipal principal = mock(ExtendedPrincipal.class);
@@ -59,6 +63,9 @@ public class AccountLicenseTest {
         inject(resource, "accountStore", accounts);
         inject(resource, "billing", mock(Billing.class));
         inject(resource, "remoteLicenseStore", licenses);
+        AdminEmailVerification verification = mock(AdminEmailVerification.class);
+        when(verification.mode()).thenReturn(AdminEmailVerification.Mode.mandatory);
+        inject(resource, "adminEmailVerification", verification);
         return resource;
     }
 

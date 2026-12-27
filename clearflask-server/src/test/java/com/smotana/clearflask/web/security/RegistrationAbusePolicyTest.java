@@ -22,9 +22,9 @@ public class RegistrationAbusePolicyTest extends AbstractTest {
     }
 
     @Test
-    public void defaultsToCaptchaAndPersistsAcrossIndependentInstances() {
+    public void defaultsToOpenRegistrationAndPersistsAcrossIndependentInstances() {
         RegistrationAbusePolicy first = new RegistrationAbusePolicy(singleTable);
-        assertEquals(new RegistrationAbuseSettings(true, true), first.get());
+        assertEquals(new RegistrationAbuseSettings(true, false), first.get());
         first.update(new RegistrationAbuseSettings(false, true));
         RegistrationAbusePolicy second = new RegistrationAbusePolicy(singleTable);
         assertEquals(new RegistrationAbuseSettings(false, true), second.get());

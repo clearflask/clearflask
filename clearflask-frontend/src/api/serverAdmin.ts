@@ -282,6 +282,8 @@ function reducerAccount(state: StateAccount = stateAccountDefault, action: AllAc
     case Admin.accountSignupAdminActionStatus.Fulfilled:
     case Admin.accountLoginAdminActionStatus.Fulfilled:
     case Admin.accountLoginAsSuperAdminActionStatus.Fulfilled:
+    case Admin.accountVerifyEmailAdminActionStatus.Fulfilled:
+    case Admin.accountResendVerificationAdminActionStatus.Fulfilled:
     case Admin.accountUpdateAdminActionStatus.Fulfilled:
     case Admin.accountAttrsUpdateAdminActionStatus.Fulfilled:
     case Admin.accountAcceptCouponAdminActionStatus.Fulfilled:
@@ -591,6 +593,8 @@ function reducerInvitations(state: StateInvitations = stateInvitationsDefault, a
       const invitationIdAcceptedAsPartOfSignup = action.type === Admin.accountBindAdminActionStatus.Fulfilled
         ? (!!action.payload.created && action.meta.request.accountBindAdmin.oauthToken?.invitationId)
         : (action.meta.request.accountSignupAdmin.invitationId);
+      const signupAccount = action.type === Admin.accountBindAdminActionStatus.Fulfilled ? action.payload.account : action.payload;
+      if (signupAccount?.pendingInvitationId) return state;
       if (!invitationIdAcceptedAsPartOfSignup) return state;
       if (!state.byId[invitationIdAcceptedAsPartOfSignup]?.invitation) return state;
       return {

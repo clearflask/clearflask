@@ -11,6 +11,8 @@ public interface EmailService {
 
     void send(Email email);
 
+    default boolean isEnabled() { return true; }
+
     @Value
     @Builder(toBuilder = true)
     @AllArgsConstructor
