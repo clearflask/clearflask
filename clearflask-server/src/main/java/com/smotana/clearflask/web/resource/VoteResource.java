@@ -179,7 +179,8 @@ public class VoteResource extends AbstractResource implements VoteApi, VoteAdmin
         IdeaModel idea = assertIdeaVisible(project, ideaStore.getIdea(projectId, ideaId).orElseThrow(BadRequestException::new));
 
         if (!Strings.isNullOrEmpty(idea.getMergedToPostId())) {
-            throw new ApiException(Response.Status.BAD_REQUEST, "Cannot change a merged post");
+            throw new ApiException(Response.Status.BAD_REQUEST, isMergedToUnreadable(project, ideaStore, idea)
+                    ? "Voting not allowed" : "Cannot change a merged post");
         }
 
         Optional<VoteOption> voteOptionOpt = Optional.empty();

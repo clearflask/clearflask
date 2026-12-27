@@ -3,6 +3,8 @@
 package com.smotana.clearflask.web.resource;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Strings;
+import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableCollection;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -29,6 +31,8 @@ import javax.ws.rs.core.Response;
 import javax.ws.rs.core.SecurityContext;
 import java.util.Optional;
 import java.util.function.Function;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
 
@@ -94,9 +98,18 @@ public abstract class AbstractResource {
      * Private posts and posts in a status hidden from public view are visible only to project admins and moderators.
      */
     protected boolean isIdeaVisible(Project project, IdeaModel idea) {
-        return isProjectModOrAdmin()
-                || !IdeaVisibility.PRIVATE.equals(idea.getVisibility())
-                && !project.isStatusHidden(idea.getCategoryId(), idea.getStatusId());
+        return ideaVisibleFilter(project).test(idea);
+    }
+
+    /**
+     * Same as {@link #isIdeaVisible} for checking many posts. A role check reads the user from the database, so it is
+     * done at most once and only if there is a restricted post.
+     */
+    protected Predicate<IdeaModel> ideaVisibleFilter(Project project) {
+        Supplier<Boolean> isProjectModOrAdmin = Suppliers.memoize(this::isProjectModOrAdmin);
+        return idea -> !IdeaVisibility.PRIVATE.equals(idea.getVisibility())
+                && !project.isStatusHidden(idea.getCategoryId(), idea.getStatusId())
+                || isProjectModOrAdmin.get();
     }
 
     /**
@@ -104,13 +117,19 @@ public abstract class AbstractResource {
      * example right after submitting it to a category where posts await approval.
      */
     protected boolean isIdeaReadable(Project project, IdeaModel idea) {
-        return isIdeaVisible(project, idea)
-                || !IdeaVisibility.PRIVATE.equals(idea.getVisibility())
+        return ideaReadableFilter(project).test(idea);
+    }
+
+    /**
+     * Same as {@link #isIdeaReadable} for checking many posts.
+     */
+    protected Predicate<IdeaModel> ideaReadableFilter(Project project) {
+        return ideaVisibleFilter(project).or(idea -> !IdeaVisibility.PRIVATE.equals(idea.getVisibility())
                 && getExtendedPrincipal()
                 .flatMap(ExtendedPrincipal::getAuthenticatedUserSessionOpt)
                 .map(UserSession::getUserId)
                 .filter(idea.getAuthorUserId()::equals)
-                .isPresent();
+                .isPresent());
     }
 
     /**
@@ -133,7 +152,7 @@ public abstract class AbstractResource {
         }
         return StreamSupport.stream(Iterables.partition(ideaIds, DYNAMO_READ_BATCH_MAX_SIZE).spliterator(), false)
                 .flatMap(batch -> ideaStore.getIdeas(project.getProjectId(), ImmutableList.copyOf(batch)).values().stream())
-                .filter(idea -> isIdeaReadable(project, idea))
+                .filter(ideaReadableFilter(project))
                 .map(IdeaModel::getIdeaId)
                 .collect(ImmutableSet.toImmutableSet());
     }
@@ -143,9 +162,6 @@ public abstract class AbstractResource {
      * before a post is returned from a user-facing endpoint.
      */
     protected ImmutableList<IdeaModel> withReadableReferences(Project project, IdeaStore ideaStore, ImmutableCollection<IdeaModel> ideas) {
-        if (isProjectModOrAdmin()) {
-            return ideas.asList();
-        }
         ImmutableSet<String> referencedIds = ideas.stream()
                 .flatMap(idea -> Stream.of(
                                 idea.getLinkedToPostIds().stream(),
@@ -154,10 +170,10 @@ public abstract class AbstractResource {
                                 Stream.ofNullable(idea.getMergedToPostId()))
                         .flatMap(Function.identity()))
                 .collect(ImmutableSet.toImmutableSet());
-        if (referencedIds.isEmpty()) {
+        ImmutableSet<String> readableIds = filterReadableIdeaIds(project, ideaStore, referencedIds);
+        if (readableIds.equals(referencedIds)) {
             return ideas.asList();
         }
-        ImmutableSet<String> readableIds = filterReadableIdeaIds(project, ideaStore, referencedIds);
         return ideas.stream()
                 .map(idea -> {
                     boolean isMergedToReadable = idea.getMergedToPostId() != null && readableIds.contains(idea.getMergedToPostId());
@@ -174,6 +190,14 @@ public abstract class AbstractResource {
 
     protected IdeaModel withReadableReferences(Project project, IdeaStore ideaStore, IdeaModel idea) {
         return withReadableReferences(project, ideaStore, ImmutableList.of(idea)).get(0);
+    }
+
+    /**
+     * Whether the post was merged into a post that the caller cannot read, which must not be revealed to the caller.
+     */
+    protected boolean isMergedToUnreadable(Project project, IdeaStore ideaStore, IdeaModel idea) {
+        return !Strings.isNullOrEmpty(idea.getMergedToPostId())
+                && filterReadableIdeaIds(project, ideaStore, ImmutableSet.of(idea.getMergedToPostId())).isEmpty();
     }
 
     private static ImmutableSet<String> retain(ImmutableSet<String> ids, ImmutableSet<String> retainIds) {

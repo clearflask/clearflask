@@ -46,17 +46,29 @@ import javax.ws.rs.Path;
 import javax.ws.rs.core.Response;
 import java.time.Instant;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BiFunction;
+import java.util.function.Function;
+import java.util.function.Predicate;
+
+import static com.smotana.clearflask.store.dynamo.DefaultDynamoDbProvider.DYNAMO_READ_BATCH_MAX_SIZE;
 
 @Slf4j
 @Singleton
 @Path(Application.RESOURCE_VERSION)
 public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdminApi {
+
+    /**
+     * Bounds the work of a single search when most of the matching posts are not visible to the caller.
+     */
+    private static final int SEARCH_REFILL_MAX = 10;
 
     @Inject
     private OutboundUrlGuard outboundUrlGuard;
@@ -316,7 +328,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         ImmutableCollection<IdeaModel> ideaModels = withReadableReferences(project, ideaStore, ideaStore.getIdeas(projectId, ideaGetAll.getPostIds().stream()
                 .filter(Objects::nonNull)
                 .collect(ImmutableList.toImmutableList())).values().stream()
-                .filter(ideaModel -> isIdeaReadable(project, ideaModel))
+                .filter(ideaReadableFilter(project))
                 .collect(ImmutableList.toImmutableList()));
         return new IdeaGetAllResponse(userOpt.map(user -> toIdeasWithVotes(user, ideaModels))
                 .orElseGet(() -> ideaModels.stream()
@@ -376,6 +388,9 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         }
         assertIdeaVisible(project, idea);
         assertIdeaVisible(project, parentIdea);
+        if (isMergedToUnreadable(project, ideaStore, idea) || isMergedToUnreadable(project, ideaStore, parentIdea)) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Merging not allowed");
+        }
         boolean isUserMergeable = project.getCategory(idea.getCategoryId())
                 .flatMap(c -> Optional.ofNullable(c.getUserMergeableCategoryIds()))
                 .stream()
@@ -435,42 +450,67 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
             return emptyResponse;
         }
 
-        SearchResponse searchResponse = ideaStore.searchIdeas(
+        ImmutableSet<String> hiddenStatusIds = project.getHiddenStatusIds();
+        ImmutableSet<String> excludeStatusIds = hiddenStatusIds.isEmpty() || isProjectModOrAdmin() ? ImmutableSet.of() : hiddenStatusIds;
+        BiFunction<IdeaSearch, Optional<String>, SearchResponse> search = (query, cursorOpt) -> ideaStore.searchIdeas(
                 projectId,
-                ideaSearch,
+                query,
                 userOpt.map(UserModel::getUserId),
-                isProjectModOrAdmin() ? ImmutableSet.of() : project.getHiddenStatusIds(),
-                Optional.ofNullable(Strings.emptyToNull(cursor)));
-        if (searchResponse.getIdeaIds().isEmpty()) {
+                excludeStatusIds,
+                cursorOpt);
+        Predicate<IdeaModel> isVisible = ideaVisibleFilter(project);
+        Function<SearchResponse, ImmutableList<IdeaModel>> fetchVisible = response -> {
+            ImmutableMap<String, IdeaModel> ideasById = ideaStore.getIdeas(projectId, response.getIdeaIds());
+            return response.getIdeaIds().stream()
+                    .map(ideasById::get)
+                    .filter(Objects::nonNull)
+                    .filter(idea -> !IdeaVisibility.PRIVATE.equals(idea.getVisibility()))
+                    .filter(isVisible)
+                    .collect(ImmutableList.toImmutableList());
+        };
+
+        Optional<String> requestCursorOpt = Optional.ofNullable(Strings.emptyToNull(cursor));
+        SearchResponse searchResponse = search.apply(ideaSearch, requestCursorOpt);
+        boolean isTotalHitsGte = searchResponse.isTotalHitsGte();
+        Optional<String> nextCursorOpt = searchResponse.getCursorOpt();
+        // A cursor is present only if the page is full
+        int pageSize = searchResponse.getIdeaIds().size();
+        Map<String, IdeaModel> visibleIdeas = new LinkedHashMap<>();
+        fetchVisible.apply(searchResponse).forEach(idea -> visibleIdeas.put(idea.getIdeaId(), idea));
+
+        // The search index may be missing visibility of a post. A gap in the page would reveal that a post which is not
+        // visible matched the search, so fill it with the results that follow.
+        for (int i = 0; i < SEARCH_REFILL_MAX && visibleIdeas.size() < pageSize && nextCursorOpt.isPresent(); i++) {
+            int missing = pageSize - visibleIdeas.size();
+            SearchResponse refill = search.apply(ideaSearch.toBuilder().limit((long) DYNAMO_READ_BATCH_MAX_SIZE).build(), nextCursorOpt);
+            ImmutableList<IdeaModel> refillIdeas = fetchVisible.apply(refill);
+            if (refillIdeas.size() >= missing) {
+                // Repeat only up to the last post that fits, so that the cursor is present and continues right after it
+                long limit = refill.getIdeaIds().indexOf(refillIdeas.get(missing - 1).getIdeaId()) + 1L;
+                refill = search.apply(ideaSearch.toBuilder().limit(limit).build(), nextCursorOpt);
+                refillIdeas = fetchVisible.apply(refill);
+            }
+            refillIdeas.stream().limit(missing).forEach(idea -> visibleIdeas.putIfAbsent(idea.getIdeaId(), idea));
+            nextCursorOpt = refill.getCursorOpt();
+        }
+
+        if (visibleIdeas.isEmpty() && nextCursorOpt.isEmpty()) {
             return emptyResponse;
         }
 
-        ImmutableMap<String, IdeaModel> ideasById = ideaStore.getIdeas(projectId, searchResponse.getIdeaIds());
-
-        ImmutableList<IdeaModel> ideaModels = withReadableReferences(project, ideaStore, searchResponse.getIdeaIds().stream()
-                .map(ideasById::get)
-                .filter(Objects::nonNull)
-                .filter(idea -> !IdeaVisibility.PRIVATE.equals(idea.getVisibility()))
-                .filter(idea -> isIdeaVisible(project, idea))
-                .collect(ImmutableList.toImmutableList()));
-
-        // The search index may be missing visibility of a post, do not let the hit count reveal that it matched
-        long totalHits = Math.max(0L, searchResponse.getTotalHits() - (searchResponse.getIdeaIds().size() - ideaModels.size()));
-        if (totalHits == 0L && !searchResponse.isTotalHitsGte()) {
-            return emptyResponse;
-        }
-
+        ImmutableList<IdeaModel> ideaModels = withReadableReferences(project, ideaStore, ImmutableList.copyOf(visibleIdeas.values()));
         return new IdeaWithVoteSearchResponse(
-                searchResponse.getCursorOpt().orElse(null),
+                nextCursorOpt.orElse(null),
                 userOpt.map(user -> toIdeasWithVotes(user, ideaModels))
                         .orElseGet(() -> ideaModels.stream()
                                 .map(ideaModel -> ideaModel.toIdeaWithVote(
                                         new IdeaVote(null, null, null),
                                         sanitizer))
                                 .collect(ImmutableList.toImmutableList())),
+                // The total of the search index may include posts that are not visible, only count what is returned
                 new Hits(
-                        totalHits,
-                        searchResponse.isTotalHitsGte() ? true : null));
+                        (long) ideaModels.size(),
+                        isTotalHitsGte || requestCursorOpt.isPresent() || nextCursorOpt.isPresent() ? true : null));
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN, Role.PROJECT_MODERATOR})

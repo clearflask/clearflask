@@ -45,6 +45,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.stream.Stream;
 
 @Slf4j
@@ -336,10 +337,11 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
         ImmutableMap<String, IdeaStore.IdeaModel> ideas = ideaStore.getIdeas(projectId, comments.stream()
                 .map(CommentModel::getIdeaId)
                 .collect(ImmutableSet.toImmutableSet()));
+        Predicate<IdeaStore.IdeaModel> isReadable = ideaReadableFilter(project);
         return comments.stream()
                 // A post that cannot be fetched is also filtered out, fail closed
                 .filter(comment -> Optional.ofNullable(ideas.get(comment.getIdeaId()))
-                        .filter(idea -> isIdeaReadable(project, idea))
+                        .filter(isReadable)
                         .isPresent())
                 .collect(ImmutableList.toImmutableList());
     }

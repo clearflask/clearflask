@@ -29,6 +29,7 @@ import org.junit.function.ThrowingRunnable;
 import javax.ws.rs.core.Response;
 import java.lang.reflect.Field;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -45,6 +46,7 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.atMost;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.verify;
@@ -198,14 +200,102 @@ public class PostVisibilityTest {
     }
 
     @Test
-    public void ideaSearchMatchingOnlyPrivateLooksEmpty() throws Exception {
+    public void ideaSearchPagesDoNotRevealUnreadablePosts() throws Exception {
         IdeaResource resource = init(new IdeaResource());
-        when(ideaStore.searchIdeas(any(), any(IdeaSearch.class), any(), any(), any()))
-                .thenReturn(new SearchResponse(ImmutableList.of(), Optional.empty(), 0L, false));
-        IdeaWithVoteSearchResponse empty = resource.ideaSearch(PROJECT_ID, IdeaSearch.builder().build(), null);
-        when(ideaStore.searchIdeas(any(), any(IdeaSearch.class), any(), any(), any()))
-                .thenReturn(new SearchResponse(ImmutableList.of("private"), Optional.of("cursor"), 1L, false));
-        assertEquals(empty, resource.ideaSearch(PROJECT_ID, IdeaSearch.builder().build(), null));
+        // Same status id as the hidden status, but public in this category
+        add(post("other-category").categoryId("other").statusId(HIDDEN_STATUS_ID).build());
+        List<String> visible = new ArrayList<>(ImmutableList.of("other-category"));
+        IntStream.range(0, 7).forEach(i -> visible.add("visible-" + i));
+        visible.stream().skip(1).forEach(id -> add(post(id).build()));
+        List<String> restricted = IntStream.range(0, 130).mapToObj(i -> "restricted-" + i).collect(Collectors.toList());
+        restricted.forEach(id -> add(id.endsWith("0")
+                ? post(id).statusId(HIDDEN_STATUS_ID).build()
+                : post(id).visibility(IdeaVisibility.PRIVATE).build()));
+
+        for (int visibleCount : new int[]{0, 1, 2, 3, 8}) {
+            List<String> matches = visible.subList(0, visibleCount);
+            for (int restrictedCount : new int[]{1, 2, 130}) {
+                for (int position = 0; position <= visibleCount; position++) {
+                    List<String> index = new ArrayList<>(matches);
+                    index.addAll(position, restricted.subList(0, restrictedCount));
+                    for (long limit : new long[]{1, 2, 3, 100}) {
+                        assertEquals("visible " + visibleCount + " restricted " + restrictedCount + " at " + position + " limit " + limit,
+                                searchAllPages(resource, matches, limit), searchAllPages(resource, index, limit));
+                    }
+                }
+            }
+        }
+    }
+
+    private List<List<Object>> searchAllPages(IdeaResource resource, List<String> index, long limit) {
+        when(ideaStore.searchIdeas(any(), any(IdeaSearch.class), any(), any(), any())).thenAnswer(i -> {
+            int from = i.<Optional<String>>getArgument(4).map(Integer::parseInt).orElse(0);
+            int size = i.<IdeaSearch>getArgument(1).getLimit().intValue();
+            List<String> page = index.subList(Math.min(from, index.size()), Math.min(from + size, index.size()));
+            return new SearchResponse(ImmutableList.copyOf(page),
+                    page.size() < size ? Optional.empty() : Optional.of(String.valueOf(from + size)),
+                    page.isEmpty() ? 0L : index.size(), false);
+        });
+        List<List<Object>> pages = new ArrayList<>();
+        String cursor = null;
+        do {
+            IdeaWithVoteSearchResponse response = resource.ideaSearch(PROJECT_ID, IdeaSearch.builder().limit(limit).build(), cursor);
+            cursor = response.getCursor();
+            pages.add(ImmutableList.of(ids(response.getResults()), cursor != null, Optional.ofNullable(response.getHits())));
+        } while (cursor != null);
+        return pages;
+    }
+
+    @Test
+    public void roleIsNotCheckedForEveryPost() throws Exception {
+        IdeaResource ideaResource = init(new IdeaResource());
+        CommentResource commentResource = init(new CommentResource());
+        ImmutableList<String> publicIds = IntStream.range(0, 100).mapToObj(i -> "public-" + i).collect(ImmutableList.toImmutableList());
+        publicIds.forEach(id -> add(post(id).build()));
+        ImmutableList<String> privateIds = IntStream.range(0, 100).mapToObj(i -> "private-" + i).collect(ImmutableList.toImmutableList());
+        privateIds.forEach(id -> add(post(id).visibility(IdeaVisibility.PRIVATE).build()));
+        ImmutableList<String> linkingIds = IntStream.range(0, 100).mapToObj(i -> "linking-" + i).collect(ImmutableList.toImmutableList());
+        linkingIds.forEach(id -> add(post(id).linkedToPostIds(ImmutableSet.copyOf(privateIds)).build()));
+
+        for (ImmutableList<String> ids : ImmutableList.of(publicIds, privateIds, linkingIds)) {
+            int maxChecks = ids == publicIds ? 0 : 2;
+            logIn(USER_ID);
+            ideaResource.ideaGetAll(PROJECT_ID, new IdeaGetAll(ids));
+            verify(securityContext, atMost(maxChecks)).isUserInRole(Role.PROJECT_MODERATOR);
+
+            logIn(USER_ID);
+            when(ideaStore.searchIdeas(any(), any(IdeaSearch.class), any(), any(), any()))
+                    .thenReturn(new SearchResponse(ids, Optional.empty(), 100L, false));
+            ideaResource.ideaSearch(PROJECT_ID, IdeaSearch.builder().build(), null);
+            verify(securityContext, atMost(maxChecks + 1)).isUserInRole(Role.PROJECT_MODERATOR);
+
+            logIn(USER_ID);
+            when(commentStore.searchComments(any(), any(), anyBoolean(), any())).thenReturn(new SearchCommentsResponse(
+                    ids.stream().map(PostVisibilityTest::comment).collect(ImmutableList.toImmutableList()), Optional.empty()));
+            commentResource.commentSearch(PROJECT_ID, CommentSearch.builder().filterAuthorId(AUTHOR_ID).build(), null);
+            verify(securityContext, atMost(3)).isUserInRole(Role.PROJECT_MODERATOR);
+        }
+    }
+
+    @Test
+    public void writesToMergedPostDoNotRevealUnreadableTarget() throws Exception {
+        VoteResource voteResource = init(new VoteResource());
+        IdeaResource ideaResource = init(new IdeaResource());
+        IdeaVoteUpdate update = new IdeaVoteUpdate(null, VoteOption.UPVOTE, null);
+        logIn(USER_ID);
+        assertBadRequest("Voting not allowed", () -> voteResource.ideaVoteUpdate(PROJECT_ID, "merged-to-private", update));
+        assertBadRequest("Cannot change a merged post", () -> voteResource.ideaVoteUpdate(PROJECT_ID, "merged-to-public", update));
+        assertBadRequest("Merging not allowed", () -> ideaResource.ideaMerge(PROJECT_ID, "merged-to-private", "public"));
+        assertBadRequest("Merging not allowed", () -> ideaResource.ideaMerge(PROJECT_ID, "public", "merged-to-private"));
+        logIn(USER_ID, Role.PROJECT_MODERATOR);
+        assertBadRequest("Cannot change a merged post", () -> voteResource.ideaVoteUpdate(PROJECT_ID, "merged-to-private", update));
+        verify(ideaStore, never()).voteIdea(any(), any(), any(), any());
+    }
+
+    private static void assertBadRequest(String message, ThrowingRunnable call) {
+        ApiException ex = assertThrows(ApiException.class, call);
+        assertEquals(Response.Status.BAD_REQUEST, ex.getStatus());
+        assertEquals(Optional.of(message), ex.getUserFacingMessageOpt());
     }
 
     @Test

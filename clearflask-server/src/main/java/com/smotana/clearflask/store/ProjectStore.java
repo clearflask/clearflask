@@ -131,8 +131,9 @@ public interface ProjectStore {
         }
 
         /**
-         * Returns all status IDs that have disablePublicDisplay set to true.
-         * These posts should be hidden from non-admin users.
+         * Returns status IDs that have disablePublicDisplay set to true, for excluding posts by status ID alone.
+         * Status IDs are only unique within a category, so an ID that is also used by a public status in another
+         * category is left out. Use {@link #isStatusHidden} to decide whether a particular post is hidden.
          */
         ImmutableSet<String> getHiddenStatusIds();
 
