@@ -54,7 +54,8 @@ public class OnAdminForgotPassword {
         String contentText = config.contentText();
 
         String nameSanitized = emailTemplates.nameForEmail(account.getName());
-        String fullLink = link + "?token=" + URLEncoder.encode(resetToken, StandardCharsets.UTF_8);
+        // In the fragment, so the token is not sent to servers or included in referrers
+        String fullLink = link + "#token=" + URLEncoder.encode(resetToken, StandardCharsets.UTF_8);
         String templateHtml = emailTemplates.render(emailTemplates.getNotificationNoUnsubTemplateHtml().replace("__CONTENT__", contentHtml), ImmutableMap.<String, String>builder()
                 .put("__NAME__", emailTemplates.escapeHtml(nameSanitized))
                 .put("__BUTTON_TEXT__", "Reset Password")

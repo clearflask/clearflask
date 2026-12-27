@@ -4,7 +4,8 @@ import { loadableReady } from '@loadable/component';
 import * as Sentry from "@sentry/react";
 import { Integrations } from "@sentry/tracing";
 import ReactDOM from 'react-dom';
-import { detectEnv, Environment, isProd } from './common/util/detectEnv';
+import { detectEnv, Environment, isProd, isSelfHostLike } from './common/util/detectEnv';
+import { captureUrlTokens, redactSentryEvent } from './common/util/urlSecrets';
 import { getI18n } from './i18n-csr';
 import Main from './Main';
 
@@ -30,18 +31,25 @@ console.error = (...args: any[]) => {
   originalError.apply(console, args);
 };
 
-Sentry.init({
-  dsn: "https://600460a790e34b3e884ebe25ed26944d@o934836.ingest.sentry.io/5884409",
-  integrations: [new Integrations.BrowserTracing()],
-  ignoreErrors:[
-    'Non-Error exception captured',
-    'Non-Error promise rejection captured',
-  ],
-  tracesSampleRate: !isProd() ? 1.0 : 0.1,
-  replaysSessionSampleRate: !isProd() ? 1.0 : 0.1,
-  replaysOnErrorSampleRate: !isProd() ? 1.0 : 0.1,
-  environment: detectEnv(),
-});
+captureUrlTokens();
+
+// Reports go to ClearFlask, so self-hosted installations do not send any
+if (!isSelfHostLike()) {
+  Sentry.init({
+    dsn: "https://600460a790e34b3e884ebe25ed26944d@o934836.ingest.sentry.io/5884409",
+    integrations: [new Integrations.BrowserTracing()],
+    ignoreErrors:[
+      'Non-Error exception captured',
+      'Non-Error promise rejection captured',
+    ],
+    tracesSampleRate: !isProd() ? 1.0 : 0.1,
+    replaysSessionSampleRate: !isProd() ? 1.0 : 0.1,
+    replaysOnErrorSampleRate: !isProd() ? 1.0 : 0.1,
+    environment: detectEnv(),
+    beforeSend: redactSentryEvent,
+    beforeSendTransaction: redactSentryEvent,
+  });
+}
 
 if (detectEnv() !== Environment.DEVELOPMENT_FRONTEND) {
   loadableReady(() => {

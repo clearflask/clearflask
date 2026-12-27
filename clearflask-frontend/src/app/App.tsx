@@ -14,6 +14,7 @@ import { IframeBroadcastPathname } from '../common/util/iframeUrlSync';
 import { OAuthFlow } from '../common/util/oauthUtil';
 import { RedirectIso, RouteWithStatus } from '../common/util/routerUtil';
 import randomUuid from '../common/util/uuid';
+import { takeUrlToken } from '../common/util/urlSecrets';
 import windowIso from '../common/windowIso';
 import { ProjectForcedLanguageDetection } from '../i18n';
 import IntercomWrapperCustomer from '../site/IntercomWrapperCustomer';
@@ -100,10 +101,12 @@ class App extends Component<Props> {
   async initCsr() {
     const params = new URL(windowIso.location.href).searchParams;
     // Used for links within emails
-    const authToken = params.get(AUTH_TOKEN_PARAM_NAME);
+    const authTokenParam = params.get(AUTH_TOKEN_PARAM_NAME);
+    const authToken = takeUrlToken('auth') || authTokenParam;
     // Used for SSO
-    const token = params.get(SSO_TOKEN_PARAM_NAME);
-    if (token || authToken) {
+    const tokenParam = params.get(SSO_TOKEN_PARAM_NAME);
+    const token = takeUrlToken('sso') || tokenParam;
+    if (tokenParam || authTokenParam) {
       // Clear token from URL for safety
       this.props.history.replace(this.props.location.pathname);
     }

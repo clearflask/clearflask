@@ -87,7 +87,7 @@ const styles = (theme: Theme) => createStyles({
 });
 const useStyles = makeStyles(styles);
 const helperChangeStatus = 'Change the feedback status and notify all subscribers';
-const helperConvertToTask = 'Creates a task and places it on your roadmap. Feedback is marked as Accepted, linked to your task, and all subscribers notified.';
+const helperConvertToTask = 'Creates a task and places it on your roadmap. Feedback is marked as Accepted, linked to your task, and all subscribers notified. Private feedback creates a private task.';
 const helperDelete = 'Deletes permanently without notifying subscribers';
 const DashboardQuickActions = (props: {
   activeProject: Project;

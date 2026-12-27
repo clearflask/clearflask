@@ -8,6 +8,7 @@ import { Route } from 'react-router';
 import * as Client from '../../api/client';
 import { ReduxState } from '../../api/server';
 import { trackingBlock } from '../../common/util/trackingDelay';
+import { redactUrlSecrets } from '../../common/util/urlSecrets';
 import windowIso from '../../common/windowIso';
 import HotjarWrapperCustomer from '../../site/HotjarWrapperCustomer';
 
@@ -52,8 +53,9 @@ class CustomerExternalTrackers extends Component<ConnectProps> {
         {this.props.googleAnalytics?.trackingCode && (
           <Route path='/' render={routeProps => {
             trackingBlock(() => {
-              ReactGA.ga(`${CustomerTrackerName}.set`, 'page', routeProps.location.pathname + routeProps.location.search);
-              ReactGA.ga(`${CustomerTrackerName}.send`, 'pageview', { 'page': routeProps.location.pathname + routeProps.location.search });
+              const page = redactUrlSecrets(routeProps.location.pathname + routeProps.location.search);
+              ReactGA.ga(`${CustomerTrackerName}.set`, 'page', page);
+              ReactGA.ga(`${CustomerTrackerName}.send`, 'pageview', { 'page': page });
             });
             return null;
           }} />
@@ -68,7 +70,7 @@ class CustomerExternalTrackers extends Component<ConnectProps> {
       ReactGA.ga(`${CustomerTrackerName}.set`, 'anonymizeIp', true);
       ReactGA.ga(`${CustomerTrackerName}.set`, 'forceSSL', true);
 
-      ReactGA.ga(`${CustomerTrackerName}.send`, 'pageview', { 'page': windowIso.location.pathname + windowIso.location.search });
+      ReactGA.ga(`${CustomerTrackerName}.send`, 'pageview', { 'page': redactUrlSecrets(windowIso.location.pathname + windowIso.location.search) });
     });
   }
 

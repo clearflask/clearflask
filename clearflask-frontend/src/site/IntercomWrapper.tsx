@@ -56,6 +56,13 @@ export default class IntercomWrapper extends Component<IntercomWrapperConnectPro
       startedAppId = this.props.appId;
       loggedInUserHash = currentUserhash;
     } else if (loggedInUserHash !== currentUserhash) {
+      if (loggedInUserHash) {
+        // Only a shutdown ends the previous user's session, an update would leave their chat open
+        intercomShutdown(startedAppId);
+        intercomStart(this.props.appId, this.props.userData);
+        loggedInUserHash = currentUserhash;
+        return null;
+      }
       intercomUpdate(this.props.appId, this.props.userData);
       loggedInUserHash = currentUserhash;
     }

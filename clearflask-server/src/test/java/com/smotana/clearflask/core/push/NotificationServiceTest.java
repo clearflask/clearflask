@@ -967,6 +967,21 @@ public class NotificationServiceTest extends AbstractTest {
                 .build();
     }
 
+    @Test(timeout = 10_000L)
+    public void testOnAdminForgotPassword() throws Exception {
+        Account account = mock(Account.class);
+        when(account.getAccountId()).thenReturn("myAccount");
+        when(account.getName()).thenReturn("Joe");
+        when(account.getEmail()).thenReturn("joe@email.com");
+
+        service.onAdminForgotPassword(account, "myAccount:myToken");
+
+        Email email = mockEmailService.sent.take();
+        assertTrue(email.getContentHtml(), email.getContentHtml().contains("/reset-password#token=myAccount%3AmyToken"));
+        assertTrue(email.getContentText(), email.getContentText().contains("/reset-password#token=myAccount%3AmyToken"));
+        assertFalse(email.getContentHtml(), email.getContentHtml().contains("?token="));
+    }
+
     private KeyPair generateKeyPair() {
         try {
             Security.addProvider(new org.bouncycastle.jce.provider.BouncyCastleProvider());

@@ -10,16 +10,16 @@ import EmailVerificationPage from './EmailVerificationPage';
 jest.mock('react-redux', () => ({ useSelector: jest.fn() }));
 jest.mock('../api/server', () => ({ Status: { PENDING: 'PENDING' } }));
 jest.mock('../api/serverAdmin', () => ({ __esModule: true, default: { get: jest.fn() } }));
-let container: HTMLDivElement, account: any, dispatcher: any;
+let container: HTMLDivElement, account: any, dispatcher: any, reload: jest.Mock;
 const flush = async () => { await act(async () => { await Promise.resolve(); }); };
 const button = (label: string) => Array.from(container.querySelectorAll('button')).find(b => b.textContent === label)!;
 const render = async () => { act(() => { ReactDOM.render(<MemoryRouter initialEntries={[window.location.pathname + window.location.search + window.location.hash]}><EmailVerificationPage /></MemoryRouter>, container); }); await flush(); };
 beforeEach(() => {
   jest.useFakeTimers(); window.history.replaceState({}, '', '/verify-email'); sessionStorage.clear();
   account = { accountId: 'owner', email: 'admin@example.com', emailVerified: false, emailVerificationRequired: true };
-  dispatcher = { accountVerifyEmailAdmin: jest.fn().mockResolvedValue({}), accountResendVerificationAdmin: jest.fn().mockResolvedValue({}), accountBindAdmin: jest.fn() };
+  dispatcher = { accountVerifyEmailAdmin: jest.fn().mockResolvedValue({}), accountResendVerificationAdmin: jest.fn().mockResolvedValue({}), accountBindAdmin: jest.fn(), accountLogoutAdmin: jest.fn().mockResolvedValue({}) };
   (useSelector as jest.Mock).mockImplementation(selector => selector({ account: { account: { account, status: 'FULFILLED' } } }));
-  (ServerAdmin.get as jest.Mock).mockReturnValue({ dispatchAdmin: async () => dispatcher });
+  (ServerAdmin.get as jest.Mock).mockReturnValue({ dispatchAdmin: async () => dispatcher, reloadForAccountChange: reload = jest.fn() });
   container = document.createElement('div'); document.body.appendChild(container);
 });
 afterEach(() => { act(() => { ReactDOM.unmountComponentAtNode(container); }); container.remove(); jest.useRealTimers(); });
@@ -73,4 +73,11 @@ test('existing admin returns to invitation after verification', async () => {
   account.emailVerificationRequired = false;
   await render(); expect(container.textContent).not.toContain('Continue without verifying');
   account.emailVerified = true; await render(); expect(container.querySelector('a[href="/invitation/legacy-invite"]')).not.toBeNull();
+});
+
+test('sign out reloads the page once the session ended', async () => {
+  let finish: any; dispatcher.accountLogoutAdmin.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  await render(); act(() => { Simulate.click(button('Sign out')); }); await flush();
+  expect(dispatcher.accountLogoutAdmin).toHaveBeenCalledTimes(1); expect(reload).not.toHaveBeenCalled();
+  await act(async () => { finish({}); }); expect(reload).toHaveBeenCalledTimes(1);
 });

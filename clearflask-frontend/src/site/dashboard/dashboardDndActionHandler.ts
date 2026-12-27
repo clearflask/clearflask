@@ -122,6 +122,7 @@ const feedbackToTask = async (
             description: !srcPost.description ? undefined : quillQuote(srcPost.description, srcPost.authorName || 'Anonymous', author => `Feedback from ${author}:`),
             tagIds: [],
             order: (dstSearchKey && dstIndex !== undefined) ? indexToOrder(activeProject, dstSearchKey, dstIndex) : undefined,
+            visibility: srcPost.visibility,
         },
     }, {[ignoreSearchKeys]: new Set([dstSearchKey])})).ideaId;
     if (feedback.statusIdAccepted) {

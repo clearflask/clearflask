@@ -17,7 +17,9 @@ import serveStatic from 'serve-static';
 import tls, {SecureContext} from 'tls';
 import v8 from 'v8';
 import {CertGetOrCreateResponse} from "../api/connect";
+import {isSelfHostLike} from '../common/util/detectEnv';
 import {getI18n} from '../i18n-ssr';
+import {injectClientGlobals} from './clientGlobals';
 import connectConfig from './config';
 import httpx from './httpx';
 import { shareInFlight } from './inFlight';
@@ -28,12 +30,15 @@ import {getRequestBodyLimits} from './requestBody';
 import requestGuard from './requestGuard';
 import {getHostname, hostCacheControl, isUnframeable} from './requestUtil';
 
-Sentry.init({
-  dsn: "https://600460a790e34b3e884ebe25ed26944d@o934836.ingest.sentry.io/5884409",
-  integrations: [new Integrations.Express()],
-  tracesSampleRate: 0.1,
-  environment: process.env.ENV,
-});
+// Reports go to ClearFlask, so self-hosted installations do not send any
+if (!isSelfHostLike()) {
+  Sentry.init({
+    dsn: "https://600460a790e34b3e884ebe25ed26944d@o934836.ingest.sentry.io/5884409",
+    integrations: [new Integrations.Express()],
+    tracesSampleRate: 0.1,
+    environment: process.env.ENV,
+  });
+}
 
 const urlsSkipCache = new Set([
   '/index.html',
@@ -55,7 +60,8 @@ function replaceAndSend(res, filePath) {
       if (err) {
         res.sendStatus(404);
       } else {
-        cacheReplaceAndSend[filePath] = replaceParentDomain(data);
+        const replaced = replaceParentDomain(data);
+        cacheReplaceAndSend[filePath] = filePath === 'index.html' ? injectClientGlobals(replaced) : replaced;
         res.send(cacheReplaceAndSend[filePath]);
       }
     });

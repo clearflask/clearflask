@@ -152,6 +152,7 @@ export class SettingsPage extends Component<Props & ConnectProps & WithStyles<ty
                               });
 
                               this.props.history.push('/login');
+                              ServerAdmin.get().reloadForAccountChange();
                             })
                             .catch(e => this.setState({ isSubmitting: false }));
                         }}>Delete</SubmitButton>

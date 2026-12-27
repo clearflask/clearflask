@@ -168,7 +168,7 @@ interface State {
   discardDraftDialogOpen?: boolean;
   connectDialogOpen?: boolean;
 }
-class PostCreateForm extends Component<Props & ConnectProps & WithTranslation<'app'> & WithStyles<typeof styles, true> & RouteComponentProps & WithWidthProps & WithSnackbarProps, State> {
+export class PostCreateForm extends Component<Props & ConnectProps & WithTranslation<'app'> & WithStyles<typeof styles, true> & RouteComponentProps & WithWidthProps & WithSnackbarProps, State> {
   readonly panelSearchRef: React.RefObject<any> = React.createRef();
   readonly searchSimilarDebounced?: (title?: string, categoryId?: string) => void;
   externalSubmitEnabled: boolean = false;
@@ -725,6 +725,7 @@ class PostCreateForm extends Component<Props & ConnectProps & WithTranslation<'a
     SwitchProps?: Partial<React.ComponentProps<typeof Switch>>,
   ): React.ReactNode | null {
     if (!this.showModOptions()
+      || draft.visibility === Admin.IdeaVisibility.Private
       || !selectedCategory?.subscription) return null;
     return (
       <FormControlLabel
@@ -756,6 +757,7 @@ class PostCreateForm extends Component<Props & ConnectProps & WithTranslation<'a
     TextFieldComponent?: React.ElementType<React.ComponentProps<typeof TextField>>,
   ): React.ReactNode {
     if (!this.showModOptions()
+      || draft.visibility === Admin.IdeaVisibility.Private
       || !selectedCategory?.subscription
       || !draft.notifySubscribers) return null;
     const TextFieldCmpt = TextFieldComponent || TextField;
@@ -786,6 +788,7 @@ class PostCreateForm extends Component<Props & ConnectProps & WithTranslation<'a
     TextFieldComponent?: React.ElementType<React.ComponentProps<typeof TextField>>,
   ): React.ReactNode {
     if (!this.showModOptions()
+      || draft.visibility === Admin.IdeaVisibility.Private
       || !selectedCategory?.subscription
       || !draft.notifySubscribers) return null;
     const TextFieldCmpt = TextFieldComponent || TextField;
@@ -1128,11 +1131,11 @@ class PostCreateForm extends Component<Props & ConnectProps & WithTranslation<'a
             description: draft.description,
             categoryId: draft.categoryId!,
             statusId: draft.statusId,
-            notifySubscribers: draft.notifySubscribers,
-            visibility: draft.visibility,
+            notifySubscribers: draft.visibility === Admin.IdeaVisibility.Private ? undefined : draft.notifySubscribers,
             tagIds: draft.tagIds || [],
             linkedFromPostIds: draft.linkedFromPostIds,
             coverImg: draft.coverImg,
+            visibility: draft.visibility,
           },
         });
       } else {

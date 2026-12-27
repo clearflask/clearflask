@@ -5127,7 +5127,7 @@ export const ProjectSettingsLoginAs = (props: {
       accountLoginAs: {
         email: account.email,
       },
-    }).then(() => d.configGetAllAndUserBindAllAdmin()))
+    })).then(() => ServerAdmin.get().reloadForAccountChange())
       .catch(e => setError(`Failed to log in as ${account.email}`))
       .finally(() => setLoggingInAs(undefined));
   };

@@ -12,6 +12,7 @@ import { resetServerContext } from 'react-beautiful-dnd';
 import { htmlDataCreate } from '../common/util/htmlData';
 import { SsrRequestContext, StoresState, StoresStateSerializable } from '../common/windowIso';
 import { renderIndexSsr } from '../index-ssr';
+import { getClientGlobalsScripts, injectClientGlobals } from './clientGlobals';
 import connectConfig from './config';
 import { createVisitorFetch } from './visitorFetch';
 import { getHostname, hostCacheControl } from './requestUtil';
@@ -25,9 +26,7 @@ export interface RenderResult {
   maxAge?: number;
 }
 
-const PH_ENV = '%ENV%';
-const PH_PARENT_DOMAIN = '%PARENT_DOMAIN%';
-const PH_OAUTH_CONFIG = '%OAUTH_CONFIG%';
+const PH_CLIENT_GLOBALS = '%CLIENT_GLOBALS%';
 const PH_FAVICON_URL = '%FAVICON_URL%';
 const PH_PAGE_TITLE = '%PAGE_TITLE%';
 const PH_LINK_TAGS = '%LINK_TAGS%';
@@ -51,7 +50,7 @@ export const replaceParentDomain = (html) => {
 }
 
 // Cache index.html in memory
-const indexHtmlPromise: Promise<string> = new Promise<string>((resolve, error) => {
+const rawIndexHtmlPromise: Promise<string> = new Promise<string>((resolve, error) => {
   const filePath = path.resolve(connectConfig.publicPath, 'index.html');
   fs.readFile(filePath, 'utf8', (err, html) => {
     if (!err) {
@@ -60,8 +59,9 @@ const indexHtmlPromise: Promise<string> = new Promise<string>((resolve, error) =
       error(err);
     }
   });
-}).then(htmlStr => {
-  htmlStr = replaceParentDomain(htmlStr);
+}).then(replaceParentDomain);
+const csrIndexHtmlPromise: Promise<string> = rawIndexHtmlPromise.then(injectClientGlobals);
+const indexHtmlPromise: Promise<string> = rawIndexHtmlPromise.then(htmlStr => {
   const $ = htmlparser.load(htmlStr);
   $('#loader-css').remove();
   $('noscript').remove();
@@ -72,9 +72,7 @@ const indexHtmlPromise: Promise<string> = new Promise<string>((resolve, error) =
   $('head').append(PH_STYLE_TAGS);
   $('head').append(`<style id="ssr-jss">${PH_MUI_STYLE_TAGS}</style>`);
   $('head').append(PH_LINK_TAGS);
-  $('body').append(PH_ENV);
-  $('body').append(PH_PARENT_DOMAIN);
-  $('body').append(PH_OAUTH_CONFIG);
+  $('body').append(PH_CLIENT_GLOBALS);
   $('body').append(PH_I18N_INIT_LNG);
   $('body').append(PH_I18N_INIT_STORE);
   $('body').append(PH_SCRIPT_TAGS);
@@ -98,7 +96,7 @@ export default function render(): Handler {
       res.status(503);
       res.header('Cache-Control', 'public, max-age=10');
       res.header('Retry-After', '2');
-      res.sendFile(path.resolve(connectConfig.publicPath, 'index.html'));
+      csrIndexHtmlPromise.then(html => res.send(html)).catch(next);
       return;
     }
     rendersInFlight++;
@@ -177,7 +175,7 @@ export default function render(): Handler {
       if (!renderResult) {
         // Timeout with no render finished, fallback to client-side rendering
         res.status(500);
-        res.sendFile(path.join(__dirname, '..', '..', "build", "index.html"));
+        res.send(await csrIndexHtmlPromise);
         return;
       }
 
@@ -195,25 +193,7 @@ export default function render(): Handler {
 
       var html = await indexHtmlPromise;
 
-      if (process.env.ENV !== 'production') {
-        html = html.replace(PH_ENV, `<script>window.ENV='${process.env.ENV}'</script>`);
-      } else {
-        html = html.replace(PH_ENV, '');
-      }
-
-      if (connectConfig.parentDomain !== 'clearflask.com') {
-        html = html.replace(PH_PARENT_DOMAIN, `<script>window.parentDomain='${connectConfig.parentDomain}'</script>`);
-      } else {
-        html = html.replace(PH_PARENT_DOMAIN, '');
-      }
-
-      // Inject OAuth client IDs from config
-      const oauthConfig = {
-        gitlabClientId: connectConfig.gitlabClientId,
-        jiraClientId: connectConfig.jiraClientId,
-        slackClientId: connectConfig.slackClientId,
-      };
-      html = html.replace(PH_OAUTH_CONFIG, `<script>window.__OAUTH_CONFIG__=${JSON.stringify(oauthConfig)}</script>`);
+      html = html.replace(PH_CLIENT_GLOBALS, getClientGlobalsScripts);
 
       // Favicon
       // Title and favicon come from project config and post titles, i.e. from
