@@ -3,16 +3,21 @@
 package com.smotana.clearflask.web.resource;
 
 import com.amazonaws.services.dynamodbv2.model.ConditionalCheckFailedException;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.Futures;
 import com.smotana.clearflask.api.model.AccountDeleteSuperAdmin;
 import com.smotana.clearflask.api.model.ProjectOwnerSwapSuperAdmin;
 import com.smotana.clearflask.api.model.UserUpdateAdmin;
 import com.smotana.clearflask.billing.Billing;
+import com.smotana.clearflask.billing.PlanVerifyStore;
+import com.smotana.clearflask.core.push.NotificationService;
 import com.smotana.clearflask.store.AccountStore;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.UserStore;
+import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext.ExtendedPrincipal;
+import com.smotana.clearflask.web.security.Sanitizer;
 import org.junit.Test;
 import org.mockito.InOrder;
 
@@ -81,17 +86,71 @@ public class AccountDeletionTest {
         when(user.getUserId()).thenReturn("user");
         when(user.getIsMod()).thenReturn(true);
         when(users.getUserByIdentifier("shared", UserStore.IdentifierType.GUID, "target")).thenReturn(Optional.of(user));
+        AccountStore.Account account = mock(AccountStore.Account.class);
+        when(account.getEmail()).thenReturn("Bob@x.com");
+        when(accounts.getAccount("target", false)).thenReturn(Optional.of(account));
+        when(projectStore.getInvitations("shared")).thenReturn(ImmutableList.of(
+                invitation("toTarget", " bob@x.com", null, "owner"),
+                invitation("byTarget", "second@x.com", null, "target"),
+                invitation("accepted", "bob@x.com", "target", "owner"),
+                invitation("toOther", "carol@x.com", null, "owner"),
+                invitation("legacy", "dave@x.com", null, null)));
+        doThrow(new ConditionalCheckFailedException("gone")).when(projectStore).revokeInvitation("shared", "toTarget");
         inject(resource, "projectStore", projectStore);
         inject(resource, "accountStore", accounts);
         inject(resource, "userStore", users);
 
         resource.removeTeammate("shared", "target");
 
+        verify(projectStore, times(2)).revokeInvitation(any(), any());
         InOrder order = inOrder(projectStore, users, accounts);
         order.verify(projectStore).removeAdmin("shared", "target");
+        order.verify(projectStore).revokeInvitation("shared", "toTarget");
+        order.verify(projectStore).revokeInvitation("shared", "byTarget");
         order.verify(users).updateUser("shared", "user", UserUpdateAdmin.builder().isMod(false).build());
         order.verify(users).revokeSessions("shared", "user", Optional.empty());
         order.verify(accounts).removeExternalProject("target", "shared");
+    }
+
+    @Test
+    public void invitationIsForNormalizedEmailAndOnlyCountsOnce() throws Exception {
+        ExtendedPrincipal principal = mock(ExtendedPrincipal.class);
+        when(principal.getAuthenticatedAccountIdOpt()).thenReturn(Optional.of("owner"));
+        ProjectResource resource = new ProjectResource() {
+            @Override
+            protected Optional<ExtendedPrincipal> getExtendedPrincipal() {
+                return Optional.of(principal);
+            }
+        };
+        ProjectStore projectStore = mock(ProjectStore.class);
+        AccountStore accounts = mock(AccountStore.class);
+        PlanVerifyStore plans = mock(PlanVerifyStore.class);
+        AccountStore.Account owner = mock(AccountStore.Account.class);
+        when(owner.getAccountId()).thenReturn("owner");
+        when(owner.getEmail()).thenReturn("owner@x.com");
+        when(owner.getName()).thenReturn("Owner");
+        when(accounts.getAccount("owner", true)).thenReturn(Optional.of(owner));
+        ProjectStore.Project project = mock(ProjectStore.Project.class, RETURNS_DEEP_STUBS);
+        when(project.getAccountId()).thenReturn("owner");
+        when(project.isAdmin("owner")).thenReturn(true);
+        when(project.getModel().getAccountId()).thenReturn("owner");
+        when(project.getModel().getAdminsAccountIds()).thenReturn(ImmutableSet.of());
+        when(projectStore.getProject("shared", true)).thenReturn(Optional.of(project));
+        when(projectStore.getInvitations("shared")).thenReturn(ImmutableList.of(), ImmutableList.of(invitation("id", "bob@x.com", null, "owner")));
+        when(projectStore.createInvitation(any(), any(), any(), any())).thenReturn(invitation("id", "bob@x.com", null, "owner"));
+        inject(resource, "projectStore", projectStore);
+        inject(resource, "accountStore", accounts);
+        inject(resource, "planVerifyStore", plans);
+        inject(resource, "notificationService", mock(NotificationService.class));
+        resource.sanitizer = mock(Sanitizer.class);
+
+        assertThrows(ApiException.class, () -> resource.projectAdminsInviteAdmin("shared", " Owner@x.com"));
+        resource.projectAdminsInviteAdmin("shared", " bob@x.com");
+        resource.projectAdminsInviteAdmin("shared", "Bob@x.com");
+
+        verify(projectStore).createInvitation("shared", "bob@x.com", "Owner", "owner");
+        verify(projectStore).createInvitation("shared", "Bob@x.com", "Owner", "owner");
+        verify(plans, times(1)).verifyTeammateInviteMeetsPlanRestrictions(any(), any(), eq(true));
     }
 
     @Test
@@ -100,7 +159,9 @@ public class AccountDeletionTest {
         AccountStore accounts = mock(AccountStore.class);
         UserStore users = mock(UserStore.class);
         when(users.getUserByIdentifier(any(), any(), any())).thenThrow(new IllegalStateException("dangling"));
-        inject(resource, "projectStore", mock(ProjectStore.class));
+        ProjectStore projectStore = mock(ProjectStore.class);
+        when(projectStore.getInvitations("shared")).thenReturn(ImmutableList.of());
+        inject(resource, "projectStore", projectStore);
         inject(resource, "accountStore", accounts);
         inject(resource, "userStore", users);
 
@@ -141,6 +202,7 @@ public class AccountDeletionTest {
                 .projectId("project").newOwnerAccountId("next").build());
 
         InOrder order = inOrder(projects);
+        order.verify(projects).revokeInvitations("project", "previous");
         order.verify(projects).removePortalModerator("project", "previous");
         order.verify(projects).restorePortalModerator("project", next);
         verifyNoMoreInteractions(projects);
@@ -171,6 +233,10 @@ public class AccountDeletionTest {
         InOrder order = inOrder(accounts, projects);
         order.verify(accounts).addExternalProject("target", "shared");
         order.verify(projects).restorePortalModerator("shared", account);
+    }
+
+    private static ProjectStore.InvitationModel invitation(String id, String email, String acceptedBy, String inviter) {
+        return new ProjectStore.InvitationModel(id, "shared", email, "name", null, acceptedBy, Long.MAX_VALUE, inviter);
     }
 
     private static void inject(Object resource, String name, Object value) throws Exception {

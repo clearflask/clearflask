@@ -197,7 +197,7 @@ public class ProjectStoreTest extends AbstractTest {
         String projectId = "projectId";
         Project project = store.createProject(IdUtil.randomId(), projectId, ModelUtil.createEmptyConfig(projectId));
 
-        ProjectStore.InvitationModel invitation = store.createInvitation(projectId, "sandy@example.com", "Johnny");
+        ProjectStore.InvitationModel invitation = store.createInvitation(projectId, "sandy@example.com", "Johnny", project.getAccountId());
         ProjectStore.InvitationModel invitationExpected = new ProjectStore.InvitationModel(
                 invitation.getInvitationId(),
                 projectId,
@@ -205,7 +205,8 @@ public class ProjectStoreTest extends AbstractTest {
                 "Johnny",
                 project.getVersionedConfigAdmin().getConfig().getName(),
                 null,
-                invitation.getTtlInEpochSec());
+                invitation.getTtlInEpochSec(),
+                project.getAccountId());
         assertEquals(invitationExpected, invitation);
         assertEquals(Optional.of(invitationExpected), store.getInvitation(invitation.getInvitationId()));
         assertEquals(Optional.empty(), store.getInvitation("asdfdsaf"));
@@ -255,6 +256,45 @@ public class ProjectStoreTest extends AbstractTest {
 
         store.removeAdmin(projectId, admin1AccountId);
         assertEquals(ImmutableSet.of(admin2AccountId), store.getProject(projectId, true).get().getModel().getAdminsAccountIds());
+    }
+
+    @Test(timeout = 10_000L)
+    public void invitationIsRenewedInsteadOfDuplicated() {
+        String projectId = "projectId";
+        Project project = store.createProject("owner", projectId, ModelUtil.createEmptyConfig(projectId));
+        ProjectStore.InvitationModel first = store.createInvitation(projectId, "sandy@example.com", "Johnny", "owner");
+        ProjectStore.InvitationModel other = store.createInvitation(projectId, "other@example.com", "Johnny", "owner");
+        ProjectStore.InvitationModel second = store.createInvitation(projectId, "Sandy@example.com", "Owner", "owner");
+        assertEquals(first.getInvitationId(), second.getInvitationId());
+        assertEquals(ImmutableSet.of(other, second), ImmutableSet.copyOf(store.getInvitations(projectId)));
+
+        AccountStore.Account acceptingAccount = mock(AccountStore.Account.class);
+        when(accounts.getAccount("sandy", false)).thenReturn(Optional.of(acceptingAccount));
+        when(acceptingAccount.getEmail()).thenReturn("sandy@example.com");
+        when(acceptingAccount.getEmailVerified()).thenReturn(true);
+        store.acceptInvitation(second.getInvitationId(), "sandy");
+        // Removed and invited again
+        assertNotEquals(first.getInvitationId(), store.createInvitation(projectId, "sandy@example.com", "Johnny", "owner").getInvitationId());
+    }
+
+    @Test(timeout = 10_000L)
+    public void invitationIsOnlyGoodWhileInviterIsAdmin() {
+        String projectId = "projectId";
+        store.createProject("owner", projectId, ModelUtil.createEmptyConfig(projectId));
+        store.addAdmin(projectId, "inviter");
+        ProjectStore.InvitationModel invitation = store.createInvitation(projectId, "sandy@example.com", "Johnny", "inviter");
+        AccountStore.Account acceptingAccount = mock(AccountStore.Account.class);
+        when(accounts.getAccount("sandy", false)).thenReturn(Optional.of(acceptingAccount));
+        when(acceptingAccount.getEmail()).thenReturn("sandy@example.com");
+        when(acceptingAccount.getEmailVerified()).thenReturn(true);
+        store.removeAdmin(projectId, "inviter");
+        assertEquals(404, assertThrows(com.smotana.clearflask.web.ApiException.class,
+                () -> store.acceptInvitation(invitation.getInvitationId(), "sandy")).getStatus().getStatusCode());
+        assertEquals(ImmutableSet.of(), store.getProject(projectId, false).get().getModel().getAdminsAccountIds());
+
+        // Created before the inviter was recorded
+        ProjectStore.InvitationModel legacy = store.createInvitation(projectId, "sandy@example.com", "Johnny", null);
+        assertEquals(projectId, store.acceptInvitation(legacy.getInvitationId(), "sandy"));
     }
 
     @Test(timeout = 10_000L)

@@ -508,7 +508,8 @@ public class NotificationServiceTest extends AbstractTest {
                 "Sanders",
                 "Sand Project",
                 null,
-                Instant.now().plusSeconds(1000L).getEpochSecond()));
+                Instant.now().plusSeconds(1000L).getEpochSecond(),
+                null));
 
         Email email = mockEmailService.sent.take();
         log.info("email {}", email);
