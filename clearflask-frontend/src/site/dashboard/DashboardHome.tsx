@@ -169,8 +169,9 @@ class DashboardHome extends Component<Props & ConnectProps & WithTranslation<'si
 
     // Workflow previews
     const workflows = this.props.config?.content.categories
-      .filter(category => !!category.workflow.statuses.length)
-      .map((category, index) => ({
+      .map((category, index) => ({ category, index }))
+      .filter(({ category }) => !!category.workflow.statuses.length)
+      .map(({ category, index }) => ({
         categoryId: category.categoryId,
         categoryIndex: index,
         name: category.name,
