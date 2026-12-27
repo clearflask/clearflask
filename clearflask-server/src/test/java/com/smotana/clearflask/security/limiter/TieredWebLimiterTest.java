@@ -18,13 +18,27 @@ import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext;
 import com.smotana.clearflask.web.security.Role;
 import lombok.extern.slf4j.Slf4j;
+import org.glassfish.jersey.internal.MapPropertiesDelegate;
+import org.glassfish.jersey.server.ApplicationHandler;
+import org.glassfish.jersey.server.ContainerRequest;
+import org.glassfish.jersey.server.ResourceConfig;
+import org.junit.Before;
 import org.junit.Test;
 import org.mockito.Mockito;
 
+import javax.ws.rs.POST;
+import javax.ws.rs.Path;
+import javax.ws.rs.PathParam;
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.container.ContainerRequestContext;
+import javax.ws.rs.container.ContainerRequestFilter;
+import javax.ws.rs.container.DynamicFeature;
+import javax.ws.rs.container.ResourceInfo;
+import javax.ws.rs.core.MultivaluedHashMap;
+import javax.ws.rs.core.Response;
 import javax.ws.rs.core.UriInfo;
 import java.lang.annotation.Annotation;
+import java.net.URI;
 import java.time.Duration;
 import java.util.Optional;
 import java.util.function.Function;
@@ -40,6 +54,30 @@ public class TieredWebLimiterTest extends AbstractTest {
     private Limiter limiter;
     @Inject
     private ControllableSleepingStopwatch stopwatch;
+
+    private ResourceInfo resourceInfo;
+
+    @Before
+    public void setupResourceInfo() throws Exception {
+        resourceInfo = Mockito.mock(ResourceInfo.class);
+        Mockito.when(resourceInfo.getResourceClass()).thenReturn((Class) RoutedResource.class);
+        Mockito.when(resourceInfo.getResourceMethod()).thenReturn(RoutedResource.class.getMethod("login"));
+    }
+
+    @Path("/")
+    public static class RoutedResource {
+        @POST
+        @Path("login")
+        public Response login() {
+            return Response.ok().build();
+        }
+
+        @POST
+        @Path("project/{projectId}/login")
+        public Response projectLogin(@PathParam("projectId") String projectId) {
+            return Response.ok().build();
+        }
+    }
 
     @Override
     protected void configure() {
@@ -80,29 +118,63 @@ public class TieredWebLimiterTest extends AbstractTest {
     public void testChallenger() throws Exception {
         Limit limit = createLimit(Optional.empty(), Optional.of(3));
         for (int i = 0; i < limit.challengeAfter(); i++) {
-            limiter.filter(createRequestContext(Optional.empty()), limit, "127.0.0.1", "a");
+            limiter.filter(createRequestContext(Optional.empty()), resourceInfo, limit, "127.0.0.1", "a");
         }
         try {
-            limiter.filter(createRequestContext(Optional.empty()), limit, "127.0.0.1", "a");
+            limiter.filter(createRequestContext(Optional.empty()), resourceInfo, limit, "127.0.0.1", "a");
             fail();
         } catch (WebApplicationException ex) {
             // Expected
         }
         try {
-            limiter.filter(createRequestContext(Optional.of("false")), limit, "127.0.0.1", "a");
+            limiter.filter(createRequestContext(Optional.of("false")), resourceInfo, limit, "127.0.0.1", "a");
             fail();
         } catch (WebApplicationException ex) {
             // Expected
         }
-        limiter.filter(createRequestContext(Optional.of("true")), limit, "127.0.0.1", "a");
+        limiter.filter(createRequestContext(Optional.of("true")), resourceInfo, limit, "127.0.0.1", "a");
+    }
+
+    @Test(timeout = 10_000L)
+    public void pathVariantsOfAnEndpointShareOneCounter() throws Exception {
+        assertEquals(200, post("login", null));
+        assertEquals(200, post("login;a=1", null));
+        assertEquals(200, post("login/", null));
+        assertEquals(429, post("login;a=2", null));
+        assertEquals(429, post("login/;a=3", null));
+        assertEquals(200, post("login;a=4", "true"));
+
+        assertEquals(200, post("project/one/login", null));
+        assertEquals(200, post("project/one;a=1/login", null));
+        assertEquals(200, post("project/one/login;a=1", null));
+        assertEquals(429, post("project/one;a=2/login", null));
+        // Other projects are not affected
+        assertEquals(200, post("project/two/login", null));
+    }
+
+    private ApplicationHandler applicationHandler;
+
+    private int post(String path, String solution) throws Exception {
+        if (applicationHandler == null) {
+            Limit limit = createLimit(Optional.empty(), Optional.of(3));
+            applicationHandler = new ApplicationHandler(new ResourceConfig(RoutedResource.class)
+                    .register((DynamicFeature) (info, context) -> context.register(
+                            (ContainerRequestFilter) request -> limiter.filter(request, info, limit, "127.0.0.1", "127.0.0.1"))));
+        }
+        URI base = URI.create("http://localhost/");
+        ContainerRequest request = new ContainerRequest(base, base.resolve(path), "POST", null, new MapPropertiesDelegate(), null);
+        if (solution != null) {
+            request.header(TieredWebLimiter.SOLUTION_HEADER, solution);
+        }
+        return applicationHandler.apply(request).get().getStatus();
     }
 
     @Test(timeout = 10_000L)
     public void superadminSkipsCaptchaIncludingWhileImpersonating() {
         Limit limit = createLimit(Optional.empty(), Optional.of(0));
         ContainerRequestContext context = authenticatedContext(Optional.of("superadmin"), true);
-        limiter.filter(context, limit, "127.0.0.1", "impersonated-account");
-        limiter.filter(context, limit, "127.0.0.1", "127.0.0.1");
+        limiter.filter(context, resourceInfo, limit, "127.0.0.1", "impersonated-account");
+        limiter.filter(context, resourceInfo, limit, "127.0.0.1", "127.0.0.1");
 
         // A request from the same IP without verified superadmin authentication is challenged.
         assertChallenged(authenticatedContext(Optional.empty(), false), limit);
@@ -123,8 +195,8 @@ public class TieredWebLimiterTest extends AbstractTest {
         Limit limit = createLimit(Optional.of(Integer.MAX_VALUE), Optional.of(0));
         // Guava may grant the initial request and charge the bucket for subsequent requests.
         try {
-            limiter.filter(context, limit, "127.0.0.1", "superadmin");
-            limiter.filter(context, limit, "127.0.0.1", "superadmin");
+            limiter.filter(context, resourceInfo, limit, "127.0.0.1", "superadmin");
+            limiter.filter(context, resourceInfo, limit, "127.0.0.1", "superadmin");
             fail("Superadmin must still consume rate permits");
         } catch (ApiException expected) {
             assertEquals(429, expected.getStatus().getStatusCode());
@@ -142,7 +214,7 @@ public class TieredWebLimiterTest extends AbstractTest {
 
     private void assertChallenged(ContainerRequestContext context, Limit limit) {
         try {
-            limiter.filter(context, limit, "127.0.0.1", "127.0.0.1");
+            limiter.filter(context, resourceInfo, limit, "127.0.0.1", "127.0.0.1");
             fail("Unverified superadmin must be challenged");
         } catch (WebApplicationException expected) {
             assertEquals(429, expected.getResponse().getStatus());
@@ -188,7 +260,7 @@ public class TieredWebLimiterTest extends AbstractTest {
                 int success = 0;
                 try {
                     for (; ; ) {
-                        limiter.filter(null, limit, "127.0.0.1", "a");
+                        limiter.filter(null, resourceInfo, limit, "127.0.0.1", "a");
                         success++;
                     }
                 } catch (ApiException ignored) {
@@ -227,8 +299,8 @@ public class TieredWebLimiterTest extends AbstractTest {
     private ContainerRequestContext createRequestContext(Optional<String> solutionOpt) {
         UriInfo uriInfo = Mockito.mock(UriInfo.class);
         Mockito.when(uriInfo
-                        .getPath())
-                .thenReturn("/path/to/resource");
+                        .getPathParameters())
+                .thenReturn(new MultivaluedHashMap<>());
         ContainerRequestContext contextMock = Mockito.mock(ContainerRequestContext.class);
         Mockito.when(contextMock
                         .getHeaderString(TieredWebLimiter.SOLUTION_HEADER))
@@ -236,9 +308,6 @@ public class TieredWebLimiterTest extends AbstractTest {
         Mockito.when(contextMock
                         .getUriInfo())
                 .thenReturn(uriInfo);
-        Mockito.when(contextMock
-                        .getMethod())
-                .thenReturn("GET");
         return contextMock;
     }
 }

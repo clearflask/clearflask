@@ -4,6 +4,8 @@ package com.smotana.clearflask.security.limiter;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
+import com.google.common.hash.Hasher;
+import com.google.common.hash.Hashing;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.Module;
@@ -21,12 +23,14 @@ import rx.Observable;
 
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.container.ContainerRequestContext;
+import javax.ws.rs.container.ResourceInfo;
 import javax.ws.rs.core.MediaType;
 import javax.ws.rs.core.Response;
 import java.time.Duration;
 import java.util.Comparator;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.stream.Stream;
 
 @Slf4j
@@ -163,7 +167,7 @@ public class TieredWebLimiter implements Limiter {
     }
 
     @Override
-    public void challenge(ContainerRequestContext requestContext, Limit limit, String remoteIp, String target) {
+    public void challenge(ContainerRequestContext requestContext, ResourceInfo resourceInfo, Limit limit, String remoteIp, String target) {
         if (!config.enabled()) return;
         // Only server-verified superadmin authentication exempts this request from CAPTCHA.
         // This includes impersonation via a valid superadmin session; never exempt an IP.
@@ -179,7 +183,7 @@ public class TieredWebLimiter implements Limiter {
         // Challenge
         if (limit.challengeAfter() >= 0) {
             // Append request context to targe to make attempts resource independent
-            String challengeTarget = target + "-" + requestContext.getUriInfo().getPath() + "-" + requestContext.getMethod();
+            String challengeTarget = target + "-" + resourceKey(requestContext, resourceInfo);
             Optional<String> solutionOpt = Optional.ofNullable(Strings.emptyToNull(requestContext.getHeaderString(SOLUTION_HEADER)));
             Optional<String> newChallengeOpt = challengeLimiter.process(limit.challengeAfter(), remoteIp, challengeTarget, solutionOpt);
             if (newChallengeOpt.isPresent()) {
@@ -192,6 +196,20 @@ public class TieredWebLimiter implements Limiter {
                                 .build());
             }
         }
+    }
+
+    /**
+     * Identifies the endpoint and its path parameters, e.g. project. The raw path must not be used: a client can
+     * append matrix parameters or a slash to it and still reach the same endpoint. Hashed to bound memory use.
+     */
+    private String resourceKey(ContainerRequestContext requestContext, ResourceInfo resourceInfo) {
+        Hasher hasher = Hashing.sha256().newHasher();
+        Stream.concat(
+                        Stream.of(resourceInfo.getResourceClass().getName(), resourceInfo.getResourceMethod().toGenericString()),
+                        new TreeMap<>(requestContext.getUriInfo().getPathParameters()).entrySet().stream()
+                                .flatMap(e -> Stream.concat(Stream.of(e.getKey()), e.getValue().stream())))
+                .forEach(part -> hasher.putInt(part.length()).putUnencodedChars(part));
+        return hasher.hash().toString();
     }
 
     public static Module module() {

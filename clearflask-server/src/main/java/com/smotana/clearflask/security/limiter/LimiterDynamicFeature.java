@@ -49,12 +49,12 @@ public class LimiterDynamicFeature implements DynamicFeature {
         Limit limit = limitOpt.get();
 
         configuration.register(
-                new LimiterFilter(TargetType.IP_RATE, limit),
+                new LimiterFilter(TargetType.IP_RATE, resourceInfo, limit),
                 // Execute before authentication
                 Priorities.AUTHENTICATION - 10);
 
         configuration.register(
-                new LimiterFilter(TargetType.IP_CHALLENGE, limit),
+                new LimiterFilter(TargetType.IP_CHALLENGE, resourceInfo, limit),
                 // CAPTCHA needs verified authentication; IP rate limiting still runs before auth.
                 Priorities.AUTHENTICATION + 5);
 
@@ -64,7 +64,7 @@ public class LimiterDynamicFeature implements DynamicFeature {
         }
 
         configuration.register(
-                new LimiterFilter(TargetType.SESSION_PRINCIPAL, limit),
+                new LimiterFilter(TargetType.SESSION_PRINCIPAL, resourceInfo, limit),
                 // Execute after authentication
                 Priorities.AUTHENTICATION + 10);
     }
@@ -88,10 +88,12 @@ public class LimiterDynamicFeature implements DynamicFeature {
     public class LimiterFilter implements ContainerRequestFilter {
 
         private final TargetType targetType;
+        private final ResourceInfo resourceInfo;
         private final Limit limit;
 
-        private LimiterFilter(TargetType targetType, Limit limit) {
+        private LimiterFilter(TargetType targetType, ResourceInfo resourceInfo, Limit limit) {
             this.targetType = targetType;
+            this.resourceInfo = resourceInfo;
             this.limit = limit;
         }
 
@@ -121,10 +123,10 @@ public class LimiterDynamicFeature implements DynamicFeature {
                     limiter.rateLimit(requestContext, limit, remoteIp, target);
                     break;
                 case IP_CHALLENGE:
-                    limiter.challenge(requestContext, limit, remoteIp, target);
+                    limiter.challenge(requestContext, resourceInfo, limit, remoteIp, target);
                     break;
                 case SESSION_PRINCIPAL:
-                    limiter.filter(requestContext, limit, remoteIp, target);
+                    limiter.filter(requestContext, resourceInfo, limit, remoteIp, target);
                     break;
                 default:
                     throw new InternalServerErrorException("Unknown target type: " + targetType);

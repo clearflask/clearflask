@@ -3,15 +3,16 @@
 package com.smotana.clearflask.security.limiter;
 
 import javax.ws.rs.container.ContainerRequestContext;
+import javax.ws.rs.container.ResourceInfo;
 
 public interface Limiter {
 
-    default void filter(ContainerRequestContext requestContext, Limit limit, String remoteIp, String target) {
+    default void filter(ContainerRequestContext requestContext, ResourceInfo resourceInfo, Limit limit, String remoteIp, String target) {
         rateLimit(requestContext, limit, remoteIp, target);
-        challenge(requestContext, limit, remoteIp, target);
+        challenge(requestContext, resourceInfo, limit, remoteIp, target);
     }
 
     void rateLimit(ContainerRequestContext requestContext, Limit limit, String remoteIp, String target);
 
-    void challenge(ContainerRequestContext requestContext, Limit limit, String remoteIp, String target);
+    void challenge(ContainerRequestContext requestContext, ResourceInfo resourceInfo, Limit limit, String remoteIp, String target);
 }
