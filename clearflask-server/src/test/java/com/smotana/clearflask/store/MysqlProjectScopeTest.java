@@ -120,6 +120,19 @@ public class MysqlProjectScopeTest extends AbstractTest {
     }
 
     @Test(timeout = 30_000L)
+    public void ideaSearchRestrictedTagsHoldTogetherWithFilterTags() {
+        ideaStore.searchIdeas(projectId, IdeaSearch.builder()
+                .filterTagIds(ImmutableList.of("windows"))
+                .restrictTagIds(ImmutableList.of("bug"))
+                .build(), Optional.empty(), ImmutableSet.of(), Optional.empty());
+        assertSelectsLimitedToProject("idea", 1);
+        String sql = selects.get(0);
+        assertTrue(sql, sql.contains("`idea_tags`.`tagId` in ('windows')"));
+        assertTrue(sql, sql.contains("`idea`.`postId` in (select `idea_tags`.`postId` from `idea_tags` where (`idea_tags`.`projectId` = '"
+                + projectId + "' and `idea_tags`.`tagId` in ('bug')))"));
+    }
+
+    @Test(timeout = 30_000L)
     public void commentsForPostAreLimitedToProject() {
         commentStore.getCommentsForPost(projectId, "post", ImmutableSet.of(), Optional.empty(), ImmutableSet.of());
         commentStore.getCommentsForPost(projectId, "post", ImmutableSet.of("merged"), Optional.of("merged"), ImmutableSet.of());

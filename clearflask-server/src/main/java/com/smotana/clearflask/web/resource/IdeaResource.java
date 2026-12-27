@@ -510,6 +510,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         sanitizer.searchFilterIds(ideaSearch.getFilterCategoryIds());
         sanitizer.searchFilterIds(ideaSearch.getFilterStatusIds());
         sanitizer.searchFilterIds(ideaSearch.getFilterTagIds());
+        sanitizer.searchFilterIds(ideaSearch.getRestrictTagIds());
 
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
@@ -601,6 +602,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         sanitizer.searchFilterIds(ideaSearchAdmin.getFilterCategoryIds());
         sanitizer.searchFilterIds(ideaSearchAdmin.getFilterStatusIds());
         sanitizer.searchFilterIds(ideaSearchAdmin.getFilterTagIds());
+        sanitizer.searchFilterIds(ideaSearchAdmin.getRestrictTagIds());
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN, Role.PROJECT_MODERATOR})

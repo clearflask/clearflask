@@ -232,6 +232,22 @@ export const postLabelsToSearch = (labelValues: string[], forceSingleCategory?: 
   });
   return partialSearch;
 }
+/**
+ * Tags that a page is limited to and a visitor cannot deselect must hold on top of the selected tags.
+ */
+export const restrictSearchToExplorerTags = (
+  explorer: Client.PageExplorer,
+  controls: PostLabels,
+  partialSearch: Partial<Client.IdeaSearch>,
+): Partial<Client.IdeaSearch> => {
+  const pageTagIds = explorer.search.filterTagIds;
+  if (!pageTagIds?.length || !partialSearch.filterTagIds?.length) return partialSearch;
+  const permanentIds = new Set(controls.permanent.map(label => label.value.substring(label.value.indexOf(':') + 1)));
+  if (!pageTagIds.some(tagId => permanentIds.has(tagId))) return partialSearch;
+  return explorer.search.invertTag
+    ? { ...partialSearch, filterTagIds: [...pageTagIds, ...partialSearch.filterTagIds] }
+    : { ...partialSearch, restrictTagIds: pageTagIds };
+}
 export const isFilterControllable = (explorer: Client.PageExplorer, type: PostFilterType | string): boolean => {
   switch (type) {
     case PostFilterType.Search:

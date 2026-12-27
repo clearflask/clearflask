@@ -1193,6 +1193,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                 null,
                 null,
                 null,
+                null,
                 null);
         if (projectStore.getSearchEngineForProject(projectId).isReadElastic()) {
             return elasticUtil.histogram(
@@ -1232,6 +1233,7 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
                         ideaSearch.getFundedByMeAndActive(),
                         ideaSearch.getLimit(),
                         ideaSearch.getSimilarToIdeaId(),
+                        ideaSearch.getRestrictTagIds(),
                         null,
                         null,
                         null,
@@ -1342,6 +1344,14 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
             conditions.add(condition);
         }
 
+        if (ideaSearchAdmin.getRestrictTagIds() != null && !ideaSearchAdmin.getRestrictTagIds().isEmpty()) {
+            // Not a join, the post may match by a different tag than the filter above
+            conditions.add(JooqIdea.IDEA.POSTID.in(DSL.select(JooqIdeaTags.IDEA_TAGS.POSTID)
+                    .from(JooqIdeaTags.IDEA_TAGS)
+                    .where(JooqIdeaTags.IDEA_TAGS.PROJECTID.eq(projectId)
+                            .and(JooqIdeaTags.IDEA_TAGS.TAGID.in(ideaSearchAdmin.getRestrictTagIds())))));
+        }
+
         if (ideaSearchAdmin.getFilterCreatedStart() != null) {
             conditionsRange.add(JooqIdea.IDEA.CREATED.greaterOrEqual(ideaSearchAdmin.getFilterCreatedStart()));
         }
@@ -1445,6 +1455,10 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
             } else {
                 query.filter(termsTag);
             }
+        }
+
+        if (ideaSearchAdmin.getRestrictTagIds() != null && !ideaSearchAdmin.getRestrictTagIds().isEmpty()) {
+            query.filter(QueryBuilders.termsQuery("tagIds", ideaSearchAdmin.getRestrictTagIds().toArray()));
         }
 
         if (ideaSearchAdmin.getFilterCreatedStart() != null || ideaSearchAdmin.getFilterCreatedEnd() != null) {
