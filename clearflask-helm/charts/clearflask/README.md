@@ -108,7 +108,8 @@ The following secrets **must** be generated before installation:
 | `server.config.environment` | Environment mode | `PRODUCTION_SELF_HOST` |
 | `server.config.searchEngine` | Search engine | `READWRITE_MYSQL` |
 | `server.config.extraProperties` | Any other server settings, one `name=value` per line | `""` |
-| `server.secrets.gitlab.*` | GitLab integration: `enabled`, `clientId`, `clientSecret`, `webhookSecret` | disabled |
+| `server.secrets.github.*` | GitHub integration: `enabled`, `appId`, `appName`, `clientId`, `clientSecret`, `webhookSecret`, `privateKeyPem` | disabled |
+| `server.secrets.gitlab.*` | GitLab integration: `enabled`, `instanceUrl`, `clientId`, `clientSecret`, `webhookSecret` | disabled |
 | `server.secrets.jira.*` | Jira integration: `enabled`, `clientId`, `clientSecret`, `webhookSecret` | disabled |
 | `server.secrets.slack.*` | Slack integration: `enabled`, `clientId`, `clientSecret`, `signingSecret` | disabled |
 | `server.resources.requests.memory` | Memory request | `2Gi` |

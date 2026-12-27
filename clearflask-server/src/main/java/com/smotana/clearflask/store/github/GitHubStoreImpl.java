@@ -33,6 +33,7 @@ import com.kik.config.ice.annotations.DefaultValue;
 import com.smotana.clearflask.api.model.*;
 import com.smotana.clearflask.billing.Billing;
 import com.smotana.clearflask.core.ManagedService;
+import com.smotana.clearflask.core.ServiceInjector.Environment;
 import com.smotana.clearflask.core.push.NotificationService;
 import com.smotana.clearflask.store.*;
 import com.smotana.clearflask.store.CommentStore.CommentAndIndexingFuture;
@@ -97,12 +98,13 @@ import static com.smotana.clearflask.store.dynamo.DefaultDynamoDbProvider.DYNAMO
 public class GitHubStoreImpl extends ManagedService implements GitHubStore {
 
     public final static String USER_GUID_GITHUB_PREFIX = "gh-";
+    private static final String CLEARFLASK_APP_CLIENT_ID = "Iv1.4c1c98e9e6c71cae";
 
     public interface Config {
         @DefaultValue("true")
         boolean enabled();
 
-        @DefaultValue("Iv1.4c1c98e9e6c71cae")
+        @DefaultValue(CLEARFLASK_APP_CLIENT_ID)
         String clientId();
 
         @DefaultValue("")
@@ -112,6 +114,8 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
         Duration authExpiry();
     }
 
+    @Inject
+    private Environment env;
     @Inject
     private Config config;
     @Inject
@@ -160,6 +164,10 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
     @Override
     protected void serviceStart() throws Exception {
         gitHubAuthorizationSchema = singleTable.parseTableSchema(GitHubAuthorization.class);
+        if (isClientIdMissing()) {
+            log.warn("GitHub is enabled without the client ID of your GitHub App, repositories cannot be linked."
+                    + " Set GitHubStoreImpl$Config.clientId to the same value as githubAppClientId in connect.config.json.");
+        }
 
         executor = MoreExecutors.listeningDecorator(new ThreadPoolExecutor(
                 2, Integer.MAX_VALUE, 60L, TimeUnit.SECONDS, new SynchronousQueue<>(),
@@ -170,6 +178,12 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
     protected void serviceStop() throws Exception {
         executor.shutdownNow();
         executor.awaitTermination(30, TimeUnit.SECONDS);
+    }
+
+    /** The default belongs to an App that only our own server can use */
+    @VisibleForTesting
+    boolean isClientIdMissing() {
+        return config.enabled() && env.isSelfHostLike() && CLEARFLASK_APP_CLIENT_ID.equals(config.clientId());
     }
 
     @Extern

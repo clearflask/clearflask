@@ -14,6 +14,8 @@ import com.smotana.clearflask.api.model.IdeaStatus;
 import com.smotana.clearflask.api.model.IdeaUpdateAdmin;
 import com.smotana.clearflask.api.model.IdeaVisibility;
 import com.smotana.clearflask.billing.Billing;
+import com.kik.config.ice.annotations.DefaultValue;
+import com.smotana.clearflask.core.ServiceInjector.Environment;
 import com.smotana.clearflask.store.CommentStore;
 import com.smotana.clearflask.store.CommentStore.CommentModel;
 import com.smotana.clearflask.store.IdeaStore;
@@ -60,6 +62,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -588,5 +591,19 @@ public class GitHubStoreImplTest {
         Field field = GitHubStoreImpl.class.getDeclaredField(name);
         field.setAccessible(true);
         field.set(store, value);
+    }
+
+    @Test
+    public void ownAppNeedsItsClientId() throws Exception {
+        GitHubStoreImpl.Config config = mock(GitHubStoreImpl.Config.class);
+        when(config.enabled()).thenReturn(true);
+        when(config.clientId()).thenReturn(GitHubStoreImpl.Config.class.getMethod("clientId").getAnnotation(DefaultValue.class).value());
+        inject("config", config);
+        inject("env", Environment.PRODUCTION_AWS);
+        assertFalse(store.isClientIdMissing());
+        inject("env", Environment.PRODUCTION_SELF_HOST);
+        assertTrue(store.isClientIdMissing());
+        when(config.clientId()).thenReturn("Iv1.own");
+        assertFalse(store.isClientIdMissing());
     }
 }

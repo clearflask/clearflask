@@ -82,9 +82,14 @@ server:
       secretKey: ""
 
     # Optional: GitHub integration
+    # Create your own GitHub App, see config-selfhost.cfg of the server for the settings it needs
     github:
       enabled: false
       appId: ""
+      # Name in the URL of the App, as in https://github.com/apps/<name>
+      appName: ""
+      # Client ID of the App, repositories can only be linked if this and the name are set
+      clientId: ""
       privateKeyPem: ""
       webhookSecret: ""
       clientSecret: ""
@@ -94,6 +99,8 @@ server:
     # and scopes: api, read_user
     gitlab:
       enabled: false
+      # URL of a self-hosted GitLab on which the application was created, https://gitlab.com if empty
+      instanceUrl: ""
       clientId: ""
       clientSecret: ""
       # Generate once and keep, changing it disconnects linked projects: openssl rand -hex 32
