@@ -13,6 +13,7 @@ import com.kik.config.ice.annotations.NoDefaultValue;
 import com.smotana.clearflask.core.ServiceInjector;
 import com.smotana.clearflask.security.limiter.LimiterDynamicFeature;
 import com.smotana.clearflask.store.ProjectStore.SearchEngine;
+import com.smotana.clearflask.util.SentryRequestScrubber;
 import com.smotana.clearflask.web.security.AuthenticationFilter;
 import io.sentry.Sentry;
 import lombok.extern.slf4j.Slf4j;
@@ -89,6 +90,9 @@ public class Application extends ResourceConfig {
                 options.setEnvironment(env.name());
                 options.setSampleRate(1d);
                 options.setTracesSampleRate(1d);
+                SentryRequestScrubber scrubber = new SentryRequestScrubber();
+                options.setBeforeSend(scrubber);
+                options.setBeforeSendTransaction(scrubber);
                 options.setDsn("https://600460a790e34b3e884ebe25ed26944d@o934836.ingest.sentry.io/5884409");
             });
         }
