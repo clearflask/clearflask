@@ -38,16 +38,20 @@ export function getCertName(servername: string, parentDomain: string = connectCo
 
 const HOSTED_DOMAIN = 'clearflask.com';
 
+/** Whether this is our own domain or a project portal below it. */
+export function isHostedDomain(hostname: string, config: Pick<ConnectConfig, 'parentDomain'> = connectConfig): boolean {
+  // Letter case and a trailing dot do not make it another host
+  const name = hostname.toLowerCase().replace(/\.+$/, '');
+  return config.parentDomain === HOSTED_DOMAIN
+    && (name === HOSTED_DOMAIN || name.endsWith('.' + HOSTED_DOMAIN));
+}
+
 /**
  * Only our own domain may commit all of its subdomains to https. Others may run unrelated http-only hosts below the
  * one we serve. The policy without includeSubDomains is still sent, as it replaces a wider one stored earlier.
  */
 export function getHstsPolicy(hostname: string, config: Pick<ConnectConfig, 'parentDomain'> = connectConfig): string {
-  // A trailing dot does not make it another host
-  const name = hostname.replace(/\.+$/, '');
-  const isOwn = config.parentDomain === HOSTED_DOMAIN
-    && (name === HOSTED_DOMAIN || name.endsWith('.' + HOSTED_DOMAIN));
-  return isOwn ? 'max-age=31536000; includeSubDomains; preload' : 'max-age=31536000';
+  return isHostedDomain(hostname, config) ? 'max-age=31536000; includeSubDomains; preload' : 'max-age=31536000';
 }
 
 function parseHostname(host: string | undefined): string {
