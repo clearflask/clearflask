@@ -96,7 +96,9 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
         }
     }
 
-    private static final String SMTP_HOST_DEFAULT = "localhost";
+    /** Emails that hold a secret by themselves, others may still link with a login token */
+    private static final ImmutableSet<String> SECRET_TAG_TYPES = ImmutableSet.of(
+            "ADMIN_FORGOT_PASSWORD", "ADMIN_EMAIL_VERIFICATION", "FORGOT_PASSWORD", "EMAIL_VERIFY");
 
     public interface Config {
         @DefaultValue("true")
@@ -178,7 +180,8 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
         @DefaultValue("SMTP_TLS")
         String smtpStrategy();
 
-        @DefaultValue(SMTP_HOST_DEFAULT)
+        /** If empty, localhost is used and email is considered not configured. */
+        @DefaultValue("")
         String smtpHost();
 
         @DefaultValue("587")
@@ -359,7 +362,11 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
     public boolean isConfigured() {
         return config.enabled()
                 && ("ses".equals(config.useService())
-                || !(Strings.isNullOrEmpty(config.smtpHost()) || SMTP_HOST_DEFAULT.equals(config.smtpHost())));
+                || !Strings.isNullOrEmpty(config.smtpHost()));
+    }
+
+    private String getSmtpHost() {
+        return Strings.isNullOrEmpty(config.smtpHost()) ? "localhost" : config.smtpHost();
     }
 
     @Override
@@ -454,7 +461,7 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
                 System.setProperty("mail.smtp.ssl.protocols", config.smtpTlsProtocols());
                 this.smtpOpt = Optional.of(MailerBuilder
                         .withSMTPServer(
-                                config.smtpHost(),
+                                getSmtpHost(),
                                 config.smtpPort(),
                                 config.smtpUser(),
                                 config.smtpPassword())
@@ -474,7 +481,7 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
             }
             org.simplejavamail.email.Email message = emailBuilder.buildEmail();
             if (verification) {
-                MailerBuilder.withSMTPServer(config.smtpHost(), config.smtpPort(), config.smtpUser(), config.smtpPassword())
+                MailerBuilder.withSMTPServer(getSmtpHost(), config.smtpPort(), config.smtpUser(), config.smtpPassword())
                         .withTransportStrategy(Enums.getIfPresent(TransportStrategy.class, config.smtpStrategy()).or(TransportStrategy.SMTP_TLS))
                         .withSessionTimeout(10_000).buildMailer()
                         .sendMail(message, false);
@@ -514,6 +521,7 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
         if (config.bccOnTagTypes() == null
                 || !config.bccOnTagTypes().contains(message.getTypeTag())
                 // Whoever receives a copy could sign in as the recipient
+                || SECRET_TAG_TYPES.contains(message.getTypeTag())
                 || hasLoginToken(message)) {
             return bccEmails;
         }

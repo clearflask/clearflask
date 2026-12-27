@@ -185,6 +185,14 @@ public class EmailServiceImplTest extends AbstractTest {
         assertEquals(ImmutableSet.of(), lastBcc());
         service.send(email("WEEKLY_DIGEST", "account", "admin@example.test"));
         assertEquals(ImmutableSet.of("events@clearflask.com", "operator@example.test"), lastBcc());
+
+        configSet(EmailServiceImpl.Config.class, "bccOnTagTypes", "ADMIN_FORGOT_PASSWORD,ADMIN_EMAIL_VERIFICATION,FORGOT_PASSWORD,EMAIL_VERIFY");
+        for (String type : new String[]{"ADMIN_FORGOT_PASSWORD", "ADMIN_EMAIL_VERIFICATION", "FORGOT_PASSWORD", "EMAIL_VERIFY"}) {
+            int sentBefore = sent().size();
+            service.send(email(type, "account", "admin@example.test"));
+            assertEquals(sentBefore + 1, sent().size());
+            assertEquals(type, ImmutableSet.of(), lastBcc());
+        }
     }
 
     @Test(timeout = 30_000L)
@@ -208,6 +216,8 @@ public class EmailServiceImplTest extends AbstractTest {
         configSet(EmailServiceImpl.Config.class, "useService", "smtp");
         assertFalse(service.isConfigured());
         configSet(EmailServiceImpl.Config.class, "smtpHost", "smtp.example.test");
+        assertTrue(service.isConfigured());
+        configSet(EmailServiceImpl.Config.class, "smtpHost", "localhost");
         assertTrue(service.isConfigured());
         configSet(EmailServiceImpl.Config.class, "enabled", "false");
         assertFalse(service.isConfigured());
