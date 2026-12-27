@@ -16,6 +16,15 @@ export interface StoresStateSerializable {
   serverStores?: { [projectId: string]: ReduxState },
 }
 
+/** State owned by the request being rendered. */
+export interface SsrRequestContext {
+  awaitPromises: Array<Promise<any>>;
+  staticRouterContext: StaticRouterContext & {
+    // The backend has no project for the requested hostname
+    projectNotFound?: boolean;
+  };
+}
+
 var win: any;
 if (typeof window !== "undefined") {
   win = window;
@@ -91,3 +100,14 @@ export type WindowIso = {
 
 const windowIso: WindowIso = win;
 export default windowIso;
+
+/**
+ * The SSR values on windowIso are replaced by whichever request renders next. Capture them synchronously during
+ * a render if they are needed after an await.
+ */
+export function getSsrRequestContext(): SsrRequestContext | undefined {
+  return windowIso.isSsr ? {
+    awaitPromises: windowIso.awaitPromises,
+    staticRouterContext: windowIso.staticRouterContext,
+  } : undefined;
+}

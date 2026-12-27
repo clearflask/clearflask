@@ -9,7 +9,7 @@ import debounce from '../common/util/debounce';
 import { detectEnv, Environment, isProd } from '../common/util/detectEnv';
 import { htmlDataRetrieve } from '../common/util/htmlData';
 import randomUuid from '../common/util/uuid';
-import windowIso, { StoresState, StoresStateSerializable } from '../common/windowIso';
+import windowIso, { getSsrRequestContext, SsrRequestContext, StoresState, StoresStateSerializable } from '../common/windowIso';
 import * as Admin from './admin';
 import * as Client from './client';
 import ServerAdmin from './serverAdmin';
@@ -27,6 +27,7 @@ export const challengeSubscribers: ChallengeSubscribers = {};
 export interface DispatchProps {
   ssr?: boolean;
   ssrStatusPassthrough?: boolean;
+  ssrRequestContext?: SsrRequestContext; // required if dispatching after an await
   debounce?: boolean | number; // optionally set to expiry in ms
 }
 
@@ -197,6 +198,7 @@ export class Server {
       return new Promise(() => {
       }); // Promise that never resolves
     }
+    const ssrContext = props.ssrRequestContext || getSsrRequestContext();
     var dispatchPromise = Promise.resolve(dispatcher);
 
     if (props.debounce || (props.ssr && windowIso.isSsr)) {
@@ -231,19 +233,21 @@ export class Server {
                     result = Reflect.apply(target, thisArg, argumentsList);
                   }
                   // SSR passthrough
-                  if (!!result.catch && props.ssrStatusPassthrough && windowIso.isSsr) {
+                  if (!!result.catch && props.ssrStatusPassthrough && ssrContext) {
                     result = result.catch(err => {
-                      if (!windowIso.isSsr) return;
                       if (isNaN(err?.status)) {
-                        windowIso.staticRouterContext.statusCode = 500;
+                        ssrContext.staticRouterContext.statusCode = 500;
                       } else {
-                        windowIso.staticRouterContext.statusCode = err.status;
+                        ssrContext.staticRouterContext.statusCode = err.status;
+                      }
+                      if (prop === 'configBindSlug' && err?.status === 404) {
+                        ssrContext.staticRouterContext.projectNotFound = true;
                       }
                     });
                   }
                   // SSR await promise
-                  if (!!result.then && props.ssr && windowIso.isSsr) {
-                    windowIso.awaitPromises.push(result);
+                  if (!!result.then && props.ssr && ssrContext) {
+                    ssrContext.awaitPromises.push(result);
                   }
                   // Finally return it
                   return result;
@@ -260,15 +264,15 @@ export class Server {
     // We need to await for our proxy to get called so let's
     // assert ourselves at the end of the next promise chain
     // and ensure we await it in SSR
-    if (props.ssr && windowIso.isSsr) {
+    if (props.ssr && ssrContext) {
       // Await the Dispatcher first
-      windowIso.awaitPromises.push(dispatchPromise);
+      ssrContext.awaitPromises.push(dispatchPromise);
       // Await all subsequent 'then' calls
       // Note: 'then' is also called during async-await so it works there too.
       dispatchPromise.then = (function(_super) {
         return function(this: any) {
           var apiPromise = _super.apply(this, arguments as any);
-          if (!!windowIso.isSsr) windowIso.awaitPromises.push(apiPromise);
+          ssrContext.awaitPromises.push(apiPromise);
           return apiPromise;
         };
       })(dispatchPromise.then) as any;
