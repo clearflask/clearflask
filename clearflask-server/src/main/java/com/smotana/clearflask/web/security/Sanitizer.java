@@ -86,6 +86,8 @@ public class Sanitizer {
     public static final long POST_TITLE_MAX_LENGTH = 100;
     public static final long CONTENT_MAX_LENGTH = 10_000;
     public static final long NAME_MAX_LENGTH = 30;
+    /** Longest that can receive mail */
+    public static final int EMAIL_MAX_LENGTH = 254;
     /** Names from single sign-on and integrations are cut rather than rejected, and may be longer than what can be typed in */
     public static final int NAME_STORED_MAX_LENGTH = 100;
     /** Responses saved before their length was limited to CONTENT_MAX_LENGTH are cut when displayed */
@@ -181,6 +183,9 @@ public class Sanitizer {
         }
         if (!EmailUtil.isPlainAddress(email)) {
             throw new ApiException(BAD_REQUEST, "Invalid email format");
+        }
+        if (email.length() > EMAIL_MAX_LENGTH) {
+            throw new ApiException(BAD_REQUEST, "Email is too long, must be at most " + EMAIL_MAX_LENGTH + " characters");
         }
     }
 

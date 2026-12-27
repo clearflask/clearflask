@@ -46,6 +46,9 @@ public class ClearFlaskSso {
                         "guid", account.getClearFlaskGuid(),
                         "email", account.getEmail(),
                         "name", account.getName()))
+                // Only if known, false would mean that the email may belong to someone else
+                .addClaims(account.getEmailVerified() == Boolean.TRUE
+                        ? ImmutableMap.of("email_verified", true) : ImmutableMap.of())
                 .signWith(new SecretKeySpec(config.secretKey().getBytes(Charsets.UTF_8), SignatureAlgorithm.HS256.getJcaName()))
                 .compressWith(new GzipCompressionCodec())
                 .compact();

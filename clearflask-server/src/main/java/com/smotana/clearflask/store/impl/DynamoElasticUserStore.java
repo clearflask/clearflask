@@ -9,6 +9,7 @@ import com.amazonaws.services.dynamodbv2.document.utils.NameMap;
 import com.amazonaws.services.dynamodbv2.document.utils.ValueMap;
 import com.amazonaws.services.dynamodbv2.model.*;
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Ascii;
 import com.google.common.base.Charsets;
 import com.google.common.base.Strings;
 import com.google.common.collect.*;
@@ -19,6 +20,7 @@ import com.google.common.hash.Hashing;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
+import com.google.common.util.concurrent.Uninterruptibles;
 import com.google.gson.Gson;
 import com.google.gson.GsonNonNull;
 import com.google.gson.annotations.SerializedName;
@@ -82,6 +84,8 @@ import org.elasticsearch.client.indices.CreateIndexRequest;
 import org.elasticsearch.client.indices.GetIndexRequest;
 import org.elasticsearch.common.xcontent.XContentType;
 import org.elasticsearch.index.query.BoolQueryBuilder;
+import org.elasticsearch.index.query.MultiMatchQueryBuilder;
+import org.elasticsearch.index.query.Operator;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.query.ZeroTermsQueryOption;
 import org.elasticsearch.search.SearchHit;
@@ -107,9 +111,11 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
 
 import static com.smotana.clearflask.store.dynamo.DefaultDynamoDbProvider.DYNAMO_READ_BATCH_MAX_SIZE;
@@ -187,6 +193,8 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
     private static final int MAX_TOKEN_LENGTH = 16 * 1024;
     /** The mailbox a token was sent to */
     private static final String TOKEN_CLAIM_EMAIL = "eml";
+    private static final int INDEXED_EMAIL_MAX_LENGTH = 255;
+    private static final int BLOOM_UPDATE_MAX_ATTEMPTS = 10;
     private static final String OAUTH_GUID_PREFIX = "oauth:";
 
     private final HashFunction hashFunction = Hashing.murmur3_128(-223823442);
@@ -280,7 +288,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                 .column("projectId", SQLDataType.VARCHAR(ID_MAX_LENGTH).notNull())
                 .column("userId", SQLDataType.VARCHAR(ID_MAX_LENGTH).notNull())
                 .column("name", SQLDataType.VARCHAR(255))
-                .column("email", SQLDataType.VARCHAR(255))
+                .column("email", SQLDataType.VARCHAR(INDEXED_EMAIL_MAX_LENGTH))
                 .column("created", MoreSQLDataType.DATETIME(6).notNull())
                 .column("balance", SQLDataType.BIGINT)
                 .column("isMod", SQLDataType.BOOLEAN)
@@ -409,6 +417,11 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                                     .withConditionExpression("attribute_not_exists(#partitionKey)")
                                     .withExpressionAttributeNames(Map.of("#partitionKey", identifierToUserIdSchema.partitionKeyName()))))
                             .collect(ImmutableList.toImmutableList()))
+                    .addAll(Optional.ofNullable(Strings.emptyToNull(user.getEmail()))
+                            .filter(email -> !email.equals(toIdentifierHash(IdentifierType.EMAIL, email)))
+                            .map(email -> exactEmailIsFree(user.getProjectId(), user.getUserId(), email))
+                            .stream()
+                            .collect(ImmutableList.toImmutableList()))
                     .build()));
         } catch (TransactionCanceledException ex) {
             if (ex.getCancellationReasons().stream().map(CancellationReason::getCode).anyMatch("ConditionalCheckFailed"::equals)) {
@@ -496,11 +509,21 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
 
     @Override
     public Optional<UserModel> getUserByIdentifier(String projectId, IdentifierType type, String identifier) {
+        String identifierHash = toIdentifierHash(type, identifier);
+        if (type == IdentifierType.EMAIL && !identifierHash.equals(identifier)) {
+            // Emails used to be stored in the spelling they were entered in
+            return getUserByIdentifier(projectId, type, identifier, identifier)
+                    .or(() -> getUserByIdentifier(projectId, type, identifier, identifierHash));
+        }
+        return getUserByIdentifier(projectId, type, identifier, identifierHash);
+    }
+
+    private Optional<UserModel> getUserByIdentifier(String projectId, IdentifierType type, String identifier, String identifierHash) {
         return Optional.ofNullable(identifierToUserIdSchema.fromItem(identifierToUserIdSchema.table().getItem(new GetItemSpec()
                         .withPrimaryKey(identifierToUserIdSchema.primaryKey(Map.of(
                                 "projectId", projectId,
                                 "type", type.getType(),
-                                "identifierHash", type.isHashed() ? hashIdentifier(identifier) : identifier))))))
+                                "identifierHash", identifierHash))))))
                 .flatMap(identifierUser -> {
                     Optional<UserModel> userOpt = getUser(projectId, identifierUser.getUserId());
                     if (userOpt.isPresent() && !isIdentifiedBy(userOpt.get(), identifierUser, type, identifier)) {
@@ -705,8 +728,11 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                 queryBuilder.must(QueryBuilders.termQuery("isMod", userSearchAdmin.getIsMod().booleanValue()));
             }
             if (!Strings.isNullOrEmpty(userSearchAdmin.getSearchText())) {
-                queryBuilder.must(QueryBuilders.multiMatchQuery(userSearchAdmin.getSearchText(), "name", "email")
-                        .fuzziness("AUTO").zeroTermsQuery(ZeroTermsQueryOption.ALL));
+                MultiMatchQueryBuilder textQuery = QueryBuilders.multiMatchQuery(userSearchAdmin.getSearchText(), "name", "email");
+                queryBuilder.must(useAccurateCursor
+                        // All matches are about to be acted on, so similar ones must not be included
+                        ? textQuery.operator(Operator.AND).zeroTermsQuery(ZeroTermsQueryOption.NONE)
+                        : textQuery.fuzziness("AUTO").zeroTermsQuery(ZeroTermsQueryOption.ALL));
             }
             log.trace("User search query: {}", queryBuilder);
             ElasticUtil.SearchResponseWithCursor searchResponseWithCursor = elasticUtil.searchWithCursor(
@@ -775,11 +801,13 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
 
             Condition conditions = JooqUser.USER.PROJECTID.eq(projectId);
             if (userSearchAdmin.getIsMod() != null) {
-                conditions = conditions.and(JooqUser.USER.ISMOD.eq(userSearchAdmin.getIsMod()));
+                conditions = conditions.and(userSearchAdmin.getIsMod()
+                        ? JooqUser.USER.ISMOD.eq(true)
+                        : JooqUser.USER.ISMOD.isNull().or(JooqUser.USER.ISMOD.eq(false)));
             }
             if (!Strings.isNullOrEmpty(userSearchAdmin.getSearchText())) {
-                conditions = conditions.and(JooqUser.USER.NAME.like("%" + userSearchAdmin.getSearchText() + "%")
-                        .or(JooqUser.USER.EMAIL.like("%" + userSearchAdmin.getSearchText() + "%")));
+                conditions = conditions.and(JooqUser.USER.NAME.contains(userSearchAdmin.getSearchText())
+                        .or(JooqUser.USER.EMAIL.contains(userSearchAdmin.getSearchText())));
             }
 
             List<String> userIds = mysql.get().select(JooqUser.USER.USERID)
@@ -981,7 +1009,18 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             mysqlUpdates.setName(updates.getName());
             userUpdatedBuilder.name(updates.getName());
         }
-        if (updates.getEmail() != null && !updates.getEmail().equals(Strings.nullToEmpty(user.getEmail()))) {
+        if (!Strings.isNullOrEmpty(updates.getEmail())
+                && !updates.getEmail().equals(user.getEmail())
+                && updates.getEmail().equalsIgnoreCase(user.getEmail())) {
+            // Same mailbox in another spelling, whatever is known about it still holds
+            conditions.add(unchangedCondition("email", user.getEmail(), nameMap, valMap));
+            valMap.put(":email", userSchema.toAttrValue("email", updates.getEmail()));
+            setUpdates.add("#email = :email");
+            indexUpdates.put("email", updates.getEmail());
+            mysqlUpdates.setEmail(limitIndexedEmail(updates.getEmail()));
+            transactionsBuilder.addAll(updateEmailIdentifier(user, updates.getEmail()));
+            userUpdatedBuilder.email(updates.getEmail());
+        } else if (updates.getEmail() != null && !updates.getEmail().equals(Strings.nullToEmpty(user.getEmail()))) {
             updateAuthTokenValidityStart = true;
             nameMap.put("#email", "email");
             if (updates.getEmail().isEmpty()) {
@@ -1005,8 +1044,9 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             valMap.put(":emailChangedAt", userSchema.toAttrValue("emailChangedAt", emailChangedAt));
             setUpdates.add("#emailChangedAt = :emailChangedAt");
             indexUpdates.put("email", updates.getEmail());
-            mysqlUpdates.setEmail(updates.getEmail());
-            updateIdentifier.apply(IdentifierType.EMAIL, user.getEmail(), updates.getEmail());
+            mysqlUpdates.setEmail(limitIndexedEmail(updates.getEmail()));
+            conditions.add(unchangedCondition("email", user.getEmail(), nameMap, valMap));
+            transactionsBuilder.addAll(updateEmailIdentifier(user, updates.getEmail()));
             // Whatever was proven applied to the previous email only
             nameMap.put("#emailVerified", "emailVerified");
             // With a guid an unset flag means unknown rather than unverified
@@ -1033,11 +1073,16 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             }
             userUpdatedBuilder.password(updates.getPassword());
         }
-        if (updates.getEmailNotify() != null) {
+        // Same as when signing up with an email
+        Boolean emailNotify = updates.getEmailNotify() == null
+                && Strings.isNullOrEmpty(user.getEmail())
+                && !Strings.isNullOrEmpty(updates.getEmail())
+                ? Boolean.TRUE : updates.getEmailNotify();
+        if (emailNotify != null) {
             nameMap.put("#emailNotify", "emailNotify");
-            valMap.put(":emailNotify", userSchema.toAttrValue("emailNotify", updates.getEmailNotify()));
+            valMap.put(":emailNotify", userSchema.toAttrValue("emailNotify", emailNotify));
             setUpdates.add("#emailNotify = :emailNotify");
-            userUpdatedBuilder.emailNotify(updates.getEmailNotify());
+            userUpdatedBuilder.emailNotify(emailNotify);
         }
         if (updates.getIosPush() == Boolean.FALSE) iosPushToken = "";
         if (iosPushToken != null) {
@@ -1266,71 +1311,67 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
     }
 
     /** @throws ApiException If the user was deleted meanwhile, the update must not create it again */
-    private UserModel updateBloom(String projectId, String userId, String attribute, BloomFilter<CharSequence> bloomFilter) {
-        try {
-            return userSchema.fromItem(userSchema.table().updateItem(new UpdateItemSpec()
-                            .withPrimaryKey(userSchema.primaryKey(Map.of(
-                                    "projectId", projectId,
-                                    "userId", userId)))
-                            .withExpected(new Expected(userSchema.partitionKeyName()).exists())
-                            .withAttributeUpdate(new AttributeUpdate(attribute).put(BloomFilters.toByteArray(bloomFilter)))
-                            .withReturnValues(ReturnValue.ALL_NEW))
-                    .getItem());
-        } catch (ConditionalCheckFailedException ex) {
-            throw new ApiException(Response.Status.NOT_FOUND, "User not found", ex);
+    private UserModel updateBloom(String projectId, String userId, String id, String attribute, Function<UserModel, byte[]> getBloom, long expectedInsertions, double falsePositiveProbability) {
+        for (int attempt = 1; attempt <= BLOOM_UPDATE_MAX_ATTEMPTS; attempt++) {
+            UserModel user = (attempt == 1 ? getUser(projectId, userId) : getUser(projectId, userId, true))
+                    .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "User not found"));
+            byte[] bloomBytes = getBloom.apply(user);
+            BloomFilter<CharSequence> bloomFilter = bloomBytes == null
+                    ? BloomFilter.create(Funnels.stringFunnel(Charsets.UTF_8), expectedInsertions, falsePositiveProbability)
+                    : BloomFilters.fromByteArray(bloomBytes, Funnels.stringFunnel(Charsets.UTF_8));
+            if (!bloomFilter.put(id)) {
+                return user;
+            }
+            ValueMap valueMap = new ValueMap().withBinary(":bloom", BloomFilters.toByteArray(bloomFilter));
+            if (bloomBytes == null) {
+                valueMap.withString(":nullType", "NULL");
+            } else {
+                valueMap.withBinary(":bloomUnchanged", bloomBytes);
+            }
+            try {
+                return userSchema.fromItem(userSchema.table().updateItem(new UpdateItemSpec()
+                                .withPrimaryKey(userSchema.primaryKey(user))
+                                // A parallel vote would otherwise be lost
+                                .withConditionExpression("attribute_exists(#partitionKey) AND " + (bloomBytes == null
+                                        ? "(attribute_not_exists(#bloom) OR attribute_type(#bloom, :nullType))"
+                                        : "#bloom = :bloomUnchanged"))
+                                .withUpdateExpression("SET #bloom = :bloom")
+                                .withNameMap(new NameMap()
+                                        .with("#partitionKey", userSchema.partitionKeyName())
+                                        .with("#bloom", attribute))
+                                .withValueMap(valueMap)
+                                .withReturnValues(ReturnValue.ALL_NEW))
+                        .getItem());
+            } catch (ConditionalCheckFailedException ex) {
+                log.trace("User changed at the same time, projectId {} userId {} attempt {}", projectId, userId, attempt);
+                Uninterruptibles.sleepUninterruptibly(Duration.ofMillis(ThreadLocalRandom.current().nextLong(10L * attempt)));
+            }
         }
+        throw new ApiException(Response.Status.CONFLICT, "User was changed at the same time, please try again.");
     }
 
     @Override
     public UserModel userVoteUpdateBloom(String projectId, String userId, String ideaId) {
-        UserModel user = getUser(projectId, userId).orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "User not found"));
-        BloomFilter<CharSequence> bloomFilter = Optional.ofNullable(user.getVoteBloom())
-                .map(bytes -> BloomFilters.fromByteArray(bytes, Funnels.stringFunnel(Charsets.UTF_8)))
-                .orElseGet(() -> BloomFilter.create(Funnels.stringFunnel(Charsets.UTF_8), config.voteBloomFilterExpectedInsertions(), config.voteBloomFilterFalsePositiveProbability()));
-        boolean bloomFilterUpdated = bloomFilter.put(ideaId);
-        if (!bloomFilterUpdated) {
-            return user;
-        }
-        return updateBloom(projectId, userId, "voteBloom", bloomFilter);
+        return updateBloom(projectId, userId, ideaId, "voteBloom", UserModel::getVoteBloom,
+                config.voteBloomFilterExpectedInsertions(), config.voteBloomFilterFalsePositiveProbability());
     }
 
     @Override
     public UserModel userCommentVoteUpdateBloom(String projectId, String userId, String commentId) {
-        UserModel user = getUser(projectId, userId).orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "User not found"));
-        BloomFilter<CharSequence> bloomFilter = Optional.ofNullable(user.getCommentVoteBloom())
-                .map(bytes -> BloomFilters.fromByteArray(bytes, Funnels.stringFunnel(Charsets.UTF_8)))
-                .orElseGet(() -> BloomFilter.create(Funnels.stringFunnel(Charsets.UTF_8), config.commentVoteBloomFilterExpectedInsertions(), config.commentVoteBloomFilterFalsePositiveProbability()));
-        boolean bloomFilterUpdated = bloomFilter.put(commentId);
-        if (!bloomFilterUpdated) {
-            return user;
-        }
-        return updateBloom(projectId, userId, "commentVoteBloom", bloomFilter);
+        return updateBloom(projectId, userId, commentId, "commentVoteBloom", UserModel::getCommentVoteBloom,
+                config.commentVoteBloomFilterExpectedInsertions(), config.commentVoteBloomFilterFalsePositiveProbability());
     }
 
     @Override
     public UserModel userExpressUpdateBloom(String projectId, String userId, String ideaId) {
-        UserModel user = getUser(projectId, userId).orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "User not found"));
-        BloomFilter<CharSequence> bloomFilter = Optional.ofNullable(user.getExpressBloom())
-                .map(bytes -> BloomFilters.fromByteArray(bytes, Funnels.stringFunnel(Charsets.UTF_8)))
-                .orElseGet(() -> BloomFilter.create(Funnels.stringFunnel(Charsets.UTF_8), config.expressBloomFilterExpectedInsertions(), config.expressBloomFilterFalsePositiveProbability()));
-        boolean bloomFilterUpdated = bloomFilter.put(ideaId);
-        if (!bloomFilterUpdated) {
-            return user;
-        }
-        return updateBloom(projectId, userId, "expressBloom", bloomFilter);
+        return updateBloom(projectId, userId, ideaId, "expressBloom", UserModel::getExpressBloom,
+                config.expressBloomFilterExpectedInsertions(), config.expressBloomFilterFalsePositiveProbability());
     }
 
     @Override
     public UserModel userFundUpdateBloom(String projectId, String userId, String ideaId) {
-        UserModel user = getUser(projectId, userId).orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "User not found"));
-        BloomFilter<CharSequence> bloomFilter = Optional.ofNullable(user.getFundBloom())
-                .map(bytes -> BloomFilters.fromByteArray(bytes, Funnels.stringFunnel(Charsets.UTF_8)))
-                .orElseGet(() -> BloomFilter.create(Funnels.stringFunnel(Charsets.UTF_8), config.fundBloomFilterExpectedInsertions(), config.fundBloomFilterFalsePositiveProbability()));
-        boolean bloomFilterUpdated = bloomFilter.put(ideaId);
-        if (!bloomFilterUpdated) {
-            return user;
-        }
-        return updateBloom(projectId, userId, "fundBloom", bloomFilter);
+        return updateBloom(projectId, userId, ideaId, "fundBloom", UserModel::getFundBloom,
+                config.fundBloomFilterExpectedInsertions(), config.fundBloomFilterFalsePositiveProbability());
     }
 
     @Override
@@ -1351,6 +1392,8 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
 
     @Override
     public UserAndIndexingFuture updateUserBalance(String projectId, String userId, long balanceDiff, Optional<String> updateBloomWithIdeaIdOpt) {
+        updateBloomWithIdeaIdOpt.ifPresent(ideaId -> userFundUpdateBloom(projectId, userId, ideaId));
+
         HashMap<String, String> nameMap = Maps.newHashMap();
         HashMap<String, Object> valMap = Maps.newHashMap();
         List<String> conditions = Lists.newArrayList();
@@ -1361,19 +1404,6 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
         valMap.put(":zero", 0L);
 
         setUpdates.add("#balance = if_not_exists(#balance, :zero) + :balanceDiff");
-
-        if (updateBloomWithIdeaIdOpt.isPresent()) {
-            UserModel user = getUser(projectId, userId).orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "User not found"));
-            BloomFilter<CharSequence> bloomFilter = Optional.ofNullable(user.getFundBloom())
-                    .map(bytes -> BloomFilters.fromByteArray(bytes, Funnels.stringFunnel(Charsets.UTF_8)))
-                    .orElseGet(() -> BloomFilter.create(Funnels.stringFunnel(Charsets.UTF_8), config.fundBloomFilterExpectedInsertions(), config.fundBloomFilterFalsePositiveProbability()));
-            boolean bloomFilterUpdated = bloomFilter.put(updateBloomWithIdeaIdOpt.get());
-            if (bloomFilterUpdated) {
-                nameMap.put("#fundBloom", "fundBloom");
-                valMap.put(":fundBloom", BloomFilters.toByteArray(bloomFilter));
-                setUpdates.add("#fundBloom = :fundBloom");
-            }
-        }
 
         nameMap.put("#partitionKey", userSchema.partitionKeyName());
         conditions.add("attribute_exists(#partitionKey)");
@@ -1473,13 +1503,14 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
 
         // User rows go last so that a failure half way can be retried
         batchDelete(identifierToUserIdSchema.tableName(), users.stream()
-                .map(this::getUserIdentifiers)
-                .map(ImmutableMap::entrySet)
-                .flatMap(Collection::stream)
-                .map(e -> identifierToUserIdSchema.primaryKey(Map.of(
-                        "projectId", projectId,
-                        "type", e.getKey().getType(),
-                        "identifierHash", e.getKey().isHashed() ? hashIdentifier(e.getValue()) : e.getValue())))
+                .flatMap(user -> getUserIdentifiers(user).entrySet().stream()
+                        .flatMap(e -> (e.getKey() == IdentifierType.EMAIL
+                                ? getOwnEmailIdentifierHashes(user).stream()
+                                : Stream.of(toIdentifierHash(e.getKey(), e.getValue())))
+                                .map(identifierHash -> identifierToUserIdSchema.primaryKey(Map.of(
+                                        "projectId", projectId,
+                                        "type", e.getKey().getType(),
+                                        "identifierHash", identifierHash)))))
                 .collect(ImmutableList.toImmutableList()));
         batchDelete(userSchema.tableName(), userKeys);
 
@@ -1608,6 +1639,13 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             return Optional.empty();
         }
 
+        // User ids were not always random, it may have been the id of a user since deleted
+        if (claims.getIssuedAt() != null
+                && userOpt.get().getCreated().truncatedTo(ChronoUnit.SECONDS).isAfter(claims.getIssuedAt().toInstant())) {
+            log.debug("Token is older than its user, projectId {} userId {}", projectId, userId);
+            return Optional.empty();
+        }
+
         if (userOpt.get().getAuthTokenValidityStart() != null
                 && claims.getIssuedAt() != null
                 && userOpt.get().getAuthTokenValidityStart().isAfter(claims.getIssuedAt().toInstant())) {
@@ -1616,8 +1654,11 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             return Optional.empty();
         }
 
-        if (userOpt.get().getEmail() != null
-                && userOpt.get().getEmail().equals(claims.get(TOKEN_CLAIM_EMAIL))) {
+        if (claims.get(TOKEN_CLAIM_EMAIL) != null) {
+            if (!claims.get(TOKEN_CLAIM_EMAIL).toString().equalsIgnoreCase(userOpt.get().getEmail())) {
+                log.debug("Token was sent to another email, projectId {} userId {}", projectId, userId);
+                return Optional.empty();
+            }
             return confirmEmail(userOpt.get(), userOpt.get().getEmail());
         }
 
@@ -1680,6 +1721,15 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             return Optional.empty();
         }
 
+        // Anyone that was once a teammate may still know the key and the account ids
+        Optional<String> verifiedEmailOpt = emailOpt.filter(email -> emailVerifiedOpt.orElse(false));
+        if (isTeammateUser(projectId, guid, user -> verifiedEmailOpt.filter(email -> email.equalsIgnoreCase(user.getEmail())).isPresent())) {
+            if (LogUtil.rateLimitAllowLog("ssoCreateOrGet-teammate-refused")) {
+                log.info("SSO token refused, guid is an account of a teammate, projectId {}", projectId);
+            }
+            return Optional.empty();
+        }
+
         // The project vouches for its own users, so an email links to an existing user by default. Moderators can
         // see and change everything on the portal, linking to one needs an explicit claim that the email is verified.
         AtomicBoolean isAccessReset = new AtomicBoolean();
@@ -1706,7 +1756,21 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             return Optional.empty();
         }
 
+        // Moving the email invalidates earlier tokens, a page may keep sending one for longer than it can be reused
+        if (claims.getIssuedAt() == null
+                || claims.getIssuedAt().toInstant().isAfter(Instant.now().minus(SSO_TOKEN_REUSE_GRACE))) {
+            userModel = followSignInEmail(userModel, guid, emailOpt, emailVerifiedOpt.orElse(null));
+        }
         return Optional.of(userModel);
+    }
+
+    /** Whether a guid is of an account with access to the project and has a user that the caller is not known to own */
+    private boolean isTeammateUser(String projectId, String guid, Predicate<UserModel> isOwner) {
+        return projectStore.getProject(projectId, true)
+                .filter(project -> project.isAdmin(guid))
+                .flatMap(project -> getUserByIdentifier(projectId, IdentifierType.GUID, guid))
+                .filter(isOwner.negate())
+                .isPresent();
     }
 
     @Extern
@@ -1751,7 +1815,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                 guid = result.getGuid();
             }
         }
-        return createOrGet(
+        UserModel user = createOrGet(
                 projectId,
                 guid,
                 result::getEmailOpt,
@@ -1763,6 +1827,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                 false)
                 .orElseThrow(() -> new ApiException(Response.Status.CONFLICT,
                         "User with your email already exists, please sign in using your email instead"));
+        return followSignInEmail(user, guid, result.getEmailOpt(), result.isEmailVerified());
     }
 
     /**
@@ -1856,7 +1921,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                     && emailVerified != Boolean.FALSE
                     && userOpt.get().getEmailVerified() == Boolean.FALSE
                     && emailOpt.isPresent()
-                    && emailOpt.get().equals(userOpt.get().getEmail())) {
+                    && emailOpt.get().equalsIgnoreCase(userOpt.get().getEmail())) {
                 return Optional.of(linkGuid(userOpt.get(), guid, true, emailVerified, signInAccessReset, isImport));
             }
             return Optional.of(updateEmailVerified(userOpt.get(), emailOpt, emailVerified));
@@ -2026,6 +2091,11 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             setUpdates.add("#ssoGuid = :ssoGuid");
         }
         List<String> removeUpdates = Lists.newArrayList();
+        if (signInAccessReset.isPresent()) {
+            // From now on the email is the one of the login, see followSignInEmail
+            nameMap.put("#emailChangedAt", "emailChangedAt");
+            removeUpdates.add("#emailChangedAt");
+        }
         // What is known about the email must not end up on another one changed meanwhile, and an identity linked meanwhile
         // would not be revoked
         String conditionExpression = "attribute_exists(#partitionKey) AND #email = :email AND " + ssoGuidUnchangedCondition(user, valMap);
@@ -2112,7 +2182,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                 || user.hasProvenEmail()
                 || (emailVerified.equals(user.getEmailVerified()) && user.getEmailLastUpdated() == null)
                 || Strings.isNullOrEmpty(user.getEmail())
-                || !loginEmailOpt.equals(Optional.of(user.getEmail()))) {
+                || loginEmailOpt.filter(user.getEmail()::equalsIgnoreCase).isEmpty()) {
             return user;
         }
         try {
@@ -2137,14 +2207,88 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
 
     @Override
     public UserModel accountCreateOrGet(String projectId, AccountStore.Account account) {
-        return createOrGet(projectId, account.getAccountId(), () -> Optional.of(account.getEmail()), () -> Optional.of(account.getName()), true,
+        UserModel user = createOrGet(projectId, account.getAccountId(), () -> Optional.of(account.getEmail()), () -> Optional.of(account.getName()), true,
                 existingUser -> true, account.getEmailVerified(), Optional.of(new AtomicBoolean()), false)
                 .orElseThrow();
+        return followSignInEmail(user, account.getAccountId(), Optional.of(account.getEmail()), account.getEmailVerified());
+    }
+
+    /**
+     * Call after someone signed in. If their email changed where they sign in, whoever has the previous one must not
+     * receive login links nor be taken for this user. An email changed here since is kept.
+     */
+    private UserModel followSignInEmail(UserModel user, String guid, Optional<String> emailOpt, @Nullable Boolean emailVerified) {
+        String email = emailOpt.map(Strings::emptyToNull).orElse(null);
+        if (email == null
+                || emailVerified == Boolean.FALSE
+                || !guid.equals(user.getSsoGuid())
+                // Someone else may have access until the login that proves it
+                || user.getEmailVerified() == Boolean.FALSE
+                || email.equalsIgnoreCase(user.getEmail())
+                || user.getEmailChangedAt() != null
+                || user.getEmailLastUpdated() != null) {
+            return user;
+        }
+        boolean isTaken = getUserByIdentifier(user.getProjectId(), IdentifierType.EMAIL, email)
+                .filter(other -> !other.getUserId().equals(user.getUserId()))
+                .isPresent();
+        if (isTaken && Strings.isNullOrEmpty(user.getEmail())) {
+            return user;
+        }
+
+        Map<String, String> nameMap = Maps.newHashMap(Map.of(
+                "#partitionKey", userSchema.partitionKeyName(),
+                "#ssoGuid", "ssoGuid",
+                "#emailVerified", "emailVerified",
+                "#authTokenValidityStart", "authTokenValidityStart"));
+        // Tokens are issued in whole seconds, the ones issued as part of this login must stay valid
+        Map<String, AttributeValue> valMap = Maps.newHashMap(Map.of(
+                ":authTokenValidityStart", userSchema.toAttrValue("authTokenValidityStart", Instant.now().truncatedTo(ChronoUnit.SECONDS))));
+        List<String> setUpdates = Lists.newArrayList("#authTokenValidityStart = :authTokenValidityStart");
+        List<String> removeUpdates = Lists.newArrayList();
+        String conditionExpression = "attribute_exists(#partitionKey) AND " + ssoGuidUnchangedCondition(user, valMap)
+                + " AND " + unchangedCondition("email", user.getEmail(), nameMap, valMap);
+        if (isTaken) {
+            removeUpdates.add("#email");
+        } else {
+            valMap.put(":email", userSchema.toAttrValue("email", email));
+            setUpdates.add("#email = :email");
+        }
+        if (isTaken || emailVerified == null) {
+            removeUpdates.add("#emailVerified");
+        } else {
+            valMap.put(":emailVerified", userSchema.toAttrValue("emailVerified", true));
+            setUpdates.add("#emailVerified = :emailVerified");
+        }
+        try {
+            dynamo.transactWriteItems(new TransactWriteItemsRequest().withTransactItems(ImmutableList.<TransactWriteItem>builder()
+                    .add(new TransactWriteItem().withUpdate(new Update()
+                            .withTableName(userSchema.tableName())
+                            .withKey(ItemUtils.toAttributeValueMap(userSchema.primaryKey(user)))
+                            .withConditionExpression(conditionExpression)
+                            .withUpdateExpression("SET " + String.join(", ", setUpdates)
+                                    + (removeUpdates.isEmpty() ? "" : " REMOVE " + String.join(", ", removeUpdates)))
+                            .withExpressionAttributeNames(nameMap)
+                            .withExpressionAttributeValues(valMap)))
+                    .addAll(updateEmailIdentifier(user, isTaken ? null : email))
+                    .build()));
+        } catch (TransactionCanceledException ex) {
+            if (ex.getCancellationReasons().stream().map(CancellationReason::getCode).noneMatch("ConditionalCheckFailed"::equals)) {
+                throw ex;
+            }
+            // Next login tries again
+            log.debug("User changed during login, projectId {} userId {}", user.getProjectId(), user.getUserId());
+            return user;
+        }
+        UserModel userUpdated = getUser(user.getProjectId(), user.getUserId(), true)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "User not found"));
+        indexUser(userUpdated);
+        return userUpdated;
     }
 
     @Override
     public Optional<UserModel> confirmEmail(UserModel user, String email) {
-        if (!email.equals(user.getEmail())) {
+        if (!email.equalsIgnoreCase(user.getEmail())) {
             return Optional.empty();
         }
         if (user.hasProvenEmail()) {
@@ -2159,7 +2303,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                 "#emailVerified", "emailVerified",
                 "#emailLastUpdated", "emailLastUpdated"));
         Map<String, AttributeValue> valMap = Maps.newHashMap(Map.of(
-                ":email", userSchema.toAttrValue("email", email),
+                ":email", userSchema.toAttrValue("email", user.getEmail()),
                 ":emailVerified", userSchema.toAttrValue("emailVerified", true)));
         List<String> setUpdates = Lists.newArrayList("#emailVerified = :emailVerified");
         List<String> removeUpdates = Lists.newArrayList("#emailLastUpdated");
@@ -2196,7 +2340,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             // It may have been confirmed by a parallel request
             return getUser(user.getProjectId(), user.getUserId(), true)
                     .filter(UserModel::hasProvenEmail)
-                    .filter(userCurrent -> email.equals(userCurrent.getEmail()));
+                    .filter(userCurrent -> email.equalsIgnoreCase(userCurrent.getEmail()));
         }
         releasePushIdentifiers(user);
         // The password was still usable until now
@@ -2568,7 +2712,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                 user.getProjectId(),
                 user.getUserId(),
                 user.getName(),
-                user.getEmail(),
+                limitIndexedEmail(user.getEmail()),
                 user.getCreated(),
                 user.getBalance(),
                 user.getIsMod());
@@ -2576,6 +2720,11 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                 .values(record)
                 .onDuplicateKeyUpdate()
                 .set(record);
+    }
+
+    /** Emails given by a login provider can be of any length, one that does not fit would keep the user out of the index */
+    private static String limitIndexedEmail(@Nullable String email) {
+        return email == null || email.length() <= INDEXED_EMAIL_MAX_LENGTH ? email : email.substring(0, INDEXED_EMAIL_MAX_LENGTH);
     }
 
     private IndexRequest userToEsIndexRequest(UserModel user) {
@@ -2600,7 +2749,81 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
     }
 
     private String toIdentifierHash(IdentifierType type, String identifier) {
+        if (type == IdentifierType.EMAIL) {
+            // Another spelling is the same mailbox
+            return Ascii.toLowerCase(identifier);
+        }
         return type.isHashed() ? hashIdentifier(identifier) : identifier;
+    }
+
+    private Map<String, AttributeValue> toEmailIdentifierKey(String projectId, String identifierHash) {
+        return ItemUtils.toAttributeValueMap(identifierToUserIdSchema.primaryKey(Map.of(
+                "projectId", projectId,
+                "type", IdentifierType.EMAIL.getType(),
+                "identifierHash", identifierHash)));
+    }
+
+    /** Identifiers of the user's email, one stored in a spelling other than lower case may be of another user */
+    private ImmutableList<String> getOwnEmailIdentifierHashes(UserModel user) {
+        if (Strings.isNullOrEmpty(user.getEmail())) {
+            return ImmutableList.of();
+        }
+        return Stream.of(user.getEmail(), toIdentifierHash(IdentifierType.EMAIL, user.getEmail()))
+                .distinct()
+                .filter(identifierHash -> Optional.ofNullable(identifierToUserIdSchema.fromItem(identifierToUserIdSchema.table().getItem(new GetItemSpec()
+                                .withPrimaryKey(identifierToUserIdSchema.primaryKey(Map.of(
+                                        "projectId", user.getProjectId(),
+                                        "type", IdentifierType.EMAIL.getType(),
+                                        "identifierHash", identifierHash)))
+                                .withConsistentRead(true))))
+                        .filter(identifierUser -> user.getUserId().equals(identifierUser.getUserId()))
+                        .isPresent())
+                .collect(ImmutableList.toImmutableList());
+    }
+
+    /** Fails with a failed condition if someone else has the new email */
+    private ImmutableList<TransactWriteItem> updateEmailIdentifier(UserModel user, @Nullable String newEmail) {
+        ImmutableList.Builder<TransactWriteItem> transactionsBuilder = ImmutableList.builder();
+        Map<String, String> nameMap = Map.of(
+                "#partitionKey", identifierToUserIdSchema.partitionKeyName(),
+                "#userId", "userId");
+        Map<String, AttributeValue> valMap = Map.of(
+                ":userId", identifierToUserIdSchema.toAttrValue("userId", user.getUserId()));
+        String newIdentifierHash = Strings.isNullOrEmpty(newEmail) ? null : toIdentifierHash(IdentifierType.EMAIL, newEmail);
+        if (newIdentifierHash != null) {
+            transactionsBuilder.add(new TransactWriteItem().withPut(new Put()
+                    .withTableName(identifierToUserIdSchema.tableName())
+                    .withItem(identifierToUserIdSchema.toAttrMap(toIdentifierUser(
+                            IdentifierType.EMAIL, newEmail, user.getProjectId(), user.getUserId())))
+                    .withConditionExpression("attribute_not_exists(#partitionKey) OR #userId = :userId")
+                    .withExpressionAttributeNames(nameMap)
+                    .withExpressionAttributeValues(valMap)));
+            if (!newIdentifierHash.equals(newEmail) && !newEmail.equals(user.getEmail())) {
+                transactionsBuilder.add(exactEmailIsFree(user.getProjectId(), user.getUserId(), newEmail));
+            }
+        }
+        getOwnEmailIdentifierHashes(user).stream()
+                .filter(identifierHash -> !identifierHash.equals(newIdentifierHash))
+                .map(identifierHash -> new TransactWriteItem().withDelete(new Delete()
+                        .withTableName(identifierToUserIdSchema.tableName())
+                        .withKey(toEmailIdentifierKey(user.getProjectId(), identifierHash))
+                        .withConditionExpression("attribute_exists(#partitionKey) AND #userId = :userId")
+                        .withExpressionAttributeNames(nameMap)
+                        .withExpressionAttributeValues(valMap)))
+                .forEach(transactionsBuilder::add);
+        return transactionsBuilder.build();
+    }
+
+    private TransactWriteItem exactEmailIsFree(String projectId, String userId, String email) {
+        return new TransactWriteItem().withConditionCheck(new ConditionCheck()
+                .withTableName(identifierToUserIdSchema.tableName())
+                .withKey(toEmailIdentifierKey(projectId, email))
+                .withConditionExpression("attribute_not_exists(#partitionKey) OR #userId = :userId")
+                .withExpressionAttributeNames(Map.of(
+                        "#partitionKey", identifierToUserIdSchema.partitionKeyName(),
+                        "#userId", "userId"))
+                .withExpressionAttributeValues(Map.of(
+                        ":userId", identifierToUserIdSchema.toAttrValue("userId", userId))));
     }
 
     private IdentifierUser toIdentifierUser(IdentifierType type, String identifier, String projectId, String userId) {

@@ -15,6 +15,8 @@ import io.dataspray.singletable.SingleTable;
 import io.dataspray.singletable.TableSchema;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.hash.BloomFilter;
+import com.google.common.hash.Funnels;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.name.Names;
@@ -36,6 +38,7 @@ import com.smotana.clearflask.store.elastic.ElasticUtil;
 import com.smotana.clearflask.store.impl.DynamoElasticUserStore;
 import com.smotana.clearflask.store.mysql.MysqlUtil;
 import com.smotana.clearflask.testutil.AbstractTest;
+import com.smotana.clearflask.util.BloomFilters;
 import com.smotana.clearflask.util.IdUtil;
 import com.smotana.clearflask.util.OAuthUtil.OAuthResult;
 import com.smotana.clearflask.util.ServerSecret;
@@ -1144,5 +1147,196 @@ public class UserEmailLinkTest extends AbstractTest {
         return Jwts.builder()
                 .setClaims(new HashMap<>(claims))
                 .signWith(new SecretKeySpec(SECRET.getBytes(StandardCharsets.UTF_8), "HmacSHA256"), SignatureAlgorithm.HS256);
+    }
+
+    @Test(timeout = 20_000L)
+    public void emailInAnotherSpellingIsSameUser() {
+        UserModel user = store.createUser(createUserModel(true, "Jane.Doe@Acme.com")).getUser();
+        assertEquals("Jane.Doe@Acme.com", reload(user).getEmail());
+        for (String spelling : new String[]{"Jane.Doe@Acme.com", "jane.doe@acme.com", "JANE.DOE@ACME.COM"}) {
+            assertEquals(user.getUserId(), byEmail(spelling).get().getUserId());
+            assertThrows(ApiException.class, () -> store.createUser(createUserModel(false, spelling)));
+        }
+        assertEquals(user.getUserId(), sso("guid", "JANE.doe@acme.com", true).get().getUserId());
+
+        store.updateUser(projectId, user.getUserId(), UserUpdate.builder().email("Other@Acme.com").build());
+        assertEquals(Optional.empty(), byEmail("Jane.Doe@Acme.com"));
+        assertEquals(user.getUserId(), byEmail("other@acme.com").get().getUserId());
+        store.deleteUsers(projectId, ImmutableList.of(user.getUserId()));
+        store.createUser(createUserModel(false, "OTHER@acme.com"));
+        store.createUser(createUserModel(false, "jane.doe@acme.com"));
+    }
+
+    @Test(timeout = 20_000L)
+    public void emailStoredInExactSpellingStillIdentifiesItsUser() {
+        UserModel upper = createWithExactIdentifier("Jane@acme.com");
+        UserModel lower = store.createUser(createUserModel(false, "jane@acme.com")).getUser();
+        assertEquals(upper.getUserId(), byEmail("Jane@acme.com").get().getUserId());
+        assertEquals(lower.getUserId(), byEmail("jane@acme.com").get().getUserId());
+        assertThrows(ApiException.class, () -> store.updateUser(projectId, lower.getUserId(), UserUpdate.builder().email("Jane@acme.com").build()));
+
+        UserModel other = createWithExactIdentifier("Other@acme.com");
+        assertThrows(ApiException.class, () -> store.createUser(createUserModel(false, "Other@acme.com")));
+        assertThrows(ApiException.class, () -> store.updateUser(projectId, lower.getUserId(), UserUpdate.builder().email("Other@acme.com").build()));
+        store.updateUser(projectId, other.getUserId(), UserUpdate.builder().email("new@acme.com").build());
+        assertEquals(Optional.empty(), byEmail("Other@acme.com"));
+
+        // Does not take the identifier of the one with a different spelling along
+        store.deleteUsers(projectId, ImmutableList.of(upper.getUserId()));
+        assertEquals(lower.getUserId(), byEmail("Jane@acme.com").get().getUserId());
+    }
+
+    @Test(timeout = 20_000L)
+    public void changedSpellingKeepsWhatIsKnownAboutEmail() {
+        for (UserModel user : new UserModel[]{
+                store.createUser(createUserModel(false, "Jane@acme.com").toBuilder().emailVerified(true).build()).getUser(),
+                createWithExactIdentifier("Exact@acme.com")}) {
+            String email = user.getEmail().toLowerCase();
+            UserModel updated = store.updateUser(projectId, user.getUserId(), UserUpdate.builder().email(email).build()).getUser();
+            assertEquals(updated, reload(user));
+            assertEquals(email, updated.getEmail());
+            assertTrue(updated.hasProvenEmail());
+            assertNull(updated.getAuthTokenValidityStart());
+            assertEquals(user.getUserId(), byEmail(email).get().getUserId());
+            assertEquals(user.getUserId(), byEmail(user.getEmail()).get().getUserId());
+        }
+    }
+
+    private UserModel createWithExactIdentifier(String email) {
+        UserModel user = store.createUser(createUserModel(false, email).toBuilder().emailVerified(true).build()).getUser();
+        TableSchema<UserStore.IdentifierUser> schema = singleTable.parseTableSchema(UserStore.IdentifierUser.class);
+        UserStore.IdentifierUser identifier = schema.fromItem(schema.table().getItem(schema.primaryKey(Map.of(
+                "projectId", projectId, "type", "e", "identifierHash", email.toLowerCase()))));
+        schema.table().deleteItem(schema.primaryKey(identifier));
+        schema.table().putItem(schema.toItem(identifier.toBuilder().identifierHash(email).build()));
+        return user;
+    }
+
+    private Optional<UserModel> byEmail(String email) {
+        return store.getUserByIdentifier(projectId, IdentifierType.EMAIL, email);
+    }
+
+    @Test(timeout = 20_000L)
+    public void tokenOfPreviousUserWithSameIdIsRefused() {
+        UserModel deleted = createUser(false);
+        String token = store.createToken(projectId, deleted.getUserId(), Duration.ofDays(1));
+        String emailToken = store.createEmailToken(deleted, Duration.ofDays(1));
+        store.deleteUsers(projectId, ImmutableList.of(deleted.getUserId()));
+
+        UserModel user = createUserModel(false, "other@example.com").toBuilder().userId(deleted.getUserId()).build();
+        store.createUser(user);
+        assertEquals(Optional.empty(), store.verifyToken(emailToken));
+        store.deleteUsers(projectId, ImmutableList.of(deleted.getUserId()));
+        store.createUser(user.toBuilder().created(Instant.now().plusSeconds(2)).build());
+        assertEquals(Optional.empty(), store.verifyToken(token));
+        assertNotEquals(store.genUserId(Optional.of("name")).substring(0, 4), "name");
+    }
+
+    @Test(timeout = 20_000L)
+    public void notificationsAreOnOnceEmailIsAdded() {
+        UserModel user = store.createUser(createUserModel(false, null).toBuilder().emailNotify(false).build()).getUser();
+        assertTrue(store.updateUser(projectId, user.getUserId(), UserUpdate.builder().email("a@example.com").build()).getUser().isEmailNotify());
+        assertTrue(reload(user).isEmailNotify());
+        store.updateUser(projectId, user.getUserId(), UserUpdate.builder().emailNotify(false).build());
+        store.updateUser(projectId, user.getUserId(), UserUpdate.builder().email("b@example.com").build());
+        assertFalse(reload(user).isEmailNotify());
+    }
+
+    @Test(timeout = 60_000L)
+    public void parallelVotesAreAllRemembered() throws Exception {
+        UserModel user = createUser(false);
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        try {
+            List<Future<?>> futures = new ArrayList<>();
+            for (int i = 0; i < 24; i++) {
+                String ideaId = "idea" + i;
+                futures.add(executor.submit(() -> store.userVoteUpdateBloom(projectId, user.getUserId(), ideaId)));
+            }
+            for (Future<?> future : futures) {
+                future.get();
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+        BloomFilter<CharSequence> bloom = BloomFilters.fromByteArray(reload(user).getVoteBloom(), Funnels.stringFunnel(StandardCharsets.UTF_8));
+        for (int i = 0; i < 24; i++) {
+            assertTrue(bloom.mightContain("idea" + i));
+        }
+        assertThrows(ApiException.class, () -> store.userVoteUpdateBloom(projectId, "missing", "idea"));
+
+        store.updateUserBalance(projectId, user.getUserId(), 5, Optional.of("funded"));
+        assertEquals(5, reload(user).getBalance());
+        assertTrue(BloomFilters.fromByteArray(reload(user).getFundBloom(), Funnels.stringFunnel(StandardCharsets.UTF_8)).mightContain("funded"));
+    }
+
+    @Test(timeout = 20_000L)
+    public void emailChangedAtSourceIsFollowed() {
+        UserModel alice = sso("alice", "old@acme.com", null).get();
+        String token = store.createToken(projectId, alice.getUserId(), Duration.ofDays(7));
+        store.updateUser(projectId, alice.getUserId(), UserUpdate.builder().name("Alice").build());
+
+        // The source says that it is not known to be hers
+        assertEquals("old@acme.com", sso("alice", "new@acme.com", false).get().getEmail());
+        // A page may keep sending the same token
+        assertEquals("old@acme.com", sso("alice", "new@acme.com", null, Instant.now().minus(Duration.ofHours(1))).get().getEmail());
+
+        Instant issuedAt = Instant.now().minusSeconds(60);
+        assertEquals("new@acme.com", sso("alice", "new@acme.com", null, issuedAt).get().getEmail());
+        assertTrue(sso("alice", "new@acme.com", null, issuedAt).isPresent());
+        UserModel updated = reload(alice);
+        assertEquals("new@acme.com", updated.getEmail());
+        assertEquals("Alice", updated.getName());
+        assertTrue(updated.getAuthTokenValidityStart().isAfter(Instant.now().minusSeconds(10)));
+        assertEquals(alice.getUserId(), byEmail("new@acme.com").get().getUserId());
+        assertNotNull(token);
+
+        UserModel bob = sso("bob", "old@acme.com", null).get();
+        assertNotEquals(alice.getUserId(), bob.getUserId());
+        assertEquals(alice.getUserId(), sso("alice", "new@acme.com", null).get().getUserId());
+
+        UserModel oauthUser = oauth("api.github.com", "1", "a@example.com", true);
+        assertEquals("a@example.com", oauth("api.github.com", "1", "b@example.com", false).getEmail());
+        assertEquals("b@example.com", oauth("api.github.com", "1", "b@example.com", true).getEmail());
+        assertTrue(reload(oauthUser).hasProvenEmail());
+
+        UserModel teammate = accountLogin("account", "teammate@example.com", true);
+        accountLogin("account", "renamed@example.com", true);
+        assertEquals("renamed@example.com", reload(teammate).getEmail());
+    }
+
+    @Test(timeout = 20_000L)
+    public void previousEmailIsRemovedIfNewOneIsOfAnotherUser() {
+        UserModel other = createUser("other", "new@acme.com", null, true);
+        UserModel alice = sso("alice", "old@acme.com", null).get();
+
+        assertEquals(alice.getUserId(), sso("alice", "new@acme.com", null).get().getUserId());
+        assertNull(reload(alice).getEmail());
+        assertEquals(Optional.empty(), byEmail("old@acme.com"));
+        assertEquals(other.getUserId(), byEmail("new@acme.com").get().getUserId());
+        Instant authTokenValidityStart = reload(alice).getAuthTokenValidityStart();
+        sso("alice", "new@acme.com", null);
+        assertEquals(authTokenValidityStart, reload(alice).getAuthTokenValidityStart());
+    }
+
+    @Test(timeout = 20_000L)
+    public void emailChangedByAdminIsKept() {
+        UserModel alice = sso("alice", "old@acme.com", null).get();
+        store.updateUser(projectId, alice.getUserId(), UserUpdateAdmin.builder().email("admin@acme.com").build());
+        assertEquals("admin@acme.com", sso("alice", "old@acme.com", null, Instant.now().plusSeconds(1)).get().getEmail());
+    }
+
+    @Test(timeout = 20_000L)
+    public void ssoKeyAloneIsNotEnoughForTeammate() {
+        mockSources(true, 0, SECRET);
+        ProjectStore.Project project = projectStore.getProject(projectId, true).get();
+        when(project.isAdmin("owner")).thenReturn(true);
+        UserModel owner = accountLogin("owner", "owner@example.com", true);
+
+        assertEquals(Optional.empty(), sso("owner", "owner@example.com", null));
+        assertEquals(Optional.empty(), sso("owner", "attacker@example.com", true));
+        assertEquals(owner.getUserId(), sso("owner", "Owner@example.com", true).get().getUserId());
+        // Can still be the first one to sign in
+        when(project.isAdmin("teammate")).thenReturn(true);
+        assertTrue(sso("teammate", "teammate@example.com", null).isPresent());
     }
 }
