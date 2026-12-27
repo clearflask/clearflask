@@ -1,8 +1,7 @@
 // SPDX-FileCopyrightText: 2019-2022 Matus Faro <matus@smotana.com>
 // SPDX-License-Identifier: Apache-2.0
-import { NoSsr } from '@material-ui/core';
+import { NoSsr, Typography } from '@material-ui/core';
 import DangerouslySetInnerHtmlWithScriptExecution from 'dangerously-set-html-content';
-import DOMPurify from 'dompurify';
 import React, { Component } from 'react';
 import { ReactLiquid } from 'react-liquid';
 import { connect } from 'react-redux';
@@ -10,6 +9,7 @@ import * as Client from '../../api/client';
 import { ReduxState, Status } from '../../api/server';
 import { isProd, isSelfHostLike } from '../../common/util/detectEnv';
 import ErrorBoundary from '../../common/util/ErrorBoundary';
+import { getProjectLink } from '../../common/util/projectUtil';
 import windowIso from '../../common/windowIso';
 
 /**
@@ -20,7 +20,8 @@ import windowIso from '../../common/windowIso';
  * The dashboard on the parent domain renders the very same templates in its live preview
  * while holding the account (and possibly super-admin "Login As") session. Any project admin
  * or invited collaborator could otherwise plant JS that runs against every other admin who
- * opens the dashboard, so there templates are rendered as static, sanitized HTML.
+ * opens the dashboard. Sanitizing the output is not enough, since a template can run JS while the
+ * Liquid engine evaluates it, so there templates are not evaluated at all.
  *
  * Self-host serves dashboard and portal from one origin by design, so it keeps executing.
  */
@@ -32,12 +33,6 @@ export function templateScriptsAllowed(): boolean {
     || (!isProd() && windowIso.location.hostname === 'localhost');
   return !isParentDomain;
 }
-
-/**
- * Templates commonly open with a <style> block, which the HTML parser hoists into <head> and DOMPurify would
- * otherwise drop along with it; FORCE_BODY keeps it in place. Link targets carry no script risk.
- */
-const SANITIZE_OPTIONS = { FORCE_BODY: true, ADD_ATTR: ['target'] };
 
 interface Props {
   template: string;
@@ -52,7 +47,20 @@ interface ConnectProps {
 }
 class TemplateLiquid extends Component<Props & ConnectProps> {
   render() {
-    const scriptsAllowed = templateScriptsAllowed();
+    if (!templateScriptsAllowed()) {
+      return (
+        <NoSsr>
+          <Typography variant='body2' color='textSecondary' component='div' style={{ padding: 16 }}>
+            Custom template is not shown in preview.
+            {!!this.props.config && (
+              <>
+                &nbsp;<a href={getProjectLink(this.props.config)} target='_blank' rel='noreferrer noopener'>Open portal</a>
+              </>
+            )}
+          </Typography>
+        </NoSsr>
+      );
+    }
     return (
       <NoSsr>
         <ErrorBoundary hideOnError>
@@ -66,9 +74,7 @@ class TemplateLiquid extends Component<Props & ConnectProps> {
             }}
             render={(renderedTemplate) => {
               if (!renderedTemplate?.__html) return null;
-              return scriptsAllowed
-                ? (<DangerouslySetInnerHtmlWithScriptExecution html={renderedTemplate.__html} />)
-                : (<div dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(renderedTemplate.__html, SANITIZE_OPTIONS) }} />);
+              return (<DangerouslySetInnerHtmlWithScriptExecution html={renderedTemplate.__html} />);
             }}
           />
         </ErrorBoundary>
