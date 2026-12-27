@@ -115,6 +115,9 @@ gh run list --workflow=deploy-restart-no-it.yml --limit 1     # get the run id
 gh run watch <run-id>                                         # or: gh run view <run-id> --log
 ```
 
+Deployments run one at a time and refuse to replace a newer commit with an older one. To roll back on
+purpose, dispatch the older ref with `-f allowOlder=true`.
+
 ### Cut a versioned release (git tag + ghcr images + Helm charts, for self-host)
 
 Uses the maven-release-plugin to bump the version, tag it, publish the `ghcr.io/clearflask/*`
@@ -123,6 +126,8 @@ Docker images, and update the Helm charts. Keep the major at `2` (see `ceo/CLAUD
 ```bash
 gh workflow run release.yml -f versionType=patch    # or minor / major
 ```
+
+The GitHub release is created as a draft. Publishing it also adds its charts to the Helm repository index.
 
 A release does NOT deploy the SaaS — it only tags/publishes. Deploying prod and cutting a
 release are independent steps; do both when shipping a user-facing fix.

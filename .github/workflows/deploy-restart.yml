@@ -2,6 +2,16 @@ name: Deploy & Restart
 
 on:
   workflow_dispatch:
+    inputs:
+      allowOlder:
+        type: boolean
+        description: 'Roll back: deploy even if a newer commit is running'
+        default: false
+
+# One deployment at a time
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
 
 # Least privilege for GITHUB_TOKEN: nothing here writes to the repository.
 permissions:
@@ -12,6 +22,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@a37ce9120846195fa4ece8f58b268e6043cb2f26 # v3
+        with:
+          # History is needed to tell whether a newer commit is already running
+          fetch-depth: 0
       - name: Setup Java
         uses: actions/setup-java@e9fbacdec3bb3b6036605a3e6f7995d66773a8c6 # v3
         with:
@@ -55,5 +68,9 @@ jobs:
           aws configure set region ${{ secrets.AWS_DEFAULT_REGION }} --profile clearflask
       - name: Maven deploy
         timeout-minutes: 60
+        env:
+          ALLOW_OLDER: ${{ inputs.allowOlder }}
         run: |
+          # What runs by now may have been pushed after this checkout
+          git fetch origin master
           AWS_PROFILE=clearflask make deploy-singlehost
