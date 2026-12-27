@@ -151,6 +151,14 @@ public class AdminEmailAccountStoreTest extends AbstractTest {
             assertFalse(store.getAccountByOauthGuid(guid).isPresent());
         }
     }
+    @Test public void signInStartedBeforeResetCannotLinkOauth() {
+        AccountStore.Account account = seedWithKey("owner", true);
+        store.resetPassword(account, "new-hash").orElseThrow();
+        ApiException ex = assertThrows(ApiException.class, () -> store.updateOauthGuid("owner", Optional.of("guid")));
+        assertEquals(409, ex.getStatus().getStatusCode());
+        assertFalse(store.getAccountByOauthGuid("guid").isPresent());
+        assertNull(store.getAccount("owner", false).orElseThrow().getOauthGuid());
+    }
     @Test public void unlinkedOauthIsMarked() {
         seedWithKey("owner", true);
         store.updateOauthGuid("owner", Optional.of("guid"));

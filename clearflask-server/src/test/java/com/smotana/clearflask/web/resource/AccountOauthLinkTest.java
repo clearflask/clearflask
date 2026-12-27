@@ -10,6 +10,7 @@ import com.smotana.clearflask.api.model.SubscriptionStatus;
 import com.smotana.clearflask.billing.PlanStore;
 import com.smotana.clearflask.core.ServiceInjector.Environment;
 import com.smotana.clearflask.security.ClearFlaskSso;
+import com.smotana.clearflask.security.limiter.Limit;
 import com.smotana.clearflask.store.AccountStore;
 import com.smotana.clearflask.store.AccountStore.Account;
 import com.smotana.clearflask.util.ChatwootUtil;
@@ -49,6 +50,7 @@ public class AccountOauthLinkTest {
     private static final String EMAIL = "owner@example.com";
 
     private final AccountStore accounts = mock(AccountStore.class);
+    private final AuthCookie authCookie = mock(AuthCookie.class);
     private final ExtendedPrincipal principal = mock(ExtendedPrincipal.class);
     private final AccountResource resource = new AccountResource();
 
@@ -81,7 +83,7 @@ public class AccountOauthLinkTest {
         inject("env", Environment.TEST);
         inject("accountStore", accounts);
         inject("registrationCaptcha", mock(RegistrationCaptcha.class));
-        inject("authCookie", mock(AuthCookie.class));
+        inject("authCookie", authCookie);
         inject("superAdminPredicate", mock(SuperAdminPredicate.class));
         inject("adminEmailVerification", verification);
         inject("cfSso", sso);
@@ -95,6 +97,7 @@ public class AccountOauthLinkTest {
         Account account = account("hash", null, null);
         when(accounts.getAccountByEmail(EMAIL)).thenReturn(Optional.of(account));
         when(accounts.updateOauthGuid("owner", Optional.of("guid"))).thenReturn(account("hash", "guid", null));
+        when(accounts.getAccount("owner", false)).thenReturn(Optional.of(account("hash", "guid", null)));
         assertTrue(signInWithGitHub().getOauthLinked());
 
         when(accounts.getAccountByEmail(EMAIL)).thenReturn(Optional.of(account("hash", null, "generation")));
@@ -105,6 +108,22 @@ public class AccountOauthLinkTest {
         // Accounts linked at the time are not affected
         when(accounts.getAccountByOauthGuid("guid")).thenReturn(Optional.of(account("hash", "guid", "generation")));
         assertTrue(signInWithGitHub().getOauthLinked());
+    }
+
+    @Test
+    public void sessionIsNotIssuedIfPasswordIsResetMeanwhile() {
+        when(accounts.getAccountByOauthGuid("guid")).thenReturn(Optional.of(account("hash", "guid", null)));
+        when(accounts.getAccount("owner", false)).thenReturn(Optional.of(account("new-hash", null, "generation")));
+        ApiException ex = assertThrows(ApiException.class, this::signInWithGitHub);
+        assertEquals(Response.Status.CONFLICT, ex.getStatus());
+        verify(accounts).revokeSession("new");
+        verify(authCookie, never()).setAuthCookie(any(), any(), any(), any(), anyLong());
+    }
+
+    @Test
+    public void invitationIsViewedWithoutCaptcha() throws Exception {
+        assertEquals(-1, AccountResource.class.getMethod("accountViewInvitationAdmin", String.class)
+                .getAnnotation(Limit.class).challengeAfter());
     }
 
     @Test

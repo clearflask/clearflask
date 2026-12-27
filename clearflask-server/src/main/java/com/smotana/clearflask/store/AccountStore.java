@@ -81,7 +81,10 @@ public interface AccountStore {
 
     Account removeExternalProject(String accountId, String projectId);
 
-    /** If empty, removes the link and keeps it from being linked again by a matching email. */
+    /**
+     * If empty, removes the link and keeps it from being linked again by a matching email. Setting it fails with a
+     * conflict if the link was removed or the password was reset before.
+     */
     Account updateOauthGuid(String accountId, Optional<String> oauthGuidOpt);
 
     Account setStripeCustomerId(String accountId, Optional<String> stripeCustomerIdOpt);

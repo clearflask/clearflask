@@ -843,7 +843,9 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
         // This is "yet another" rare case where the attribute to update is also a partition key.
         // Explicitly set it here to update GSI
         if (oauthGuidOpt.isPresent()) {
-            expressionBuilder.set("oauthGuid", oauthGuidOpt.get())
+            // Neither a reset nor an unlink may be undone by a sign-in that started before it
+            expressionBuilder.conditionFieldNotExists("passwordResetGeneration")
+                    .set("oauthGuid", oauthGuidOpt.get())
                     .set(accountByOauthGuidSchema.partitionKeyName(), accountByOauthGuidSchema.partitionKey(Map.of("oauthGuid", oauthGuidOpt.get())).getValue())
                     .set(accountByOauthGuidSchema.rangeKeyName(), accountByOauthGuidSchema.rangeKey(Map.of()).getValue());
         } else {
@@ -855,14 +857,19 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
         }
         Expression expression = expressionBuilder.build();
         log.trace("update oauth guid expression {}", expression);
-        Account account = accountSchema.fromItem(accountSchema.table().updateItem(new UpdateItemSpec()
-                        .withPrimaryKey(accountSchema.primaryKey(Map.of("accountId", accountId)))
-                        .withConditionExpression(expression.conditionExpression().orElse(null))
-                        .withUpdateExpression(expression.updateExpression().orElse(null))
-                        .withNameMap(expression.nameMap().orElse(null))
-                        .withValueMap(expression.valMap().orElse(null))
-                        .withReturnValues(ReturnValue.ALL_NEW))
-                .getItem());
+        Account account;
+        try {
+            account = accountSchema.fromItem(accountSchema.table().updateItem(new UpdateItemSpec()
+                            .withPrimaryKey(accountSchema.primaryKey(Map.of("accountId", accountId)))
+                            .withConditionExpression(expression.conditionExpression().orElse(null))
+                            .withUpdateExpression(expression.updateExpression().orElse(null))
+                            .withNameMap(expression.nameMap().orElse(null))
+                            .withValueMap(expression.valMap().orElse(null))
+                            .withReturnValues(ReturnValue.ALL_NEW))
+                    .getItem());
+        } catch (ConditionalCheckFailedException ex) {
+            throw new ApiException(Response.Status.CONFLICT, "Sign-in methods of this account have changed, please sign in with your email and password", ex);
+        }
         accountCache.put(accountId, Optional.of(account));
         return account;
     }

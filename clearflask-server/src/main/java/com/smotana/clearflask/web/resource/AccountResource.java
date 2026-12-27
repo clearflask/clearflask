@@ -401,6 +401,15 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                     AccountStore.AccountSession accountSession = accountStore.createSession(
                             accountOpt.get(),
                             Instant.now().plus(config.sessionExpiry()).getEpochSecond());
+                    // The link may have been removed since it was looked up, after which existing sessions were revoked
+                    String oauthGuid = oauthResult.get().getGuid();
+                    if (accountStore.getAccount(accountOpt.get().getAccountId(), false)
+                            .filter(account -> oauthGuid.equals(account.getOauthGuid()))
+                            .isEmpty()) {
+                        accountStore.revokeSession(accountSession.getSessionId());
+                        throw new ApiException(Response.Status.CONFLICT, "Sign in with your email and password. Signing in through "
+                                + providerName + " was removed from this account or its password has been reset.");
+                    }
                     authCookie.setAuthCookie(request, response, ACCOUNT_AUTH_COOKIE_NAME, accountSession.getSessionId(), accountSession.getTtlInEpochSec());
                     if (superAdminPredicate.isEmailSuperAdmin(accountOpt.get().getEmail()) && !Boolean.FALSE.equals(accountOpt.get().getEmailVerified())) {
                         authCookie.setAuthCookie(request, response, SUPER_ADMIN_AUTH_COOKIE_NAME, accountSession.getSessionId(), accountSession.getTtlInEpochSec());
@@ -910,7 +919,8 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
     }
 
     @PermitAll
-    @Limit(requiredPermits = 10, challengeAfter = 15)
+    // No CAPTCHA, server-side rendering cannot solve one and loads this for all visitors from the same IP
+    @Limit(requiredPermits = 10)
     @Override
     public InvitationResult accountViewInvitationAdmin(String invitationId) {
         Optional<String> accountIdOpt = getExtendedPrincipal().flatMap(ExtendedPrincipal::getAuthenticatedAccountIdOpt);
