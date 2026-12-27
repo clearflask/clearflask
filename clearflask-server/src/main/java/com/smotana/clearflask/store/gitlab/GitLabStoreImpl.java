@@ -188,7 +188,7 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                     new BasicNameValuePair("grant_type", "authorization_code"),
                     new BasicNameValuePair("client_id", config.clientId()),
                     new BasicNameValuePair("client_secret", config.clientSecret()),
-                    new BasicNameValuePair("redirect_uri", "https://" + configApp.domain() + "/dashboard/settings/project/gitlab"),
+                    new BasicNameValuePair("redirect_uri", Application.getUrlScheme(configApp) + configApp.domain() + "/dashboard/settings/project/gitlab"),
                     new BasicNameValuePair("code", code)),
                     Charsets.UTF_8));
 
@@ -600,7 +600,7 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
     }
 
     private URL getWebhookUrl(String projectId, long gitlabProjectId) throws MalformedURLException {
-        return new URL("https://" + configApp.domain() + "/api" + Application.RESOURCE_VERSION + GitLabResource.WEBHOOK_PATH
+        return new URL(Application.getUrlScheme(configApp) + configApp.domain() + "/api" + Application.RESOURCE_VERSION + GitLabResource.WEBHOOK_PATH
                 .replace("{projectId}", projectId)
                 .replace("{gitlabProjectId}", String.valueOf(gitlabProjectId)));
     }

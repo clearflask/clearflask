@@ -187,7 +187,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
 
         try {
             // Exchange authorization code for access token
-            String redirectUri = "https://" + configApp.domain() + "/dashboard/settings/project/slack";
+            String redirectUri = Application.getUrlScheme(configApp) + configApp.domain() + "/dashboard/settings/project/slack";
 
             com.slack.api.methods.response.oauth.OAuthV2AccessResponse oauthResponse = slackClientProvider
                     .getOAuthClient()
@@ -1822,7 +1822,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         }
 
         // Link to post
-        String postUrl = "https://" + project.getHostname() + "/post/" + idea.getIdeaId();
+        String postUrl = Application.getUrlScheme(configApp) + project.getHostname() + "/post/" + idea.getIdeaId();
         sb.append("\n<").append(postUrl).append("|View in ClearFlask>");
 
         return sb.toString();

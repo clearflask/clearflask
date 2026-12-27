@@ -188,7 +188,7 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                     new BasicNameValuePair("grant_type", "authorization_code"),
                     new BasicNameValuePair("client_id", config.clientId()),
                     new BasicNameValuePair("client_secret", config.clientSecret()),
-                    new BasicNameValuePair("redirect_uri", "https://" + configApp.domain() + "/dashboard/settings/project/github"),
+                    new BasicNameValuePair("redirect_uri", Application.getUrlScheme(configApp) + configApp.domain() + "/dashboard/settings/project/github"),
                     new BasicNameValuePair("code", code)),
                     Charsets.UTF_8));
             int authorizeStatus;
@@ -426,7 +426,7 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
     }
 
     private URL getWebhookUrl(String projectId, long installationId, long repositoryId) throws MalformedURLException {
-        return new URL("https://" + configApp.domain() + "/api" + Application.RESOURCE_VERSION + GitHubResource.REPO_WEBHOOK_PATH
+        return new URL(Application.getUrlScheme(configApp) + configApp.domain() + "/api" + Application.RESOURCE_VERSION + GitHubResource.REPO_WEBHOOK_PATH
                 .replace("{projectId}", projectId)
                 .replace("{installationId}", String.valueOf(installationId))
                 .replace("{repositoryId}", String.valueOf(repositoryId)));

@@ -173,7 +173,7 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
         log.info("Attempting to exchange Jira OAuth code for account {}", accountId);
 
         try {
-            String redirectUri = "https://" + configApp.domain() + "/dashboard/settings/project/jira";
+            String redirectUri = Application.getUrlScheme(configApp) + configApp.domain() + "/dashboard/settings/project/jira";
             OAuthTokens tokens = jiraClientProvider.exchangeAuthorizationCode(code, redirectUri);
 
             log.info("Successfully exchanged Jira OAuth code for account {}: hasRefreshToken={}",
@@ -427,7 +427,7 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
                 if (Strings.isNullOrEmpty(configJiraResource.webhookSecret())) {
                     throw new ApiException(Response.Status.SERVICE_UNAVAILABLE, "Jira integration is not configured: webhook secret is missing");
                 }
-                String webhookUrl = "https://" + configApp.domain() + "/api/v1/webhook/jira/project/"
+                String webhookUrl = Application.getUrlScheme(configApp) + configApp.domain() + "/api/v1/webhook/jira/project/"
                         + configAdmin.getProjectId() + "/cloud/" + configAdmin.getJira().getCloudId()
                         + "?token=" + JiraResource.webhookToken(configJiraResource.webhookSecret(), configAdmin.getProjectId(), configAdmin.getJira().getCloudId());
 

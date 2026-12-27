@@ -1270,7 +1270,7 @@ public class DynamoProjectStore implements ProjectStore {
 
         @Override
         public String getLink() {
-            return "https://" + getHostname();
+            return Application.getUrlScheme(configApp) + getHostname();
         }
 
         @Override

@@ -79,6 +79,7 @@ public class SelfHostConfigBootstrap {
     /** Environment variables applied verbatim to a single config property. */
     private static final ImmutableMap<String, String> ENV_TO_PROPERTY = ImmutableMap.<String, String>builder()
             .put("CLEARFLASK_DOMAIN", "com.smotana.clearflask.web.Application$Config.domain")
+            .put("CLEARFLASK_PUBLIC_URL_SCHEME", "com.smotana.clearflask.web.Application$Config.publicUrlScheme")
             .put("CLEARFLASK_SIGNUP_ENABLED", "com.smotana.clearflask.web.resource.AccountResource$Config.signupEnabled")
             .put("CLEARFLASK_AUTH_COOKIE_SECURE", "com.smotana.clearflask.web.security.AuthCookieImpl$Config.authCookieSecure")
             .put("CLEARFLASK_CONNECT_TOKEN", "com.smotana.clearflask.web.security.AuthenticationFilter$Config.connectToken")
