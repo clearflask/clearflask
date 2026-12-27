@@ -4,6 +4,7 @@ package com.smotana.clearflask.store;
 
 import com.amazonaws.services.dynamodbv2.document.spec.GetItemSpec;
 import com.amazonaws.services.dynamodbv2.document.spec.PutItemSpec;
+import com.amazonaws.services.dynamodbv2.model.ConditionalCheckFailedException;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.Module;
@@ -25,7 +26,7 @@ import java.util.Optional;
 import static io.dataspray.singletable.TableType.Primary;
 
 /**
- * Tiny key-value store for service-level secrets that need to survive restarts.
+ * Tiny key-value store for service-level secrets and state that need to survive restarts.
  *
  * <p>Currently used to persist the auto-registered Stripe webhook signing secret
  * (only readable from Stripe at the moment of WebhookEndpoint creation, so we must
@@ -57,6 +58,22 @@ public class ServiceSecretStore extends ManagedService {
     public void put(String name, String value) {
         schema.table().putItem(new PutItemSpec()
                 .withItem(schema.toItem(new ServiceSecret(name, value))));
+    }
+
+    /** Store the value unless there already is one. Returns the value that is stored afterwards. */
+    public String putIfAbsent(String name, String value) {
+        try {
+            schema.table().putItem(new PutItemSpec()
+                    .withItem(schema.toItem(new ServiceSecret(name, value)))
+                    .withConditionExpression("attribute_not_exists(#partitionKey)")
+                    .withNameMap(Map.of("#partitionKey", schema.partitionKeyName())));
+            return value;
+        } catch (ConditionalCheckFailedException ex) {
+            return schema.fromItem(schema.table().getItem(new GetItemSpec()
+                            .withPrimaryKey(schema.primaryKey(Map.of("name", name)))
+                            .withConsistentRead(true)))
+                    .getValue();
+        }
     }
 
     @Value

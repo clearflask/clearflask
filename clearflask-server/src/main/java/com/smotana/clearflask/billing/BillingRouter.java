@@ -271,10 +271,7 @@ public class BillingRouter implements Billing {
             log.info("Downgrade from Stripe-billed plan {} to grandfathered/free {} for account {} -- cancelling Stripe sub, routing through NoOpBilling",
                     current.getPlanid(), planId, accountId);
             stripe.cancelAllSubscriptionsOrFail(accountId);
-            Subscription subscription = noOp.changePlan(accountId, planId, recurringPriceOpt);
-            // NoOpBilling keeps whatever status is stored, so a trial or cancellation would stick.
-            accountStore.updateStatus(accountId, SubscriptionStatus.ACTIVE);
-            return subscription;
+            return noOp.changePlan(accountId, planId, recurringPriceOpt);
         }
         // Without a live subscription, e.g. when coming from a NoOp plan, StripeBilling answers with the
         // same 409 as above.

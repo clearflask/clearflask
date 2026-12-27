@@ -21,6 +21,7 @@ import com.smotana.clearflask.core.email.WeeklyDigestService;
 import com.smotana.clearflask.store.AccountStore;
 import com.smotana.clearflask.store.AccountStore.Account;
 import com.smotana.clearflask.store.AccountStore.SearchAccountsResponse;
+import com.smotana.clearflask.store.ServiceSecretStore;
 import com.smotana.clearflask.util.Extern;
 import com.smotana.clearflask.web.Application;
 import lombok.extern.slf4j.Slf4j;
@@ -66,13 +67,14 @@ import java.util.concurrent.TimeUnit;
  *   <li>Set local status to BLOCKED so ProjectDeletionService picks it up on its next run.
  * </ol>
  *
- * <p><b>Legacy account safety</b>: {@code firstRunCutoff} bounds {@code since} from below so
- * that on first deploy, accounts that have already been NOPAYMENTMETHOD for &gt;90d don't get
- * cancelled in one shot. Operator sets this config to deploy-day Instant.
+ * <p><b>Legacy account safety</b>: accounts that were already NOPAYMENTMETHOD when this service first
+ * ran are left alone, see {@link Config#firstRunCutoff()}.
  */
 @Slf4j
 @Singleton
 public class StripeOverdueEscalationService extends ManagedService {
+
+    static final String FIRST_RUN_NAME = "stripe.overdueEscalation.firstRun";
 
     public interface Config {
         /**
@@ -115,11 +117,10 @@ public class StripeOverdueEscalationService extends ManagedService {
         /**
          * Optional ISO-8601 Instant. If set, {@code since = max(statusChangedAt|created,
          * firstRunCutoff)} -- existing aged-NOPAYMENTMETHOD accounts get a fresh 90-day
-         * clock starting from this cutoff. When the value is empty (the default), we use
-         * the JVM service-start time, which on a fresh deploy gives every aged account a
-         * 90-day grace from deploy day. Operator can override with an explicit Instant to
-         * reach further back (e.g. "I want accounts NOPAYMENTMETHOD since Jan 1 2025 to
-         * count toward the 90 days") -- but the safe default is always "now at deploy".
+         * clock starting from this cutoff. When the value is empty (the default), only accounts
+         * that become NOPAYMENTMETHOD after the first run of this service are escalated. The time
+         * of the first run is stored, so that restarts do not move it. Including older accounts
+         * takes an explicit Instant here.
          */
         @DefaultValue("")
         String firstRunCutoff();
@@ -135,19 +136,13 @@ public class StripeOverdueEscalationService extends ManagedService {
     private com.smotana.clearflask.billing.Billing billing;
     @Inject
     private StripeBilling stripeBilling;
+    @Inject
+    private ServiceSecretStore serviceStateStore;
 
     private ListeningScheduledExecutorService executor;
-    /**
-     * The effective firstRunCutoff. Set once at serviceStart from
-     * config.firstRunCutoff(), or to {@code Instant.now()} when the config is empty so
-     * a fresh deploy gives every aged-NOPAYMENTMETHOD account a 90-day grace from
-     * deploy day rather than nuking them all in the first daily run.
-     */
-    private Instant effectiveFirstRunCutoff;
 
     @Override
     protected void serviceStart() throws Exception {
-        effectiveFirstRunCutoff = parseConfigCutoff().orElseGet(Instant::now);
         if (!config.enabled()) {
             log.info("StripeOverdueEscalationService disabled by config");
             return;
@@ -157,7 +152,7 @@ public class StripeOverdueEscalationService extends ManagedService {
         Duration nextRuntime = WeeklyDigestService.getNextRuntime(
                 ZonedDateTime.now(ZoneId.of(configApp.zoneId())), config.sendAtTime(), config.jitterSeconds());
         log.info("StripeOverdueEscalationService next runtime {} (overdueDays={}, cancelEnabled={}, firstRunCutoff={})",
-                nextRuntime, config.overdueDays(), config.cancelEnabled(), effectiveFirstRunCutoff);
+                nextRuntime, config.overdueDays(), config.cancelEnabled(), config.firstRunCutoff());
         executor.scheduleAtFixedRate(this::processAllSafely, nextRuntime, Duration.ofDays(1));
     }
 
@@ -182,11 +177,10 @@ public class StripeOverdueEscalationService extends ManagedService {
         if (!config.enabled()) {
             return "disabled";
         }
-        // Effective cutoff is set in serviceStart so the same value is used across all
-        // runs of this JVM. JMX-invoked runs before serviceStart fall back to a fresh
-        // Instant.now() to stay safe.
-        Instant cutoff = effectiveFirstRunCutoff != null ? effectiveFirstRunCutoff
-                : parseConfigCutoff().orElseGet(Instant::now);
+        Optional<Instant> configCutoffOpt = parseConfigCutoff();
+        // If the first run cannot be determined, this run fails rather than escalating anyone
+        Instant cutoff = configCutoffOpt.orElseGet(() -> Instant.parse(
+                serviceStateStore.putIfAbsent(FIRST_RUN_NAME, Instant.now().toString())));
         long scanned = 0;
         long eligible = 0;
         long escalated = 0;
@@ -203,7 +197,7 @@ public class StripeOverdueEscalationService extends ManagedService {
             for (Account account : page.getAccounts()) {
                 scanned++;
                 try {
-                    Result r = processAccount(account, cutoff);
+                    Result r = processAccount(account, cutoff, configCutoffOpt.isPresent());
                     if (r == Result.ELIGIBLE_DRYRUN) eligible++;
                     if (r == Result.ESCALATED) escalated++;
                 } catch (Exception ex) {
@@ -220,7 +214,7 @@ public class StripeOverdueEscalationService extends ManagedService {
 
     private enum Result { SKIPPED, ELIGIBLE_DRYRUN, ESCALATED }
 
-    private Result processAccount(Account a, Instant cutoff) {
+    private Result processAccount(Account a, Instant cutoff, boolean includeLapsedBeforeCutoff) {
         if (Strings.isNullOrEmpty(a.getStripeCustomerId())) {
             return Result.SKIPPED; // KB-routed or grandfathered
         }
@@ -232,7 +226,10 @@ public class StripeOverdueEscalationService extends ManagedService {
             log.warn("StripeOverdueEscalation: account {} has no statusChangedAt or created; skipping", a.getAccountId());
             return Result.SKIPPED;
         }
-        if (cutoff != null && since.isBefore(cutoff)) {
+        if (since.isBefore(cutoff)) {
+            if (!includeLapsedBeforeCutoff) {
+                return Result.SKIPPED;
+            }
             since = cutoff;
         }
         Instant cutoffForOverdue = Instant.now().minus(config.overdueDays(), ChronoUnit.DAYS);
@@ -277,7 +274,8 @@ public class StripeOverdueEscalationService extends ManagedService {
             return Result.ELIGIBLE_DRYRUN;
         }
 
-        // (1) mark + (2) cancel via StripeBilling helper. Best-effort.
+        // (1) mark + (2) cancel via StripeBilling helper. If this throws, the account keeps its status and
+        // statusChangedAt, so the next run tries again.
         stripeBilling.cancelForOverdue(a);
         // (3) flip local status; conditional updateStatus on DDB will set statusChangedAt=now.
         accountStore.updateStatus(a.getAccountId(), SubscriptionStatus.BLOCKED);
@@ -295,7 +293,7 @@ public class StripeOverdueEscalationService extends ManagedService {
         try {
             return Optional.of(Instant.parse(raw));
         } catch (Exception ex) {
-            log.warn("StripeOverdueEscalation: failed to parse firstRunCutoff '{}' (falling back to service-start time)", raw);
+            log.warn("StripeOverdueEscalation: failed to parse firstRunCutoff '{}' (falling back to the time of the first run)", raw);
             return Optional.empty();
         }
     }

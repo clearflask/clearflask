@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.billing;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListeningScheduledExecutorService;
 import com.google.common.util.concurrent.MoreExecutors;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
@@ -12,6 +13,7 @@ import com.google.inject.Singleton;
 import com.google.inject.multibindings.Multibinder;
 import com.kik.config.ice.ConfigSystem;
 import com.kik.config.ice.annotations.DefaultValue;
+import com.smotana.clearflask.api.model.AccountSearchSuperAdmin;
 import com.smotana.clearflask.api.model.SubscriptionStatus;
 import com.smotana.clearflask.core.ManagedService;
 import com.smotana.clearflask.store.AccountStore;
@@ -22,6 +24,8 @@ import com.stripe.param.SubscriptionListParams;
 import lombok.extern.slf4j.Slf4j;
 
 import java.time.Duration;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.Optional;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -33,7 +37,8 @@ import java.util.concurrent.TimeUnit;
  *
  * <p>Webhooks are the primary status push; live reads on the billing page are the secondary
  * check. This job is the third layer — runs once a day, lists active Stripe subscriptions,
- * and updates DynamoDB if it disagrees with Stripe.
+ * and updates DynamoDB if it disagrees with Stripe. Also creates the subscription of recent signups for
+ * which that failed.
  */
 @Slf4j
 @Singleton
@@ -66,6 +71,12 @@ public class StripeSyncService extends ManagedService {
     private Billing billing;
     @Inject
     private StripeBilling stripeBilling;
+    @Inject
+    private StripeBilling.Config stripeConfig;
+    @Inject
+    private BillingRouter.Config routerConfig;
+    @Inject
+    private AccountStore accountStore;
 
     private ListeningScheduledExecutorService executor;
 
@@ -91,10 +102,49 @@ public class StripeSyncService extends ManagedService {
 
     private void reconcileSafely() {
         try {
+            retrySignups();
+        } catch (Exception ex) {
+            log.warn("StripeSyncService retry of signups failed", ex);
+        }
+        try {
             reconcile();
         } catch (Exception ex) {
             log.warn("StripeSyncService run failed", ex);
         }
+    }
+
+    @Extern
+    public synchronized long retrySignups() {
+        if (!routerConfig.useStripeForNewSignups()) {
+            return 0;
+        }
+        long created = 0;
+        Optional<String> cursorOpt = Optional.empty();
+        do {
+            AccountStore.SearchAccountsResponse page = accountStore.searchAccounts(
+                    AccountSearchSuperAdmin.builder()
+                            .filterStatus(ImmutableList.of(SubscriptionStatus.ACTIVETRIAL))
+                            .filterCreatedStart(Instant.now().minus(stripeConfig.defaultTrialDays(), ChronoUnit.DAYS))
+                            .build(),
+                    true,
+                    cursorOpt,
+                    Optional.empty());
+            cursorOpt = page.getCursorOpt();
+            for (AccountStore.Account account : page.getAccounts()) {
+                try {
+                    if (stripeBilling.retrySignup(account)) {
+                        created++;
+                    }
+                } catch (Exception ex) {
+                    log.warn("StripeSyncService: failed to create subscription for account {}, will retry next run",
+                            account.getAccountId(), ex);
+                }
+            }
+        } while (cursorOpt.isPresent());
+        if (created > 0) {
+            log.info("StripeSyncService: created missing subscriptions of {} signups", created);
+        }
+        return created;
     }
 
     @Extern

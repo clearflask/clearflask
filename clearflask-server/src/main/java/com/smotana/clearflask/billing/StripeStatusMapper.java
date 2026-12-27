@@ -83,8 +83,7 @@ public final class StripeStatusMapper {
                 // Migrated-from-KillBill subs use trial_end as a deferred-billing mechanism
                 // (the customer has already pre-paid via KB through that date). They are NOT
                 // in a trial -- surface as ACTIVE so the UI doesn't claim trial state.
-                if (stripeSub.getMetadata() != null
-                        && "true".equals(stripeSub.getMetadata().get(StripeBilling.META_MIGRATED_FROM_KILLBILL))) {
+                if (StripeBilling.isMigratedFromKillBill(stripeSub)) {
                     if (willCancel) {
                         return isLimited.getAsBoolean() ? LIMITED : ACTIVENORENEWAL;
                     }
