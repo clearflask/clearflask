@@ -21,9 +21,12 @@ import javax.imageio.stream.ImageInputStream;
 import javax.imageio.stream.ImageOutputStream;
 import javax.ws.rs.core.Response;
 import java.awt.*;
+import java.awt.geom.AffineTransform;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.time.Duration;
 import java.util.Iterator;
 import java.util.Optional;
@@ -107,6 +110,10 @@ public class ImageNormalizationImpl implements ImageNormalization {
 
     private static final String COMMENT_INDEX = "comment";
     private static final int BITS_PER_PIXEL_BASELINE = 32;
+    private static final int ORIENTATION_NORMAL = 1;
+    private static final int EXIF_TAG_ORIENTATION = 0x0112;
+    /** "Exif" */
+    private static final int EXIF_HEADER = 0x45786966;
 
     @Inject
     private Config config;
@@ -177,7 +184,8 @@ public class ImageNormalizationImpl implements ImageNormalization {
                             + (config.maxAnimatedGifBytes() / 1024 / 1024) + "MB");
                 }
             }
-            return decodeInTurn(projectId, imageReader, scans > 1 && pixels * scans > config.slowJpegScannedPixels(), maxWidth, maxHeight);
+            return decodeInTurn(projectId, imageReader, scans > 1 && pixels * scans > config.slowJpegScannedPixels(), maxWidth, maxHeight,
+                    "jpeg".equals(format) ? getJpegOrientation(imgBytes) : ORIENTATION_NORMAL);
         } catch (IOException ex) {
             throw new ApiException(Response.Status.UNSUPPORTED_MEDIA_TYPE, "Corrupted image", ex);
         } finally {
@@ -185,7 +193,7 @@ public class ImageNormalizationImpl implements ImageNormalization {
         }
     }
 
-    private Image decodeInTurn(String projectId, ImageReader imageReader, boolean isSlow, double maxWidth, double maxHeight) throws IOException {
+    private Image decodeInTurn(String projectId, ImageReader imageReader, boolean isSlow, double maxWidth, double maxHeight, int orientation) throws IOException {
         if (!addPending(projectId, isSlow)) {
             throw tooManyImages();
         }
@@ -194,7 +202,7 @@ public class ImageNormalizationImpl implements ImageNormalization {
              KeyedConcurrencyLimiter.Permit slowDecodePermit = isSlow ? acquire(slowDecodeSemaphore) : () -> {
              };
              KeyedConcurrencyLimiter.Permit decodePermit = acquire(decodeSemaphore)) {
-            return writeJpeg(imageReader.read(0), maxWidth, maxHeight);
+            return writeJpeg(imageReader.read(0), maxWidth, maxHeight, orientation);
         } finally {
             removePending(projectId, isSlow);
         }
@@ -344,15 +352,19 @@ public class ImageNormalizationImpl implements ImageNormalization {
     }
 
     private Image writeJpeg(BufferedImage image) {
-        return writeJpeg(image, config.maxWidth(), config.maxHeight());
+        return writeJpeg(image, config.maxWidth(), config.maxHeight(), ORIENTATION_NORMAL);
     }
 
-    private Image writeJpeg(BufferedImage image, double maxWidth, double maxHeight) {
+    private Image writeJpeg(BufferedImage image, double maxWidth, double maxHeight, int orientation) {
         if (image == null) {
             throw new ApiException(Response.Status.UNSUPPORTED_MEDIA_TYPE, "No image");
         }
 
-        BufferedImage convertedImage = resizeImg(image, maxWidth, maxHeight);
+        boolean isSideways = orientation >= 5;
+        BufferedImage convertedImage = orientImg(resizeImg(
+                image,
+                isSideways ? maxHeight : maxWidth,
+                isSideways ? maxWidth : maxHeight), orientation);
 
         JPEGImageWriteParam jpegParams = new JPEGImageWriteParam(null);
         jpegParams.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
@@ -392,6 +404,76 @@ public class ImageNormalizationImpl implements ImageNormalization {
                 null);
 
         return convertedImage;
+    }
+
+    /**
+     * Cameras store photos the way the sensor was held and note how to display them in metadata, which is not kept.
+     */
+    private static BufferedImage orientImg(BufferedImage image, int orientation) {
+        int width = image.getWidth();
+        int height = image.getHeight();
+        AffineTransform transform;
+        switch (orientation) {
+            case 2:
+                transform = new AffineTransform(-1, 0, 0, 1, width, 0);
+                break;
+            case 3:
+                transform = new AffineTransform(-1, 0, 0, -1, width, height);
+                break;
+            case 4:
+                transform = new AffineTransform(1, 0, 0, -1, 0, height);
+                break;
+            case 5:
+                transform = new AffineTransform(0, 1, 1, 0, 0, 0);
+                break;
+            case 6:
+                transform = new AffineTransform(0, 1, -1, 0, height, 0);
+                break;
+            case 7:
+                transform = new AffineTransform(0, -1, -1, 0, height, width);
+                break;
+            case 8:
+                transform = new AffineTransform(0, -1, 1, 0, 0, width);
+                break;
+            default:
+                return image;
+        }
+        BufferedImage orientedImage = new BufferedImage(
+                orientation >= 5 ? height : width,
+                orientation >= 5 ? width : height,
+                BufferedImage.TYPE_INT_RGB);
+        orientedImage.createGraphics().drawImage(image, transform, null);
+        return orientedImage;
+    }
+
+    /** Reads the orientation tag from the EXIF header, or returns {@link #ORIENTATION_NORMAL} if there is none. */
+    private static int getJpegOrientation(byte[] imgBytes) {
+        ByteBuffer img = ByteBuffer.wrap(imgBytes);
+        try {
+            // Metadata is in segments between the start of the file and the image
+            int i = 2;
+            while ((img.get(i) & 0xFF) == 0xFF && (img.get(i + 1) & 0xFF) >= 0xE0) {
+                int length = img.getShort(i + 2) & 0xFFFF;
+                if ((img.get(i + 1) & 0xFF) == 0xE1 && img.getInt(i + 4) == EXIF_HEADER) {
+                    ByteBuffer tiff = ByteBuffer.wrap(imgBytes, i + 10, length - 8).slice();
+                    tiff.order(tiff.get(0) == 'I' ? ByteOrder.LITTLE_ENDIAN : ByteOrder.BIG_ENDIAN);
+                    int directory = tiff.getInt(4);
+                    int entries = tiff.getShort(directory) & 0xFFFF;
+                    for (int entry = 0; entry < entries; entry++) {
+                        int offset = directory + 2 + entry * 12;
+                        if (tiff.getShort(offset) == EXIF_TAG_ORIENTATION) {
+                            int orientation = tiff.getShort(offset + 8);
+                            return orientation >= 1 && orientation <= 8 ? orientation : ORIENTATION_NORMAL;
+                        }
+                    }
+                    break;
+                }
+                i += 2 + length;
+            }
+        } catch (IndexOutOfBoundsException ex) {
+            log.trace("Ignoring malformed EXIF header", ex);
+        }
+        return ORIENTATION_NORMAL;
     }
 
     Dimension getScaledDimension(double imageWidth, double imageHeight, double boundaryWidth, double boundaryHeight) {
