@@ -4289,6 +4289,13 @@ export const ProjectSettingsJira = (props: {
                   <Loading />
                 </p>
               </Collapse>
+              <Collapse in={!!jira && !projects && !isLoadingProjects}>
+                <p>
+                  <Message
+                    message="If synchronization is not working, authorize ClearFlask again to restore access to your linked project"
+                    severity="info" />
+                </p>
+              </Collapse>
               <Collapse in={!projects && !hasUnsavedChanges && !isLoadingProjects}>
                 <p>
                   <Button
@@ -4297,7 +4304,7 @@ export const ProjectSettingsJira = (props: {
                     color="primary"
                     disabled={hasUnsavedChanges}
                     onClick={() => detectEnv() === Environment.DEVELOPMENT_FRONTEND ? getProjects('my-code') : oauthFlow.openForJira()}
-                  >Install</Button>
+                  >{jira ? 'Authorize again' : 'Install'}</Button>
                 </p>
               </Collapse>
               {!!projects && (projects.length ? (
