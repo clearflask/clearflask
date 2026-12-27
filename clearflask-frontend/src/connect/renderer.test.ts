@@ -13,7 +13,7 @@ const mockPileUp = ({ awaitPromises }) => { awaitPromises.push(new Promise(() =>
 let mockRenderIndexSsr: (props: any) => string = mockPileUp;
 jest.mock('../index-ssr', () => ({ renderIndexSsr: props => mockRenderIndexSsr(props) }));
 
-const RAW_HTML = '<html><head><title>x</title><script defer="defer" src="https://clearflask.com/main.js"></script></head><body></body></html>';
+const RAW_HTML = '<html lang="en"><head><title>x</title><script defer="defer" src="https://clearflask.com/main.js"></script></head><body></body></html>';
 const previousEnv = process.env.ENV;
 let publicPath: string;
 
@@ -75,6 +75,33 @@ test.each<[string, () => string]>([
     });
     expect(added.length).toBeGreaterThan(0);
     expect(claimed.size).toBe(added.length);
+  } finally {
+    mockRenderIndexSsr = mockPileUp;
+  }
+});
+
+test('page is served in the language of the visitor', async () => {
+  jest.useRealTimers();
+  mockRenderIndexSsr = () => '';
+  try {
+    process.env.ENV = 'selfhost';
+    Object.assign(require('./config').default, { publicPath, parentDomain: 'example.com', githubAppName: 'my-app' });
+    const { getLangIsUserSelected } = require('../i18n');
+    const request = async (isLangUserSelected?: boolean) => {
+      const i18n = { language: 'ar', services: { resourceStore: { data: {} } } };
+      const req = { app: { settings: {} }, protocol: 'http', headers: { host: 'example.com' }, socket: { remoteAddress: '127.0.0.1' }, path: '/', url: '/', i18n, isLangUserSelected };
+      const html = await new Promise<string>((resolve, reject) => {
+        const res: any = { locals: {}, header: jest.fn(), status: jest.fn(), writeHead: jest.fn(), end: resolve };
+        require('./renderer').default()(req, res, reject);
+      });
+      return { html, isSelected: getLangIsUserSelected(i18n) };
+    };
+    const selected = await request(true);
+    expect(selected.html).toContain('<html lang="ar">');
+    expect(selected.html).toContain('"githubAppName":"my-app"');
+    expect(selected.isSelected).toBe(true);
+    // The selection of one visitor does not affect the next one
+    expect((await request()).isSelected).toBe(false);
   } finally {
     mockRenderIndexSsr = mockPileUp;
   }

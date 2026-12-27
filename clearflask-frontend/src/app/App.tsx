@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2019-2022 Matus Faro <matus@smotana.com>
 // SPDX-License-Identifier: Apache-2.0
 import { History, Location } from 'history';
-import { Component } from 'react';
+import React, { Component } from 'react';
+import { useTranslation } from 'react-i18next';
 import { Provider } from 'react-redux';
 import { match } from 'react-router';
 import { Route } from 'react-router-dom';
@@ -56,6 +57,11 @@ interface Props {
   history: History;
   location: Location;
 }
+const AppRoot = (props: React.HTMLAttributes<HTMLDivElement>) => {
+  const { i18n } = useTranslation();
+  return <div dir={i18n.dir()} {...props} />;
+};
+
 class App extends Component<Props> {
   readonly uniqId = randomUuid();
   readonly server: Server;
@@ -179,7 +185,8 @@ class App extends Component<Props> {
     return (
       <Provider store={this.server.getStore()}>
         {!this.props.isInsideContainer && (<SetAppFavicon />)}
-        <ProjectForcedLanguageDetection />
+        {/* An embedded preview shares the language with the dashboard */}
+        {!this.props.isInsideContainer && (<ProjectForcedLanguageDetection />)}
         <SentryIdentifyUser />
         <IframeBroadcastPathname />
         <AppThemeProvider
@@ -199,7 +206,7 @@ class App extends Component<Props> {
           <PushNotificationListener server={this.server} />
           <ServerErrorNotifier />
           <CaptchaChallenger />
-          <div
+          <AppRoot
             key={appRootId}
             id={appRootId}
             style={{
@@ -284,7 +291,7 @@ class App extends Component<Props> {
                 )} />
               </AnimatedPageSwitch>
             </PrivateProjectLogin>
-          </div>
+          </AppRoot>
         </AppThemeProvider>
       </Provider>
     );

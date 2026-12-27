@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import CountryLocaleMap from 'country-locale-map';
 import i18nMiddleware from 'i18next-http-middleware';
-import { defaultLanguage, getI18n as getI18nGeneric, LANGUAGE_SELECTION_COOKIE_NAME, setLangIsUserSelected, supportedLanguages, supportedLanguagesSet } from './i18n';
+import { defaultLanguage, getI18n as getI18nGeneric, LANGUAGE_SELECTION_COOKIE_NAME, supportedLanguages, supportedLanguagesSet } from './i18n';
 
 const contributeOnlyCodes = new Set(supportedLanguages.filter(l => l.isContribute).map(l => l.code));
 
@@ -20,7 +20,7 @@ export const getI18n = () => {
       // crwdns###:0crwdne###:0 markers). The CSR layer also clears it.
       if (cookieLanguage && contributeOnlyCodes.has(cookieLanguage)) cookieLanguage = undefined;
       if (cookieLanguage && supportedLanguagesSet.has(cookieLanguage)) {
-        setLangIsUserSelected();
+        req['isLangUserSelected'] = true;
         return cookieLanguage;
       }
 
