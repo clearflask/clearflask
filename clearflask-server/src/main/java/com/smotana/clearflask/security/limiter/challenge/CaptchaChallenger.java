@@ -149,7 +149,7 @@ public class CaptchaChallenger implements Challenger {
         try {
             solution = gson.fromJson(solutionStr, CaptchaSolution.class);
         } catch (JsonSyntaxException ex) {
-            log.warn("Challenge solution cannot be parsed, given '{}'", solutionStr);
+            log.info("Challenge solution cannot be parsed, length {}", solutionStr.length());
             return false;
         }
 
@@ -157,7 +157,7 @@ public class CaptchaChallenger implements Challenger {
             return false;
         }
         if (!Version.RECAPTCHA_V2.equals(solution.getVersion())) {
-            log.warn("Captcha version mismatch, expecting {} received {}", Version.RECAPTCHA_V2, solution.getVersion());
+            log.info("Captcha version mismatch, expecting {} received {}", Version.RECAPTCHA_V2, solution.getVersion());
             return false;
         }
 

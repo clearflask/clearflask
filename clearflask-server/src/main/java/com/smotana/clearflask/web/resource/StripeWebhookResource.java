@@ -100,7 +100,7 @@ public class StripeWebhookResource {
         String signature = req.getHeader("Stripe-Signature");
         if (signature == null) {
             if (LogUtil.rateLimitAllowLog("stripe-webhook-no-signature")) {
-                log.warn("Stripe webhook missing Stripe-Signature header");
+                log.info("Stripe webhook missing Stripe-Signature header");
             }
             return Response.status(Response.Status.BAD_REQUEST).build();
         }
