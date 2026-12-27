@@ -111,6 +111,8 @@ public class AuthenticationFilter implements ContainerRequestFilter {
                 if (account.isPresent() && !adminEmailVerification.requiresVerification(account.get())) {
                     adminEmailVerification.onAdmitted(account.get());
                 } else if (account.isPresent()
+                        // Otherwise a super admin logged in as this account could not even switch back
+                        && securityContext.getUserPrincipal().getAuthenticatedSuperAccountIdOpt().isEmpty()
                         && !allowsUnverifiedAccount(requestContext.getMethod(), requestContext.getUriInfo().getPath())) {
                     requestContext.abortWith(javax.ws.rs.core.Response.status(403)
                             .type(javax.ws.rs.core.MediaType.APPLICATION_JSON)
@@ -133,7 +135,9 @@ public class AuthenticationFilter implements ContainerRequestFilter {
         if (!"POST".equals(method)) return false;
         return java.util.Set.of("v1/admin/account/bind", "v1/admin/account/login", "v1/admin/account/logout",
                 "v1/admin/account/forgot", "v1/admin/account/password-reset",
-                "v1/admin/account/email/verification", "v1/admin/account/email/verification/resend").contains(normalized);
+                "v1/admin/account/email/verification", "v1/admin/account/email/verification/resend",
+                // Public, and where those that cannot verify are told to go
+                "v1/support/message").contains(normalized);
     }
 
     /**
@@ -247,7 +251,8 @@ public class AuthenticationFilter implements ContainerRequestFilter {
      */
     private boolean isValidSessionId(String sessionId) {
         if (sessionId == null || !SESSION_ID_PATTERN.matcher(sessionId).matches()) {
-            log.warn("Invalid session ID format received: {}",
+            // Anyone can send these, warnings would crowd out others in alert emails
+            log.debug("Invalid session ID format received: {}",
                     sessionId == null ? "null" : sessionId.substring(0, Math.min(10, sessionId.length())) + "...");
             return false;
         }
@@ -314,7 +319,7 @@ public class AuthenticationFilter implements ContainerRequestFilter {
 
         String sessionId = cookie.getValue();
         if (sessionId == null || !USER_SESSION_ID_PATTERN.matcher(sessionId).matches()) {
-            log.warn("Invalid user session ID format received: {}",
+            log.debug("Invalid user session ID format received: {}",
                     sessionId == null ? "null" : sessionId.substring(0, Math.min(10, sessionId.length())) + "...");
             return Optional.empty();
         }
@@ -460,6 +465,10 @@ public class AuthenticationFilter implements ContainerRequestFilter {
                         .getUsers()
                         .getOnboarding()
                         .getVisibility())) {
+                    return true;
+                }
+                // Notably by API key, there is no portal user then
+                if (projectOpt.isPresent() && authenticatedAccountIdOpt.filter(projectOpt.get()::isAdmin).isPresent()) {
                     return true;
                 }
                 return authenticatedUserSessionOpt.isPresent()
