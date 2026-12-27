@@ -9,6 +9,7 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.smotana.clearflask.api.model.*;
 import com.smotana.clearflask.store.VoteStore.VoteValue;
 import com.smotana.clearflask.util.IdUtil;
+import com.smotana.clearflask.util.QuillDeltaUtil;
 import com.smotana.clearflask.web.security.Sanitizer;
 import io.dataspray.singletable.DynamoTable;
 import lombok.*;
@@ -154,7 +155,6 @@ public interface CommentStore {
          * <p>
          * If null, comment is deleted.
          */
-        @Getter(AccessLevel.PRIVATE)
         String content;
 
         @NonNull
@@ -165,6 +165,10 @@ public interface CommentStore {
 
         public boolean isDeleted() {
             return getContent() == null;
+        }
+
+        private String getContent() {
+            return QuillDeltaUtil.toHtml(content);
         }
 
         public String getAuthorName() {
