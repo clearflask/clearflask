@@ -41,6 +41,13 @@ public class Application extends ResourceConfig {
         @DefaultValue("clearflask.com")
         String domain();
 
+        /**
+         * Set to http for an installation that is not reachable over HTTPS. Used for links in emails and notifications,
+         * and for addresses given to integrations.
+         */
+        @DefaultValue("https")
+        String publicUrlScheme();
+
         @DefaultValue("false")
         boolean startupWaitUntilDeps();
 
@@ -112,6 +119,11 @@ public class Application extends ResourceConfig {
         GuiceBridge.getGuiceBridge().initializeGuiceBridge(serviceLocator);
         serviceLocator.getService(GuiceIntoHK2Bridge.class)
                 .bridgeGuiceInjector(injector);
+    }
+
+    /** Including the separator, e.g. https:// */
+    public static String getUrlScheme(Config config) {
+        return "http".equalsIgnoreCase(config.publicUrlScheme()) ? "http://" : "https://";
     }
 
     public static Module module() {

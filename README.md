@@ -341,6 +341,7 @@ precedence over values in the file. This is useful on platforms without persiste
 | `CLEARFLASK_SUPER_ADMIN_EMAIL` | Email address allowed to sign up as super-admin |
 | `CLEARFLASK_SIGNUP_ENABLED` | `true`/`false`: allow further signups |
 | `CLEARFLASK_AUTH_COOKIE_SECURE` | `true` when serving over HTTPS |
+| `CLEARFLASK_PUBLIC_URL_SCHEME` | `http` if your install is not reachable over HTTPS, so that links in emails open (default `https`) |
 | `CLEARFLASK_TRUSTED_PROXY_COUNT` | Number of proxies in front of the server that append to `X-Forwarded-For` (default `1`, i.e. Connect only). Set to `2` if a load balancer sits in front of Connect; rate limiting keys on the client IP taken from this position. With a load balancer or CDN, set it on the `clearflask-connect` container too |
 | `CLEARFLASK_CONNECT_TOKEN` | Shared secret between Connect and Server; set the same value on both containers |
 | `CLEARFLASK_TELEMETRY_ENABLED` | `false` to disable telemetry |
@@ -384,7 +385,7 @@ Account settings show verification status and provide send/resend controls. Link
 
 Every project invitation requires verified email ownership, in all three modes and for existing accounts. Entering the invited address at signup does not grant project access. Case variants cannot register a second new admin identity; pre-existing conflicting identities require administrator resolution and are never merged automatically.
 
-Email links use the configured application domain. For a different trusted application origin (such as local testing), set `com.smotana.clearflask.web.security.AdminEmailVerification$Config.origin=http://localhost:9080`. Use the public HTTPS origin in production.
+Email links use the configured application domain and `com.smotana.clearflask.web.Application$Config.publicUrlScheme`. For a different trusted application origin (such as local testing), set `com.smotana.clearflask.web.security.AdminEmailVerification$Config.origin=http://localhost:9080`. Use the public HTTPS origin in production.
 
 ##### Email using SMTP
 
@@ -502,6 +503,8 @@ Although discouraged, you can run ClearFlask over HTTP only. Ensure these settin
 - `connect.config.json:disableAutoFetchCertificate`: `true`
 - `connect.config.json:forceRedirectHttpToHttps`: `false`
 - `config-selfhost.cfg:com.smotana.clearflask.web.security.AuthCookieImpl$Config.authCookieSecure`: `false`
+- `config-selfhost.cfg:com.smotana.clearflask.web.Application$Config.publicUrlScheme`: `http` (links in emails and
+  addresses given to integrations use `https` otherwise)
 
 #### Webhooks
 

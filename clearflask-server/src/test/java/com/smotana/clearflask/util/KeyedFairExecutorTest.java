@@ -10,6 +10,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
@@ -50,6 +51,32 @@ public class KeyedFairExecutorTest {
             Thread.sleep(10);
         }
         again.await();
+    }
+
+    @Test(timeout = 10_000L)
+    public void shutdownRunsAcceptedTasks() throws Exception {
+        CountDownLatch done = new CountDownLatch(4);
+        for (int i = 0; i < 4; i++) {
+            assertTrue(executor.submit("busy", () -> {
+                Uninterruptibles.awaitUninterruptibly(release);
+                done.countDown();
+            }));
+        }
+        executor.shutdown();
+        assertFalse(executor.submit("other", done::countDown));
+        assertFalse(executor.awaitTermination(50, TimeUnit.MILLISECONDS));
+        release.countDown();
+        assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+        assertEquals(0, done.getCount());
+        assertEquals(0, executor.shutdownNow());
+    }
+
+    @Test(timeout = 10_000L)
+    public void shutdownNowCountsUnfinishedTasks() {
+        for (int i = 0; i < 4; i++) {
+            executor.submit("busy", () -> Uninterruptibles.awaitUninterruptibly(release));
+        }
+        assertEquals(4, executor.shutdownNow());
     }
 
     @Test(timeout = 10_000L)

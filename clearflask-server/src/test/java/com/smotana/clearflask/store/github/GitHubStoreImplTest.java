@@ -26,6 +26,7 @@ import com.smotana.clearflask.util.ColorUtil;
 import com.smotana.clearflask.util.MarkdownAndQuillUtil;
 import com.smotana.clearflask.util.ModelUtil;
 import com.smotana.clearflask.web.ApiException;
+import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.security.Sanitizer;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.Before;
@@ -91,6 +92,7 @@ public class GitHubStoreImplTest {
         MarkdownAndQuillUtil markdown = mock(MarkdownAndQuillUtil.class);
         when(markdown.markdownToQuill(anyString(), anyString(), anyString(), any())).thenReturn("content");
         inject("config", config);
+        inject("configApp", mock(Application.Config.class));
         inject("gitHubClientProvider", clientProvider);
         inject("ideaStore", ideaStore);
         inject("commentStore", commentStore);

@@ -352,7 +352,7 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
                         outboundUrlGuard,
                         gson,
                         "account",
-                        "https://" + configApp.domain() + "/login",
+                        Application.getUrlScheme(configApp) + configApp.domain() + "/login",
                         tokenUrl,
                         userProfileUrl,
                         guidJsonPath,

@@ -95,7 +95,7 @@ public class OnDigest {
                     "__SECTIONS__", sectionsText.toString())));
         }
 
-        String unsubscribeLink = "https://" + configApp.domain() + "/dashboard/settings/account/notifications";
+        String unsubscribeLink = Application.getUrlScheme(configApp) + configApp.domain() + "/dashboard/settings/account/notifications";
         String templateHtml = emailTemplates.render(emailTemplates.getDigestTemplateHtml(), ImmutableMap.of(
                 "__FROM__", digest.getFrom(),
                 "__TO__", digest.getTo(),

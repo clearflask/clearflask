@@ -43,6 +43,7 @@ import com.kik.config.ice.ConfigSystem;
 import com.kik.config.ice.annotations.DefaultValue;
 import com.smotana.clearflask.core.ManagedService;
 import com.smotana.clearflask.core.ServiceInjector.Environment;
+import com.smotana.clearflask.core.email.AmazonSimpleEmailServiceProvider;
 import com.smotana.clearflask.core.push.NotificationServiceImpl;
 import com.smotana.clearflask.util.LogUtil;
 import com.smotana.clearflask.web.Application;
@@ -297,9 +298,15 @@ public class EmailServiceImpl extends ManagedService implements EmailService {
         ThreadPoolExecutor executor = new ThreadPoolExecutor(
                 4, 4, 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(1000),
                 new ThreadFactoryBuilder().setNameFormat("EmailServiceImpl-smtp-%d").setDaemon(true).build(),
-                new ThreadPoolExecutor.CallerRunsPolicy());
+                // Unlike CallerRunsPolicy, also runs once shut down instead of dropping the email
+                (task, stoppedOrFull) -> task.run());
         executor.allowCoreThreadTimeOut(true);
         return executor;
+    }
+
+    @Override
+    protected ImmutableSet<Class> serviceDependencies() {
+        return ImmutableSet.of(AmazonSimpleEmailServiceProvider.class);
     }
 
     @Override

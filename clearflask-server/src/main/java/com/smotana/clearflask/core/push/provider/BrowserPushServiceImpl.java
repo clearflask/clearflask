@@ -3,6 +3,7 @@
 package com.smotana.clearflask.core.push.provider;
 
 import com.google.common.base.Strings;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.gson.Gson;
 import com.google.gson.JsonSyntaxException;
 import com.google.inject.AbstractModule;
@@ -23,6 +24,7 @@ import lombok.NonNull;
 import lombok.Value;
 import lombok.extern.slf4j.Slf4j;
 import nl.martijndwars.webpush.*;
+import org.apache.commons.lang.StringUtils;
 import org.apache.http.Header;
 import org.apache.http.HttpResponse;
 import org.apache.http.client.methods.CloseableHttpResponse;
@@ -89,8 +91,20 @@ public class BrowserPushServiceImpl implements BrowserPushService {
         public static class Options {
             private final String body;
             private final Boolean silent;
+            /** Opened by sw.js when the notification is clicked */
+            private final Data data;
+        }
+
+        @Value
+        @AllArgsConstructor
+        public static class Data {
+            private final String url;
         }
     }
+
+    /** Push services accept about 4KB, a character may take up to 6 bytes as JSON */
+    private static final int TITLE_MAX_LENGTH = 100;
+    private static final int BODY_MAX_LENGTH = 300;
 
     @Inject
     private Config config;
@@ -182,13 +196,7 @@ public class BrowserPushServiceImpl implements BrowserPushService {
                     .userPublicKey(subscription.keys.p256dh)
                     .userAuth(subscription.keys.auth)
                     .urgency(config.urgency())
-                    .payload(gson.toJson(Payload.builder()
-                            .notificationTitle(browserPush.getTitle())
-                            .notificationOptions(Payload.Options.builder()
-                                    .silent(true)
-                                    .body(browserPush.getBody())
-                                    .build())
-                            .build()))
+                    .payload(gson.toJson(payload(browserPush)))
                     .build(), Encoding.AESGCM);
         } catch (GeneralSecurityException | IOException | JoseException ex) {
             throw new RuntimeException("Cannot parse public key for projectId " + browserPush.getProjectId()
@@ -203,6 +211,18 @@ public class BrowserPushServiceImpl implements BrowserPushService {
             throw new RuntimeException("Failed to send browser push for projectId " + browserPush.getProjectId()
                     + " userId " + browserPush.getUserId(), ex);
         }
+    }
+
+    @VisibleForTesting
+    static Payload payload(BrowserPush browserPush) {
+        return Payload.builder()
+                .notificationTitle(StringUtils.abbreviate(browserPush.getTitle(), TITLE_MAX_LENGTH))
+                .notificationOptions(Payload.Options.builder()
+                        .silent(true)
+                        .body(StringUtils.abbreviate(browserPush.getBody(), BODY_MAX_LENGTH))
+                        .data(new Payload.Data(browserPush.getUrl()))
+                        .build())
+                .build();
     }
 
     private void handleResponse(BrowserPush browserPush, Subscription subscription, HttpResponse response) {

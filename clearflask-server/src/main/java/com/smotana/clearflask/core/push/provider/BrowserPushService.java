@@ -33,7 +33,7 @@ public interface BrowserPushService {
         @NonNull
         private final String userId;
         @NonNull
-        @ToString.Exclude // Contains a login token
+        // Must not sign in, the subscription may outlive the session of the browser it was created in
         private final String url;
     }
 }

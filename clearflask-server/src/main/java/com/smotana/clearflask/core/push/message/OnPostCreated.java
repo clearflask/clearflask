@@ -40,17 +40,17 @@ public class OnPostCreated {
         String projectName = emailTemplates.nameForEmail(projectUtil.getProjectName(configAdmin));
         String subject = "[" + projectName + "] " + StringUtils.abbreviate(emailTemplates.sanitize(notifySubscribers.getTitle()), (int) Sanitizer.NOTIFY_TITLE_MAX_LENGTH);
         // Integrations pass on text of any length
-        String content = StringUtils.abbreviate(emailTemplates.sanitize(notifySubscribers.getBody()), (int) Sanitizer.NOTIFY_BODY_MAX_LENGTH);
+        String content = StringUtils.abbreviate(emailTemplates.sanitizeMultiline(notifySubscribers.getBody()), (int) Sanitizer.NOTIFY_BODY_MAX_LENGTH);
         String origin = "Update from " + projectName + ", sent through ClearFlask because you subscribed.";
 
         link += "?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
-        String unsubscribeLink = "https://" + ProjectStore.Project.getHostname(configAdmin, configApp) + "/account?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
+        String unsubscribeLink = Application.getUrlScheme(configApp) + ProjectStore.Project.getHostname(configAdmin, configApp) + "/account?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
         ImmutableMap<String, String> linkValues = ImmutableMap.of(
                 "__BUTTON_TEXT__", "VIEW",
                 "__BUTTON_URL__", link,
                 "__UNSUBSCRIBE_URL__", unsubscribeLink);
         String templateHtml = emailTemplates.render(emailTemplates.getNotificationTemplateHtml(), ImmutableMap.<String, String>builder()
-                .put("__CONTENT__", emailTemplates.escapeHtml(content) + "<br><br>" + emailTemplates.escapeHtml(origin))
+                .put("__CONTENT__", emailTemplates.escapeHtml(content).replace("\n", "<br>") + "<br><br>" + emailTemplates.escapeHtml(origin))
                 .putAll(linkValues)
                 .build());
         String templateText = emailTemplates.render(emailTemplates.getNotificationTemplateText(), ImmutableMap.<String, String>builder()
@@ -69,11 +69,11 @@ public class OnPostCreated {
         );
     }
 
-    public BrowserPush browserPush(NotifySubscribers notifySubscribers, ConfigAdmin configAdmin, UserModel user, String link, String authToken) {
+    public BrowserPush browserPush(NotifySubscribers notifySubscribers, ConfigAdmin configAdmin, UserModel user, String link) {
         checkArgument(!Strings.isNullOrEmpty(user.getBrowserPushToken()));
 
         String subject = emailTemplates.sanitize(notifySubscribers.getTitle());
-        String content = emailTemplates.sanitize(notifySubscribers.getBody());
+        String content = emailTemplates.sanitizeMultiline(notifySubscribers.getBody());
 
         return new BrowserPush(
                 user.getBrowserPushToken(),
@@ -81,7 +81,7 @@ public class OnPostCreated {
                 content,
                 configAdmin.getProjectId(),
                 user.getUserId(),
-                link + "?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken
+                link
         );
     }
 

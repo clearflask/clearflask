@@ -216,7 +216,7 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
         log.info("Attempting to exchange Jira OAuth code for account {}", accountId);
 
         try {
-            String redirectUri = "https://" + configApp.domain() + "/dashboard/settings/project/jira";
+            String redirectUri = Application.getUrlScheme(configApp) + configApp.domain() + "/dashboard/settings/project/jira";
             OAuthTokens tokens = jiraClientProvider.exchangeAuthorizationCode(code, redirectUri);
 
             log.info("Successfully exchanged Jira OAuth code for account {}: hasRefreshToken={}",
@@ -701,7 +701,7 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
      */
     private Optional<JiraWebhook> registerRemoteWebhook(String projectId, String cloudId, String jiraProjectKey, String accountId) throws IOException {
         RegisterWebhookRequest request = RegisterWebhookRequest.builder()
-                .url("https://" + configApp.domain() + "/api/v1/webhook/jira/project/"
+                .url(Application.getUrlScheme(configApp) + configApp.domain() + "/api/v1/webhook/jira/project/"
                         + projectId + "/cloud/" + cloudId
                         + "?token=" + JiraResource.webhookToken(configJiraResource.webhookSecret(), projectId, cloudId))
                 .events(ImmutableList.of(

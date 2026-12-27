@@ -30,6 +30,7 @@ import com.smotana.clearflask.core.push.message.OnStatusOrResponseChange.Subscri
 import com.smotana.clearflask.core.push.provider.BrowserPushService;
 import com.smotana.clearflask.core.push.provider.BrowserPushService.BrowserPush;
 import com.smotana.clearflask.core.push.provider.EmailService;
+import com.smotana.clearflask.core.push.provider.EmailServiceImpl;
 import com.smotana.clearflask.store.AccountStore.Account;
 import com.smotana.clearflask.store.CommentStore.CommentModel;
 import com.smotana.clearflask.store.IdeaStore;
@@ -45,6 +46,8 @@ import com.smotana.clearflask.store.UserStore.UserModel;
 import com.smotana.clearflask.store.VoteStore;
 import com.smotana.clearflask.store.VoteStore.ListResponse;
 import com.smotana.clearflask.store.VoteStore.TransactionModel;
+import com.smotana.clearflask.store.dynamo.DefaultDynamoDbProvider;
+import com.smotana.clearflask.store.dynamo.EmbeddedDynamoDbProvider;
 import com.smotana.clearflask.util.KeyedFairExecutor;
 import com.smotana.clearflask.util.LogUtil;
 import com.smotana.clearflask.web.Application;
@@ -65,6 +68,7 @@ import java.util.Set;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -134,6 +138,10 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
         /** Browser pushes that have not started by then are skipped */
         @DefaultValue("PT10M")
         Duration browserPushMaxDuration();
+
+        /** Time to finish notifications in progress when shutting down */
+        @DefaultValue("PT30S")
+        Duration shutdownGracePeriod();
     }
 
     @Inject
@@ -201,6 +209,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
     private KeyedFairExecutor eventExecutor;
     /** Separate from events as endpoints are chosen by the recipients and may be slow on purpose */
     private KeyedFairExecutor browserPushExecutor;
+    private volatile boolean isStopping = false;
 
     @Override
     protected void serviceStart() throws Exception {
@@ -214,13 +223,35 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
     }
 
     @Override
+    protected ImmutableSet<Class> serviceDependencies() {
+        return ImmutableSet.of(
+                DefaultDynamoDbProvider.class,
+                EmbeddedDynamoDbProvider.class,
+                EmailServiceImpl.class);
+    }
+
+    @Override
     protected void serviceStop() throws Exception {
-        eventExecutor.shutdownNow();
-        browserPushExecutor.shutdownNow();
+        // Nothing resumes a notification after a restart, finish what was started
+        long deadline = System.nanoTime() + config.shutdownGracePeriod().toNanos();
+        eventExecutor.shutdown();
+        executor.shutdown();
+        eventExecutor.awaitTermination(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+        executor.awaitTermination(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+        // Events submit browser pushes
+        browserPushExecutor.shutdown();
+        browserPushExecutor.awaitTermination(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+
+        isStopping = true;
+        int events = eventExecutor.shutdownNow();
+        int browserPushes = browserPushExecutor.shutdownNow();
         executor.shutdownNow();
-        eventExecutor.awaitTermination(30, TimeUnit.SECONDS);
-        browserPushExecutor.awaitTermination(30, TimeUnit.SECONDS);
-        executor.awaitTermination(30, TimeUnit.SECONDS);
+        if (events > 0 || browserPushes > 0) {
+            log.warn("Shutting down with unfinished notifications, {} events and {} browser pushes", events, browserPushes);
+        }
+        eventExecutor.awaitTermination(10, TimeUnit.SECONDS);
+        browserPushExecutor.awaitTermination(10, TimeUnit.SECONDS);
+        executor.awaitTermination(10, TimeUnit.SECONDS);
     }
 
     @Override
@@ -259,16 +290,21 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                 changedResponse = Optional.empty();
             }
 
-            String link = "https://" + Project.getHostname(configAdmin, configApp) + "/post/" + idea.getIdeaId();
+            String link = Application.getUrlScheme(configApp) + Project.getHostname(configAdmin, configApp) + "/post/" + idea.getIdeaId();
 
             // Moving a post to a hidden status is not announced to anyone but staff
             Predicate<UserModel> canReceive = getRecipientFilter(idea, !statusChanged);
             Set<String> userSeen = Sets.newHashSet();
+            AtomicInteger skipped = new AtomicInteger();
             BiConsumer<SubscriptionAction, UserModel> sendToUser = (subscriptionAction, subscriber) -> {
                 if (!canReceive.test(subscriber)) {
                     return;
                 }
                 if (!userSeen.add(subscriber.getUserId())) {
+                    return;
+                }
+                if (isStopping) {
+                    skipped.incrementAndGet();
                     return;
                 }
                 Optional<UserModel> recipientOpt = getRecipient(projectStoreProvider.get().getProject(idea.getProjectId(), true), subscriber);
@@ -292,36 +328,36 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                 } catch (Exception ex) {
                     log.warn("Failed to send in-app notification", ex);
                 }
-                Optional<String> authTokenOpt = Optional.empty();
                 try {
                     if (user.isEmailNotify() && !Strings.isNullOrEmpty(user.getEmail())) {
-                        if (!authTokenOpt.isPresent()) {
-                            authTokenOpt = Optional.of(userStore.createToken(user.getProjectId(), user.getUserId(), config.autoLoginExpiry()));
-                        }
+                        String authToken = userStore.createToken(user.getProjectId(), user.getUserId(), config.autoLoginExpiry());
                         emailService.send(onStatusOrResponseChange.email(
                                 user, idea, configAdmin, subscriptionAction,
-                                link, changedStatus, changedResponse, authTokenOpt.get()));
+                                link, changedStatus, changedResponse, authToken));
                     }
                 } catch (Exception ex) {
                     log.warn("Failed to send email notification", ex);
                 }
                 try {
                     if (!Strings.isNullOrEmpty(user.getBrowserPushToken())) {
-                        if (!authTokenOpt.isPresent()) {
-                            authTokenOpt = Optional.of(userStore.createToken(user.getProjectId(), user.getUserId(), config.autoLoginExpiry()));
-                        }
                         sendBrowserPush(onStatusOrResponseChange.browserPush(
                                 user, idea, configAdmin, subscriptionAction,
-                                link, changedStatus, changedResponse, authTokenOpt.get()));
+                                link, changedStatus, changedResponse));
                     }
                 } catch (Exception ex) {
                     log.warn("Failed to send browser push notification", ex);
                 }
             };
             Subscribers subscribers = getSubscribers(idea, senderOpt);
+            // First, as most authors have also voted on their own post
+            subscribers.author.ifPresent(user -> sendToUser.accept(AUTHORED, user));
             subscribers.usersExpressed.forEach(user -> sendToUser.accept(EXPRESSED, user));
             subscribers.usersFunded.forEach(user -> sendToUser.accept(FUNDED, user));
             subscribers.usersVoted.forEach(user -> sendToUser.accept(VOTED, user));
+            if (skipped.get() > 0) {
+                log.warn("Shutting down, {} recipients not notified of change to post, projectId {} ideaId {}",
+                        skipped, idea.getProjectId(), idea.getIdeaId());
+            }
         });
     }
 
@@ -337,7 +373,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                 return;
             }
             UserModel user = recipientOpt.get();
-            String link = "https://" + Project.getHostname(configAdmin, configApp) + "/transaction";
+            String link = Application.getUrlScheme(configApp) + Project.getHostname(configAdmin, configApp) + "/account";
 
             try {
                 notificationStore.notificationCreate(new NotificationModel(
@@ -352,23 +388,17 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             } catch (Exception ex) {
                 log.warn("Failed to send in-app notification", ex);
             }
-            Optional<String> authTokenOpt = Optional.empty();
             try {
                 if (user.isEmailNotify() && !Strings.isNullOrEmpty(user.getEmail())) {
-                    if (!authTokenOpt.isPresent()) {
-                        authTokenOpt = Optional.of(userStore.createToken(user.getProjectId(), user.getUserId(), config.autoLoginExpiry()));
-                    }
-                    emailService.send(onCreditChange.email(configAdmin, user, transaction, link, authTokenOpt.get()));
+                    String authToken = userStore.createToken(user.getProjectId(), user.getUserId(), config.autoLoginExpiry());
+                    emailService.send(onCreditChange.email(configAdmin, user, transaction, link, authToken));
                 }
             } catch (Exception ex) {
                 log.warn("Failed to send email notification", ex);
             }
             try {
                 if (!Strings.isNullOrEmpty(user.getBrowserPushToken())) {
-                    if (!authTokenOpt.isPresent()) {
-                        authTokenOpt = Optional.of(userStore.createToken(user.getProjectId(), user.getUserId(), config.autoLoginExpiry()));
-                    }
-                    sendBrowserPush(onCreditChange.browserPush(configAdmin, user, transaction, link, authTokenOpt.get()));
+                    sendBrowserPush(onCreditChange.browserPush(configAdmin, user, transaction, link));
                 }
             } catch (Exception ex) {
                 log.warn("Failed to send browser push notification", ex);
@@ -394,7 +424,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             return;
         }
         eventExecutor.submit(idea.getProjectId(), () -> {
-            String link = "https://" + Project.getHostname(configAdmin, configApp) + "/post/" + idea.getIdeaId() + "/comment/" + comment.getCommentId();
+            String link = Application.getUrlScheme(configApp) + Project.getHostname(configAdmin, configApp) + "/post/" + idea.getIdeaId() + "/comment/" + comment.getCommentId();
 
             Optional<UserModel> userOpt = userStore.getUser(idea.getProjectId(), userId);
             if (!userOpt.isPresent()) {
@@ -436,23 +466,17 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             } catch (Exception ex) {
                 log.warn("Failed to send in-app notification", ex);
             }
-            Optional<String> authTokenOpt = Optional.empty();
             try {
                 if (user.isEmailNotify() && !Strings.isNullOrEmpty(user.getEmail())) {
-                    if (!authTokenOpt.isPresent()) {
-                        authTokenOpt = Optional.of(userStore.createToken(user.getProjectId(), user.getUserId(), config.autoLoginExpiry()));
-                    }
-                    emailService.send(onCommentReply.email(user, userAuthorType, sender, idea, comment, configAdmin, link, authTokenOpt.get()));
+                    String authToken = userStore.createToken(user.getProjectId(), user.getUserId(), config.autoLoginExpiry());
+                    emailService.send(onCommentReply.email(user, userAuthorType, sender, idea, comment, configAdmin, link, authToken));
                 }
             } catch (Exception ex) {
                 log.warn("Failed to send email notification", ex);
             }
             try {
                 if (!Strings.isNullOrEmpty(user.getBrowserPushToken())) {
-                    if (!authTokenOpt.isPresent()) {
-                        authTokenOpt = Optional.of(userStore.createToken(user.getProjectId(), user.getUserId(), config.autoLoginExpiry()));
-                    }
-                    sendBrowserPush(onCommentReply.browserPush(user, userAuthorType, sender, idea, comment, link, authTokenOpt.get()));
+                    sendBrowserPush(onCommentReply.browserPush(user, userAuthorType, sender, idea, comment, link));
                 }
             } catch (Exception ex) {
                 log.warn("Failed to send browser push notification", ex);
@@ -467,7 +491,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             return;
         }
         submit(() -> {
-            String link = "https://" + Project.getHostname(configAdmin, configApp) + "/account";
+            String link = Application.getUrlScheme(configApp) + Project.getHostname(configAdmin, configApp) + "/account";
             checkState(!Strings.isNullOrEmpty(user.getEmail()));
 
             String authToken = userStore.createEmailToken(user, config.autoLoginExpiry());
@@ -487,7 +511,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             return;
         }
         submit(() -> {
-            String link = "https://" + configApp.domain() + "/dashboard/billing";
+            String link = Application.getUrlScheme(configApp) + configApp.domain() + "/dashboard/billing";
             checkState(!Strings.isNullOrEmpty(account.getEmail()));
 
             try {
@@ -505,7 +529,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             return;
         }
         submit(() -> {
-            String link = "https://" + configApp.domain() + "/dashboard";
+            String link = Application.getUrlScheme(configApp) + configApp.domain() + "/dashboard";
             if (!hasPaymentMethod) {
                 link += "/billing";
             }
@@ -526,7 +550,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             return;
         }
         submit(() -> {
-            String link = hostedInvoiceUrlOpt.orElseGet(() -> "https://" + configApp.domain() + "/dashboard/billing");
+            String link = hostedInvoiceUrlOpt.orElseGet(() -> Application.getUrlScheme(configApp) + configApp.domain() + "/dashboard/billing");
             checkState(!Strings.isNullOrEmpty(accountEmail));
 
             try {
@@ -549,7 +573,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
         }
         submit(() -> {
             String link = confirmUrlOpt.filter(url -> requiresAction)
-                    .orElseGet(() -> "https://" + configApp.domain() + "/dashboard/billing");
+                    .orElseGet(() -> Application.getUrlScheme(configApp) + configApp.domain() + "/dashboard/billing");
             checkState(!Strings.isNullOrEmpty(accountEmail));
 
             try {
@@ -571,7 +595,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             return;
         }
         submit(() -> {
-            String link = "https://" + Project.getHostname(configAdmin, configApp) + "/account";
+            String link = Application.getUrlScheme(configApp) + Project.getHostname(configAdmin, configApp) + "/account";
             checkState(!Strings.isNullOrEmpty(user.getEmail()));
 
             String authToken = userStore.createToken(user.getProjectId(), user.getUserId(), config.autoLoginExpiry());
@@ -591,7 +615,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             return;
         }
         submit(() -> {
-            String link = "https://" + configApp.domain() + "/invitation/" + invitation.getInvitationId();
+            String link = Application.getUrlScheme(configApp) + configApp.domain() + "/invitation/" + invitation.getInvitationId();
             try {
                 emailService.send(onTeammateInvite.email(invitation, link));
             } catch (Exception ex) {
@@ -611,7 +635,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             return;
         }
         submit(() -> {
-            String link = "https://" + Project.getHostname(configAdmin, configApp) + "/account";
+            String link = Application.getUrlScheme(configApp) + Project.getHostname(configAdmin, configApp) + "/account";
             checkState(!Strings.isNullOrEmpty(user.getEmail()));
 
             // Tokens issued by the user store stop working once the email is changed, which is what this one recovers from
@@ -649,7 +673,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             return;
         }
         submit(() -> {
-            String link = "https://" + Project.getHostname(configAdmin, configApp);
+            String link = Application.getUrlScheme(configApp) + Project.getHostname(configAdmin, configApp);
             checkState(!Strings.isNullOrEmpty(user.getEmail()));
 
             String authToken = userStore.createEmailToken(user, config.emailLoginExpiry());
@@ -676,13 +700,14 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
         eventExecutor.submit(project.getProjectId(), () -> {
             String projectId = project.getProjectId();
             ConfigAdmin configAdmin = project.getVersionedConfigAdmin().getConfig();
-            String link = "https://"
+            String link = Application.getUrlScheme(configApp)
                     + Project.getHostname(configAdmin, configApp)
                     + "/post/"
                     + idea.getIdeaId();
 
             Predicate<UserModel> canReceive = getRecipientFilter(idea, true);
             Optional<String> cursor = Optional.empty();
+            AtomicInteger skipped = new AtomicInteger();
             do {
                 ListResponse<VoteStore.VoteModel> subscriptionsBatch = voteStore.voteListByTarget(projectId, idea.getCategoryId(), cursor);
                 cursor = subscriptionsBatch.getCursorOpt();
@@ -691,6 +716,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                         projectId,
                         subscriptionsBatch.getItems().stream()
                                 .map(VoteStore.VoteModel::getUserId)
+                                .filter(Predicates.not(author.getUserId()::equals))
                                 .collect(ImmutableList.toImmutableList()))
                         .values().stream()
                         .filter(canReceive)
@@ -717,30 +743,32 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                 }
 
                 subscribersBatch.forEach(user -> {
-                    Optional<String> authTokenOpt = Optional.empty();
+                    if (isStopping) {
+                        skipped.incrementAndGet();
+                        return;
+                    }
                     try {
                         if (user.isEmailNotify() && !Strings.isNullOrEmpty(user.getEmail())) {
-                            if (!authTokenOpt.isPresent()) {
-                                authTokenOpt = Optional.of(userStore.createToken(user.getProjectId(), user.getUserId(), this.config.autoLoginExpiry()));
-                            }
-                            emailService.send(onPostCreated.email(notifySubscribers, configAdmin, user, link, authTokenOpt.get()));
+                            String authToken = userStore.createToken(user.getProjectId(), user.getUserId(), this.config.autoLoginExpiry());
+                            emailService.send(onPostCreated.email(notifySubscribers, configAdmin, user, link, authToken));
                         }
                     } catch (Exception ex) {
                         log.warn("Failed to send email notification", ex);
                     }
                     try {
                         if (!Strings.isNullOrEmpty(user.getBrowserPushToken())) {
-                            if (!authTokenOpt.isPresent()) {
-                                authTokenOpt = Optional.of(userStore.createToken(user.getProjectId(), user.getUserId(), this.config.autoLoginExpiry()));
-                            }
-                            sendBrowserPush(onPostCreated.browserPush(notifySubscribers, configAdmin, user, link, authTokenOpt.get()));
+                            sendBrowserPush(onPostCreated.browserPush(notifySubscribers, configAdmin, user, link));
                         }
                     } catch (Exception ex) {
                         log.warn("Failed to send browser push notification", ex);
                     }
                 });
 
-            } while (cursor.isPresent());
+            } while (cursor.isPresent() && !isStopping);
+            if (skipped.get() > 0 || cursor.isPresent()) {
+                log.warn("Shutting down, {}{} subscribers not notified of new post, projectId {} ideaId {}",
+                        cursor.isPresent() ? "more than " : "", skipped, projectId, idea.getIdeaId());
+            }
         });
     }
 
@@ -761,7 +789,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             }
             UserModel author = recipientOpt.get();
             ConfigAdmin configAdmin = project.getVersionedConfigAdmin().getConfig();
-            String link = "https://"
+            String link = Application.getUrlScheme(configApp)
                     + Project.getHostname(configAdmin, configApp)
                     + "/post/"
                     + idea.getIdeaId();
@@ -780,23 +808,17 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                 log.warn("Failed to send in-app notification", ex);
             }
 
-            Optional<String> authTokenOpt = Optional.empty();
             try {
                 if (author.isEmailNotify() && !Strings.isNullOrEmpty(author.getEmail())) {
-                    if (!authTokenOpt.isPresent()) {
-                        authTokenOpt = Optional.of(userStore.createToken(author.getProjectId(), author.getUserId(), config.autoLoginExpiry()));
-                    }
-                    emailService.send(onPostCreatedOnBehalfOf.email(configAdmin, author, idea, link, authTokenOpt.get()));
+                    String authToken = userStore.createToken(author.getProjectId(), author.getUserId(), config.autoLoginExpiry());
+                    emailService.send(onPostCreatedOnBehalfOf.email(configAdmin, author, idea, link, authToken));
                 }
             } catch (Exception ex) {
                 log.warn("Failed to send email notification", ex);
             }
             try {
                 if (!Strings.isNullOrEmpty(author.getBrowserPushToken())) {
-                    if (!authTokenOpt.isPresent()) {
-                        authTokenOpt = Optional.of(userStore.createToken(author.getProjectId(), author.getUserId(), config.autoLoginExpiry()));
-                    }
-                    sendBrowserPush(onPostCreatedOnBehalfOf.browserPush(configAdmin, author, idea, link, authTokenOpt.get()));
+                    sendBrowserPush(onPostCreatedOnBehalfOf.browserPush(configAdmin, author, idea, link));
                 }
             } catch (Exception ex) {
                 log.warn("Failed to send browser push notification", ex);
@@ -811,7 +833,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             return;
         }
         submit(() -> {
-            String link = "https://" + configApp.domain() + "/dashboard";
+            String link = Application.getUrlScheme(configApp) + configApp.domain() + "/dashboard";
 
             try {
                 emailService.send(accountSignup.email(account, link));
@@ -828,7 +850,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             return;
         }
         submit(() -> {
-            String link = "https://" + configApp.domain() + "/reset-password";
+            String link = Application.getUrlScheme(configApp) + configApp.domain() + "/reset-password";
             checkState(!Strings.isNullOrEmpty(account.getEmail()));
 
             try {
@@ -846,7 +868,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             return;
         }
         submit(() -> {
-            String link = "https://" + configApp.domain() + "/login";
+            String link = Application.getUrlScheme(configApp) + configApp.domain() + "/login";
             checkState(!Strings.isNullOrEmpty(account.getEmail()));
 
             try {
@@ -879,7 +901,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             return;
         }
         submit(() -> {
-            String link = "https://" + configApp.domain() + "/dashboard/billing";
+            String link = Application.getUrlScheme(configApp) + configApp.domain() + "/dashboard/billing";
             checkState(!Strings.isNullOrEmpty(account.getEmail()));
 
             try {
@@ -933,6 +955,9 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
 
     private Subscribers getSubscribers(IdeaModel idea, Optional<UserModel> senderOpt) {
         String skipUserId = senderOpt.map(UserModel::getUserId).orElse("");
+        // Not all authors are among the voters, e.g. if voting is not allowed
+        Optional<String> authorUserIdOpt = Optional.ofNullable(idea.getAuthorUserId())
+                .filter(Predicates.not(skipUserId::equals));
         ImmutableSet.Builder<String> userIdsFundBuilder = ImmutableSet.builder();
         if (idea.getFundersCount() != null && idea.getFundersCount() != 0) {
             ListResponse<VoteStore.FundModel> resultFund = null;
@@ -976,22 +1001,25 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                 .addAll(userIdsExpress)
                 .addAll(userIdsFund)
                 .addAll(userIdsVote)
+                .addAll(authorUserIdOpt.stream().iterator())
                 .build();
         if (userIds.isEmpty()) {
-            return new Subscribers(ImmutableSet.of(), ImmutableSet.of(), ImmutableSet.of());
+            return new Subscribers(Optional.empty(), ImmutableSet.of(), ImmutableSet.of(), ImmutableSet.of());
         }
         ImmutableMap<String, UserModel> usersById = userStore.getUsers(idea.getProjectId(), userIds);
 
-        return new Subscribers(
-                userIdsFund.stream()
-                        .map(usersById::get).filter(Objects::nonNull).collect(ImmutableSet.toImmutableSet()),
-                userIdsVote.stream()
+        return Subscribers.builder()
+                .author(authorUserIdOpt.map(usersById::get))
+                .usersFunded(userIdsFund.stream()
+                        .map(usersById::get).filter(Objects::nonNull).collect(ImmutableSet.toImmutableSet()))
+                .usersVoted(userIdsVote.stream()
                         .filter(object -> !userIdsFund.contains(object))
-                        .map(usersById::get).filter(Objects::nonNull).collect(ImmutableSet.toImmutableSet()),
-                userIdsExpress.stream()
+                        .map(usersById::get).filter(Objects::nonNull).collect(ImmutableSet.toImmutableSet()))
+                .usersExpressed(userIdsExpress.stream()
                         .filter(object -> !userIdsFund.contains(object))
-                        .filter(object -> !userIdsExpress.contains(object))
-                        .map(usersById::get).filter(Objects::nonNull).collect(ImmutableSet.toImmutableSet()));
+                        .filter(object -> !userIdsVote.contains(object))
+                        .map(usersById::get).filter(Objects::nonNull).collect(ImmutableSet.toImmutableSet()))
+                .build();
     }
 
     private void sendBrowserPush(BrowserPush browserPush) {
@@ -1037,6 +1065,8 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
     @Builder(toBuilder = true)
     @AllArgsConstructor
     private static class Subscribers {
+        @NonNull
+        private final Optional<UserModel> author;
         @NonNull
         private final ImmutableSet<UserModel> usersExpressed;
         @NonNull

@@ -693,7 +693,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         UserModel user = userStore.accountCreateOrGet(projectId, account);
         String authToken = userStore.createToken(projectId, user.getUserId(), config.portalLoginLinkExpiry());
-        String url = "https://" + Project.getHostname(project.getVersionedConfigAdmin().getConfig(), configApp)
+        String url = Application.getUrlScheme(configApp) + Project.getHostname(project.getVersionedConfigAdmin().getConfig(), configApp)
                 + "/?" + AUTH_TOKEN_PARAM_NAME + "=" + URLEncoder.encode(authToken, StandardCharsets.UTF_8);
         return new ProjectPortalLoginLink(url);
     }

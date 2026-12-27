@@ -30,6 +30,7 @@ import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.store.UserStore.UserModel;
 import com.smotana.clearflask.store.VoteStore.TransactionModel;
 import com.smotana.clearflask.testutil.AbstractTest;
+import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.security.Sanitizer;
 import org.apache.commons.lang.StringUtils;
 import org.junit.Before;
@@ -37,6 +38,7 @@ import org.junit.Test;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.Assert.assertEquals;
@@ -254,6 +256,50 @@ public class EmailUserTextTest extends AbstractTest {
         assertTrue(email.getContentText().contains("Update from Acme.io"));
         assertTrue(email.getContentHtml().contains("Update from Acme.io"));
         assertFalse(email.getContentText().contains(Strings.repeat("b", 2001)));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testLineBreaksDoNotJoinWords() throws Exception {
+        NotifySubscribers notify = new NotifySubscribers("New\nversion", "Hi <all>,\r\n\r\nVersion\t2 is out.\nRead more\u0000\n");
+        Email email = onPostCreated.email(notify, configAdmin, user, LINK, AUTH_TOKEN);
+        assertEquals("[Acme.io] New version", email.getSubject());
+        assertTrue(email.getContentText(), email.getContentText().contains("Hi <all>,\n\nVersion 2 is out.\nRead more\n\nUpdate from"));
+        assertTrue(email.getContentHtml(), email.getContentHtml().contains("Hi &lt;all&gt;,<br><br>Version 2 is out.<br>Read more<br><br>Update from"));
+        when(user.getBrowserPushToken()).thenReturn("token");
+        when(user.getUserId()).thenReturn("user");
+        assertEquals("Hi <all>,\n\nVersion 2 is out.\nRead more", onPostCreated.browserPush(notify, configAdmin, user, LINK).getBody());
+
+        String response = onStatusOrResponseChange.email(user, idea("title"), configAdmin, SubscriptionAction.VOTED, LINK,
+                Optional.empty(), Optional.of("First\nsecond"), AUTH_TOKEN).getContentText();
+        assertTrue(response, response.contains("First second"));
+        assertEquals("", emailTemplates.sanitize("\n"));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testStatusChangeSaysHowTheRecipientSubscribed() throws Exception {
+        for (Map.Entry<SubscriptionAction, String> expected : ImmutableMap.of(
+                SubscriptionAction.AUTHORED, "A post you created,",
+                SubscriptionAction.FUNDED, "A post you funded,",
+                SubscriptionAction.VOTED, "A post you voted on,",
+                SubscriptionAction.EXPRESSED, "A post you reacted to,").entrySet()) {
+            String text = onStatusOrResponseChange.email(user, idea("title"), configAdmin, expected.getKey(), LINK,
+                    Optional.of(status("Planned")), Optional.empty(), AUTH_TOKEN).getContentText();
+            assertTrue(text, text.contains(expected.getValue()));
+        }
+    }
+
+    @Test(timeout = 10_000L)
+    public void testLinksOfInstallationWithoutHttps() throws Exception {
+        assertTrue(onStatusOrResponseChange.email(user, idea("title"), configAdmin, SubscriptionAction.VOTED, LINK,
+                Optional.of(status("Planned")), Optional.empty(), AUTH_TOKEN).getContentText().contains("https://portal.localhost:8080/account"));
+        configSet(Application.Config.class, "publicUrlScheme", "http");
+        assertTrue(onStatusOrResponseChange.email(user, idea("title"), configAdmin, SubscriptionAction.VOTED, LINK,
+                Optional.of(status("Planned")), Optional.empty(), AUTH_TOKEN).getContentText().contains("http://portal.localhost:8080/account"));
+        Account account = mock(Account.class);
+        when(account.getEmail()).thenReturn("admin@example.test");
+        when(account.getAccountId()).thenReturn("account");
+        assertTrue(onAdminEmailVerification.email(account, "token", "").getContentText().contains("http://localhost:8080/verify-email"));
+        assertTrue(onAdminEmailVerification.email(account, "token", "https://other.example").getContentText().contains("https://other.example/verify-email"));
     }
 
     @Test(timeout = 10_000L)

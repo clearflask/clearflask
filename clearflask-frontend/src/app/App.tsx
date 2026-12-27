@@ -33,6 +33,7 @@ import UserPage from './comps/UserPage';
 import AnimatedPageSwitch from './utils/AnimatedRoutes';
 import CaptchaChallenger from './utils/CaptchaChallenger';
 import { CookieConsenter } from './utils/CookieConsenter';
+import { getMovedPageUrl } from './utils/movedPage';
 import CustomerExternalTrackers from './utils/CustomerExternalTrackers';
 import Loading from './utils/Loading';
 import PrivateProjectLogin from './utils/PrivateProjectLogin';
@@ -284,14 +285,18 @@ class App extends Component<Props> {
                   )} />
                 )}
                 notFoundRoute={(
-                  <RouteWithStatus httpCode={404} >
-                    <BasePage
-                      pageTitle='Page not found'
-                      showFooter
-                    >
-                      <ErrorPage pageNotFound />
-                    </BasePage>
-                  </RouteWithStatus>
+                  <Route render={props => getMovedPageUrl(props.location) ? (
+                    <RedirectIso to={getMovedPageUrl(props.location)!} />
+                  ) : (
+                    <RouteWithStatus httpCode={404} >
+                      <BasePage
+                        pageTitle='Page not found'
+                        showFooter
+                      >
+                        <ErrorPage pageNotFound />
+                      </BasePage>
+                    </RouteWithStatus>
+                  )} />
                 )}
               >
                 <Route key='user' path='/:embed(embed)?/user/:userId?' render={props => (

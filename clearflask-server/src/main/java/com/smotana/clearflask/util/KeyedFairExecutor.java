@@ -31,6 +31,7 @@ public class KeyedFairExecutor {
     /** Also guards {@link #pending} */
     private final Map<String, KeyTasks> tasksByKey = Maps.newHashMap();
     private int pending = 0;
+    private boolean isShutdown = false;
 
     private static class KeyTasks {
         private final Deque<Runnable> waiting = new ArrayDeque<>();
@@ -75,7 +76,7 @@ public class KeyedFairExecutor {
         };
         synchronized (tasksByKey) {
             KeyTasks tasks = tasksByKey.getOrDefault(key, new KeyTasks());
-            if (executor.isShutdown()
+            if (isShutdown
                     || tasks.size() >= maxPendingPerKey
                     || (pending >= maxPending && !dropFromBusierKey(tasks.size()))) {
                 logDropped(key);
@@ -117,6 +118,9 @@ public class KeyedFairExecutor {
             if (tasks.running == 0 && tasks.waiting.isEmpty()) {
                 tasksByKey.remove(key);
             }
+            if (isShutdown && tasksByKey.isEmpty()) {
+                executor.shutdown();
+            }
         }
     }
 
@@ -133,8 +137,23 @@ public class KeyedFairExecutor {
         }
     }
 
-    public void shutdownNow() {
-        executor.shutdownNow();
+    /** Accepts no further tasks, those already accepted are still run */
+    public void shutdown() {
+        synchronized (tasksByKey) {
+            isShutdown = true;
+            if (tasksByKey.isEmpty()) {
+                executor.shutdown();
+            }
+        }
+    }
+
+    /** @return Number of tasks that will not run, or were interrupted */
+    public int shutdownNow() {
+        synchronized (tasksByKey) {
+            isShutdown = true;
+            executor.shutdownNow();
+            return pending;
+        }
     }
 
     public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {

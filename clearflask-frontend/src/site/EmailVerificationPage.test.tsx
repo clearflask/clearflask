@@ -46,6 +46,14 @@ test('wrong account cannot consume token', async () => {
   window.history.replaceState({}, '', '/verify-email#token=other%3Asecret'); await render();
   expect(container.textContent).toContain('This link belongs to another account'); expect(button('Verify email address')).toBeUndefined(); expect(dispatcher.accountVerifyEmailAdmin).not.toHaveBeenCalled();
 });
+test('link of another account does not claim the signed-in verified account was meant', async () => {
+  account.emailVerified = true; window.history.replaceState({}, '', '/verify-email#token=other%3Asecret'); await render();
+  expect(container.textContent).toContain('This link is for another account'); expect(container.textContent).toContain('admin@example.com');
+  expect(container.textContent).not.toContain('Email verified');
+  act(() => { Simulate.click(button('Sign out and continue')); }); await flush();
+  expect(dispatcher.accountLogoutAdmin).toHaveBeenCalledTimes(1);
+  expect(sessionStorage.getItem('clearflask-admin-email-verification')).toBe('other:secret');
+});
 test('expired link keeps error and resend available', async () => {
   window.history.replaceState({}, '', '/verify-email#token=owner%3Aexpired'); dispatcher.accountVerifyEmailAdmin.mockRejectedValue(new Error('400'));
   await render(); act(() => { Simulate.click(button('Verify email address')); }); await flush();

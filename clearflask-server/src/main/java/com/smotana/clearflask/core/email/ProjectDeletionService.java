@@ -1,6 +1,7 @@
 package com.smotana.clearflask.core.email;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.ListeningScheduledExecutorService;
 import com.google.common.util.concurrent.MoreExecutors;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
@@ -16,9 +17,12 @@ import com.smotana.clearflask.api.model.SubscriptionStatus;
 import com.smotana.clearflask.billing.Billing;
 import com.smotana.clearflask.core.ManagedService;
 import com.smotana.clearflask.core.push.NotificationService;
+import com.smotana.clearflask.core.push.NotificationServiceImpl;
 import com.smotana.clearflask.store.AccountStore;
 import com.smotana.clearflask.store.AccountStore.Account;
 import com.smotana.clearflask.store.AccountStore.SearchAccountsResponse;
+import com.smotana.clearflask.store.dynamo.DefaultDynamoDbProvider;
+import com.smotana.clearflask.store.dynamo.EmbeddedDynamoDbProvider;
 import com.smotana.clearflask.util.Extern;
 import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.resource.ProjectResource;
@@ -89,6 +93,14 @@ public class ProjectDeletionService extends ManagedService {
         Duration nextRuntime = WeeklyDigestService.getNextRuntime(now(), config.sendAtTime(), config.jitterSeconds());
         log.info("ProjectDeletionReminderService next runtime {}", nextRuntime);
         executor.scheduleAtFixedRate(this::processAllSafely, nextRuntime, Duration.ofDays(1));
+    }
+
+    @Override
+    protected ImmutableSet<Class> serviceDependencies() {
+        return ImmutableSet.of(
+                DefaultDynamoDbProvider.class,
+                EmbeddedDynamoDbProvider.class,
+                NotificationServiceImpl.class);
     }
 
     @Override

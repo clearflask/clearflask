@@ -17,6 +17,7 @@ import com.smotana.clearflask.store.UserStore.UserModel;
 import com.smotana.clearflask.store.UserStore.UserSession;
 import com.smotana.clearflask.util.EmailUtil;
 import com.smotana.clearflask.web.ApiException;
+import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.resource.UserResource;
 import lombok.extern.slf4j.Slf4j;
 
@@ -46,6 +47,8 @@ public class UserBindUtil {
 
     @Inject
     private UserResource.Config configUserResource;
+    @Inject
+    private Application.Config configApp;
     @Inject
     private UserStore userStore;
     @Inject
@@ -174,7 +177,7 @@ public class UserBindUtil {
                         project.getProjectId(),
                         oauthMethodOpt.get(),
                         clientSecretOpt.get(),
-                        "https://" + redirectHostname + "/oauth",
+                        Application.getUrlScheme(configApp) + redirectHostname + "/oauth",
                         oauthTokenOpt.get().getCode()));
                 if (isSessionReplaced(project, userOpt, oauthUserOpt)) {
                     userOpt = oauthUserOpt;

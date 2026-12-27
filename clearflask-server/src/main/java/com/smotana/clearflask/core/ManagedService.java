@@ -25,7 +25,8 @@ public abstract class ManagedService extends AbstractIdleService {
     private Provider<Set<Service>> servicesProvider;
 
     /**
-     * Override to supply set of dependencies
+     * Override to supply set of dependencies.
+     * This service starts after them and stops before them.
      */
     protected ImmutableSet<Class> serviceDependencies() {
         // Default no dependencies
@@ -85,24 +86,30 @@ public abstract class ManagedService extends AbstractIdleService {
         if (!isStarting && serviceStartFirstStopLast()) {
             Stream.concat(servicesProvider.get().stream(), managedServicesProvider.get().stream())
                     .filter(not(this::equals))
-                    .filter(service -> !service.getClass().isAssignableFrom(ManagedService.class)
+                    .filter(service -> !(service instanceof ManagedService)
                             || !((ManagedService) service).serviceStartFirstStopLast())
                     .forEach(managedService -> {
                         log.debug("Core service {} awaiting {} before shutting down",
                                 getClass().getSimpleName(), managedService.getClass().getSimpleName());
                         awaitService(managedService, isStarting);
                     });
-            servicesProvider.get()
-                    .forEach(service -> {
-                        log.debug("Core service {} awaiting {} before shutting down",
-                                getClass().getSimpleName(), service.getClass().getSimpleName());
-                        awaitService(service, isStarting);
+        }
+
+        // Wait for services depending on this one
+        if (!isStarting) {
+            managedServicesProvider.get().stream()
+                    .filter(not(this::equals))
+                    .filter(managedService -> managedService.serviceDependencies().stream().anyMatch(dClazz -> dClazz.isInstance(this)))
+                    .forEach(managedService -> {
+                        log.debug("Service {} awaiting dependent {} before shutting down",
+                                getClass().getSimpleName(), managedService.getClass().getSimpleName());
+                        awaitService(managedService, isStarting);
                     });
         }
 
         // Wait for dependencies
         ImmutableSet<Class> dependencies = serviceDependencies();
-        if (!dependencies.isEmpty()) {
+        if (isStarting && !dependencies.isEmpty()) {
             Stream.concat(servicesProvider.get().stream(), managedServicesProvider.get().stream())
                     .filter(not(this::equals))
                     .filter(s -> {
@@ -110,9 +117,8 @@ public abstract class ManagedService extends AbstractIdleService {
                         return dependencies.stream().anyMatch(dClazz -> dClazz.isAssignableFrom(sClazz));
                     })
                     .forEach(managedService -> {
-                        log.debug("Service {} awaiting dependency {} before {}",
-                                getClass().getSimpleName(), managedService.getClass().getSimpleName(),
-                                isStarting ? "starting up" : "shutting down");
+                        log.debug("Service {} awaiting dependency {} before starting up",
+                                getClass().getSimpleName(), managedService.getClass().getSimpleName());
                         awaitService(managedService, isStarting);
                     });
         }
@@ -125,7 +131,12 @@ public abstract class ManagedService extends AbstractIdleService {
         if (isStarting) {
             service.awaitRunning();
         } else {
-            service.awaitTerminated();
+            try {
+                service.awaitTerminated();
+            } catch (IllegalStateException ex) {
+                log.warn("Service {} failed, no longer waiting for it before shutting down {}",
+                        service.getClass().getSimpleName(), getClass().getSimpleName(), ex);
+            }
         }
     }
 

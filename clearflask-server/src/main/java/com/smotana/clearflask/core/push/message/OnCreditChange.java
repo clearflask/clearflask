@@ -67,7 +67,7 @@ public class OnCreditChange {
         String origin = "Update from __project_name__, sent through ClearFlask.";
 
         link += "?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
-        String unsubscribeLink = "https://" + ProjectStore.Project.getHostname(configAdmin, configApp) + "/account?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
+        String unsubscribeLink = Application.getUrlScheme(configApp) + ProjectStore.Project.getHostname(configAdmin, configApp) + "/account?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
         String templateHtml = emailTemplates.render(emailTemplates.getNotificationTemplateHtml().replace("__CONTENT__", content + "<br><br>" + origin), ImmutableMap.<String, String>builder()
                 .putAll(values(configAdmin, transaction, true))
                 .put("__project_name__", emailTemplates.escapeHtml(projectName))
@@ -94,7 +94,7 @@ public class OnCreditChange {
         );
     }
 
-    public BrowserPush browserPush(ConfigAdmin configAdmin, UserModel user, TransactionModel transaction, String link, String authToken) {
+    public BrowserPush browserPush(ConfigAdmin configAdmin, UserModel user, TransactionModel transaction, String link) {
         checkArgument(!Strings.isNullOrEmpty(user.getBrowserPushToken()));
 
         ImmutableMap<String, String> values = values(configAdmin, transaction, false);
@@ -107,7 +107,7 @@ public class OnCreditChange {
                 content,
                 transaction.getProjectId(),
                 user.getUserId(),
-                link + "?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken
+                link
         );
     }
 
