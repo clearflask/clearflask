@@ -3,6 +3,7 @@
 package com.smotana.clearflask.core.push.message;
 
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableMap;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.Module;
@@ -50,10 +51,9 @@ public class OnPostCreatedOnBehalfOf {
     private ProjectUtil projectUtil;
 
     private String replaceTemplateVariables(String template, ConfigAdmin configAdmin, IdeaModel idea, int titleLength) {
-        String projectName = emailTemplates.sanitize(projectUtil.getProjectName(configAdmin));
-        String title = StringUtils.abbreviate(emailTemplates.sanitize(idea.getTitle()), titleLength);
-        return template.replace("__project_name__", projectName)
-                .replace("__title__", title);
+        return emailTemplates.render(template, ImmutableMap.of(
+                "__project_name__", emailTemplates.nameForEmail(projectUtil.getProjectName(configAdmin)),
+                "__title__", StringUtils.abbreviate(emailTemplates.sanitize(idea.getTitle()), titleLength)));
     }
 
     public Email email(ConfigAdmin configAdmin, UserModel author, IdeaModel idea, String link, String authToken) {
@@ -61,31 +61,26 @@ public class OnPostCreatedOnBehalfOf {
 
         String subject = replaceTemplateVariables(config.subjectTemplate(), configAdmin, idea, TITLE_LENGTH_EMAIL);
 
-        String projectName = emailTemplates.sanitize(projectUtil.getProjectName(configAdmin));
+        String projectName = emailTemplates.nameForEmail(projectUtil.getProjectName(configAdmin));
         String title = StringUtils.abbreviate(emailTemplates.sanitize(idea.getTitle()), TITLE_LENGTH_EMAIL);
-        String contentHtml = config.contentTemplate()
-                .replace("__project_name__", emailTemplates.escapeHtml(projectName))
-                .replace("__title__", "<span style=\"font-weight: bold\">" + emailTemplates.escapeHtml(title) + "</span>");
-        String contentText = config.contentTemplate()
-                .replace("__project_name__", projectName)
-                .replace("__title__", title);
-
-        String templateHtml = emailTemplates.getNotificationTemplateHtml();
-        String templateText = emailTemplates.getNotificationTemplateText();
-
-        templateHtml = templateHtml.replace("__CONTENT__", contentHtml);
-        templateText = templateText.replace("__CONTENT__", contentText);
-
-        templateHtml = templateHtml.replace("__BUTTON_TEXT__", "VIEW POST");
-        templateText = templateText.replace("__BUTTON_TEXT__", "VIEW POST");
+        String content = config.contentTemplate();
 
         link += "?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
-        templateHtml = templateHtml.replace("__BUTTON_URL__", link);
-        templateText = templateText.replace("__BUTTON_URL__", link);
-
         String unsubscribeLink = "https://" + ProjectStore.Project.getHostname(configAdmin, configApp) + "/account?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
-        templateHtml = templateHtml.replace("__UNSUBSCRIBE_URL__", unsubscribeLink);
-        templateText = templateText.replace("__UNSUBSCRIBE_URL__", unsubscribeLink);
+        String templateHtml = emailTemplates.render(emailTemplates.getNotificationTemplateHtml().replace("__CONTENT__", content), ImmutableMap.<String, String>builder()
+                .put("__project_name__", emailTemplates.escapeHtml(projectName))
+                .put("__title__", "<span style=\"font-weight: bold\">" + emailTemplates.escapeHtml(title) + "</span>")
+                .put("__BUTTON_TEXT__", "VIEW POST")
+                .put("__BUTTON_URL__", link)
+                .put("__UNSUBSCRIBE_URL__", unsubscribeLink)
+                .build());
+        String templateText = emailTemplates.render(emailTemplates.getNotificationTemplateText().replace("__CONTENT__", content), ImmutableMap.<String, String>builder()
+                .put("__project_name__", projectName)
+                .put("__title__", title)
+                .put("__BUTTON_TEXT__", "VIEW POST")
+                .put("__BUTTON_URL__", link)
+                .put("__UNSUBSCRIBE_URL__", unsubscribeLink)
+                .build());
 
         return new Email(
                 author.getEmail(),

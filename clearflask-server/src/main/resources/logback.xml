@@ -63,6 +63,9 @@
     <logger name="ch.qos.logback" level="INFO"/>
     <logger name="com.kik.config.ice" level="INFO"/>
     <logger name="org.reflections.Reflections" level="INFO"/>
+    <!-- Logs whole emails, including login and password reset links, when delivery fails.
+         EmailServiceImpl reports the failure instead. -->
+    <logger name="org.simplejavamail" level="OFF"/>
     <logger name="org.jooq" level="WARN"/>
     <logger name="org.apache.catalina.core.StandardWrapperValve" level="OFF"/>
     <logger name="org.jooq.impl.DefaultExecuteContext.logVersionSupport" level="OFF"/>

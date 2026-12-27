@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.web.util;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Charsets;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Maps;
+import com.google.common.hash.Hashing;
 import com.google.common.util.concurrent.*;
 import com.google.gson.Gson;
 import com.google.inject.AbstractModule;
@@ -35,6 +37,8 @@ import org.apache.http.client.methods.HttpPost;
 import org.apache.http.entity.StringEntity;
 import org.apache.http.impl.client.CloseableHttpClient;
 
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.Map;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -259,35 +263,53 @@ public class WebhookServiceImpl extends ManagedService implements WebhookService
             return submit(() -> {
                 String payload = gson.toJson(payloadSupplier.get());
                 for (WebhookListener listener : listeners) {
+                    URI uri;
                     try {
-                        outboundUrlGuard.validate(listener.getUrl(), "Webhook listener URL");
+                        uri = outboundUrlGuard.validate(listener.getUrl(), "Webhook listener URL");
                     } catch (ApiException ex) {
                         log.warn("Skipping webhook listener with disallowed url {} for projectId {}: {}",
-                                listener.getUrl(), projectId, ex.getMessage());
+                                describeUrl(listener.getUrl()), projectId, ex.getMessage());
                         continue;
                     }
-                    log.info("Sending webhook event {} to url {} for projectId {}", eventType, listener.getUrl(), projectId);
-                    HttpPost req = new HttpPost(listener.getUrl());
+                    log.info("Sending webhook event {} to url {} for projectId {}", eventType, describeUrl(listener.getUrl()), projectId);
+                    // Stored urls may have surrounding whitespace, only the validated one is known to parse
+                    HttpPost req = new HttpPost(uri);
                     req.setEntity(new StringEntity(payload, Charsets.UTF_8));
                     try (CloseableHttpResponse res = client.execute(req)) {
                         int statusCode = res.getStatusLine().getStatusCode();
                         if (statusCode == 410) {
                             log.info("Webhook returned 410 Gone, removing listener. url {} projectId {} event {}",
-                                    listener.getUrl(), projectId, eventType);
+                                    describeUrl(listener.getUrl()), projectId, eventType);
                             projectStore.removeWebhookListener(projectId, listener);
                         } else if (statusCode >= 200 && statusCode <= 299) {
                             log.info("Webhook sent successfully with status {}. url {} projectId {} event {}",
-                                    statusCode, listener.getUrl(), projectId, eventType);
+                                    statusCode, describeUrl(listener.getUrl()), projectId, eventType);
                         } else {
                             log.warn("Webhook returned non-success status {}. url {} projectId {} event {}",
-                                    statusCode, listener.getUrl(), projectId, eventType);
+                                    statusCode, describeUrl(listener.getUrl()), projectId, eventType);
                         }
                     } catch (Exception ex) {
-                        log.warn("Failed to send webhook. url {} projectId {} event {}",
-                                listener.getUrl(), projectId, eventType, ex);
+                        // The exception message may quote the url
+                        log.warn("Failed to send webhook. url {} projectId {} event {} reason {}",
+                                describeUrl(listener.getUrl()), projectId, eventType, ex.getClass().getName());
                     }
                 }
             });
+        }
+    }
+
+    /**
+     * The path and query of a listener URL are often its only secret, so logs only get the origin and a short hash to
+     * tell listeners on the same host apart.
+     */
+    @VisibleForTesting
+    static String describeUrl(String url) {
+        String hash = Hashing.sha256().hashString(url, Charsets.UTF_8).toString().substring(0, 8);
+        try {
+            URI uri = new URI(url.trim());
+            return uri.getScheme() + "://" + uri.getHost() + "#" + hash;
+        } catch (URISyntaxException ex) {
+            return "invalid#" + hash;
         }
     }
 

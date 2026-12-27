@@ -5,6 +5,7 @@ package com.smotana.clearflask.core.push.provider;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.NonNull;
+import lombok.ToString;
 import lombok.Value;
 
 public interface EmailService {
@@ -21,12 +22,22 @@ public interface EmailService {
         private final String toAddress;
         @NonNull
         private final String subject;
+        @ToString.Exclude // Contains login links and codes
         private final String contentHtml;
         @NonNull
+        @ToString.Exclude
         private final String contentText;
         @NonNull
         private final String projectOrAccountId;
         @NonNull
         private final String typeTag;
+        /**
+         * Set when the content is written by a customer, to name their project as the sender next to our own name.
+         */
+        private final String onBehalfOf;
+
+        public Email(String toAddress, String subject, String contentHtml, String contentText, String projectOrAccountId, String typeTag) {
+            this(toAddress, subject, contentHtml, contentText, projectOrAccountId, typeTag, null);
+        }
     }
 }

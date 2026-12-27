@@ -3,6 +3,7 @@
 package com.smotana.clearflask.core.push.message;
 
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableMap;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.Module;
@@ -58,26 +59,22 @@ public class OnAccountSignup {
         String subject = config.subject();
         String contentHtml = config.contentHtml();
         String contentText = config.contentText();
-        String nameSanitized = emailTemplates.sanitize(account.getName());
+        String nameSanitized = emailTemplates.nameForEmail(account.getName());
         String planName = planStore.prettifyPlanName(account.getPlanid());
-        subject = subject.replace("__NAME__", nameSanitized);
-        contentHtml = contentHtml.replace("__NAME__", emailTemplates.escapeHtml(nameSanitized))
-                .replace("__PLAN_NAME__", emailTemplates.escapeHtml(planName));
-        contentText = contentText.replace("__NAME__", nameSanitized)
-                .replace("__PLAN_NAME__", planName);
+        subject = emailTemplates.render(subject, ImmutableMap.of("__NAME__", nameSanitized));
 
-        String templateHtml = emailTemplates.getNotificationNoUnsubLargeTemplateHtml();
-        String templateText = emailTemplates.getNotificationNoUnsubTemplateText();
-
-        templateHtml = templateHtml.replace("__CONTENT__", contentHtml);
-        templateText = templateText.replace("__CONTENT__", contentText);
-
-        String buttonText = "Dashboard";
-        templateHtml = templateHtml.replace("__BUTTON_TEXT__", buttonText);
-        templateText = templateText.replace("__BUTTON_TEXT__", buttonText);
-
-        templateHtml = templateHtml.replace("__BUTTON_URL__", link);
-        templateText = templateText.replace("__BUTTON_URL__", link);
+        String templateHtml = emailTemplates.render(emailTemplates.getNotificationNoUnsubLargeTemplateHtml().replace("__CONTENT__", contentHtml), ImmutableMap.<String, String>builder()
+                .put("__NAME__", emailTemplates.escapeHtml(nameSanitized))
+                .put("__PLAN_NAME__", emailTemplates.escapeHtml(planName))
+                .put("__BUTTON_TEXT__", "Dashboard")
+                .put("__BUTTON_URL__", link)
+                .build());
+        String templateText = emailTemplates.render(emailTemplates.getNotificationNoUnsubTemplateText().replace("__CONTENT__", contentText), ImmutableMap.<String, String>builder()
+                .put("__NAME__", nameSanitized)
+                .put("__PLAN_NAME__", planName)
+                .put("__BUTTON_TEXT__", "Dashboard")
+                .put("__BUTTON_URL__", link)
+                .build());
 
         return new Email(
                 account.getEmail(),

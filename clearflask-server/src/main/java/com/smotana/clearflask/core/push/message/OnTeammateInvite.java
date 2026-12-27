@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.core.push.message;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.Module;
@@ -39,31 +40,24 @@ public class OnTeammateInvite {
         String subject = config.subjectTemplate();
         String content = config.contentTemplate();
 
-        String projectName = emailTemplates.sanitize(invitation.getProjectNameNonNull());
-        subject = subject.replace("__project_name__", projectName);
+        String projectName = emailTemplates.nameForEmail(invitation.getProjectNameNonNull());
+        String inviteeName = emailTemplates.nameForEmail(invitation.getInviteeName());
+        subject = emailTemplates.render(subject, ImmutableMap.of(
+                "__project_name__", projectName,
+                "__invitee_name__", inviteeName));
 
-        String inviteeName = emailTemplates.sanitize(invitation.getInviteeName());
-        subject = subject.replace("__invitee_name__", inviteeName);
-
-        String contentHtml = content
-                .replace("__project_name__", emailTemplates.escapeHtml(projectName))
-                .replace("__invitee_name__", emailTemplates.escapeHtml(inviteeName));
-        String contentText = content
-                .replace("__project_name__", projectName)
-                .replace("__invitee_name__", inviteeName);
-
-        String templateHtml = emailTemplates.getNotificationNoUnsubTemplateHtml();
-        String templateText = emailTemplates.getNotificationNoUnsubTemplateText();
-
-        templateHtml = templateHtml.replace("__CONTENT__", contentHtml);
-        templateText = templateText.replace("__CONTENT__", contentText);
-
-        String buttonText = "View invitation";
-        templateHtml = templateHtml.replace("__BUTTON_TEXT__", buttonText);
-        templateText = templateText.replace("__BUTTON_TEXT__", buttonText);
-
-        templateHtml = templateHtml.replace("__BUTTON_URL__", link);
-        templateText = templateText.replace("__BUTTON_URL__", link);
+        String templateHtml = emailTemplates.render(emailTemplates.getNotificationNoUnsubTemplateHtml().replace("__CONTENT__", content), ImmutableMap.<String, String>builder()
+                .put("__project_name__", emailTemplates.escapeHtml(projectName))
+                .put("__invitee_name__", emailTemplates.escapeHtml(inviteeName))
+                .put("__BUTTON_TEXT__", "View invitation")
+                .put("__BUTTON_URL__", link)
+                .build());
+        String templateText = emailTemplates.render(emailTemplates.getNotificationNoUnsubTemplateText().replace("__CONTENT__", content), ImmutableMap.<String, String>builder()
+                .put("__project_name__", projectName)
+                .put("__invitee_name__", inviteeName)
+                .put("__BUTTON_TEXT__", "View invitation")
+                .put("__BUTTON_URL__", link)
+                .build());
 
         return new Email(
                 invitation.getInvitedEmail(),

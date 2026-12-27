@@ -3,6 +3,7 @@
 package com.smotana.clearflask.core.push.message;
 
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableMap;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.Module;
@@ -45,26 +46,20 @@ public class EmailLogin {
         String subject = config.subjectTemplate();
         String content = config.contentTemplate();
 
-        String projectName = emailTemplates.sanitize(projectUtil.getProjectName(configAdmin));
-        String contentHtml = content.replace("__project_name__", emailTemplates.escapeHtml(projectName));
-        String contentText = content.replace("__project_name__", projectName);
-
-        String templateHtml = emailTemplates.getLoginTemplateHtml();
-        String templateText = emailTemplates.getLoginTemplateText();
-
-        templateHtml = templateHtml.replace("__CONTENT__", contentHtml);
-        templateText = templateText.replace("__CONTENT__", contentText);
-
-        templateHtml = templateHtml.replace("__TOKEN__", token);
-        templateText = templateText.replace("__TOKEN__", token);
-
-        String buttonText = "Login";
-        templateHtml = templateHtml.replace("__BUTTON_TEXT__", buttonText);
-        templateText = templateText.replace("__BUTTON_TEXT__", buttonText);
-
+        String projectName = emailTemplates.nameForEmail(projectUtil.getProjectName(configAdmin));
         link += "?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
-        templateHtml = templateHtml.replace("__BUTTON_URL__", link);
-        templateText = templateText.replace("__BUTTON_URL__", link);
+        String templateHtml = emailTemplates.render(emailTemplates.getLoginTemplateHtml().replace("__CONTENT__", content), ImmutableMap.<String, String>builder()
+                .put("__project_name__", emailTemplates.escapeHtml(projectName))
+                .put("__TOKEN__", token)
+                .put("__BUTTON_TEXT__", "Login")
+                .put("__BUTTON_URL__", link)
+                .build());
+        String templateText = emailTemplates.render(emailTemplates.getLoginTemplateText().replace("__CONTENT__", content), ImmutableMap.<String, String>builder()
+                .put("__project_name__", projectName)
+                .put("__TOKEN__", token)
+                .put("__BUTTON_TEXT__", "Login")
+                .put("__BUTTON_URL__", link)
+                .build());
 
         return new Email(
                 email,

@@ -3,6 +3,7 @@
 package com.smotana.clearflask.core.push.message;
 
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableMap;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.Module;
@@ -66,51 +67,34 @@ public class OnCommentReply {
         String subject = config.subjectTemplate();
         String content = config.template();
 
-        subject = subject.replace("__reply_type__", userAuthorType.getReplyString());
-        content = content.replace("__reply_type__", userAuthorType.getReplyString());
-
-        String templateHtml = emailTemplates.getNotificationTemplateHtml();
-        String templateText = emailTemplates.getNotificationTemplateText();
-
-        templateHtml = templateHtml.replace("__CONTENT__", content);
-        templateText = templateText.replace("__CONTENT__", content);
-
         String title = StringUtils.abbreviate(emailTemplates.sanitize(idea.getTitle()), 50);
-        templateHtml = templateHtml.replace("__title__",
-                "<span style=\"font-weight: bold\">" +
-                        emailTemplates.escapeHtml(title) +
-                        "</span>");
-        templateText = templateText.replace("__title__", title);
-        subject = subject.replace("__title__", StringUtils.abbreviate(title, 20));
-
         String reply = StringUtils.abbreviate(emailTemplates.sanitize(comment.getContentAsText(sanitizer)), 50);
-        templateHtml = templateHtml.replace("__reply__",
-                "<span style=\"font-weight: bold\">" +
-                        emailTemplates.escapeHtml(reply) +
-                        "</span>");
-        templateText = templateText.replace("__reply__", reply);
-
-        String senderName = StringUtils.abbreviate(emailTemplates.sanitize(sender.getName() == null ? "" : sender.getName()), 10);
-        if (senderName.isEmpty()) {
-            senderName = "Someone";
-        }
-        subject = subject.replace("__sender__", senderName);
-        templateText = templateText.replace("__sender__", senderName);
-        templateHtml = templateHtml.replace("__sender__",
-                "<span style=\"font-weight: bold\">" +
-                        emailTemplates.escapeHtml(senderName) +
-                        "</span>");
-
-        templateHtml = templateHtml.replace("__BUTTON_TEXT__", "VIEW REPLY");
-        templateText = templateText.replace("__BUTTON_TEXT__", "VIEW REPLY");
+        String senderName = senderName(sender);
+        subject = emailTemplates.render(subject, ImmutableMap.of(
+                "__reply_type__", userAuthorType.getReplyString(),
+                "__title__", StringUtils.abbreviate(title, 20),
+                "__sender__", senderName));
 
         link += "?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
-        templateHtml = templateHtml.replace("__BUTTON_URL__", link);
-        templateText = templateText.replace("__BUTTON_URL__", link);
-
         String unsubscribeLink = "https://" + ProjectStore.Project.getHostname(configAdmin, configApp) + "/account?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
-        templateHtml = templateHtml.replace("__UNSUBSCRIBE_URL__", unsubscribeLink);
-        templateText = templateText.replace("__UNSUBSCRIBE_URL__", unsubscribeLink);
+        String templateHtml = emailTemplates.render(emailTemplates.getNotificationTemplateHtml().replace("__CONTENT__", content), ImmutableMap.<String, String>builder()
+                .put("__title__", "<span style=\"font-weight: bold\">" + emailTemplates.escapeHtml(title) + "</span>")
+                .put("__reply__", "<span style=\"font-weight: bold\">" + emailTemplates.escapeHtml(reply) + "</span>")
+                .put("__sender__", "<span style=\"font-weight: bold\">" + emailTemplates.escapeHtml(senderName) + "</span>")
+                .put("__reply_type__", userAuthorType.getReplyString())
+                .put("__BUTTON_TEXT__", "VIEW REPLY")
+                .put("__BUTTON_URL__", link)
+                .put("__UNSUBSCRIBE_URL__", unsubscribeLink)
+                .build());
+        String templateText = emailTemplates.render(emailTemplates.getNotificationTemplateText().replace("__CONTENT__", content), ImmutableMap.<String, String>builder()
+                .put("__title__", title)
+                .put("__reply__", reply)
+                .put("__sender__", senderName)
+                .put("__reply_type__", userAuthorType.getReplyString())
+                .put("__BUTTON_TEXT__", "VIEW REPLY")
+                .put("__BUTTON_URL__", link)
+                .put("__UNSUBSCRIBE_URL__", unsubscribeLink)
+                .build());
 
         return new Email(
                 user.getEmail(),
@@ -125,18 +109,7 @@ public class OnCommentReply {
     public BrowserPush browserPush(UserModel user, AuthorType userAuthorType, UserModel sender, IdeaModel idea, CommentModel comment, String link, String authToken) {
         checkArgument(!Strings.isNullOrEmpty(user.getBrowserPushToken()));
 
-        String subject = config.subjectTemplate();
-
-        subject = subject.replace("__reply_type__", userAuthorType.getReplyString());
-
-        String senderName = StringUtils.abbreviate(emailTemplates.sanitize(sender.getName() == null ? "" : sender.getName()), 10);
-        if (senderName.isEmpty()) {
-            senderName = "Someone";
-        }
-        subject = subject.replace("__sender__", senderName);
-
-        String title = StringUtils.abbreviate(emailTemplates.sanitize(idea.getTitle()), 20);
-        subject = subject.replace("__title__", title);
+        String subject = shortSubject(userAuthorType, sender, idea);
 
         String content = StringUtils.abbreviate(emailTemplates.sanitize(comment.getContentAsText(sanitizer)), 50);
 
@@ -151,20 +124,22 @@ public class OnCommentReply {
     }
 
     public String inAppDescription(UserModel user, AuthorType userAuthorType, UserModel sender, IdeaModel idea, CommentModel comment, String link) {
-        String subject = config.subjectTemplate();
+        return shortSubject(userAuthorType, sender, idea);
+    }
 
-        subject = subject.replace("__reply_type__", userAuthorType.getReplyString());
+    private String shortSubject(AuthorType userAuthorType, UserModel sender, IdeaModel idea) {
+        return emailTemplates.render(config.subjectTemplate(), ImmutableMap.of(
+                "__reply_type__", userAuthorType.getReplyString(),
+                "__sender__", senderName(sender),
+                "__title__", StringUtils.abbreviate(emailTemplates.sanitize(idea.getTitle()), 20)));
+    }
 
+    private String senderName(UserModel sender) {
         String senderName = StringUtils.abbreviate(emailTemplates.sanitize(sender.getName() == null ? "" : sender.getName()), 10);
         if (senderName.isEmpty()) {
             senderName = "Someone";
         }
-        subject = subject.replace("__sender__", senderName);
-
-        String title = StringUtils.abbreviate(emailTemplates.sanitize(idea.getTitle()), 20);
-        subject = subject.replace("__title__", title);
-
-        return subject;
+        return senderName;
     }
 
     public static Module module() {

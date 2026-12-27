@@ -8,6 +8,7 @@ import com.amazonaws.services.dynamodbv2.document.utils.NameMap;
 import com.amazonaws.services.dynamodbv2.document.utils.ValueMap;
 import com.amazonaws.services.dynamodbv2.model.ConditionalCheckFailedException;
 import com.amazonaws.services.dynamodbv2.model.ReturnValue;
+import com.google.common.base.Ascii;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.hash.Hashing;
 import com.google.inject.AbstractModule;
@@ -46,6 +47,9 @@ public class DynamoTokenVerifyStore implements TokenVerifyStore {
 
         @DefaultValue("PT1M")
         Duration recoveryEmailCooldown();
+
+        @DefaultValue("PT1M")
+        Duration verificationEmailCooldown();
     }
 
     @Inject
@@ -110,10 +114,20 @@ public class DynamoTokenVerifyStore implements TokenVerifyStore {
     @Extern
     @Override
     public boolean tryAcquireRecoveryEmail(String recipient) {
+        return tryAcquireEmail(recipient.toLowerCase(Locale.ROOT), config.recoveryEmailCooldown());
+    }
+
+    @Extern
+    @Override
+    public boolean tryAcquireVerificationEmail(String purpose, String projectId, String recipient) {
+        // An email address cannot contain a newline, so this never matches a recovery key
+        return tryAcquireEmail(String.join("\n", purpose, projectId, Ascii.toLowerCase(recipient)), config.verificationEmailCooldown());
+    }
+
+    private boolean tryAcquireEmail(String key, Duration duration) {
         Instant now = Instant.now();
-        String recipientHash = hashToken(recipient.toLowerCase(Locale.ROOT));
         RecoveryEmailCooldown cooldown = new RecoveryEmailCooldown(
-                recipientHash, now.plus(config.recoveryEmailCooldown()).getEpochSecond());
+                hashToken(key), now.plus(duration).getEpochSecond());
         try {
             cooldownSchema.table().putItem(new PutItemSpec()
                     .withItem(cooldownSchema.toItem(cooldown))

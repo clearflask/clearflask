@@ -149,7 +149,9 @@ public class BrowserPushServiceImpl implements BrowserPushService {
         try {
             subscription = gson.fromJson(browserPush.getSubscription(), Subscription.class);
         } catch (JsonSyntaxException ex) {
-            throw new RuntimeException("Cannot parse browser subscription: " + browserPush.getSubscription(), ex);
+            // The subscription contains keys, and the parser's message may quote it
+            throw new RuntimeException("Cannot parse browser subscription for projectId " + browserPush.getProjectId()
+                    + " userId " + browserPush.getUserId());
         }
         // The endpoint comes from the user's browser, or from whoever is pretending to be one
         try {
@@ -178,7 +180,8 @@ public class BrowserPushServiceImpl implements BrowserPushService {
                             .build()))
                     .build(), Encoding.AESGCM);
         } catch (GeneralSecurityException | IOException | JoseException ex) {
-            throw new RuntimeException("Cannot parse public key for subscription: " + browserPush.getSubscription(), ex);
+            throw new RuntimeException("Cannot parse public key for projectId " + browserPush.getProjectId()
+                    + " userId " + browserPush.getUserId(), ex);
         }
 
         try (CloseableHttpClient client = outboundUrlGuard.newClientBuilder().build();
@@ -196,21 +199,15 @@ public class BrowserPushServiceImpl implements BrowserPushService {
                 break;
             case 429:
                 Header retryAfterHeader = response.getFirstHeader("retry-after");
-                String hostname;
-                try {
-                    hostname = new URL(subscription.endpoint).getHost();
-                } catch (MalformedURLException exception) {
-                    hostname = "unknown";
-                }
                 if (LogUtil.rateLimitAllowLog("browserpush-ratelimited")) {
                     log.warn("Push service limit reached, endpoint retry-after {} host {}",
-                            retryAfterHeader == null ? null : retryAfterHeader.getValue(), hostname);
+                            retryAfterHeader == null ? null : retryAfterHeader.getValue(), endpointHost(subscription));
                 }
                 break;
             case 400:
                 if (LogUtil.rateLimitAllowLog("browserpush-invalidrequest")) {
-                    log.warn("Invalid request, notification {} subscription {}",
-                            browserPush, subscription);
+                    log.warn("Invalid request, projectId {} userId {} host {}",
+                            browserPush.getProjectId(), browserPush.getUserId(), endpointHost(subscription));
                 }
                 break;
             case 404:
@@ -233,10 +230,18 @@ public class BrowserPushServiceImpl implements BrowserPushService {
                 break;
             default:
                 if (LogUtil.rateLimitAllowLog("browserpush-unknown")) {
-                    log.warn("Failed to send notification, unknown reason with http code {} browserPush {}",
-                            response.getStatusLine().getStatusCode(), browserPush);
+                    log.warn("Failed to send notification, unknown reason with http code {} projectId {} userId {} host {}",
+                            response.getStatusLine().getStatusCode(), browserPush.getProjectId(), browserPush.getUserId(), endpointHost(subscription));
                 }
                 break;
+        }
+    }
+
+    private static String endpointHost(Subscription subscription) {
+        try {
+            return new URL(subscription.endpoint).getHost();
+        } catch (MalformedURLException exception) {
+            return "unknown";
         }
     }
 

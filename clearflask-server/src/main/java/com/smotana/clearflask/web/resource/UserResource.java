@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.web.resource;
 
+import com.google.common.base.Ascii;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -175,8 +176,15 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
                 .orElse(null));
     }
 
+    private boolean useEmailToken(String token, String purpose, String projectId, String email) {
+        String target = Ascii.toLowerCase(email);
+        return tokenVerifyStore.useToken(token, purpose, projectId, target)
+                // Tokens issued by earlier versions are bound to the exact spelling
+                || (!target.equals(email) && tokenVerifyStore.useToken(token, purpose, projectId, email));
+    }
+
     @PermitAll
-    @Limit(requiredPermits = 100)
+    @Limit(requiredPermits = 100, challengeAfter = 15)
     @Override
     public UserCreateResponse userCreate(String projectId, UserCreate userCreate) {
         antiSpam.onUserSignup(request, projectId, userCreate);
@@ -190,15 +198,22 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
 
+        // Has to agree with the email cooldown, otherwise requesting a code for another spelling of an address would
+        // withhold the code for this one
+        String emailTokenTarget = Ascii.toLowerCase(Strings.nullToEmpty(userCreate.getEmail()));
+
         // If email already exists, ask to login via email link
         if (!Strings.isNullOrEmpty(userCreate.getEmail())) {
             Optional<UserModel> existingUserOpt = userStore.getUserByIdentifier(projectId, UserStore.IdentifierType.EMAIL, userCreate.getEmail());
             if (existingUserOpt.isPresent()) {
-                TokenVerifyStore.Token token = tokenVerifyStore.createToken("loginViaEmail", projectId, userCreate.getEmail());
-                notificationService.onEmailLogin(
-                        project.getVersionedConfigAdmin().getConfig(),
-                        existingUserOpt.get(),
-                        token.getToken());
+                // Otherwise the email sent moments ago is still valid
+                if (tokenVerifyStore.tryAcquireVerificationEmail("loginViaEmail", projectId, userCreate.getEmail())) {
+                    TokenVerifyStore.Token token = tokenVerifyStore.createToken("loginViaEmail", projectId, emailTokenTarget);
+                    notificationService.onEmailLogin(
+                            project.getVersionedConfigAdmin().getConfig(),
+                            existingUserOpt.get(),
+                            token.getToken());
+                }
                 return new UserCreateResponse(false, true, null);
             }
         }
@@ -249,14 +264,17 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
 
             if (emailVerificationRequired) {
                 if (Strings.isNullOrEmpty(userCreate.getEmailVerification())) {
-                    TokenVerifyStore.Token token = tokenVerifyStore.createToken("userCreateEmailVerify", projectId, userCreate.getEmail());
-                    notificationService.onEmailVerify(
-                            project.getVersionedConfigAdmin().getConfig(),
-                            userCreate.getEmail(),
-                            token.getToken());
+                    // Otherwise the email sent moments ago is still valid
+                    if (tokenVerifyStore.tryAcquireVerificationEmail("userCreateEmailVerify", projectId, userCreate.getEmail())) {
+                        TokenVerifyStore.Token token = tokenVerifyStore.createToken("userCreateEmailVerify", projectId, emailTokenTarget);
+                        notificationService.onEmailVerify(
+                                project.getVersionedConfigAdmin().getConfig(),
+                                userCreate.getEmail(),
+                                token.getToken());
+                    }
                     return new UserCreateResponse(true, null, null);
                 } else {
-                    emailVerified = tokenVerifyStore.useToken(userCreate.getEmailVerification(), "userCreateEmailVerify", projectId, userCreate.getEmail());
+                    emailVerified = useEmailToken(userCreate.getEmailVerification(), "userCreateEmailVerify", projectId, userCreate.getEmail());
                     if (!emailVerified) {
                         throw new ApiException(Response.Status.BAD_REQUEST, "Invalid code");
                     }
@@ -476,7 +494,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             }
             log.debug("Successful user login for email {} via password", userLogin.getEmail());
         } else if (!Strings.isNullOrEmpty(userLogin.getToken())) {
-            boolean loginViaEmailVerified = tokenVerifyStore.useToken(userLogin.getToken(), "loginViaEmail", projectId, userLogin.getEmail());
+            boolean loginViaEmailVerified = useEmailToken(userLogin.getToken(), "loginViaEmail", projectId, userLogin.getEmail());
             if (!loginViaEmailVerified) {
                 log.info("Account login incorrect token for email {}", user.getEmail());
                 throw new ApiException(Response.Status.UNAUTHORIZED, "Email or password incorrect");
