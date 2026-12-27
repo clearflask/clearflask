@@ -11,6 +11,7 @@ import com.kik.config.ice.annotations.DefaultValue;
 import com.smotana.clearflask.security.limiter.rate.RateLimiter;
 import com.smotana.clearflask.util.LogUtil;
 import lombok.extern.slf4j.Slf4j;
+import org.gitlab4j.api.Constants.TokenType;
 import org.gitlab4j.api.GitLabApi;
 import rx.Observable;
 
@@ -60,7 +61,7 @@ public class GitLabClientProviderImpl implements GitLabClientProvider {
 
     @Override
     public GitLabClient getClient(String projectId, String gitlabInstanceUrl, String accessToken) {
-        GitLabApi api = withTimeouts(new GitLabApi(gitlabInstanceUrl, accessToken));
+        GitLabApi api = withTimeouts(new GitLabApi(gitlabInstanceUrl, TokenType.OAUTH2_ACCESS, accessToken));
         return new GitLabClient(
                 api,
                 () -> actionTryAcquire(projectId, gitlabInstanceUrl));

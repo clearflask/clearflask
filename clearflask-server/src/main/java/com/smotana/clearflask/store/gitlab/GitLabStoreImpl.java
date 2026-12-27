@@ -4,8 +4,11 @@ package com.smotana.clearflask.store.gitlab;
 
 import com.amazonaws.services.dynamodbv2.AmazonDynamoDB;
 import com.amazonaws.services.dynamodbv2.document.DynamoDB;
+import com.amazonaws.services.dynamodbv2.document.RangeKeyCondition;
 import com.amazonaws.services.dynamodbv2.document.TableWriteItems;
 import com.amazonaws.services.dynamodbv2.document.spec.GetItemSpec;
+import com.amazonaws.services.dynamodbv2.document.spec.PutItemSpec;
+import com.amazonaws.services.dynamodbv2.document.spec.QuerySpec;
 import com.amazonaws.services.dynamodbv2.model.ConditionalCheckFailedException;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Charsets;
@@ -17,6 +20,7 @@ import com.google.common.collect.Iterables;
 import com.google.common.util.concurrent.*;
 import com.google.gson.Gson;
 import com.google.gson.JsonIOException;
+import com.google.gson.JsonObject;
 import com.google.gson.JsonSyntaxException;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
@@ -85,9 +89,11 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Lock;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import java.util.stream.StreamSupport;
 
 import static com.smotana.clearflask.store.dynamo.DefaultDynamoDbProvider.DYNAMO_WRITE_BATCH_MAX_SIZE;
 
@@ -98,6 +104,8 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
     public static final String USER_GUID_GITLAB_PREFIX = "gl-";
     /** Not visible in GitLab. Notes are written as whoever connected GitLab, so the author does not tell them apart. */
     private static final String NOTE_MARKER = "<!-- clearflask -->";
+    private static final int REFRESHED_ELSEWHERE_MAX_ATTEMPTS = 4;
+    private static final Duration REFRESHED_ELSEWHERE_RETRY_DELAY = Duration.ofMillis(500L);
 
     public interface Config {
         @DefaultValue("true")
@@ -117,7 +125,11 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
         @DefaultValue("https://gitlab.com")
         String oauthInstanceUrl();
 
-        @DefaultValue("P1D")
+        /**
+         * How long to keep an authorization since it was last given or refreshed. Refresh tokens of GitLab do not expire
+         * and are only used when there is something to sync.
+         */
+        @DefaultValue("P365D")
         Duration authExpiry();
     }
 
@@ -160,6 +172,7 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
 
     private TableSchema<GitLabAuthorization> gitLabAuthorizationSchema;
     private ListeningExecutorService executor;
+    private final Striped<Lock> refreshLocks = Striped.lock(32);
 
     @Override
     protected void serviceStart() throws Exception {
@@ -351,9 +364,10 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                                     instanceUrl,
                                     entry.getKey(),
                                     accessToken,
-                                    refreshToken != null ? refreshToken : "",
+                                    Strings.emptyToNull(refreshToken),
                                     expiresAt,
-                                    Instant.now().plus(config.authExpiry()).getEpochSecond()))
+                                    Strings.isNullOrEmpty(refreshToken)
+                                            ? expiresAt : Instant.now().plus(config.authExpiry()).getEpochSecond()))
                             .map(gitLabAuthorizationSchema::toItem)
                             .collect(ImmutableList.toImmutableList()))));
         });
@@ -361,7 +375,7 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
 
     /**
      * Refreshes an expired GitLab access token using the refresh token.
-     * Updates the stored authorization with the new tokens.
+     * Updates all stored authorizations of the same grant with the new tokens.
      *
      * @param auth The current authorization with refresh token
      * @return A new GitLabAuthorization with refreshed access token
@@ -369,6 +383,21 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
      */
     private GitLabAuthorization refreshAccessToken(GitLabAuthorization auth) {
         String instanceUrl = validateGitLabInstanceUrl(auth.getGitlabInstanceUrl());
+        // A refresh token can only be used once
+        Lock lock = refreshLocks.get(auth.getAccountId());
+        lock.lock();
+        try {
+            GitLabAuthorization current = getStoredAuthorization(auth.getAccountId(), auth.getGitlabInstanceUrl(), auth.getProjectId())
+                    .orElse(auth);
+            return current.getAccessToken().equals(auth.getAccessToken())
+                    ? refreshAccessToken(current, instanceUrl)
+                    : current;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private GitLabAuthorization refreshAccessToken(GitLabAuthorization auth, String instanceUrl) {
         if (Strings.isNullOrEmpty(auth.getRefreshToken())) {
             log.warn("Cannot refresh GitLab token: no refresh token available for account {} instance {}",
                     auth.getAccountId(), auth.getGitlabInstanceUrl());
@@ -393,6 +422,15 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                  CloseableHttpResponse res = deadline.execute(client, reqRefresh)) {
                 refreshStatus = res.getStatusLine().getStatusCode();
                 refreshBody = outboundUrlGuard.readBodyBounded(res);
+            }
+            if (isRefreshTokenRejected(refreshBody)) {
+                // May have been used by another server, which is about to store the new tokens
+                Optional<GitLabAuthorization> refreshedElsewhereOpt = awaitRefreshedElsewhere(auth);
+                if (refreshedElsewhereOpt.isPresent()) {
+                    return refreshedElsewhereOpt.get();
+                }
+                getAuthorizationsOfSameGrant(auth).forEach(other -> replaceAuthorization(auth,
+                        other.toBuilder().refreshToken(null).build()));
             }
             if (refreshStatus < 200 || refreshStatus > 299) {
                 log.info("GitLab token refresh failed, url {} response status {}",
@@ -422,18 +460,17 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                     ? Instant.now().plusSeconds(oAuthResponse.getExpiresIn()).getEpochSecond()
                     : Instant.now().plus(Duration.ofHours(2)).getEpochSecond();
 
-            // Create new authorization with refreshed tokens
-            GitLabAuthorization refreshedAuth = new GitLabAuthorization(
-                    auth.getAccountId(),
-                    auth.getGitlabInstanceUrl(),
-                    auth.getProjectId(),
-                    oAuthResponse.getAccessToken(),
-                    oAuthResponse.getRefreshToken() != null ? oAuthResponse.getRefreshToken() : auth.getRefreshToken(),
-                    newExpiresAt,
-                    auth.getTtlInEpochSec());
+            GitLabAuthorization refreshedAuth = auth.toBuilder()
+                    .accessToken(oAuthResponse.getAccessToken())
+                    .refreshToken(!Strings.isNullOrEmpty(oAuthResponse.getRefreshToken()) ? oAuthResponse.getRefreshToken() : auth.getRefreshToken())
+                    .expiresAt(newExpiresAt)
+                    .ttlInEpochSec(Instant.now().plus(config.authExpiry()).getEpochSecond())
+                    .build();
 
-            // Update in DynamoDB
-            gitLabAuthorizationSchema.table().putItem(gitLabAuthorizationSchema.toItem(refreshedAuth));
+            // The previous tokens no longer work for any of them
+            replaceAuthorization(auth, refreshedAuth);
+            getAuthorizationsOfSameGrant(auth).forEach(other -> replaceAuthorization(auth,
+                    refreshedAuth.toBuilder().projectId(other.getProjectId()).build()));
 
             log.info("Successfully refreshed GitLab access token for account {} instance {}",
                     auth.getAccountId(), auth.getGitlabInstanceUrl());
@@ -452,6 +489,58 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                             + (Strings.isNullOrEmpty(ex.getMessage()) ? "" : ": " + ex.getMessage())
                             + "). Please re-authorize.", ex);
         }
+    }
+
+    /** Anything else, such as wrong credentials of ours, says nothing about the refresh token */
+    private boolean isRefreshTokenRejected(String responseBody) {
+        try {
+            JsonObject response = gson.fromJson(responseBody, JsonObject.class);
+            return response != null && response.has("error") && "invalid_grant".equals(response.get("error").getAsString());
+        } catch (RuntimeException ex) {
+            return false;
+        }
+    }
+
+    private Optional<GitLabAuthorization> awaitRefreshedElsewhere(GitLabAuthorization auth) {
+        for (int attempt = 1; ; attempt++) {
+            Optional<GitLabAuthorization> refreshedOpt = getStoredAuthorization(auth.getAccountId(), auth.getGitlabInstanceUrl(), auth.getProjectId())
+                    .filter(current -> !current.getAccessToken().equals(auth.getAccessToken()));
+            if (refreshedOpt.isPresent() || attempt >= REFRESHED_ELSEWHERE_MAX_ATTEMPTS) {
+                return refreshedOpt;
+            }
+            Uninterruptibles.sleepUninterruptibly(REFRESHED_ELSEWHERE_RETRY_DELAY);
+        }
+    }
+
+    /** Does nothing if the stored tokens were replaced in the meantime, by another server or by authorizing again */
+    private void replaceAuthorization(GitLabAuthorization previous, GitLabAuthorization auth) {
+        try {
+            gitLabAuthorizationSchema.table().putItem(new PutItemSpec()
+                    .withItem(gitLabAuthorizationSchema.toItem(auth))
+                    .withConditionExpression("#accessToken = :accessToken")
+                    .withNameMap(Map.of("#accessToken", "accessToken"))
+                    .withValueMap(Map.of(":accessToken", previous.getAccessToken())));
+        } catch (ConditionalCheckFailedException ex) {
+            log.debug("GitLab authorization of account {} for GitLab project {} was replaced in the meantime",
+                    auth.getAccountId(), auth.getProjectId());
+        }
+    }
+
+    /** One authorization is stored once for every GitLab project it gives access to */
+    private ImmutableList<GitLabAuthorization> getAuthorizationsOfSameGrant(GitLabAuthorization auth) {
+        return StreamSupport.stream(gitLabAuthorizationSchema.table().query(new QuerySpec()
+                                .withHashKey(gitLabAuthorizationSchema.partitionKey(Map.of(
+                                        "accountId", auth.getAccountId())))
+                                .withRangeKeyCondition(new RangeKeyCondition(gitLabAuthorizationSchema.rangeKeyName())
+                                        .beginsWith(gitLabAuthorizationSchema.rangeValuePartial(Map.of())))
+                                .withConsistentRead(true))
+                        .pages()
+                        .spliterator(), false)
+                .flatMap(p -> StreamSupport.stream(p.spliterator(), false))
+                .map(gitLabAuthorizationSchema::fromItem)
+                .filter(other -> auth.getGitlabInstanceUrl().equals(other.getGitlabInstanceUrl())
+                        && auth.getAccessToken().equals(other.getAccessToken()))
+                .collect(ImmutableList.toImmutableList());
     }
 
     @Override
@@ -639,12 +728,17 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                         : Optional.empty());
     }
 
-    private Optional<GitLabAuthorization> getStoredAuthorizationForProject(String accountId, String instanceUrl, long projectId) {
+    private Optional<GitLabAuthorization> getStoredAuthorization(String accountId, String instanceUrl, long projectId) {
         return Optional.ofNullable(gitLabAuthorizationSchema.fromItem(gitLabAuthorizationSchema.table().getItem(new GetItemSpec()
-                        .withPrimaryKey(gitLabAuthorizationSchema.primaryKey(Map.of(
-                                "accountId", accountId,
-                                "gitlabInstanceUrl", instanceUrl,
-                                "projectId", projectId))))))
+                .withPrimaryKey(gitLabAuthorizationSchema.primaryKey(Map.of(
+                        "accountId", accountId,
+                        "gitlabInstanceUrl", instanceUrl,
+                        "projectId", projectId)))
+                .withConsistentRead(true))));
+    }
+
+    private Optional<GitLabAuthorization> getStoredAuthorizationForProject(String accountId, String instanceUrl, long projectId) {
+        return getStoredAuthorization(accountId, instanceUrl, projectId)
                 .filter(auth -> {
                     if (auth.getTtlInEpochSec() < Instant.now().getEpochSecond()) {
                         log.debug("DynamoDB has an expired auth session with expiry {}", auth.getTtlInEpochSec());

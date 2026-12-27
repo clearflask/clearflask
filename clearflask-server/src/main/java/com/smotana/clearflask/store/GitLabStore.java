@@ -111,9 +111,8 @@ public interface GitLabStore {
         @ToString.Exclude
         String accessToken;
 
-        @NonNull
         @ToString.Exclude
-        String refreshToken;
+        String refreshToken;  // Null if it was not provided or was rejected, empty ones are read as null
 
         @NonNull
         long expiresAt;
