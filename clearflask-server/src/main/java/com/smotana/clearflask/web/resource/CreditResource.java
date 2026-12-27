@@ -4,6 +4,7 @@ package com.smotana.clearflask.web.resource;
 
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.inject.AbstractModule;
 import com.google.inject.Module;
 import com.google.inject.multibindings.Multibinder;
@@ -25,13 +26,17 @@ import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.security.Role;
 import lombok.extern.slf4j.Slf4j;
 
+import javax.annotation.Nullable;
 import javax.annotation.security.RolesAllowed;
 import javax.inject.Inject;
 import javax.inject.Singleton;
 import javax.validation.Valid;
 import javax.ws.rs.Path;
 import javax.ws.rs.core.Response;
+import java.time.Instant;
+import java.util.Collection;
 import java.util.Optional;
+import java.util.function.Predicate;
 
 @Slf4j
 @Singleton
@@ -67,6 +72,7 @@ public class CreditResource extends AbstractResource implements CreditApi, Credi
                 projectId,
                 user.getUserId(),
                 creditIncome.getAmount(),
+                TransactionType.INCOME,
                 Optional.ofNullable(Strings.emptyToNull(creditIncome.getSummary())).orElse("Automatic income"),
                 Optional.of(creditIncome.getTransactionId()));
         userStore.updateUserBalance(projectId, user.getUserId(), creditIncome.getAmount(), Optional.empty());
@@ -80,7 +86,29 @@ public class CreditResource extends AbstractResource implements CreditApi, Credi
     @Limit(requiredPermits = 1)
     @Override
     public TransactionSearchAdminResponse transactionSearchAdmin(String projectId, TransactionSearchAdmin transactionSearchAdmin, String cursor) {
-        throw new ApiException(Response.Status.NOT_IMPLEMENTED);
+        ImmutableSet<String> filterUserIds = Optional.ofNullable(transactionSearchAdmin.getFilterUserIds())
+                .map(ImmutableSet::copyOf)
+                .orElse(ImmutableSet.of());
+        Optional<String> filterTargetIdOpt = Optional.ofNullable(Strings.emptyToNull(transactionSearchAdmin.getFilterTargetId()));
+        Predicate<TransactionModel> filter = toFilter(
+                transactionSearchAdmin.getFilterTransactionTypes(),
+                transactionSearchAdmin.getFilterAmountMin(),
+                transactionSearchAdmin.getFilterAmountMax(),
+                transactionSearchAdmin.getFilterCreatedStart(),
+                transactionSearchAdmin.getFilterCreatedEnd())
+                .and(transaction -> filterUserIds.isEmpty() || filterUserIds.contains(transaction.getUserId()))
+                .and(transaction -> filterTargetIdOpt.isEmpty() || filterTargetIdOpt.get().equals(transaction.getTargetId()));
+        Optional<String> cursorOpt = Optional.ofNullable(Strings.emptyToNull(cursor));
+        Optional<String> singleUserIdOpt = filterUserIds.size() == 1 ? Optional.of(filterUserIds.iterator().next()) : Optional.empty();
+        ListResponse<TransactionModel> response = singleUserIdOpt.isPresent()
+                ? voteStore.transactionList(projectId, singleUserIdOpt.get(), filter, cursorOpt)
+                : voteStore.transactionListForProject(projectId, filter, cursorOpt);
+        return new TransactionSearchAdminResponse(
+                response.getCursorOpt().orElse(null),
+                response.getItems().stream().map(TransactionModel::toTransaction).collect(ImmutableList.toImmutableList()),
+                singleUserIdOpt.flatMap(userId -> userStore.getUser(projectId, userId))
+                        .map(user -> new Balance(user.getBalance()))
+                        .orElse(null));
     }
 
     @RolesAllowed({Role.PROJECT_USER})
@@ -88,12 +116,34 @@ public class CreditResource extends AbstractResource implements CreditApi, Credi
     @Override
     public TransactionSearchResponse transactionSearch(String projectId, String userId, TransactionSearch transactionSearch, String cursor) {
         assertUserIsSelf(userId);
-        ListResponse<TransactionModel> transactionModelListResponse = voteStore.transactionList(projectId, userId, Optional.ofNullable(Strings.emptyToNull(cursor)));
+        ListResponse<TransactionModel> transactionModelListResponse = voteStore.transactionList(
+                projectId,
+                userId,
+                toFilter(
+                        transactionSearch.getFilterTransactionTypes(),
+                        transactionSearch.getFilterAmountMin(),
+                        transactionSearch.getFilterAmountMax(),
+                        transactionSearch.getFilterCreatedStart(),
+                        transactionSearch.getFilterCreatedEnd()),
+                Optional.ofNullable(Strings.emptyToNull(cursor)));
         UserModel user = userStore.getUser(projectId, userId).orElseThrow(() -> new ApiException(Response.Status.UNAUTHORIZED, "User not found"));
         return new TransactionSearchResponse(
                 transactionModelListResponse.getCursorOpt().orElse(null),
                 transactionModelListResponse.getItems().stream().map(TransactionModel::toTransaction).collect(ImmutableList.toImmutableList()),
                 new Balance(user.getBalance()));
+    }
+
+    private Predicate<TransactionModel> toFilter(
+            @Nullable Collection<TransactionType> types,
+            @Nullable Long amountMin,
+            @Nullable Long amountMax,
+            @Nullable Instant createdStart,
+            @Nullable Instant createdEnd) {
+        return transaction -> (types == null || types.isEmpty() || types.contains(transaction.toTransaction().getTransactionType()))
+                && (amountMin == null || transaction.getAmount() >= amountMin)
+                && (amountMax == null || transaction.getAmount() <= amountMax)
+                && (createdStart == null || !transaction.getCreated().isBefore(createdStart))
+                && (createdEnd == null || !transaction.getCreated().isAfter(createdEnd));
     }
 
     public static Module module() {

@@ -47,6 +47,8 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.stream.StreamSupport;
 
 import static com.smotana.clearflask.store.dynamo.DefaultDynamoDbProvider.DYNAMO_WRITE_BATCH_MAX_SIZE;
@@ -64,6 +66,10 @@ public class DynamoVoteStore implements VoteStore {
     public interface Config {
         @DefaultValue("10")
         int listFetchMax();
+
+        /** How many pages to look through at once for transactions that match a filter */
+        @DefaultValue("20")
+        int transactionFilterPagesMax();
 
         @DefaultValue("P30D")
         Duration transactionExpiry();
@@ -345,14 +351,14 @@ public class DynamoVoteStore implements VoteStore {
     }
 
     @Override
-    public TransactionModel balanceAdjustTransaction(String projectId, String userId, long balanceDiff, String summary, Optional<String> idempotentKey) {
+    public TransactionModel balanceAdjustTransaction(String projectId, String userId, long balanceDiff, TransactionType transactionType, String summary, Optional<String> idempotentKey) {
         TransactionModel transaction = new TransactionModel(
                 userId,
                 projectId,
                 idempotentKey.orElseGet(this::genTransactionId),
                 Instant.now(),
                 balanceDiff,
-                TransactionType.ADJUSTMENT.name(),
+                transactionType.name(),
                 null,
                 summary,
                 Instant.now().plus(config.transactionExpiry()).getEpochSecond());
@@ -591,7 +597,55 @@ public class DynamoVoteStore implements VoteStore {
     }
 
     @Override
-    public ListResponse<TransactionModel> transactionList(String projectId, String userId, Optional<String> cursorOpt) {
+    public ListResponse<TransactionModel> transactionList(String projectId, String userId, Predicate<TransactionModel> filter, Optional<String> cursorOpt) {
+        return transactionListFiltered(cursor -> transactionListPage(projectId, userId, cursor), filter, cursorOpt);
+    }
+
+    @Override
+    public ListResponse<TransactionModel> transactionListForProject(String projectId, Predicate<TransactionModel> filter, Optional<String> cursorOpt) {
+        return transactionListFiltered(cursor -> transactionListForProjectPage(projectId, cursor), filter, cursorOpt);
+    }
+
+    private ListResponse<TransactionModel> transactionListFiltered(Function<Optional<String>, ListResponse<TransactionModel>> fetchPage, Predicate<TransactionModel> filter, Optional<String> cursorOpt) {
+        ImmutableList<TransactionModel> transactions = ImmutableList.of();
+        for (int page = 0; page < config.transactionFilterPagesMax() && transactions.isEmpty(); page++) {
+            ListResponse<TransactionModel> response = fetchPage.apply(cursorOpt);
+            transactions = response.getItems().stream().filter(filter).collect(ImmutableList.toImmutableList());
+            cursorOpt = response.getCursorOpt();
+            if (cursorOpt.isEmpty()) {
+                break;
+            }
+        }
+        return new ListResponse<>(transactions, cursorOpt);
+    }
+
+    private ListResponse<TransactionModel> transactionListForProjectPage(String projectId, Optional<String> cursorOpt) {
+        Page<Item, QueryOutcome> page = transactionByProjectIdSchema.index().query(new QuerySpec()
+                        .withHashKey(transactionByProjectIdSchema.partitionKey(Map.of(
+                                "projectId", projectId)))
+                        .withRangeKeyCondition(new RangeKeyCondition(transactionByProjectIdSchema.rangeKeyName())
+                                .beginsWith(transactionByProjectIdSchema.rangeValuePartial(Map.of())))
+                        .withMaxPageSize(config.listFetchMax())
+                        .withScanIndexForward(false)
+                        .withExclusiveStartKey(cursorOpt
+                                .map(serverSecretCursor::decryptString)
+                                .map(transactionByProjectIdSchema::toExclusiveStartKey)
+                                .orElse(null)))
+                .firstPage();
+        return new ListResponse<>(
+                page.getLowLevelResult()
+                        .getItems()
+                        .stream()
+                        .map(item -> transactionByProjectIdSchema.fromItem(item))
+                        .collect(ImmutableList.toImmutableList()),
+                Optional.ofNullable(page.getLowLevelResult()
+                                .getQueryResult()
+                                .getLastEvaluatedKey())
+                        .map(transactionByProjectIdSchema::serializeLastEvaluatedKey)
+                        .map(serverSecretCursor::encryptString));
+    }
+
+    private ListResponse<TransactionModel> transactionListPage(String projectId, String userId, Optional<String> cursorOpt) {
         Page<Item, QueryOutcome> page = transactionSchema.table().query(new QuerySpec()
                         .withHashKey(transactionSchema.partitionKey(Map.of(
                                 "userId", userId,

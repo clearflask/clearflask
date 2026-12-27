@@ -12,6 +12,7 @@ import com.google.inject.Inject;
 import com.google.inject.name.Names;
 import com.google.inject.util.Modules;
 import com.kik.config.ice.ConfigSystem;
+import com.smotana.clearflask.api.model.TransactionType;
 import com.smotana.clearflask.store.VoteStore.*;
 import com.smotana.clearflask.store.dynamo.InMemoryDynamoDbProvider;
 import com.smotana.clearflask.store.dynamo.SingleTableProvider;
@@ -27,6 +28,7 @@ import org.junit.Test;
 
 import javax.ws.rs.core.Response;
 import java.util.*;
+import java.util.function.Function;
 
 import static com.smotana.clearflask.store.VoteStore.VoteValue.*;
 import static org.junit.Assert.*;
@@ -268,6 +270,35 @@ public class VoteStoreTest extends AbstractTest {
             expectedResults.removeAll(userIds);
         } while (result.getCursorOpt().isPresent());
         assertTrue(expectedResults.isEmpty());
+    }
+
+    @Test(timeout = 10_000L)
+    public void testTransactionListForProject() throws Exception {
+        String projectId = IdUtil.randomId();
+        String userId1 = IdUtil.randomId();
+        String userId2 = IdUtil.randomId();
+        store.balanceAdjustTransaction(projectId, userId1, 10L, TransactionType.INCOME, "income", Optional.of("id1"));
+        store.fund(projectId, userId1, "post", 4L, "vote", "summary");
+        store.balanceAdjustTransaction(projectId, userId2, 20L, "adjustment", Optional.of("id2"));
+        store.balanceAdjustTransaction(IdUtil.randomId(), userId2, 30L, "other project", Optional.of("id3"));
+
+        assertEquals(ImmutableSet.of(10L, 4L, 20L), amounts(cursorOpt -> store.transactionListForProject(projectId, transaction -> true, cursorOpt)));
+        // Skips pages without a match
+        assertEquals(ImmutableSet.of(4L), amounts(cursorOpt -> store.transactionListForProject(projectId,
+                transaction -> transaction.toTransaction().getTransactionType() == TransactionType.VOTE, cursorOpt)));
+        assertEquals(ImmutableSet.of(10L), amounts(cursorOpt -> store.transactionList(projectId, userId1,
+                transaction -> transaction.toTransaction().getTransactionType() == TransactionType.INCOME, cursorOpt)));
+    }
+
+    private static ImmutableSet<Long> amounts(Function<Optional<String>, ListResponse<TransactionModel>> list) {
+        ImmutableSet.Builder<Long> amounts = ImmutableSet.builder();
+        Optional<String> cursorOpt = Optional.empty();
+        do {
+            ListResponse<TransactionModel> response = list.apply(cursorOpt);
+            response.getItems().forEach(transaction -> amounts.add(transaction.getAmount()));
+            cursorOpt = response.getCursorOpt();
+        } while (cursorOpt.isPresent());
+        return amounts.build();
     }
 
     @Test(timeout = 10_000L)
