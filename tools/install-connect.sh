@@ -5,6 +5,8 @@
 # styles those pages load later are therefore kept until they have not been part of the installed build for that long.
 set -e
 
+# Read whole before it runs: it is piped to the shell, and no command may consume the rest of it
+main() {
 ARCHIVE="$1"
 DIR="$2"
 KEEP_DAYS=8
@@ -36,3 +38,6 @@ tar -xzmf "$ARCHIVE" -C "$DIR"
 chmod -R go-rwx "$DIR"
 chown -R connect:connect "$DIR"
 service connect start
+}
+
+main "$@" < /dev/null
