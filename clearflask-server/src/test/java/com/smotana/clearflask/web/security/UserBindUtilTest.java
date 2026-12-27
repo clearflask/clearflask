@@ -23,6 +23,7 @@ import com.smotana.clearflask.web.resource.UserResource;
 import com.smotana.clearflask.web.security.ExtendedSecurityContext.ExtendedPrincipal;
 import org.junit.Test;
 
+import javax.ws.rs.core.Response;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 import java.lang.reflect.Field;
@@ -317,6 +318,38 @@ public class UserBindUtilTest {
         verify(notificationService).onForgotPassword(any(), any());
     }
 
+    @Test
+    public void ssoTokenWinsOverSessionOfSomeoneElse() throws Exception {
+        setEmailSignup(emailSignup(EmailSignup.ModeEnum.SIGNUPANDLOGIN, null));
+        UserModel guest = mock(UserModel.class);
+        when(guest.getUserId()).thenReturn("user");
+        when(userStore.getUser("mine", "user")).thenReturn(Optional.of(guest));
+        UserModel ssoUser = mock(UserModel.class);
+        when(ssoUser.getUserId()).thenReturn("sso");
+        Optional<UserSession> session = Optional.of(new UserSession(UserStore.HOST_COOKIE_SESSION_ID_PREFIX + "session", "mine", "user", Instant.now().plus(Duration.ofDays(2)).getEpochSecond(), null));
+        when(userStore.createSession(any(), anyLong(), anyBoolean())).thenReturn(new UserSession("new", "mine", "sso", 1L, null));
+        when(userStore.ssoCreateOrGet(eq("mine"), any(), eq("sso"))).thenReturn(Optional.of(ssoUser));
+
+        assertEquals(Optional.of(ssoUser), bind("mine", session, Optional.empty(), Optional.empty(), Optional.of("sso")));
+        verify(userStore).createSession(eq(ssoUser), anyLong(), anyBoolean());
+
+        // Same user keeps the session unless it was just revoked
+        when(ssoUser.getUserId()).thenReturn("user");
+        assertEquals(Optional.of(guest), bind("mine", session, Optional.empty(), Optional.empty(), Optional.of("sso")));
+        verify(userStore, times(1)).createSession(any(), anyLong(), anyBoolean());
+        when(ssoUser.getAuthTokenValidityStart()).thenReturn(Instant.now());
+        assertEquals(Optional.of(ssoUser), bind("mine", session, Optional.empty(), Optional.empty(), Optional.of("sso")));
+        verify(userStore, times(2)).createSession(any(), anyLong(), anyBoolean());
+
+        // Outdated or refused token
+        when(userStore.ssoCreateOrGet(eq("mine"), any(), eq("sso"))).thenReturn(Optional.empty());
+        assertEquals(Optional.of(guest), bind("mine", session, Optional.empty(), Optional.empty(), Optional.of("sso")));
+        when(userStore.ssoCreateOrGet(eq("mine"), any(), eq("sso"))).thenThrow(new ApiException(Response.Status.FORBIDDEN, "refused"));
+        assertEquals(Optional.of(guest), bind("mine", session, Optional.empty(), Optional.empty(), Optional.of("sso")));
+        assertThrows(ApiException.class, () -> bind("mine", Optional.empty(), Optional.empty(), Optional.empty(), Optional.of("sso")));
+        verify(userStore, times(2)).createSession(any(), anyLong(), anyBoolean());
+    }
+
     private EmailSignup emailSignup(EmailSignup.ModeEnum mode, List<String> allowedDomains) {
         return EmailSignup.builder()
                 .mode(mode)
@@ -345,6 +378,10 @@ public class UserBindUtilTest {
     }
 
     private Optional<UserModel> bind(String projectId, Optional<UserSession> sessionOpt, Optional<String> authTokenOpt, Optional<String> browserPushTokenOpt) throws Exception {
+        return bind(projectId, sessionOpt, authTokenOpt, browserPushTokenOpt, Optional.empty());
+    }
+
+    private Optional<UserModel> bind(String projectId, Optional<UserSession> sessionOpt, Optional<String> authTokenOpt, Optional<String> browserPushTokenOpt, Optional<String> ssoTokenOpt) throws Exception {
         when(authCookie.wireName(any())).thenAnswer(call -> (secure ? "__Host-" : "") + call.getArgument(0));
         doCallRealMethod().when(authCookie).isHostCookie(any());
         UserBindUtil bind = new UserBindUtil();
@@ -359,7 +396,7 @@ public class UserBindUtilTest {
         return bind.userBind(mock(HttpServletRequest.class), mock(HttpServletResponse.class), projectId,
                 sessionOpt.map(session -> new ExtendedPrincipal("user", "127.0.0.1", Optional.empty(), Optional.empty(),
                         Optional.of(session), Optional.empty(), Optional.empty())),
-                Optional.empty(), authTokenOpt, Optional.empty(), browserPushTokenOpt);
+                ssoTokenOpt, authTokenOpt, Optional.empty(), browserPushTokenOpt);
     }
 
     private static void inject(Object target, String name, Object value) throws Exception {
