@@ -25,6 +25,7 @@ import lombok.Value;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.http.ConnectionClosedException;
 import org.apache.lucene.search.TotalHits;
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.search.ClearScrollRequest;
 import org.elasticsearch.action.search.SearchRequest;
@@ -333,9 +334,14 @@ public class ElasticUtil {
      * Based on: https://github.com/elastic/elasticsearch/issues/19862#issuecomment-238263267
      */
     public boolean isIndexAlreadyExistsException(Throwable th) {
+        // Thrown by the high-level client
+        if (th instanceof ElasticsearchException) {
+            return th.getMessage().contains("resource_already_exists_exception");
+        }
         return ResponseException.class.isAssignableFrom(th.getClass())
                 && ((ResponseException) th).getResponse().getStatusLine().getStatusCode() == 400
-                && (th.getMessage().contains("index_already_exists_exception")
+                && (th.getMessage().contains("resource_already_exists_exception")
+                || th.getMessage().contains("index_already_exists_exception")
                 || th.getMessage().contains("IndexAlreadyExistsException"));
     }
 
