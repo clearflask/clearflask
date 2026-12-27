@@ -328,6 +328,9 @@ public class UserUpdateTest {
         verify(userStore).deleteUsers(PROJECT_ID, ImmutableList.of("spammer"));
         UserModel me = userStore.getUser(PROJECT_ID, "me").get();
         when(userStore.getUser(PROJECT_ID, "me")).thenReturn(Optional.of(me.toBuilder().isMod(true).build()));
+        when(voteStore.voteListByUser(any(), any(), any())).thenReturn(new VoteStore.ListResponse<>(ImmutableList.of(), Optional.empty()));
+        when(voteStore.expressListByUser(any(), any(), any())).thenReturn(new VoteStore.ListResponse<>(ImmutableList.of(), Optional.empty()));
+        when(voteStore.fundListByUser(any(), any(), any())).thenReturn(new VoteStore.ListResponse<>(ImmutableList.of(), Optional.empty()));
         resource.userDeleteAdmin(PROJECT_ID, "me");
         verify(userStore).deleteUsers(PROJECT_ID, ImmutableList.of("me"));
         loginAs(Role.PROJECT_ADMIN);
