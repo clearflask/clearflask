@@ -30,6 +30,8 @@ import com.smotana.clearflask.api.model.CommentUpdate;
 import com.smotana.clearflask.api.model.ConfigAdmin;
 import com.smotana.clearflask.api.model.IdeaStatus;
 import com.smotana.clearflask.api.model.IdeaUpdate;
+import com.smotana.clearflask.api.model.IdeaUpdateAdmin;
+import com.smotana.clearflask.api.model.IdeaVisibility;
 import com.smotana.clearflask.billing.Billing;
 import com.smotana.clearflask.core.ManagedService;
 import com.smotana.clearflask.core.push.NotificationService;
@@ -49,6 +51,7 @@ import com.smotana.clearflask.store.jira.JiraClientProvider.JiraClient;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraComment;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraIssue;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraIssueType;
+import com.smotana.clearflask.store.jira.JiraClientProvider.JiraItemInfo;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraProject;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraCloudInstance;
 import com.smotana.clearflask.store.jira.JiraClientProvider.JiraTransition;
@@ -83,6 +86,7 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
 
     public static final String USER_GUID_JIRA_PREFIX = "jira-";
     private static final Pattern JIRA_IDEA_ID_PATTERN = Pattern.compile("^jira-([A-Z]+-\\d+)-(.+)$");
+    private static final ImmutableSet<String> JIRA_PROJECT_TYPES_WITHOUT_INTERNAL_COMMENTS = ImmutableSet.of("software", "business");
     private static final Pattern JIRA_COMMENT_ID_PATTERN = Pattern.compile("^jira-(\\d+)-(.+)$");
 
     public interface Config {
@@ -531,6 +535,10 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
         String ideaId = genDeterministicIdeaIdForJiraIssue(event.getIssueKey(), jiraConfig.getCloudId());
         log.info("Processing Jira event {} for issue {} → CF idea {}", event.getWebhookEvent(), event.getIssueKey(), ideaId);
 
+        if (event.isRestricted() && !"jira:issue_deleted".equals(event.getWebhookEvent())) {
+            return handleIssueRestricted(project, event, ideaId);
+        }
+
         switch (event.getWebhookEvent()) {
             case "jira:issue_created":
                 return handleIssueCreated(project, jiraConfig, event, ideaId);
@@ -544,6 +552,24 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
         }
     }
 
+    /**
+     * Issues with a security level are not mirrored. If the level was added later, the post is hidden and kept as it was.
+     * It is not published again if the level is removed.
+     */
+    private Optional<IdeaAndIndexingFuture> handleIssueRestricted(Project project, JiraIssueEvent event, String ideaId) {
+        Optional<IdeaModel> ideaOpt = ideaStore.getIdea(project.getProjectId(), ideaId);
+        if (ideaOpt.isEmpty() || IdeaVisibility.PRIVATE.equals(ideaOpt.get().getVisibility())) {
+            log.debug("Skipping sync of restricted Jira issue {}", event.getIssueKey());
+            return Optional.empty();
+        }
+        log.info("Hiding idea {} of a now restricted Jira issue", ideaId);
+        return Optional.of(ideaStore.updateIdea(project.getProjectId(), ideaId,
+                IdeaUpdateAdmin.builder()
+                        .visibility(IdeaVisibility.PRIVATE)
+                        .build(),
+                Optional.empty()));
+    }
+
     private Optional<IdeaAndIndexingFuture> handleIssueCreated(Project project,
             com.smotana.clearflask.api.model.Jira jiraConfig,
             JiraIssueEvent event, String ideaId) {
@@ -551,6 +577,13 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
         // Check if idea already exists (idempotency)
         if (ideaStore.getIdea(project.getProjectId(), ideaId).isPresent()) {
             log.debug("Idea {} already exists, skipping creation", ideaId);
+            return Optional.empty();
+        }
+
+        Optional<JiraItemInfo> issueInfoOpt = fetchItemInfo(project, jiraConfig, client -> client.getIssueInfo(event.getIssueKey()));
+        if (issueInfoOpt.isPresent()
+                && (issueInfoOpt.get().isRestricted() || project.getProjectId().equals(issueInfoOpt.get().getOriginProjectId()))) {
+            log.debug("Skipping Jira issue {} that is restricted or was created from an existing post", event.getIssueKey());
             return Optional.empty();
         }
 
@@ -738,14 +771,82 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
 
         switch (event.getWebhookEvent()) {
             case "comment_created":
+                if (!isCommentSyncable(project, jiraConfig, event, ideaOpt.get(), commentId)) {
+                    return Optional.empty();
+                }
                 return handleCommentCreated(project, jiraConfig, event, ideaId, commentId);
             case "comment_updated":
+                if (!isCommentSyncable(project, jiraConfig, event, ideaOpt.get(), commentId)) {
+                    return Optional.empty();
+                }
                 return handleCommentUpdated(project, jiraConfig, event, ideaId, commentId);
             case "comment_deleted":
                 return handleCommentDeleted(project, ideaId, commentId);
             default:
                 log.debug("Unhandled Jira comment event: {}", event.getWebhookEvent());
                 return Optional.empty();
+        }
+    }
+
+    /**
+     * Whether a Jira comment may be mirrored into the given post. If the comment turns out to be restricted, a copy
+     * mirrored earlier is removed.
+     */
+    private boolean isCommentSyncable(Project project,
+            com.smotana.clearflask.api.model.Jira jiraConfig,
+            JiraCommentEvent event, IdeaModel idea, String commentId) {
+        boolean isRestricted = event.isRestricted();
+        if (!isRestricted) {
+            // Webhooks are not a reliable source for whether a comment is internal, so ask the API
+            Optional<JiraItemInfo> commentInfoOpt = fetchItemInfo(project, jiraConfig, client ->
+                    client.getCommentInfo(event.getIssueKey(), event.getCommentId()));
+            if (commentInfoOpt.isPresent()) {
+                if (project.getProjectId().equals(commentInfoOpt.get().getOriginProjectId())) {
+                    log.debug("Skipping Jira comment {} that was mirrored from ClearFlask", event.getCommentId());
+                    return false;
+                }
+                isRestricted = commentInfoOpt.get().isRestricted();
+            } else if (!JIRA_PROJECT_TYPES_WITHOUT_INTERNAL_COMMENTS.contains(Strings.nullToEmpty(event.getProjectTypeKey()))) {
+                log.warn("Skipping Jira comment on issue {}, could not determine whether it is internal", event.getIssueKey());
+                return false;
+            }
+        }
+        if (isRestricted) {
+            if (commentStore.getComment(project.getProjectId(), idea.getIdeaId(), commentId).isPresent()) {
+                commentStore.deleteComment(project.getProjectId(), idea.getIdeaId(), commentId);
+                log.info("Removed comment {} of a now restricted Jira comment", commentId);
+            }
+            return false;
+        }
+        // The post may have been hidden because of the security level of its issue
+        return !IdeaVisibility.PRIVATE.equals(idea.getVisibility())
+                || fetchItemInfo(project, jiraConfig, client -> client.getIssueInfo(event.getIssueKey()))
+                .filter(issueInfo -> !issueInfo.isRestricted())
+                .isPresent();
+    }
+
+    private interface ItemInfoFetcher {
+        JiraItemInfo fetch(JiraApiClient client) throws IOException;
+    }
+
+    private Optional<JiraItemInfo> fetchItemInfo(Project project,
+            com.smotana.clearflask.api.model.Jira jiraConfig,
+            ItemInfoFetcher fetcher) {
+        try {
+            Optional<JiraAuthorization> authOpt = getAuthorizationWithRefresh(project.getAccountId(), jiraConfig.getCloudId());
+            if (authOpt.isEmpty()) {
+                log.warn("No Jira authorization found for project {}", project.getProjectId());
+                return Optional.empty();
+            }
+            JiraClient client = jiraClientProvider.getClient(jiraConfig.getCloudId(), authOpt.get().getAccessToken());
+            if (!client.getRateLimiter().tryAcquire()) {
+                log.warn("Jira rate limit hit for project {}", project.getProjectId());
+                return Optional.empty();
+            }
+            return Optional.of(fetcher.fetch(client.getApiClient()));
+        } catch (IOException | RuntimeException ex) {
+            log.warn("Failed to fetch details from Jira for project {}", project.getProjectId(), ex);
+            return Optional.empty();
         }
     }
 
@@ -913,6 +1014,7 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
                         .projectKey(jiraConfig.getProjectKey())
                         .issueTypeId(issueTypeId)
                         .summary(idea.getTitle())
+                        .originProjectId(project.getProjectId())
                         .description(descriptionAdf)
                         .build();
 
@@ -987,7 +1089,7 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
                 String commentText = authorName + " wrote:\n\n" + comment.getContentAsText(sanitizer);
                 String commentAdf = adfQuillConverter.plainTextToAdf(commentText);
 
-                JiraComment jiraComment = client.getApiClient().addComment(issueKey, commentAdf);
+                JiraComment jiraComment = client.getApiClient().addComment(issueKey, commentAdf, project.getProjectId());
 
                 log.info("Created Jira comment {} on issue {} for ClearFlask comment {}",
                         jiraComment.getId(), issueKey, comment.getCommentId());
@@ -1099,7 +1201,7 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
                             + idea.getResponseAsText(sanitizer);
                     String responseAdf = adfQuillConverter.plainTextToAdf(responseText);
 
-                    responseComment = client.getApiClient().addComment(issueKey, responseAdf);
+                    responseComment = client.getApiClient().addComment(issueKey, responseAdf, project.getProjectId());
                     log.info("Added response comment to Jira issue {}", issueKey);
                 }
 
@@ -1150,7 +1252,7 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
                 null, // isTracked
                 ImmutableSet.of()); // subscribedCategoryIds
 
-        return userStore.createUser(user).getUser();
+        return userStore.createIntegrationUser(user);
     }
 
     public Optional<JiraIssueRef> extractJiraIssueFromIdeaId(String ideaId) {

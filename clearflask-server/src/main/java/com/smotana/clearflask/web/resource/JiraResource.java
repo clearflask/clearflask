@@ -17,6 +17,7 @@ import com.smotana.clearflask.store.JiraStore.JiraCommentEvent;
 import com.smotana.clearflask.store.JiraStore.JiraIssueEvent;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.ProjectStore.Project;
+import com.smotana.clearflask.store.jira.JiraClientProvider;
 import com.smotana.clearflask.util.JiraSignatureVerifier;
 import com.smotana.clearflask.util.LogUtil;
 import com.smotana.clearflask.util.WebhookTokenUtil;
@@ -180,6 +181,8 @@ public class JiraResource {
                 .issueId(issue.get("id").getAsString());
 
         if (fields != null) {
+            eventBuilder.restricted(JiraClientProvider.isIssueRestricted(fields));
+
             if (fields.has("summary") && !fields.get("summary").isJsonNull()) {
                 eventBuilder.summary(fields.get("summary").getAsString());
             }
@@ -256,6 +259,13 @@ public class JiraResource {
             if (author.has("emailAddress")) {
                 eventBuilder.authorEmail(author.get("emailAddress").getAsString());
             }
+        }
+
+        JsonObject issueFields = issue.has("fields") && !issue.get("fields").isJsonNull() ? issue.getAsJsonObject("fields") : new JsonObject();
+        eventBuilder.restricted(JiraClientProvider.isCommentRestricted(comment) || JiraClientProvider.isIssueRestricted(issueFields));
+        if (issueFields.has("project") && !issueFields.get("project").isJsonNull()) {
+            JsonObject jiraProject = issueFields.getAsJsonObject("project");
+            eventBuilder.projectTypeKey(jiraProject.has("projectTypeKey") ? jiraProject.get("projectTypeKey").getAsString() : null);
         }
 
         try {

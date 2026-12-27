@@ -361,6 +361,48 @@ public class JiraClientProviderImpl implements JiraClientProvider {
         }
 
         @Override
+        public JiraItemInfo getIssueInfo(String issueKey) throws IOException {
+            HttpGet request = new HttpGet(baseUrl + "/rest/api/3/issue/" + issueKey + "?fields=security&properties=" + ORIGIN_PROPERTY_KEY);
+            JsonObject json = executeRequest(request, JsonObject.class);
+            JsonObject properties = json.has("properties") ? json.getAsJsonObject("properties") : new JsonObject();
+            return new JiraItemInfo(
+                    json.has("fields") && JiraClientProvider.isIssueRestricted(json.getAsJsonObject("fields")),
+                    parseOrigin(properties.get(ORIGIN_PROPERTY_KEY)));
+        }
+
+        @Override
+        public JiraItemInfo getCommentInfo(String issueKey, String commentId) throws IOException {
+            HttpGet request = new HttpGet(baseUrl + "/rest/api/3/issue/" + issueKey + "/comment/" + commentId + "?expand=properties");
+            JsonObject json = executeRequest(request, JsonObject.class);
+            String originProjectId = null;
+            if (json.has("properties")) {
+                for (JsonElement element : json.getAsJsonArray("properties")) {
+                    JsonObject property = element.getAsJsonObject();
+                    if (ORIGIN_PROPERTY_KEY.equals(property.get("key").getAsString())) {
+                        originProjectId = parseOrigin(property.get("value"));
+                    }
+                }
+            }
+            return new JiraItemInfo(JiraClientProvider.isCommentRestricted(json), originProjectId);
+        }
+
+        private JsonArray createOriginProperties(String originProjectId) {
+            JsonObject value = new JsonObject();
+            value.addProperty("projectId", originProjectId);
+            JsonObject property = new JsonObject();
+            property.addProperty("key", ORIGIN_PROPERTY_KEY);
+            property.add("value", value);
+            JsonArray properties = new JsonArray();
+            properties.add(property);
+            return properties;
+        }
+
+        private String parseOrigin(JsonElement value) {
+            return value != null && value.isJsonObject() && value.getAsJsonObject().has("projectId")
+                    ? value.getAsJsonObject().get("projectId").getAsString() : null;
+        }
+
+        @Override
         public JiraIssue createIssue(CreateIssueRequest createRequest) throws IOException {
             HttpPost request = new HttpPost(baseUrl + "/rest/api/3/issue");
             request.setHeader("Content-Type", "application/json");
@@ -394,6 +436,7 @@ public class JiraClientProviderImpl implements JiraClientProvider {
 
             JsonObject body = new JsonObject();
             body.add("fields", fields);
+            body.add("properties", createOriginProperties(createRequest.getOriginProjectId()));
 
             request.setEntity(new StringEntity(gson.toJson(body), Charsets.UTF_8));
 
@@ -494,12 +537,13 @@ public class JiraClientProviderImpl implements JiraClientProvider {
         }
 
         @Override
-        public JiraComment addComment(String issueKey, String body) throws IOException {
+        public JiraComment addComment(String issueKey, String body, String originProjectId) throws IOException {
             HttpPost request = new HttpPost(baseUrl + "/rest/api/3/issue/" + issueKey + "/comment");
             request.setHeader("Content-Type", "application/json");
 
             JsonObject requestBody = new JsonObject();
             requestBody.add("body", gson.fromJson(body, JsonObject.class));
+            requestBody.add("properties", createOriginProperties(originProjectId));
 
             request.setEntity(new StringEntity(gson.toJson(requestBody), Charsets.UTF_8));
 
@@ -537,16 +581,14 @@ public class JiraClientProviderImpl implements JiraClientProvider {
             requestBody.add("webhooks", createWebhookArray(webhookRequest));
 
             String requestBodyJson = gson.toJson(requestBody);
-            log.info("Registering Jira webhook with payload: {}", requestBodyJson);
+            // The callback URL contains the token authenticating inbound events, do not log it
+            log.info("Registering Jira webhook with events {} filters {}", webhookRequest.getEvents(), webhookRequest.getFilters());
             request.setEntity(new StringEntity(requestBodyJson, Charsets.UTF_8));
 
             JsonObject response = executeRequest(request, JsonObject.class);
-            log.info("Jira webhook registration response: {}", gson.toJson(response));
             JsonArray webhooks = response.getAsJsonArray("webhookRegistrationResult");
             if (webhooks != null && webhooks.size() > 0) {
                 JsonObject webhook = webhooks.get(0).getAsJsonObject();
-                log.info("First webhook in response: {}", gson.toJson(webhook));
-
                 // The field might be "createdWebhookId" or just "id" depending on API version
                 JsonElement webhookIdElement = webhook.get("createdWebhookId");
                 if (webhookIdElement == null) {
