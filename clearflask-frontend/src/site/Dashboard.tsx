@@ -849,7 +849,7 @@ export class Dashboard extends Component<Props & ConnectProps & WithTranslation<
                         const portalWindow = windowIso.open('', '_blank');
                         ServerAdmin.get().dispatchAdmin()
                           .then(d => d.projectPortalLoginLinkAdmin({ projectId: activeProject!.projectId }))
-                          .then(result => getProjectLoginLink(projectLink, result.url))
+                          .then(result => getProjectLoginLink(result.url))
                           .catch(() => projectLink)
                           .then(url => {
                             if (portalWindow) {

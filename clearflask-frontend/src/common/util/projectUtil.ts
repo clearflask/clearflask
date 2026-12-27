@@ -18,12 +18,15 @@ export const getProjectLink = (config: Pick<Admin.Config, 'domain' | 'slug'>): s
 }
 
 /**
- * Adds the token of a login link to our own link to the project. The server cannot tell which scheme and port the
- * project is reached on, for example without certificates or behind a reverse proxy.
+ * Opens a login link with the scheme and port the dashboard is reached on. The server cannot tell which those are, for
+ * example without certificates or behind a reverse proxy. The hostname has to stay: ours may be an unsaved change, and
+ * the link signs in whoever receives it.
  */
-export const getProjectLoginLink = (projectLink: string, loginLink: string): string => {
-  const authToken = new URL(loginLink).searchParams.get('authToken');
-  return authToken ? `${projectLink}/?authToken=${encodeURIComponent(authToken)}` : projectLink;
+export const getProjectLoginLink = (loginLink: string, location: Pick<Location, 'protocol' | 'hostname' | 'port'> = windowIso.location): string => {
+  const url = new URL(loginLink);
+  url.protocol = location.protocol;
+  url.port = url.hostname === location.hostname || url.hostname.endsWith(`.${location.hostname}`) ? location.port : '';
+  return url.href;
 }
 
 /** Path of an embedded page. Safe to be placed in HTML as is, including inside a single-quoted attribute. */
