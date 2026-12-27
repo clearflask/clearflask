@@ -96,6 +96,9 @@ public class ElasticUtil {
         private final Optional<String> cursorOpt;
     }
 
+    /** Default of index.max_result_window */
+    private static final int RESULT_WINDOW_MAX = 10_000;
+
     @VisibleForTesting
     enum PaginationType {
         SCROLL,
@@ -157,7 +160,7 @@ public class ElasticUtil {
             paginationSize = useAccurateCursor ? configSearch.scrollSizeDefault() : configSearch.pageSizeDefault();
         }
 
-        PaginationType paginationType = choosePaginationType(useAccurateCursor, sortFields);
+        PaginationType paginationType = choosePaginationType(useAccurateCursor, sortFields, cursorDecryptedOpt);
         SearchResponse searchResponse;
         try {
             if (useAccurateCursor && cursorDecryptedOpt.isPresent()) {
@@ -228,8 +231,13 @@ public class ElasticUtil {
                 break;
             case FROM:
                 if (mayHaveMoreResults) {
-                    cursorOptNew = Optional.of(gson.toJson(
-                            Math.max(searchRequest.source().from(), 0) + hits.length));
+                    int from = Math.max(searchRequest.source().from(), 0) + hits.length;
+                    if (from + paginationSize <= RESULT_WINDOW_MAX) {
+                        cursorOptNew = Optional.of(gson.toJson(from));
+                    } else if (!sortFields.isEmpty()) {
+                        cursorOptNew = Optional.of(gson.toJson(
+                                hits[hits.length - 1].getSortValues()));
+                    }
                 }
                 break;
         }
@@ -341,17 +349,17 @@ public class ElasticUtil {
 
     private PaginationType choosePaginationType(
             boolean useAccurateCursor,
-            ImmutableList<String> sortFields) {
+            ImmutableList<String> sortFields,
+            Optional<String> cursorDecryptedOpt) {
         if (useAccurateCursor) {
             // Since we want accurate pagination, use scroll pagination
             return PaginationType.SCROLL;
-        } else if (!sortFields.isEmpty()) {
-            // Since sort fields are present, use search_after pagination
+        } else if (!sortFields.isEmpty() && cursorDecryptedOpt.filter(cursor -> cursor.startsWith("[")).isPresent()) {
+            // Too far for 'from' pagination, continue after the sort values in the cursor
             return PaginationType.SEARCH_AFTER;
         } else {
-            // Since no sort fields are present, fall back to using 'from' pagination.
-            // The alternative is to use score with 'search after', but it is not recommended
-            // as the score may differ between shards.
+            // Sort fields are not unique, 'search after' would skip all results that tie with the last one.
+            // It is also not recommended to use it with score as the score may differ between shards.
             return PaginationType.FROM;
         }
     }
