@@ -10,6 +10,7 @@ import com.amazonaws.services.dynamodbv2.document.spec.GetItemSpec;
 import com.amazonaws.services.dynamodbv2.document.spec.PutItemSpec;
 import com.amazonaws.services.dynamodbv2.document.spec.QuerySpec;
 import com.amazonaws.services.dynamodbv2.model.ConditionalCheckFailedException;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
@@ -28,7 +29,6 @@ import com.google.inject.Singleton;
 import com.google.inject.multibindings.Multibinder;
 import com.kik.config.ice.ConfigSystem;
 import com.kik.config.ice.annotations.DefaultValue;
-import com.slack.api.Slack;
 import com.slack.api.methods.MethodsClient;
 import com.slack.api.methods.SlackApiException;
 import com.slack.api.methods.response.auth.AuthTestResponse;
@@ -89,6 +89,10 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
 
     public static final String USER_GUID_SLACK_PREFIX = "slack-";
     public static final String POST_SOURCE_SLACK = "slack";
+
+    /** How long after the OAuth step a workspace can be linked. */
+    @VisibleForTesting
+    static final Duration AUTH_LINK_EXPIRY = Duration.ofDays(1L);
 
     public interface Config {
         @DefaultValue("true")
@@ -423,9 +427,15 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         if (teamId.equals(previousTeamId)) {
             return;
         }
-        if (getAuth(configAdmin.getProjectId())
-                .filter(auth -> teamId.equals(auth.getTeamId()))
-                .isEmpty()) {
+        Optional<SlackAuth> authOpt = getAuth(configAdmin.getProjectId());
+        // An older authorization that is not in use was left behind by a disconnect or an unfinished setup
+        if (authOpt.isPresent()
+                && !authOpt.get().getTeamId().equals(previousTeamId)
+                && Instant.ofEpochMilli(authOpt.get().getUpdatedEpochMs()).isBefore(Instant.now().minus(AUTH_LINK_EXPIRY))) {
+            deleteAuth(configAdmin.getProjectId());
+            authOpt = Optional.empty();
+        }
+        if (authOpt.filter(auth -> teamId.equals(auth.getTeamId())).isEmpty()) {
             throw new ApiException(Response.Status.BAD_REQUEST, "Slack workspace is not authorized for this project, please re-authorize Slack");
         }
     }
@@ -529,8 +539,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
         // Create Slack client directly from access token instead of using getClient()
         // which requires the config to be saved to database first
         try {
-            Slack slack = Slack.getInstance();
-            MethodsClient client = slack.methods(accessTokenOpt.get());
+            MethodsClient client = slackClientProvider.getClientWithToken(accessTokenOpt.get());
 
             for (String channelId : newChannels) {
                 try {

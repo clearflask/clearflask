@@ -88,7 +88,8 @@ public interface SlackStore {
     void storeTeamMapping(Project project, String teamId);
 
     /**
-     * Reject a config linking a workspace the project was not authorized for via OAuth. Has no side effects.
+     * Reject a config linking a workspace the project was not recently authorized for via OAuth. Has no side effects
+     * other than forgetting an outdated authorization that is not in use.
      */
     void validateConfig(Optional<ConfigAdmin> configPrevious, ConfigAdmin configAdmin);
 

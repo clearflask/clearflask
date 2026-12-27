@@ -4,8 +4,13 @@ package com.smotana.clearflask.store.slack;
 
 import com.google.common.base.Strings;
 
+import java.net.URI;
+import java.net.URISyntaxException;
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
+import java.util.Optional;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -24,6 +29,10 @@ class SlackMrkdwn {
                     + "|(?<!\\\\)<(" + LINK_SCHEME + "[^\\s<>|]{1,2000})>",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern URL_LIKE_LABEL_PATTERN = Pattern.compile("^\\W*(?:https?:|www\\.).*", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+    private static final Pattern HOST_PATTERN = Pattern.compile(
+            "[\\p{L}\\p{N}-]{1,63}(?:\\.[\\p{L}\\p{N}-]{1,63}){0,20}\\.\\p{L}[\\p{L}\\p{N}-]{1,62}|\\d{1,3}(?:\\.\\d{1,3}){3}");
+    // Invisible or removed when displayed, so they could be used to break up an address
+    private static final Pattern LABEL_NOISE_PATTERN = Pattern.compile("[\\p{Cf}\\\\*_~`|]");
     private static final Pattern QUOTE_PATTERN = Pattern.compile("(?m)^(?:&gt; ?){1,50}");
     // Private use characters standing in for links while the rest of the text is converted
     private static final char LINK_START = '\uE000';
@@ -68,7 +77,41 @@ class SlackMrkdwn {
         if (URL_LIKE_LABEL_PATTERN.matcher(label).matches()) {
             return "<" + escape(url) + ">";
         }
-        return "<" + escape(url) + "|" + convertStyles(escape(label.replace("|", ""))) + ">";
+        String suffix = "";
+        if (mentionsAnotherHost(url, label)) {
+            Optional<String> hostOpt = getHost(url);
+            if (hostOpt.isEmpty()) {
+                return "<" + escape(url) + ">";
+            }
+            suffix = " (" + escape(hostOpt.get()) + ")";
+        }
+        return "<" + escape(url) + "|" + convertStyles(escape(label.replace("|", ""))) + suffix + ">";
+    }
+
+    private static boolean mentionsAnotherHost(String url, String label) {
+        String text = LABEL_NOISE_PATTERN.matcher(Normalizer.normalize(label, Normalizer.Form.NFKC)).replaceAll("")
+                .replace('\u3002', '.');
+        // The label is the address itself
+        if (url.regionMatches(true, url.length() - text.length(), text, 0, text.length())
+                && url.substring(0, url.length() - text.length()).matches("(?i)" + LINK_SCHEME)) {
+            return false;
+        }
+        String host = getHost(url).map(SlackMrkdwn::withoutWww).orElse("");
+        return HOST_PATTERN.matcher(text).results()
+                .anyMatch(match -> !withoutWww(match.group()).equals(host));
+    }
+
+    private static Optional<String> getHost(String url) {
+        try {
+            return Optional.ofNullable(new URI(url).getHost());
+        } catch (URISyntaxException ex) {
+            return Optional.empty();
+        }
+    }
+
+    private static String withoutWww(String host) {
+        String lower = host.toLowerCase(Locale.ROOT);
+        return lower.startsWith("www.") ? lower.substring(4) : lower;
     }
 
     private static String convertStyles(String text) {

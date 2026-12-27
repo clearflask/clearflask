@@ -28,6 +28,7 @@ import com.smotana.clearflask.store.MockModelUtil;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.SlackStore;
+import com.smotana.clearflask.store.SlackStore.SlackAuth;
 import com.smotana.clearflask.store.SlackStore.SlackMessageEvent;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.store.UserStore.UserModel;
@@ -38,9 +39,14 @@ import com.smotana.clearflask.util.MarkdownAndQuillUtil;
 import com.smotana.clearflask.util.ModelUtil;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.security.Sanitizer;
+import io.dataspray.singletable.SingleTable;
+import io.dataspray.singletable.TableSchema;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
@@ -70,9 +76,10 @@ public class SlackStoreTest extends AbstractTest {
     private CommentStore commentStore;
     @Inject
     private UserStore userStore;
-
     @Inject
     private ContentStore contentStore;
+    @Inject
+    private SingleTable singleTable;
 
     private final MethodsClient client = mock(MethodsClient.class);
 
@@ -147,6 +154,31 @@ public class SlackStoreTest extends AbstractTest {
         assertEquals(Optional.empty(), store.getProjectIdByTeamId(TEAM));
         assertEquals(Optional.empty(), store.getAccessTokenForProject(project(connected)));
         assertRejected(config("p", null), connected);
+    }
+
+    @Test(timeout = 20_000L)
+    public void unusedAuthorizationExpires() throws Exception {
+        ConfigAdmin disconnected = config("p", null);
+        ConfigAdmin connected = config("p", slack(TEAM));
+
+        // Left behind by a disconnect
+        connect("p", TEAM);
+        ageAuth("p", SlackStoreImpl.AUTH_LINK_EXPIRY.plusMinutes(1));
+        assertRejected(disconnected, connected);
+        assertEquals(Optional.empty(), store.getAccessTokenForProject(project(connected)));
+
+        // Setup published a while after the OAuth step
+        connect("p", TEAM);
+        ageAuth("p", SlackStoreImpl.AUTH_LINK_EXPIRY.minusMinutes(1));
+        save(disconnected, connected);
+
+        // Does not expire while in use, even if linking another workspace is rejected
+        ageAuth("p", SlackStoreImpl.AUTH_LINK_EXPIRY.multipliedBy(100));
+        save(connected, connected);
+        assertRejected(connected, config("p", slack("T2")));
+        assertTrue(store.isAuthorizedForTeam(project(connected), TEAM));
+        assertEquals(Optional.of("p"), store.getProjectIdByTeamId(TEAM));
+        assertEquals(Optional.of("xoxb-" + TEAM), store.getAccessTokenForProject(project(connected)));
     }
 
     @Test(timeout = 20_000L)
@@ -311,6 +343,13 @@ public class SlackStoreTest extends AbstractTest {
         channels.setChannels(ImmutableList.of());
         when(client.conversationsList(anyConfigurator(com.slack.api.methods.request.conversations.ConversationsListRequest.ConversationsListRequestBuilder.class))).thenReturn(channels);
         assertEquals(CHANNEL, store.getWorkspaceInfoForUser("account", projectId, "code").getSelectedChannelId());
+    }
+
+    private void ageAuth(String projectId, Duration age) {
+        TableSchema<SlackAuth> schema = singleTable.parseTableSchema(SlackAuth.class);
+        SlackAuth auth = schema.fromItem(schema.table().getItem(schema.primaryKey(Map.of("projectId", projectId))));
+        schema.table().putItem(schema.toItem(auth.toBuilder()
+                .updatedEpochMs(Instant.now().minus(age).toEpochMilli()).build()));
     }
 
     /** Same steps as a config save. */
