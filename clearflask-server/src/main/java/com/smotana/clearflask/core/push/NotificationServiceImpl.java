@@ -40,6 +40,7 @@ import com.smotana.clearflask.store.UserStore.UserModel;
 import com.smotana.clearflask.store.VoteStore;
 import com.smotana.clearflask.store.VoteStore.ListResponse;
 import com.smotana.clearflask.store.VoteStore.TransactionModel;
+import com.smotana.clearflask.util.KeyedConcurrencyLimiter;
 import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.security.Sanitizer;
 import lombok.AllArgsConstructor;
@@ -53,7 +54,10 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -88,6 +92,14 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
 
         @DefaultValue("false")
         boolean notifyPaymentFailedBecauseNoPaymentMethod();
+
+        /** Browser pushes each project may send at once in addition to the one of each notification task */
+        @DefaultValue("8")
+        int browserPushParallelism();
+
+        /** Browser pushes of one event that have not started by then are skipped */
+        @DefaultValue("PT10M")
+        Duration browserPushMaxDuration();
     }
 
     @Inject
@@ -146,9 +158,11 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
     private OnProjectDeletionImminent onProjectDeletionImminent;
 
     private ListeningExecutorService executor;
+    private KeyedConcurrencyLimiter browserPushLimiter;
 
     @Override
     protected void serviceStart() throws Exception {
+        browserPushLimiter = new KeyedConcurrencyLimiter(config.browserPushParallelism(), Duration.ZERO);
         executor = MoreExecutors.listeningDecorator(new ThreadPoolExecutor(
                 2, Integer.MAX_VALUE, 60L, TimeUnit.SECONDS, new SynchronousQueue<>(),
                 new ThreadFactoryBuilder().setNameFormat("NotificationServiceImpl-worker-%d").build()));
@@ -253,7 +267,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             subscribers.usersExpressed.forEach(user -> sendToUser.accept(EXPRESSED, user));
             subscribers.usersFunded.forEach(user -> sendToUser.accept(FUNDED, user));
             subscribers.usersVoted.forEach(user -> sendToUser.accept(VOTED, user));
-            browserPushes.forEach(Runnable::run);
+            sendBrowserPushes(configAdmin.getProjectId(), browserPushes);
         });
     }
 
@@ -644,7 +658,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                 });
 
             } while (cursor.isPresent());
-            browserPushes.forEach(Runnable::run);
+            sendBrowserPushes(configAdmin.getProjectId(), browserPushes);
         });
     }
 
@@ -828,6 +842,45 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
                         .filter(object -> !userIdsFund.contains(object))
                         .filter(object -> !userIdsExpress.contains(object))
                         .map(usersById::get).filter(Objects::nonNull).collect(ImmutableSet.toImmutableSet()));
+    }
+
+    /**
+     * Endpoints are chosen by the recipients, so a slow one must not hold up the others. Helper threads are limited by
+     * project rather than taken from a shared pool, which would let one project hold up another.
+     */
+    private void sendBrowserPushes(String projectId, List<Runnable> browserPushes) {
+        Queue<Runnable> queue = new ConcurrentLinkedQueue<>(browserPushes);
+        long start = System.nanoTime();
+        long maxDuration = config.browserPushMaxDuration().toNanos();
+        Runnable sendAll = () -> {
+            Runnable browserPush;
+            while (System.nanoTime() - start < maxDuration
+                    && !Thread.currentThread().isInterrupted()
+                    && (browserPush = queue.poll()) != null) {
+                browserPush.run();
+            }
+        };
+        for (int i = 1; i < browserPushes.size(); i++) {
+            Optional<KeyedConcurrencyLimiter.Permit> permitOpt = browserPushLimiter.acquire(projectId);
+            if (permitOpt.isEmpty()) {
+                break;
+            }
+            try {
+                executor.submit(() -> {
+                    try (KeyedConcurrencyLimiter.Permit permit = permitOpt.get()) {
+                        sendAll.run();
+                    }
+                });
+            } catch (RejectedExecutionException ex) {
+                permitOpt.get().close();
+                break;
+            }
+        }
+        sendAll.run();
+        if (!queue.isEmpty()) {
+            log.warn("Skipped {} of {} browser pushes taking too long, projectId {}",
+                    queue.size(), browserPushes.size(), projectId);
+        }
     }
 
     private void submit(Runnable task) {

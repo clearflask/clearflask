@@ -55,7 +55,7 @@ public class BrowserPushServiceImpl implements BrowserPushService {
         @DefaultValue("NORMAL")
         Urgency urgency();
 
-        /** Recipients are notified one after another, a slow endpoint holds up the ones after it */
+        /** Few recipients are notified at once, slow endpoints hold up the ones after them */
         @DefaultValue("PT10S")
         Duration timeout();
 
