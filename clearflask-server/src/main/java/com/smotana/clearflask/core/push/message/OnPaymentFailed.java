@@ -60,12 +60,12 @@ public class OnPaymentFailed {
             content += config.generalFailure();
         }
 
-        String templateHtml = emailTemplates.render(emailTemplates.getNotificationTemplateHtml().replace("__CONTENT__", content), ImmutableMap.<String, String>builder()
+        String templateHtml = emailTemplates.render(emailTemplates.getNotificationNoUnsubTemplateHtml().replace("__CONTENT__", content), ImmutableMap.<String, String>builder()
                 .put("__AMOUNT__", Long.toString(amount))
                 .put("__BUTTON_TEXT__", "Billing")
                 .put("__BUTTON_URL__", link)
                 .build());
-        String templateText = emailTemplates.render(emailTemplates.getNotificationTemplateText().replace("__CONTENT__", content), ImmutableMap.<String, String>builder()
+        String templateText = emailTemplates.render(emailTemplates.getNotificationNoUnsubTemplateText().replace("__CONTENT__", content), ImmutableMap.<String, String>builder()
                 .put("__AMOUNT__", Long.toString(amount))
                 .put("__BUTTON_TEXT__", "Billing")
                 .put("__BUTTON_URL__", link)

@@ -74,6 +74,10 @@ public class EmailUserTextTest extends AbstractTest {
     @Inject
     private OnModInvite onModInvite;
     @Inject
+    private OnInvoicePaymentSuccess onInvoicePaymentSuccess;
+    @Inject
+    private OnPaymentFailed onPaymentFailed;
+    @Inject
     private OnEmailChanged onEmailChanged;
     @Inject
     private OnTeammateInvite onTeammateInvite;
@@ -106,6 +110,8 @@ public class EmailUserTextTest extends AbstractTest {
         install(ConfigSystem.configModule(NotificationServiceImpl.Config.class));
         install(EmailTemplates.module());
         install(OnCommentReply.module());
+        install(OnInvoicePaymentSuccess.module());
+        install(OnPaymentFailed.module());
         install(OnStatusOrResponseChange.module());
         install(OnPostCreated.module());
         install(OnPostCreatedOnBehalfOf.module());
@@ -135,6 +141,20 @@ public class EmailUserTextTest extends AbstractTest {
         when(user.getEmail()).thenReturn("user@example.test");
         when(user.getName()).thenReturn("User");
         when(userStore.createToken(any(), any(), any())).thenReturn(AUTH_TOKEN);
+    }
+
+    @Test(timeout = 10_000L)
+    public void billingEmailsHaveNoUnfilledPlaceholders() {
+        for (Email email : ImmutableList.of(
+                onInvoicePaymentSuccess.email(LINK, "account", "a@example.com", false),
+                onInvoicePaymentSuccess.email(LINK, "account", "a@example.com", true),
+                onPaymentFailed.email(LINK, "account", "a@example.com", 29, false, true),
+                onPaymentFailed.email(LINK, "account", "a@example.com", 29, false, false))) {
+            for (String body : ImmutableList.of(email.getContentHtml(), email.getContentText())) {
+                assertTrue(body, body.contains(LINK));
+                assertFalse(body, body.matches("(?s).*__[A-Z_]+__.*"));
+            }
+        }
     }
 
     @Test(timeout = 10_000L)

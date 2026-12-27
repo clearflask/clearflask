@@ -279,6 +279,17 @@ public class StripeBillingFlowTest {
     }
 
     @Test(timeout = 30_000L)
+    public void invoiceOfZeroSendsNoPaymentEmail() throws Exception {
+        addAccount("cloud-monthly2", ACTIVE, "cus_1");
+        Event event = event("invoice.payment_succeeded",
+                "{\"id\":\"in_1\",\"object\":\"invoice\",\"customer\":\"cus_1\",\"amount_paid\":0}");
+
+        assertEquals(200, webhook.process(event).getStatus());
+        verify(notifications, never()).onInvoicePaymentSuccess(any(), any(), any(), anyBoolean());
+        verify(creditSync, never()).process(any(), any(), anyDouble(), any());
+    }
+
+    @Test(timeout = 30_000L)
     public void eventOfOtherApiVersionIsHandled() throws Exception {
         addAccount("cloud-monthly2", NOPAYMENTMETHOD, "cus_1");
         JsonObject sub = stripe.addSubscription("sub_1", "cus_1", "acct", "cloud-monthly2", "active", 1);

@@ -228,6 +228,10 @@ public class StripeWebhookResource {
         com.stripe.model.Invoice invoice = (com.stripe.model.Invoice) deserialize(event);
         AccountStore.Account account = lookupAccount(invoice, true).orElse(null);
         if (account == null) return;
+        if (invoice.getAmountPaid() == null || invoice.getAmountPaid() <= 0) {
+            // Starting a trial produces an invoice of zero, nothing was received
+            return;
+        }
 
         String planName = invoice.getMetadata() == null
                 ? null
@@ -236,7 +240,7 @@ public class StripeWebhookResource {
         String summary = "Credit for " + planStore.prettifyPlanName(planName) + " plan";
         // Before the email, so that a retry after a failure here doesn't send the email twice
         try {
-            double amount = invoice.getAmountPaid() == null ? 0d : invoice.getAmountPaid() / 100.0;
+            double amount = invoice.getAmountPaid() / 100.0;
             clearFlaskCreditSync.process(invoice.getId(), account, amount, summary);
         } catch (IOException ex) {
             throw new UncheckedIOException(ex);
@@ -282,7 +286,7 @@ public class StripeWebhookResource {
             return objectOpt.get();
         }
         // Empty if the endpoint uses another API version than the SDK
-        log.warn("Stripe webhook: event {} has API version {}, SDK expects {}",
+        log.debug("Stripe webhook: event {} has API version {}, SDK expects {}",
                 event.getId(), event.getApiVersion(), Stripe.API_VERSION);
         try {
             return d.deserializeUnsafe();
