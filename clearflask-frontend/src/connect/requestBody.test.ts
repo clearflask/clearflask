@@ -303,6 +303,77 @@ function drip(port: number, path: string, start: string = '', headers: string = 
     close();
   });
 
+  await run('a body is never taken for another request', async () => {
+    const inner = 'POST /api/v1/inner HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n';
+    // Accepts connections and shows what was sent over each
+    const received: string[] = [];
+    const upstream = net.createServer(socket => {
+      const index = received.push('') - 1;
+      socket.on('error', () => { });
+      socket.on('data', data => received[index] += data);
+      setTimeout(() => socket.end('HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n'), 100);
+    });
+    const proxy = createApiProxy(`http://127.0.0.1:${await listen(upstream)}`);
+    const server = http.createServer(proxy.web);
+    server.on('upgrade', proxy.ws);
+    const port = await listen(server);
+    const send = async (request: string) => {
+      received.length = 0;
+      const socket = net.connect(port, '127.0.0.1');
+      let response = '';
+      socket.on('error', () => { });
+      socket.on('data', data => response += data);
+      socket.write(request);
+      await sleep(200);
+      socket.destroy();
+      assert.ok(response.includes(' 200 OK'), response);
+      assert.strictEqual(received.length, 1);
+      const [head, ...rest] = received[0].split('\r\n\r\n');
+      return { head: head.toLowerCase(), body: rest.join('\r\n\r\n') };
+    };
+    const chunked = `Transfer-Encoding: chunked\r\n\r\n${inner.length.toString(16)}\r\n${inner}\r\n0\r\n\r\n`;
+    const plain = `Content-Length: ${inner.length}\r\n\r\n${inner}`;
+    for (const method of ['DELETE', 'OPTIONS', 'GET', 'POST']) {
+      for (const connection of ['', 'Connection: upgrade\r\n', 'Connection: keep-alive, Upgrade\r\n', 'Upgrade: h2c\r\n']) {
+        for (const framed of [chunked, plain]) {
+          const { head, body } = await send(`${method} /api/v1/x HTTP/1.1\r\nHost: a\r\n${connection}${framed}`);
+          assert.strictEqual(body, inner);
+          assert.ok(head.includes(`\r\ncontent-length: ${inner.length}`), head);
+          assert.ok(!head.includes('transfer-encoding'), head);
+          assert.ok(head.includes('\r\nconnection: close'), head);
+          assert.ok(!head.includes('upgrade'), head);
+        }
+      }
+      assert.ok((await send(`${method} /api/v1/x HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\n\r\n`)).head.includes('\r\nconnection: close'));
+    }
+    const upgrade = await send(`GET /api/v1/x HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n${chunked}`);
+    assert.strictEqual(upgrade.body, '');
+    assert.ok(!/transfer-encoding|content-length/.test(upgrade.head), upgrade.head);
+    server.close();
+    upstream.close();
+  });
+
+  await run('the https policy already set wins over that of the API server', async () => {
+    const upstream = http.createServer((req, res) => {
+      res.setHeader('Strict-Transport-Security', 'max-age=1');
+      res.end();
+    });
+    const proxy = createApiProxy(`http://127.0.0.1:${await listen(upstream)}`);
+    const server = http.createServer((req, res) => {
+      if (req.url === '/set') res.setHeader('Strict-Transport-Security', 'max-age=2');
+      proxy.web(req, res);
+    });
+    const port = await listen(server);
+    const getPolicy = (path: string) => new Promise(resolve => http.get({ port, host: '127.0.0.1', path, agent: false }, res => {
+      res.resume();
+      resolve(res.headers['strict-transport-security']);
+    }));
+    assert.strictEqual(await getPolicy('/set'), 'max-age=2');
+    assert.strictEqual(await getPolicy('/unset'), 'max-age=1');
+    server.close();
+    upstream.close();
+  });
+
   await run('a request that cannot be forwarded is answered', async () => {
     const proxy = createApiProxy('http://127.0.0.1:99999999');
     const server = http.createServer(proxy.web);

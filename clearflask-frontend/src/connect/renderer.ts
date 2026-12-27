@@ -88,6 +88,17 @@ const indexHtmlPromise: Promise<string> = rawIndexHtmlPromise.then(htmlStr => {
 const MAX_CONCURRENT_RENDERS = 16;
 var rendersInFlight = 0;
 
+// Promises are normally awaited by the next pass, but there is none if this one
+// throws or is the last, and an unhandled rejection ends the process.
+const createAwaitPromises = (): Array<Promise<any>> => {
+  const promises: Array<Promise<any>> = [];
+  promises.push = (...added) => {
+    added.forEach(promise => Promise.resolve(promise).catch(() => { }));
+    return Array.prototype.push.apply(promises, added);
+  };
+  return promises;
+};
+
 export default function render(): Handler {
   return async (req, res, next) => {
     const hostname = getHostname(req.headers);
@@ -106,7 +117,7 @@ export default function render(): Handler {
       const visitorFetch = createVisitorFetch(req);
       const port = req.app.settings.port;
       const requestedUrl = `${req.protocol}://${hostname || 'localhost'}${(!port || port == 80 || port == 443) ? '' : (':' + port)}${req.path}`;
-      const awaitPromises: Array<Promise<any>> = [];
+      const awaitPromises = createAwaitPromises();
 
       // From i18next-http-middleware
       const i18n = req.i18n as i18n;

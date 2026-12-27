@@ -204,7 +204,8 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
     this.props.callOnMount?.();
   }
 
-  combineDraft(): [Draft, Client.Category[], Client.Category] {
+  // Undefined if there is no category to post in
+  combineDraft(): [Draft, Client.Category[], Client.Category] | undefined {
     // Merge defaults, server draft, and local changes into one draft
     const draft: Draft = {
       authorUserId: this.props.loggedInUserId,
@@ -225,7 +226,8 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
     if (this.state.draftFieldChosenCategoryId !== undefined) draft.categoryId = this.state.draftFieldChosenCategoryId;
     var selectedCategory = categoryOptions.find(c => c.categoryId === draft.categoryId);
     if (!selectedCategory) {
-      selectedCategory = categoryOptions[0]!;
+      if (!categoryOptions.length) return undefined;
+      selectedCategory = categoryOptions[0];
       draft.categoryId = selectedCategory.categoryId;
     }
     if (this.state.draftFieldAuthorId !== undefined) draft.authorUserId = this.state.draftFieldAuthorId;
@@ -257,8 +259,15 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
   }
 
   render() {
-    const [draft, categoryOptions, selectedCategory] = this.combineDraft();
-    if (!draft) return null;
+    const combined = this.combineDraft();
+    if (!combined) {
+      if (this.externalSubmitEnabled) {
+        this.externalSubmitEnabled = false;
+        this.props.externalSubmit?.(undefined);
+      }
+      return null;
+    }
+    const [draft, categoryOptions, selectedCategory] = combined;
 
     // External control update
     this.props.externalControlRef?.current?.subscription.notify(draft);
@@ -268,8 +277,9 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
       this.externalSubmitEnabled = enableSubmit;
       this.props.externalSubmit(enableSubmit ? async () => {
         await this.stateAwait.waitFor();
-        const [draft] = this.combineDraft();
-        return this.createClickSubmit(draft);
+        const combined = this.combineDraft();
+        if (!combined) throw new Error('No category to post in');
+        return this.createClickSubmit(combined[0]);
       } : undefined);
     }
 
@@ -1017,8 +1027,8 @@ export class PostCreateForm extends Component<Props & ConnectProps & WithTransla
               onClick={async e => {
                 if (enableSubmit) {
                   await this.stateAwait.waitFor();
-                  const [draft] = this.combineDraft();
-                  this.createClickSubmit(draft);
+                  const combined = this.combineDraft();
+                  if (combined) this.createClickSubmit(combined[0]);
                 }
                 next();
               }}

@@ -3,7 +3,7 @@
  */
 // SPDX-FileCopyrightText: 2019-2026 Matus Faro <matus@smotana.com>
 // SPDX-License-Identifier: Apache-2.0
-import { getHostname, hostCacheControl, isMalformedUrl, isUnframeable } from './requestUtil';
+import { asyncHandler, getCertName, getHostname, getHstsPolicy, hostCacheControl, isMalformedUrl, isUnframeable } from './requestUtil';
 
 const config = { parentDomain: 'example.com', forceRedirectHttpToHttps: true };
 
@@ -48,6 +48,40 @@ test('hostCacheControl forbids storing a response chosen by the forwarded host',
   expect(hostCacheControl({ host: 'Feedback.Customer.org:443', 'x-forwarded-host': custom.host }, 'public, max-age=60', config, true)).toBe('public, max-age=60');
   expect(hostCacheControl(custom, 'public, max-age=60', config, false)).toBe('public, max-age=60');
   expect(hostCacheControl(custom, 'public, max-age=60', { ...config, trustForwardedHost: false }, true)).toBe('public, max-age=60');
+});
+
+test('getCertName', () => {
+  for (const name of ['foo.example.com', 'foo.example.com.', 'Foo.Example.com', 'foo.example.com..']) {
+    expect(getCertName(name, 'example.com')).toBe('foo.example.com');
+  }
+  expect(getCertName('example.com.', 'example.com')).toBe('example.com');
+  expect(getCertName('feedback.customer.org.', 'example.com')).toBe('feedback.customer.org');
+  for (const name of ['foo.x.example.com', 'foo.x.example.com.', 'foo.x.example.com..', '.', '', 'a.'.repeat(200)]) {
+    expect(getCertName(name, 'example.com')).toBeUndefined();
+  }
+});
+
+test('getHstsPolicy covers subdomains of our own domain only', () => {
+  const plain = 'max-age=31536000';
+  const wide = 'max-age=31536000; includeSubDomains; preload';
+  const hosted = { parentDomain: 'clearflask.com' };
+  for (const hostname of ['clearflask.com', 'foo.clearflask.com', 'clearflask.com.', 'foo.clearflask.com.']) {
+    expect(getHstsPolicy(hostname, hosted)).toBe(wide);
+  }
+  for (const hostname of ['customer.org', 'feedback.customer.org', 'feedback.customer.org.', 'notclearflask.com.', 'notclearflask.com', '']) {
+    expect(getHstsPolicy(hostname, hosted)).toBe(plain);
+  }
+  expect(getHstsPolicy('example.com', config)).toBe(plain);
+  expect(getHstsPolicy('foo.example.com', config)).toBe(plain);
+});
+
+test('asyncHandler passes on a rejection', async () => {
+  const next = jest.fn();
+  await asyncHandler(() => Promise.reject({ status: 400 }))({} as any, {} as any, next);
+  expect(next).toHaveBeenCalledWith({ status: 400 });
+  next.mockClear();
+  await asyncHandler(async () => { })({} as any, {} as any, next);
+  expect(next).not.toHaveBeenCalled();
 });
 
 test('isMalformedUrl', () => {

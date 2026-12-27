@@ -9,27 +9,25 @@ import {constants} from 'crypto';
 import express from 'express';
 import fs from 'fs';
 import http from 'http';
-import https, {ServerOptions} from 'https';
+import https from 'https';
 import i18nextMiddleware from 'i18next-http-middleware';
-import MapExpire from 'map-expire/MapExpire';
 import path from 'path';
 import process from 'process';
 import serveStatic from 'serve-static';
-import tls, {SecureContext} from 'tls';
 import v8 from 'v8';
-import {CertGetOrCreateResponse} from "../api/connect";
 import {isSelfHostLike} from '../common/util/detectEnv';
 import {getI18n} from '../i18n-ssr';
+import acmeChallenge from './acmeChallenge';
 import {injectClientGlobals} from './clientGlobals';
 import connectConfig from './config';
 import httpx from './httpx';
-import { shareInFlight } from './inFlight';
 import reactRenderer, {replaceParentDomain} from './renderer';
 import ServerConnect from './serverConnect';
+import sniCallback from './sniCallback';
 import {connectTokenHeader, createApiProxy} from './apiProxy';
 import {getRequestBodyLimits} from './requestBody';
 import requestGuard from './requestGuard';
-import {getHostname, hostCacheControl, isUnframeable} from './requestUtil';
+import {asyncHandler, getHostname, getHstsPolicy, hostCacheControl, isUnframeable} from './requestUtil';
 
 // Reports go to ClearFlask, so self-hosted installations do not send any
 if (!isSelfHostLike()) {
@@ -69,93 +67,6 @@ function replaceAndSend(res, filePath) {
   }
 }
 
-const secureContextCache = new MapExpire([], {
-  capacity: 10000,
-  duration: 0, // default expiry in millisecond
-});
-// Servernames whose cert lookup failed on the backend. Without this, a scanner
-// enumerating nonexistent subdomains turns every TLS handshake into a backend
-// call; with it, repeats are rejected in-memory for a minute.
-const certFailureCache = new MapExpire([], {
-  capacity: 10000,
-  duration: 60 * 1000,
-});
-// The backend answers this while a cert is still being created, or it is too busy to create one
-const certPendingRetryMs = 5 * 1000;
-const loadCert = shareInFlight<CertGetOrCreateResponse>(servername => ServerConnect.get()
-  .dispatch()
-  .certGetOrCreateConnect(
-    { domain: servername },
-    undefined,
-    { [connectTokenHeader]: connectConfig.connectToken }));
-const sniCallback: ServerOptions['SNICallback'] = async (servername, callback) => {
-  servername = servername.toLowerCase();
-
-  // The parent domain's wildcard cert covers a single label (foo.clearflask.com),
-  // so a deeper name (a.b.clearflask.com) can never be served — only subdomain
-  // scanners ask for those. Reject before involving the backend.
-  const parentSuffix = '.' + connectConfig.parentDomain;
-  if (servername.endsWith(parentSuffix)
-    && servername.slice(0, -parentSuffix.length).includes('.')) {
-    callback(new Error('No certificate found'), null as any);
-    return;
-  }
-
-  // Get cert
-  const wildName = '*.' + servername
-    .split('.')
-    .slice(1)
-    .join('.');
-  var secureContext: SecureContext = secureContextCache.get(servername) || secureContextCache.get(wildName);
-  if (!secureContext) {
-    if (certFailureCache.get(servername)) {
-      callback(new Error('No certificate found'), null as any);
-      return;
-    }
-    var certAndKey: CertGetOrCreateResponse;
-    try {
-      certAndKey = await loadCert(servername);
-      console.log('Found cert for servername', servername);
-    } catch (response: any) {
-      // A 404 is the backend's normal answer for "no project owns this domain":
-      // stale customer DNS and subdomain scanners both land here, so it is the
-      // common case rather than an error. Log a single line for it and reserve
-      // the full response dump for genuinely unexpected failures.
-      if (response?.status === 404) {
-        console.log('No cert for servername', servername);
-      } else if (response?.status === 503) {
-        console.log('Cert not ready yet for servername', servername);
-        certFailureCache.set(servername, true, certPendingRetryMs);
-        callback(new Error('No certificate found'), null as any);
-        return;
-      } else {
-        console.log('Cert get unknown error for servername', servername, response);
-      }
-      certFailureCache.set(servername, true);
-      callback(new Error('No certificate found'), null as any);
-      return;
-    }
-
-    // Create secure context
-    secureContext = tls.createSecureContext({
-      key: certAndKey.keypair.privateKeyPem,
-      cert: certAndKey.cert.cert + "\n" + certAndKey.cert.chain,
-    });
-
-    // Add to cache under every name the cert covers — including the wildcard
-    // altname, so all single-label subdomains share one entry. expiresAt and
-    // MapExpire durations are both in milliseconds; cap at one hour.
-    const expiresInMs = certAndKey.cert.expiresAt - new Date().getTime();
-    const cacheDurationMs = Math.min(60 * 60 * 1000, Math.max(1000, expiresInMs));
-    [servername, ...certAndKey.cert.altnames].forEach(altName => secureContextCache.set(
-      altName,
-      secureContext,
-      cacheDurationMs));
-  }
-
-  callback(null, secureContext);
-}
-
 function addHealthRoute(server: express.Express, serverApi: ReturnType<typeof createApiProxy>) {
   server.get('/api/health', function (req, res) {
     serverApi.web(req, res);
@@ -163,33 +74,7 @@ function addHealthRoute(server: express.Express, serverApi: ReturnType<typeof cr
 }
 
 function addAcmeRoute(server) {
-  server.get('/.well-known/acme-challenge/:key', async function (req, res) {
-    const key = req.params.key;
-    try {
-      const challenge = await ServerConnect.get()
-        .dispatch()
-        .certChallengeHttpGetConnect(
-          { key },
-          undefined,
-          { [connectTokenHeader]: connectConfig.connectToken });
-      console.log('Challenge found for key', key);
-      res.status(200);
-      res.send(challenge.result);
-      return;
-    } catch (response: any) {
-      if (response?.status === 404) {
-        res.status(404);
-        res.send('Not found');
-        console.log('Challenge not found for key', key);
-        return;
-      }
-      console.log('Challenge failed for key', key, response);
-      res.status(500);
-      res.send('Internal server error');
-      throw response;
-    }
-  }
-  );
+  server.get('/.well-known/acme-challenge/:key', asyncHandler(acmeChallenge));
 }
 
 /**
@@ -199,11 +84,10 @@ function addAcmeRoute(server) {
 function securityHeaders(req, res, next) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  // Same policy the Java side already sends on /api for every host, so the browser's stored policy does not
-  // flip between page loads and API calls. Browsers ignore HSTS over plain http, so http-only self-host
-  // installs are unaffected.
-  res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
-  if (isUnframeable(getHostname(req.headers), req.path)) {
+  const hostname = getHostname(req.headers);
+  // Browsers ignore HSTS over plain http, so http-only self-host installs are unaffected.
+  res.setHeader('Strict-Transport-Security', getHstsPolicy(hostname));
+  if (isUnframeable(hostname, req.path)) {
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
     res.setHeader('Content-Security-Policy', "frame-ancestors 'self'");
   }
@@ -241,7 +125,7 @@ function createApp(serverApi: ReturnType<typeof createApiProxy>) {
     });
   }
 
-  serverApp.get('/robots.txt', async (req, res) => {
+  serverApp.get('/robots.txt', asyncHandler(async (req, res) => {
     res.header('Cache-Control', hostCacheControl(req.headers, 'public, max-age=0'));
     var doIndex = true;
     const hostname = getHostname(req.headers);
@@ -258,7 +142,7 @@ function createApp(serverApi: ReturnType<typeof createApiProxy>) {
     }
     res.sendFile(path.resolve(connectConfig.publicPath,
       doIndex ? 'robots.txt' : 'robots-deny.txt'));
-  });
+  }));
 
   if (connectConfig.parentDomain !== 'clearflask.com') {
     ['asset-manifest.json', 'index.html', 'api/openapi.yaml'].forEach(file => {
@@ -291,7 +175,7 @@ function createApp(serverApi: ReturnType<typeof createApiProxy>) {
     i18nextMiddleware.handle(getI18n())
   );
 
-  serverApp.all('/*', reactRender);
+  serverApp.all('/*', asyncHandler(reactRender));
 
   // Malformed percent-encoding in the path; Express already answers 400 but
   // would print a stack trace for every scanner request.

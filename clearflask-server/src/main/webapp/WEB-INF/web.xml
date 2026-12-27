@@ -68,12 +68,13 @@
             <param-value>31536000</param-value>
         </init-param>
         <init-param>
+            <!-- Customers' domains may have unrelated hosts below them. Connect sets the wider policy for our own -->
             <param-name>hstsIncludeSubDomains</param-name>
-            <param-value>true</param-value>
+            <param-value>false</param-value>
         </init-param>
         <init-param>
             <param-name>hstsPreload</param-name>
-            <param-value>true</param-value>
+            <param-value>false</param-value>
         </init-param>
 
         <init-param>
