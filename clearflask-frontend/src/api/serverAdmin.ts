@@ -39,6 +39,7 @@ export default class ServerAdmin {
   static instance: ServerAdmin | undefined;
 
   readonly projects: { [projectId: string]: Project } = {};
+  readonly signedInProjects = new WeakSet<Project>();
   isReloading: boolean = false;
   // Account whose data is held in memory, kept while signed out
   lastAccountId?: string;
@@ -212,6 +213,21 @@ export default class ServerAdmin {
   }
 
   /**
+   * With many projects not all of them are signed in to at once, call when a project is opened.
+   */
+  async signInIfPending(projectId: string): Promise<void> {
+    const bind = this.getStore().getState().configs.configs.byProjectId?.[projectId];
+    const project = this.projects[projectId];
+    if (!bind?.isSignInPending || !project || this.signedInProjects.has(project)) return;
+    this.signedInProjects.add(project);
+    try {
+      await (await project.server.dispatch()).userBindSlug({ slug: bind.config.config.slug, userBind: {} });
+    } catch (er) {
+      this.signedInProjects.delete(project);
+    }
+  }
+
+  /**
    * Project stores, editors and their users stay in memory for the lifetime of the page, so
    * a full page load is needed to not carry them over to the next account.
    */
@@ -257,6 +273,9 @@ export default class ServerAdmin {
       const result = await dispatcherAdmin.accountBindAdmin({ accountBindAdmin: {} });
       if (result.account) {
         await dispatcherAdmin.configGetAllAndUserBindAllAdmin();
+        for (const project of Object.values(this.projects)) {
+          if (this.signedInProjects.delete(project)) await this.signInIfPending(project.projectId);
+        }
       }
     } else {
       for (const server of this.getServers()) {

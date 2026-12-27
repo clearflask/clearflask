@@ -355,29 +355,40 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         }
 
         ImmutableMap<String, Cookie> cookies = CookieHeader.parse(headers.getRequestHeader(HttpHeaders.COOKIE));
-        AtomicInteger newSessionsLeft = new AtomicInteger(Math.min(NEW_SESSIONS_PER_RESPONSE_MAX,
-                USER_COOKIES_MAX - (int) cookies.keySet().stream().filter(name -> name.contains(USER_AUTH_COOKIE_NAME_PREFIX)).count()));
+        AtomicInteger newSessionsLeft = new AtomicInteger(NEW_SESSIONS_PER_RESPONSE_MAX);
+        AtomicInteger newCookiesLeft = new AtomicInteger(USER_COOKIES_MAX
+                - (int) cookies.keySet().stream().filter(name -> name.contains(USER_AUTH_COOKIE_NAME_PREFIX)).count());
         ImmutableMap<String, ConfigAndBindAllResultByProjectId> byProjectId = projects.stream().collect(ImmutableMap.toImmutableMap(
                 Project::getProjectId,
-                project -> new ConfigAndBindAllResultByProjectId(
-                        signImages(project.getVersionedConfigAdmin()),
-                        AuthenticationFilter.authenticateUserCookie(userStore, authCookie, cookies, project.getProjectId())
-                                .map(UserStore.UserSession::getUserId)
-                                .flatMap(userId -> userStore.getUser(project.getProjectId(), userId))
-                                .filter(user -> ProjectAccess.isAdmitted(project, user))
-                                .orElseGet(() -> {
-                                    UserModel user = userStore.accountCreateOrGet(project.getProjectId(), account);
-                                    if (newSessionsLeft.getAndDecrement() <= 0) {
-                                        return user;
-                                    }
-                                    UserStore.UserSession session = userStore.createSession(user,
-                                            Instant.now().plus(configUserResource.sessionExpiry()).getEpochSecond(),
-                                            authCookie.isHostCookie(USER_AUTH_COOKIE_NAME_PREFIX + project.getProjectId()));
-                                    authCookie.setAuthCookie(request, response, USER_AUTH_COOKIE_NAME_PREFIX + project.getProjectId(), session.getSessionId(), session.getTtlInEpochSec());
-                                    return user;
-                                })
-                                .toUserMeWithBalance(project.getIntercomEmailToIdentityFun(), sanitizer),
-                        account.getExternalProjectIds().contains(project.getProjectId()))));
+                project -> {
+                    Optional<UserModel> sessionUserOpt = AuthenticationFilter.authenticateUserCookie(userStore, authCookie, cookies, project.getProjectId())
+                            .map(UserStore.UserSession::getUserId)
+                            .flatMap(userId -> userStore.getUser(project.getProjectId(), userId))
+                            .filter(user -> ProjectAccess.isAdmitted(project, user));
+                    UserModel user = sessionUserOpt.orElseGet(() -> userStore.accountCreateOrGet(project.getProjectId(), account));
+                    boolean isSignInPending = false;
+                    if (sessionUserOpt.isEmpty()) {
+                        String cookieName = USER_AUTH_COOKIE_NAME_PREFIX + project.getProjectId();
+                        // An outdated cookie is merely replaced
+                        boolean isNewCookie = !cookies.containsKey(authCookie.wireName(cookieName));
+                        isSignInPending = newSessionsLeft.get() <= 0 || (isNewCookie && newCookiesLeft.get() <= 0);
+                        if (!isSignInPending) {
+                            newSessionsLeft.decrementAndGet();
+                            if (isNewCookie) {
+                                newCookiesLeft.decrementAndGet();
+                            }
+                            UserStore.UserSession session = userStore.createSession(user,
+                                    Instant.now().plus(configUserResource.sessionExpiry()).getEpochSecond(),
+                                    authCookie.isHostCookie(cookieName));
+                            authCookie.setAuthCookie(request, response, cookieName, session.getSessionId(), session.getTtlInEpochSec());
+                        }
+                    }
+                    return new ConfigAndBindAllResultByProjectId(
+                            signImages(project.getVersionedConfigAdmin()),
+                            user.toUserMeWithBalance(project.getIntercomEmailToIdentityFun(), sanitizer),
+                            account.getExternalProjectIds().contains(project.getProjectId()),
+                            isSignInPending ? true : null);
+                }));
 
         return new ConfigAndBindAllResult(byProjectId);
     }
