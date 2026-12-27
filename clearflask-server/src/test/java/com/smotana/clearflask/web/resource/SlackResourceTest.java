@@ -2,9 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.web.resource;
 
+import com.google.common.collect.ImmutableList;
 import com.google.gson.Gson;
-import com.smotana.clearflask.api.model.Slack;
-import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.SlackStore;
 import com.smotana.clearflask.store.SlackStore.SlackMessageEvent;
@@ -18,12 +17,10 @@ import javax.servlet.http.HttpServletRequest;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
-import java.util.Optional;
-import java.util.function.Consumer;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
@@ -32,9 +29,9 @@ public class SlackResourceTest {
 
     private static final String SECRET = "secret";
     private static final String TEAM = "T1";
+    private static final String MESSAGE = "{\"type\":\"message\",\"channel\":\"C1\",\"user\":\"U1\",\"ts\":\"1.1\",\"text\":\"hi\"}";
 
     private final SlackStore slackStore = mock(SlackStore.class);
-    private final ProjectStore projectStore = mock(ProjectStore.class);
     private final HttpServletRequest request = mock(HttpServletRequest.class);
     private final SlackResource resource = new SlackResource();
 
@@ -44,46 +41,33 @@ public class SlackResourceTest {
         when(config.signingSecret()).thenReturn(SECRET);
         set("config", config);
         set("slackStore", slackStore);
-        set("projectStore", projectStore);
         set("request", request);
         set("gson", new Gson());
-        when(slackStore.getProjectIdByTeamId(TEAM)).thenReturn(Optional.empty());
     }
 
     @Test
-    public void eventsAreOnlyRoutedToAuthorizedProject() throws Exception {
-        Project unauthorized = project("unauthorized");
-        Project authorized = project("authorized");
-        when(slackStore.isAuthorizedForTeam(authorized, TEAM)).thenReturn(true);
-        doAnswer(invocation -> {
-            Consumer<Project> consumer = invocation.getArgument(0);
-            consumer.accept(unauthorized);
-            consumer.accept(authorized);
-            return null;
-        }).when(projectStore).listAllProjects(any());
+    public void eventsReachAllProjectsEvenIfOneFails() throws Exception {
+        Project failing = project("failing");
+        Project other = project("other");
+        when(slackStore.getAuthorizedProjects(TEAM)).thenReturn(ImmutableList.of(failing, other));
+        when(slackStore.slackMessageCreated(eq(failing), any())).thenThrow(new IllegalStateException());
 
-        // A mapping to a project that is not authorized is replaced
-        when(slackStore.getProjectIdByTeamId(TEAM)).thenReturn(Optional.of("unauthorized"));
-        send("{\"type\":\"message\",\"channel\":\"C1\",\"user\":\"U1\",\"ts\":\"1.1\",\"text\":\"hi\"}");
-        verify(slackStore).storeTeamMapping(authorized, TEAM);
-        verify(slackStore).slackMessageCreated(eq(authorized), any());
-        verify(slackStore, never()).slackMessageCreated(eq(unauthorized), any());
+        // Slack retries on failure
+        assertThrows(IllegalStateException.class, () -> send(MESSAGE));
+        verify(slackStore).slackMessageCreated(eq(other), any());
     }
 
     @Test
-    public void projectsAreNotScannedForEveryUnknownEvent() throws Exception {
-        String event = "{\"type\":\"message\",\"channel\":\"C1\",\"user\":\"U1\",\"ts\":\"1.1\",\"text\":\"hi\"}";
-        send(event);
-        send(event);
-        verify(projectStore, times(1)).listAllProjects(any());
+    public void unknownWorkspaceIsIgnored() throws Exception {
+        when(slackStore.getAuthorizedProjects(TEAM)).thenReturn(ImmutableList.of());
+        send(MESSAGE);
         verify(slackStore, never()).slackMessageCreated(any(), any());
     }
 
     @Test
     public void editAndDeleteCarryInnerAuthorAndThread() throws Exception {
         Project project = project("p");
-        when(slackStore.getProjectIdByTeamId(TEAM)).thenReturn(Optional.of("p"));
-        when(slackStore.isAuthorizedForTeam(project, TEAM)).thenReturn(true);
+        when(slackStore.getAuthorizedProjects(TEAM)).thenReturn(ImmutableList.of(project));
         ArgumentCaptor<SlackMessageEvent> event = ArgumentCaptor.forClass(SlackMessageEvent.class);
 
         send("{\"type\":\"message\",\"subtype\":\"message_changed\",\"channel\":\"C1\",\"ts\":\"9.9\""
@@ -100,11 +84,8 @@ public class SlackResourceTest {
     }
 
     private Project project(String projectId) {
-        Project project = mock(Project.class, RETURNS_DEEP_STUBS);
+        Project project = mock(Project.class);
         when(project.getProjectId()).thenReturn(projectId);
-        when(project.getVersionedConfigAdmin().getConfig().getSlack())
-                .thenReturn(Slack.builder().teamId(TEAM).botUserId("UBOT").build());
-        when(projectStore.getProject(eq(projectId), anyBoolean())).thenReturn(Optional.of(project));
         return project;
     }
 

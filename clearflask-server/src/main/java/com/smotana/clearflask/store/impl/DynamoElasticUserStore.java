@@ -1799,6 +1799,10 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
         if (!isImport && userOpt.isPresent() && userOpt.get().isImportedAuthorOnly()) {
             admitImportedUser(projectId, userOpt.get().getUserId());
         }
+        // Looking up the email may be a remote call
+        if (userOpt.isPresent() && signInAccessReset.isEmpty() && emailVerified == null) {
+            return userOpt;
+        }
         Optional<String> emailOpt = emailOptSupplier.get();
         if (userOpt.isPresent()) {
             // The guid may have been attached without a login to a user created by someone else

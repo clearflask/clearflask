@@ -3,15 +3,22 @@
 package com.smotana.clearflask.store.slack;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
 import com.slack.api.RequestConfigurator;
 import com.slack.api.methods.MethodsClient;
 import com.slack.api.methods.request.auth.AuthTestRequest;
 import com.slack.api.methods.request.chat.ChatPostMessageRequest;
+import com.slack.api.methods.request.conversations.ConversationsInfoRequest;
+import com.slack.api.methods.request.conversations.ConversationsListRequest;
+import com.slack.api.methods.request.users.UsersConversationsRequest;
 import com.slack.api.methods.response.auth.AuthTestResponse;
 import com.slack.api.methods.response.chat.ChatPostMessageResponse;
+import com.slack.api.methods.response.conversations.ConversationsInfoResponse;
 import com.slack.api.methods.response.conversations.ConversationsListResponse;
 import com.slack.api.methods.response.oauth.OAuthV2AccessResponse;
+import com.slack.api.methods.response.users.UsersConversationsResponse;
+import com.slack.api.model.Conversation;
 import com.smotana.clearflask.api.model.CommentUpdate;
 import com.smotana.clearflask.api.model.ConfigAdmin;
 import com.smotana.clearflask.api.model.IdeaUpdateAdmin;
@@ -30,6 +37,7 @@ import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.SlackStore;
 import com.smotana.clearflask.store.SlackStore.SlackAuth;
 import com.smotana.clearflask.store.SlackStore.SlackMessageEvent;
+import com.smotana.clearflask.store.SlackStore.SlackTeamMapping;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.store.UserStore.UserModel;
 import com.smotana.clearflask.store.dynamo.InMemoryDynamoDbProvider;
@@ -39,16 +47,21 @@ import com.smotana.clearflask.util.MarkdownAndQuillUtil;
 import com.smotana.clearflask.util.ModelUtil;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.security.Sanitizer;
-import io.dataspray.singletable.SingleTable;
 import io.dataspray.singletable.TableSchema;
 import org.junit.Before;
 import org.junit.Test;
 
+import javax.ws.rs.core.Response;
+import java.io.IOException;
+import java.lang.reflect.Field;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
+import java.util.stream.Stream;
 
 import static org.junit.Assert.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -78,10 +91,9 @@ public class SlackStoreTest extends AbstractTest {
     private UserStore userStore;
     @Inject
     private ContentStore contentStore;
-    @Inject
-    private SingleTable singleTable;
 
     private final MethodsClient client = mock(MethodsClient.class);
+    private String accountId = "account";
 
     @Override
     protected void configure() {
@@ -101,10 +113,10 @@ public class SlackStoreTest extends AbstractTest {
     }
 
     @Before
-    public void setupMocks() {
+    public void setupMocks() throws Exception {
         when(contentStore.getScheme()).thenReturn("https");
         when(ideaStore.createIdeaAndUpvote(any())).thenReturn(mock(IdeaStore.IdeaAndIndexingFuture.class));
-        when(commentStore.createCommentAndUpvote(any())).thenReturn(mock(CommentStore.CommentAndIndexingFuture.class));
+        when(commentStore.createCommentAndUpvoteIfNotExists(any())).thenReturn(Optional.of(mock(CommentStore.CommentAndIndexingFuture.class)));
         when(ideaStore.isSyncedOutward(any())).thenCallRealMethod();
         when(ideaStore.isContentSyncedOutward(any(), any())).thenCallRealMethod();
         when(slackClientProvider.getOAuthClient()).thenReturn(client);
@@ -112,6 +124,7 @@ public class SlackStoreTest extends AbstractTest {
         when(slackClientProvider.getClient(anyString())).thenReturn(Optional.of(
                 new SlackClientProvider.SlackClientWithRateLimiter(client, () -> true, TEAM, BOT)));
         when(projectStore.getProject(anyString(), anyBoolean())).thenReturn(Optional.empty());
+        mockChannels();
     }
 
     @Test(timeout = 20_000L)
@@ -119,7 +132,7 @@ public class SlackStoreTest extends AbstractTest {
         connect("victim", TEAM);
         ConfigAdmin victimConfig = config("victim", slack(TEAM));
         save(null, victimConfig);
-        assertEquals(Optional.of("victim"), store.getProjectIdByTeamId(TEAM));
+        assertProjects("victim");
 
         // Not authorized at all, authorized for another workspace, and on project creation
         ConfigAdmin attackerConfig = config("attacker", slack(TEAM));
@@ -130,7 +143,7 @@ public class SlackStoreTest extends AbstractTest {
 
         // Already saved before validation existed: saving still works, but gets no events
         save(attackerConfig, attackerConfig);
-        assertEquals(Optional.of("victim"), store.getProjectIdByTeamId(TEAM));
+        assertProjects("victim");
         assertFalse(store.isAuthorizedForTeam(project(attackerConfig), TEAM));
         assertTrue(store.isAuthorizedForTeam(project(victimConfig), TEAM));
 
@@ -138,7 +151,7 @@ public class SlackStoreTest extends AbstractTest {
         save(attackerConfig, config("attacker", slack("T2")));
         save(attackerConfig, config("attacker", null));
         store.removeIntegration("attacker");
-        assertEquals(Optional.of("victim"), store.getProjectIdByTeamId(TEAM));
+        assertProjects("victim");
     }
 
     @Test(timeout = 20_000L)
@@ -153,7 +166,7 @@ public class SlackStoreTest extends AbstractTest {
         assertTrue(store.getAccessTokenForProject(project(connected)).isPresent());
 
         save(connected, config("p", null));
-        assertEquals(Optional.empty(), store.getProjectIdByTeamId(TEAM));
+        assertProjects();
         assertEquals(Optional.empty(), store.getAccessTokenForProject(project(connected)));
         assertRejected(config("p", null), connected);
     }
@@ -179,7 +192,7 @@ public class SlackStoreTest extends AbstractTest {
         save(connected, connected);
         assertRejected(connected, config("p", slack("T2")));
         assertTrue(store.isAuthorizedForTeam(project(connected), TEAM));
-        assertEquals(Optional.of("p"), store.getProjectIdByTeamId(TEAM));
+        assertProjects("p");
         assertEquals(Optional.of("xoxb-" + TEAM), store.getAccessTokenForProject(project(connected)));
     }
 
@@ -189,7 +202,7 @@ public class SlackStoreTest extends AbstractTest {
         ConfigAdmin connected = config("p", slack(TEAM));
         save(null, connected);
         store.removeIntegration("p");
-        assertEquals(Optional.empty(), store.getProjectIdByTeamId(TEAM));
+        assertProjects();
         assertEquals(Optional.empty(), store.getAccessTokenForProject(project(connected)));
     }
 
@@ -212,21 +225,195 @@ public class SlackStoreTest extends AbstractTest {
         authTest.setUserId(BOT);
         when(client.authTest(anyConfigurator(AuthTestRequest.AuthTestRequestBuilder.class))).thenReturn(authTest);
         save(legacy, legacy);
-        assertEquals(Optional.empty(), store.getProjectIdByTeamId(TEAM));
+        assertProjects();
         assertEquals(Optional.of("xoxb-legacy"), store.getAccessTokenForProject(project(legacy)));
 
         // Remembered for a while, so use a different token
         authTest.setTeamId(TEAM);
         legacy = config("legacy", slack(TEAM).toBuilder().accessToken("xoxb-legacy2").build());
         save(legacy, legacy);
-        assertEquals(Optional.of("legacy"), store.getProjectIdByTeamId(TEAM));
+        assertProjects("legacy");
         assertTrue(store.isAuthorizedForTeam(project(legacy), TEAM));
         verify(client, times(2)).authTest(anyConfigurator(AuthTestRequest.AuthTestRequestBuilder.class));
 
-        // Cannot displace an authorized project
+        // Token of an unrelated app cannot join the workspace of another account
+        authTest.setUserId("UOTHERBOT");
         ConfigAdmin other = config("other", slack(TEAM).toBuilder().accessToken("xoxb-other").build());
+        accountId = "otherAccount";
         save(other, other);
-        assertEquals(Optional.of("legacy"), store.getProjectIdByTeamId(TEAM));
+        assertProjects("legacy");
+
+        // Token of the same app can
+        authTest.setUserId(BOT);
+        other = config("other", slack(TEAM).toBuilder().accessToken("xoxb-other2").build());
+        save(other, other);
+        assertProjects("legacy", "other");
+    }
+
+    @Test(timeout = 20_000L)
+    public void legacyProjectThatReceivedEventsKeepsThem() throws Exception {
+        connect("b", TEAM);
+        Project b = existing(config("b", slack(TEAM)));
+        accountId = "otherAccount";
+        Project a = existing(config("a", slack(TEAM).toBuilder().accessToken("xoxb-legacy").build()));
+        TableSchema<SlackTeamMapping> schema = schema("teamMappingSchema");
+        schema.table().putItem(schema.toItem(SlackTeamMapping.builder()
+                .teamId(TEAM).accountId("otherAccount").projectId("a").updatedEpochMs(1L).build()));
+        doAnswer(invocation -> {
+            Consumer<Project> consumer = invocation.getArgument(0);
+            ImmutableList.of(b, a).forEach(consumer);
+            return null;
+        }).when(projectStore).listAllProjects(any());
+        AuthTestResponse authTest = new AuthTestResponse();
+        authTest.setOk(true);
+        authTest.setTeamId(TEAM);
+        authTest.setBotId("B1");
+        authTest.setUserId("UOLDBOT");
+        when(client.authTest(anyConfigurator(AuthTestRequest.AuthTestRequestBuilder.class))).thenReturn(authTest);
+
+        assertProjects("a", "b");
+    }
+
+    @Test(timeout = 20_000L)
+    public void eventsDeliveredAgainAreImportedOnce() throws Exception {
+        Project project = project(config("p", slack(TEAM)));
+        String postId = "slack-" + CHANNEL + "-100-1";
+        mockSlackUser();
+        idea(postId, null);
+        SlackMessageEvent message = event("U1", "100.1", null, "hello");
+        SlackMessageEvent reply = event("U1", "100.2", "100.1", "reply");
+
+        // Post created by an earlier delivery that failed before storing the mapping
+        doThrow(new ApiException(Response.Status.SERVICE_UNAVAILABLE)).when(ideaStore).createIdeaAndUpvote(any());
+        assertThrows(ApiException.class, () -> store.slackMessageCreated(project, message));
+        doThrow(new ApiException(Response.Status.CONFLICT)).when(ideaStore).createIdeaAndUpvote(any());
+        assertFalse(store.slackMessageCreated(project, message).isPresent());
+        assertFalse(store.slackMessageCreated(project, message).isPresent());
+        verify(ideaStore, times(2)).createIdeaAndUpvote(any());
+
+        assertTrue(store.slackReplyCreated(project, reply).isPresent());
+        assertFalse(store.slackReplyCreated(project, reply).isPresent());
+        verify(commentStore, times(1)).createCommentAndUpvoteIfNotExists(any());
+        verify(commentStore, never()).createCommentAndUpvote(any());
+    }
+
+    @Test(timeout = 20_000L)
+    public void projectsOfSameWorkspaceAllReceiveEvents() throws Exception {
+        connect("a", TEAM);
+        connect("b", TEAM);
+        ConfigAdmin a = config("a", slack(TEAM));
+        ConfigAdmin b = config("b", slack(TEAM));
+        save(null, a);
+        save(null, b);
+        assertProjects("a", "b");
+        save(a, a);
+        assertProjects("a", "b");
+
+        save(a, config("a", null));
+        assertProjects("b");
+    }
+
+    @Test(timeout = 20_000L)
+    public void projectsConnectedEarlierAreFoundOnce() throws Exception {
+        connect("a", TEAM);
+        connect("b", TEAM);
+        Project a = existing(config("a", slack(TEAM)));
+        Project b = existing(config("b", slack(TEAM)));
+        Project unrelated = existing(config("c", null));
+        // Only the last one saved used to be mapped
+        TableSchema<SlackTeamMapping> schema = schema("teamMappingSchema");
+        schema.table().putItem(schema.toItem(SlackTeamMapping.builder()
+                .teamId(TEAM).accountId("account").projectId("b").updatedEpochMs(1L).build()));
+        doAnswer(invocation -> {
+            Consumer<Project> consumer = invocation.getArgument(0);
+            ImmutableList.of(a, b, unrelated).forEach(consumer);
+            return null;
+        }).when(projectStore).listAllProjects(any());
+
+        assertProjects("a", "b");
+        assertProjects("a", "b");
+        assertTrue(schema.fromItem(schema.table().getItem(schema.primaryKey(Map.of("teamId", TEAM)))).getAllProjectsMapped());
+        verify(projectStore, times(1)).listAllProjects(any());
+    }
+
+    @Test(timeout = 20_000L)
+    public void projectsAreNotScannedForEveryUnknownEvent() throws Exception {
+        assertProjects();
+        assertProjects();
+        verify(projectStore, times(1)).listAllProjects(any());
+    }
+
+    @Test(timeout = 20_000L)
+    public void privateChannelRequiresMembership() throws Exception {
+        mockChannels(conversation("CPUB", false), conversation("CMINE", true), conversation("CTHEIRS", true));
+        mockUserChannels("CMINE");
+        connect("p", TEAM);
+        ConfigAdmin connected = config("p", slack(TEAM));
+        save(config("p", null), connected);
+
+        assertEquals(ImmutableSet.of("CPUB", "CMINE"), availableChannels());
+        assertRejected(connected, linked("CTHEIRS"));
+        assertRejected(connected, linked("CUNKNOWN"));
+        assertRejected(config("p", null), linked("CTHEIRS"));
+        store.validateConfig(Optional.of(connected), linked("CPUB", "CMINE"));
+
+        // Slack is not available
+        when(client.usersConversations(anyConfigurator(UsersConversationsRequest.UsersConversationsRequestBuilder.class))).thenThrow(new IOException());
+        assertEquals(ImmutableSet.of("CPUB"), availableChannels());
+        ApiException ex = assertThrows(ApiException.class, () -> store.validateConfig(Optional.of(connected), linked("CMINE")));
+        assertEquals(503, ex.getStatus().getStatusCode());
+    }
+
+    @Test(timeout = 20_000L)
+    public void linkedPrivateChannelsOfOlderAuthorizationAreKept() throws Exception {
+        mockChannels(conversation("CPUB", false), conversation("COLD", true), conversation("CNEW", true));
+        mockUserChannels("CNEW");
+        connect("p", TEAM);
+        updateAuth("p", auth -> auth.toBuilder().authedUserId(null).selectedChannelId(null).build());
+        ConfigAdmin connected = linked("COLD");
+        existing(connected);
+
+        assertEquals(ImmutableSet.of("CPUB", "COLD"), availableChannels());
+        store.validateConfig(Optional.of(connected), linked("COLD"));
+        store.validateConfig(Optional.of(connected), linked("COLD", "CPUB"));
+        assertRejected(connected, linked("COLD", "CNEW"));
+
+        connect("p", TEAM);
+        assertEquals(ImmutableSet.of("CPUB", "COLD", "CNEW"), availableChannels());
+        store.validateConfig(Optional.of(connected), linked("COLD", "CNEW"));
+    }
+
+    @Test(timeout = 20_000L)
+    public void outboundFollowsLinkOfMessageChannel() throws Exception {
+        mockPostMessage("100.1");
+        IdeaModel idea = idea("post", null).toBuilder().response("response").build();
+        CommentStore.CommentModel comment = MockModelUtil.getRandomComment().toBuilder().projectId("p").ideaId("post").build();
+        assertTrue(store.cfPostCreatedAsync(project(config("p", slack(TEAM))), idea, user()).get(5, TimeUnit.SECONDS).isPresent());
+        clearInvocations(client);
+
+        SlackChannelLink other = link().toBuilder().channelId("COTHER").build();
+        SlackChannelLink off = link().toBuilder()
+                .syncCommentsToReplies(false).syncStatusUpdates(false).syncResponseUpdates(false).build();
+        for (ImmutableList<SlackChannelLink> links : ImmutableList.of(
+                // Replaced by another channel
+                ImmutableList.of(other),
+                // Another channel of the category has sync on
+                ImmutableList.of(other, off),
+                // Moved to another category
+                ImmutableList.of(other, link().toBuilder().categoryId("other").build()))) {
+            Project project = project(config("p", slack(TEAM).toBuilder().channelLinks(links).build()));
+            assertFalse(store.cfCommentCreatedAsync(project, idea, comment, user()).get().isPresent());
+            assertFalse(store.cfCommentUpdatedAsync(project, idea, comment, user()).get().isPresent());
+            assertFalse(store.cfPostStatusChangedAsync(project, idea).get().isPresent());
+            assertFalse(store.cfResponseChangedAsync(project, idea).get().isPresent());
+        }
+        verifyNoInteractions(client);
+
+        // Another channel of the category has sync off
+        Project project = project(config("p", slack(TEAM).toBuilder()
+                .channelLinks(ImmutableList.of(off.toBuilder().channelId("COTHER").build(), link())).build()));
+        assertEquals(CHANNEL, store.cfCommentCreatedAsync(project, idea, comment, user()).get(5, TimeUnit.SECONDS).get().getChannelId());
+        assertEquals(CHANNEL, store.cfResponseChangedAsync(project, idea).get(5, TimeUnit.SECONDS).get().getChannelId());
     }
 
     @Test(timeout = 20_000L)
@@ -284,11 +471,11 @@ public class SlackStoreTest extends AbstractTest {
 
         idea("post", IdeaVisibility.PRIVATE);
         store.slackReplyCreated(project, event("U1", "100.2", "100.1", "reply"));
-        verify(commentStore, never()).createCommentAndUpvote(any());
+        verify(commentStore, never()).createCommentAndUpvoteIfNotExists(any());
 
         idea("post", null);
         store.slackReplyCreated(project, event("U1", "100.2", "100.1", "reply"));
-        verify(commentStore).createCommentAndUpvote(any());
+        verify(commentStore).createCommentAndUpvoteIfNotExists(any());
         store.slackMessageEdited(project, event("U1", "100.2", "100.1", "edited"));
         verify(commentStore).updateCommentIfNotDeleted(eq("p"), eq("post"), eq("slack-100-2"), any(), any(CommentUpdate.class));
         store.slackMessageDeleted(project, event("U1", "100.2", "100.1", null));
@@ -362,18 +549,80 @@ public class SlackStoreTest extends AbstractTest {
         webhook.setChannel("#general");
         oauth.setIncomingWebhook(webhook);
         when(client.oauthV2Access(anyConfigurator(com.slack.api.methods.request.oauth.OAuthV2AccessRequest.OAuthV2AccessRequestBuilder.class))).thenReturn(oauth);
-        ConversationsListResponse channels = new ConversationsListResponse();
-        channels.setOk(true);
-        channels.setChannels(ImmutableList.of());
-        when(client.conversationsList(anyConfigurator(com.slack.api.methods.request.conversations.ConversationsListRequest.ConversationsListRequestBuilder.class))).thenReturn(channels);
+        OAuthV2AccessResponse.AuthedUser authedUser = new OAuthV2AccessResponse.AuthedUser();
+        authedUser.setId("U1");
+        oauth.setAuthedUser(authedUser);
         assertEquals(CHANNEL, store.getWorkspaceInfoForUser("account", projectId, "code").getSelectedChannelId());
     }
 
-    private void ageAuth(String projectId, Duration age) {
-        TableSchema<SlackAuth> schema = singleTable.parseTableSchema(SlackAuth.class);
+    private void ageAuth(String projectId, Duration age) throws Exception {
+        updateAuth(projectId, auth -> auth.toBuilder().updatedEpochMs(Instant.now().minus(age).toEpochMilli()).build());
+    }
+
+    /** Parsing it again fails if mocking has reloaded the annotations of the class meanwhile. */
+    @SuppressWarnings("unchecked")
+    private <T> TableSchema<T> schema(String fieldName) throws Exception {
+        Field field = SlackStoreImpl.class.getDeclaredField(fieldName);
+        field.setAccessible(true);
+        return (TableSchema<T>) field.get(store);
+    }
+
+    private void updateAuth(String projectId, UnaryOperator<SlackAuth> update) throws Exception {
+        TableSchema<SlackAuth> schema = schema("authSchema");
         SlackAuth auth = schema.fromItem(schema.table().getItem(schema.primaryKey(Map.of("projectId", projectId))));
-        schema.table().putItem(schema.toItem(auth.toBuilder()
-                .updatedEpochMs(Instant.now().minus(age).toEpochMilli()).build()));
+        schema.table().putItem(schema.toItem(update.apply(auth)));
+    }
+
+    private void mockChannels(Conversation... conversations) throws Exception {
+        ConversationsListResponse channels = new ConversationsListResponse();
+        channels.setOk(true);
+        channels.setChannels(ImmutableList.copyOf(conversations));
+        when(client.conversationsList(anyConfigurator(ConversationsListRequest.ConversationsListRequestBuilder.class))).thenReturn(channels);
+        doAnswer(invocation -> {
+            RequestConfigurator<ConversationsInfoRequest.ConversationsInfoRequestBuilder> configurator = invocation.getArgument(0);
+            String channelId = configurator.configure(ConversationsInfoRequest.builder()).build().getChannel();
+            ConversationsInfoResponse info = new ConversationsInfoResponse();
+            Optional<Conversation> conversationOpt = Stream.of(conversations).filter(c -> c.getId().equals(channelId)).findAny();
+            info.setOk(conversationOpt.isPresent());
+            info.setError("channel_not_found");
+            info.setChannel(conversationOpt.orElse(null));
+            return info;
+        }).when(client).conversationsInfo(anyConfigurator(ConversationsInfoRequest.ConversationsInfoRequestBuilder.class));
+    }
+
+    private void mockUserChannels(String... channelIds) throws Exception {
+        UsersConversationsResponse response = new UsersConversationsResponse();
+        response.setOk(true);
+        response.setChannels(Stream.of(channelIds).map(channelId -> conversation(channelId, true)).collect(ImmutableList.toImmutableList()));
+        when(client.usersConversations(anyConfigurator(UsersConversationsRequest.UsersConversationsRequestBuilder.class))).thenReturn(response);
+    }
+
+    private Conversation conversation(String channelId, boolean isPrivate) {
+        Conversation conversation = new Conversation();
+        conversation.setId(channelId);
+        conversation.setPrivate(isPrivate);
+        return conversation;
+    }
+
+    private ImmutableSet<String> availableChannels() {
+        return store.getAvailableChannels("p").stream().map(SlackStore.SlackChannel::getChannelId).collect(ImmutableSet.toImmutableSet());
+    }
+
+    private ConfigAdmin linked(String... channelIds) {
+        return config("p", slack(TEAM).toBuilder().channelLinks(Stream.of(channelIds)
+                .map(channelId -> link().toBuilder().channelId(channelId).build())
+                .collect(ImmutableList.toImmutableList())).build());
+    }
+
+    private void assertProjects(String... projectIds) {
+        assertEquals(ImmutableSet.copyOf(projectIds), store.getAuthorizedProjects(TEAM).stream()
+                .map(Project::getProjectId).collect(ImmutableSet.toImmutableSet()));
+    }
+
+    private Project existing(ConfigAdmin config) {
+        Project project = project(config);
+        when(projectStore.getProject(eq(config.getProjectId()), anyBoolean())).thenReturn(Optional.of(project));
+        return project;
     }
 
     /** Same steps as a config save. */
@@ -381,8 +630,7 @@ public class SlackStoreTest extends AbstractTest {
         if (previous != null) {
             store.validateConfig(Optional.of(previous), config);
         }
-        Project project = project(config);
-        when(projectStore.getProject(eq(config.getProjectId()), anyBoolean())).thenReturn(Optional.of(project));
+        existing(config);
         // Links are the same so that no channel is joined
         store.postConfigSaveActions(Optional.of(previous != null ? previous : config), config);
     }
@@ -408,7 +656,7 @@ public class SlackStoreTest extends AbstractTest {
     private Project project(ConfigAdmin config) {
         Project project = mock(Project.class);
         when(project.getProjectId()).thenReturn(config.getProjectId());
-        when(project.getAccountId()).thenReturn("account");
+        when(project.getAccountId()).thenReturn(accountId);
         when(project.getVersionedConfigAdmin()).thenReturn(new VersionedConfigAdmin(config, "v"));
         when(project.getCategory(anyString())).thenReturn(Optional.empty());
         return project;

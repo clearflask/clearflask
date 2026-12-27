@@ -330,6 +330,14 @@ public class UserEmailLinkTest extends AbstractTest {
     }
 
     @Test(timeout = 20_000L)
+    public void emailOfKnownIntegrationUserIsNotLookedUp() {
+        UserModel existing = store.importCreateOrGet(projectId, "github-1", () -> Optional.of(EMAIL), Optional::empty, true);
+        assertEquals(existing.getUserId(), store.importCreateOrGet(projectId, "github-1", () -> {
+            throw new AssertionError("Email looked up");
+        }, Optional::empty, true).getUserId());
+    }
+
+    @Test(timeout = 20_000L)
     public void emailedLinkRevokesIdentityOfUnprovenUser() {
         UserModel existing = oauth("graph.facebook.com", "attacker", EMAIL, false);
         UserModel confirmed = store.verifyToken(store.createEmailToken(existing, Duration.ofDays(1))).get();
