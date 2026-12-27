@@ -578,7 +578,8 @@ public class AccountResource extends AbstractResource implements AccountApi, Acc
     }
 
     @PermitAll
-    @Limit(requiredPermits = 10)
+    @Limit(requiredPermits = 100)
+    // CAPTCHA after repeated attempts is handled by RegistrationCaptcha together with registrations through OAuth
     @Override
     public AccountAdmin accountSignupAdmin(AccountSignupAdmin signup) {
         antiSpam.onAccountSignup(request, signup);

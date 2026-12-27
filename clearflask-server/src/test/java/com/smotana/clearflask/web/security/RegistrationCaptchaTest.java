@@ -2,6 +2,7 @@ package com.smotana.clearflask.web.security;
 
 import com.smotana.clearflask.core.ServiceInjector.Environment;
 import com.smotana.clearflask.security.limiter.challenge.CaptchaChallenger;
+import com.smotana.clearflask.security.limiter.challenge.LocalChallengeLimiter;
 import org.junit.Test;
 import com.smotana.clearflask.api.model.RegistrationAbuseSettings;
 import com.smotana.clearflask.web.ApiException;
@@ -11,6 +12,7 @@ import java.lang.reflect.Field;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import static org.junit.Assert.*;
 import static org.mockito.Mockito.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -47,7 +49,7 @@ public class RegistrationCaptchaTest {
         ExtendedSecurityContext.ExtendedPrincipal principal = mock(ExtendedSecurityContext.ExtendedPrincipal.class);
         when(principal.getAuthenticatedSuperAccountIdOpt()).thenReturn(Optional.of("owner"));
         f.guard.require(f.request, Optional.of(principal));
-        verifyNoInteractions(f.challenger);
+        verifyNoChallenge(f);
     }
 
     @Test
@@ -69,7 +71,52 @@ public class RegistrationCaptchaTest {
         Fixture f = new Fixture();
         when(f.policy.get()).thenReturn(new RegistrationAbuseSettings(true, false));
         f.guard.require(f.request, Optional.empty());
-        verifyNoInteractions(f.challenger);
+        verifyNoChallenge(f);
+    }
+
+    @Test
+    public void repeatedRegistrationsAreChallengedWithoutMandatoryCaptcha() throws Exception {
+        Fixture f = new Fixture();
+        when(f.policy.get()).thenReturn(new RegistrationAbuseSettings(true, false));
+        for (int i = 0; i < 5; i++) {
+            // Signing in only does not count
+            f.guard.requireCaptcha(f.newRequest("127.0.0.1", null), Optional.empty());
+            f.guard.require(f.newRequest("127.0.0.1", null), Optional.empty());
+        }
+        f.request = f.newRequest("127.0.0.1", null);
+        assertChallenged(f);
+        f.request = f.newRequest("127.0.0.1", "wrong");
+        assertChallenged(f);
+        // Before the provider's one-use OAuth code is consumed
+        assertThrows(WebApplicationException.class, () -> f.guard.requireCaptcha(f.newRequest("127.0.0.1", null), Optional.empty()));
+        f.guard.require(f.newRequest("127.0.0.2", null), Optional.empty());
+
+        when(f.challenger.verify(anyString(), anyString(), eq("solution"))).thenReturn(true, false);
+        HttpServletRequest solved = f.newRequest("127.0.0.1", "solution");
+        f.guard.requireCaptcha(solved, Optional.empty());
+        f.guard.require(solved, Optional.empty());
+        verify(f.challenger, never()).verifyRegistration(anyString(), anyString(), anyString());
+    }
+
+    @Test
+    public void mandatoryCaptchaVerifiesOnceAfterRepeatedRegistrations() throws Exception {
+        Fixture f = new Fixture();
+        when(f.challenger.verifyRegistration(anyString(), anyString(), anyString())).thenReturn(true);
+        for (int i = 0; i < 8; i++) {
+            f.guard.require(f.newRequest("127.0.0.1", "solution"), Optional.empty());
+        }
+        verify(f.challenger, times(8)).verifyRegistration(anyString(), anyString(), eq("solution"));
+        verify(f.challenger, never()).verify(anyString(), anyString(), anyString());
+    }
+
+    @Test
+    public void repeatedRegistrationsAreAllowedIfCaptchaProviderIsTurnedOff() throws Exception {
+        Fixture f = new Fixture();
+        when(f.policy.get()).thenReturn(new RegistrationAbuseSettings(true, false));
+        when(f.challenger.isEnabled()).thenReturn(false);
+        for (int i = 0; i < 8; i++) {
+            f.guard.require(f.newRequest("127.0.0.1", null), Optional.empty());
+        }
     }
 
     @Test
@@ -83,7 +130,7 @@ public class RegistrationCaptchaTest {
         } catch (ApiException e) {
             assertEquals(403, e.getStatus().getStatusCode());
         }
-        verifyNoInteractions(f.challenger);
+        verifyNoChallenge(f);
     }
 
     @Test
@@ -92,7 +139,13 @@ public class RegistrationCaptchaTest {
         when(f.policy.get()).thenReturn(new RegistrationAbuseSettings(false, false));
         f.guard.requireCaptcha(f.request, Optional.empty());
         verify(f.policy, never()).requireRegistrationsEnabled();
-        verifyNoInteractions(f.challenger);
+        verifyNoChallenge(f);
+    }
+
+    private static void verifyNoChallenge(Fixture f) {
+        verify(f.challenger, never()).issue(anyString(), anyString());
+        verify(f.challenger, never()).verify(anyString(), anyString(), anyString());
+        verify(f.challenger, never()).verifyRegistration(anyString(), anyString(), anyString());
     }
 
     private static void assertChallenged(Fixture f) {
@@ -107,7 +160,7 @@ public class RegistrationCaptchaTest {
 
     private static class Fixture {
         final RegistrationCaptcha guard = new RegistrationCaptcha();
-        final HttpServletRequest request = mock(HttpServletRequest.class);
+        HttpServletRequest request = newRequest("127.0.0.1", null);
         final RegistrationAbusePolicy policy = mock(RegistrationAbusePolicy.class);
         final CaptchaChallenger challenger = mock(CaptchaChallenger.class);
         Fixture() throws Exception {
@@ -115,13 +168,27 @@ public class RegistrationCaptchaTest {
             when(policy.get()).thenReturn(new RegistrationAbuseSettings(true, true));
             inject(guard, "env", Environment.TEST);
             inject(guard, "challenger", challenger);
-            when(request.getRemoteAddr()).thenReturn("127.0.0.1");
-            when(request.getRequestURI()).thenReturn("/api/v1/admin/account/signup");
+            when(challenger.isEnabled()).thenReturn(true);
             when(challenger.issue(anyString(), anyString())).thenReturn("challenge");
+            LocalChallengeLimiter challengeLimiter = new LocalChallengeLimiter();
+            LocalChallengeLimiter.Config limiterConfig = mock(LocalChallengeLimiter.Config.class);
+            when(limiterConfig.enabled()).thenReturn(true);
+            inject(challengeLimiter, "config", limiterConfig);
+            inject(challengeLimiter, "challenger", challenger);
+            inject(challengeLimiter, "attemptsCounter", new ConcurrentHashMap<>());
+            inject(guard, "challengeLimiter", challengeLimiter);
+        }
+
+        HttpServletRequest newRequest(String ip, String solution) {
+            HttpServletRequest request = mock(HttpServletRequest.class);
+            when(request.getRemoteAddr()).thenReturn(ip);
+            when(request.getRequestURI()).thenReturn("/api/v1/admin/account/signup");
+            when(request.getHeader("x-cf-solution")).thenReturn(solution);
             Map<String, Object> attributes = new HashMap<>();
             when(request.getAttribute(anyString())).thenAnswer(i -> attributes.get(i.getArgument(0)));
             doAnswer(i -> { attributes.put(i.getArgument(0), i.getArgument(1)); return null; })
                     .when(request).setAttribute(anyString(), any());
+            return request;
         }
     }
 
