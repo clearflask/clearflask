@@ -252,7 +252,8 @@ public class VoteResource extends AbstractResource implements VoteApi, VoteAdmin
         Optional<Transaction> transactionOpt = Optional.empty();
         Optional<Balance> balanceOpt = Optional.empty();
         if (voteUpdate.getFundDiff() != null && voteUpdate.getFundDiff() != 0L) {
-            if (!project.isFundingAllowed(idea.getCategoryId(), Optional.ofNullable(idea.getStatusId()))) {
+            if (!project.isFundingAllowed(idea.getCategoryId(), Optional.ofNullable(idea.getStatusId()))
+                    && !(voteUpdate.getFundDiff() < 0 && isRefundAllowed(project, idea))) {
                 throw new ApiException(Response.Status.BAD_REQUEST, "Funding not allowed");
             }
             boolean isIdeaAuthor = userId.equals(idea.getAuthorUserId());
@@ -293,6 +294,16 @@ public class VoteResource extends AbstractResource implements VoteApi, VoteAdmin
                 withReadableReferences(project, ideaStore, idea).toIdea(sanitizer),
                 balanceOpt.orElse(null),
                 transactionOpt.orElse(null));
+    }
+
+    /**
+     * Credits can be taken back even if posts of the category cannot be funded anymore, unless the status keeps them.
+     */
+    private boolean isRefundAllowed(Project project, IdeaModel idea) {
+        return Optional.ofNullable(idea.getStatusId())
+                .flatMap(statusId -> project.getStatus(idea.getCategoryId(), statusId))
+                .map(IdeaStatus::getDisableFunding)
+                .orElse(false) != Boolean.TRUE;
     }
 
     /**
