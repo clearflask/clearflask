@@ -3,6 +3,7 @@
 package com.smotana.clearflask.core.push.message;
 
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableMap;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.Module;
@@ -41,46 +42,35 @@ public class OnCreditChange {
     @Inject
     private EmailTemplates emailTemplates;
 
-    private String renderContent(String template, ConfigAdmin configAdmin, TransactionModel transaction, boolean forHtml) {
-        String result = template
-                .replace("__action_type__", transaction.getAmount() >= 0 ? "credited" : "debited");
+    private ImmutableMap<String, String> values(ConfigAdmin configAdmin, TransactionModel transaction, boolean forHtml) {
         String amountFormatted = emailTemplates.sanitize(CreditViewUtil.creditView(transaction.getAmount(), configAdmin.getUsers().getCredits()));
         String summarySanitized = emailTemplates.sanitize(transaction.getSummary());
-        if (forHtml) {
-            amountFormatted = emailTemplates.escapeHtml(amountFormatted);
-            summarySanitized = emailTemplates.escapeHtml(summarySanitized);
-        }
-        return result
-                .replace("__amount__", amountFormatted)
-                .replace("__summary__", summarySanitized);
+        return ImmutableMap.of(
+                "__action_type__", transaction.getAmount() >= 0 ? "credited" : "debited",
+                "__amount__", forHtml ? emailTemplates.escapeHtml(amountFormatted) : amountFormatted,
+                "__summary__", forHtml ? emailTemplates.escapeHtml(summarySanitized) : summarySanitized);
     }
 
     public Email email(ConfigAdmin configAdmin, UserModel user, TransactionModel transaction, String link, String authToken) {
         checkArgument(!Strings.isNullOrEmpty(user.getEmail()));
 
-        String subject = config.subjectTemplate()
-                .replace("__action_type__", transaction.getAmount() >= 0 ? "credited" : "debited")
-                .replace("__amount__", emailTemplates.sanitize(CreditViewUtil.creditView(transaction.getAmount(), configAdmin.getUsers().getCredits())));
-
-        String contentHtml = renderContent(config.template(), configAdmin, transaction, true);
-        String contentText = renderContent(config.template(), configAdmin, transaction, false);
-
-        String templateHtml = emailTemplates.getNotificationTemplateHtml();
-        String templateText = emailTemplates.getNotificationTemplateText();
-
-        templateHtml = templateHtml.replace("__CONTENT__", contentHtml);
-        templateText = templateText.replace("__CONTENT__", contentText);
-
-        templateHtml = templateHtml.replace("__BUTTON_TEXT__", "VIEW BALANCE");
-        templateText = templateText.replace("__BUTTON_TEXT__", "VIEW BALANCE");
+        String subject = emailTemplates.render(config.subjectTemplate(), values(configAdmin, transaction, false));
+        String content = config.template();
 
         link += "?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
-        templateHtml = templateHtml.replace("__BUTTON_URL__", link);
-        templateText = templateText.replace("__BUTTON_URL__", link);
-
         String unsubscribeLink = "https://" + ProjectStore.Project.getHostname(configAdmin, configApp) + "/account?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
-        templateHtml = templateHtml.replace("__UNSUBSCRIBE_URL__", unsubscribeLink);
-        templateText = templateText.replace("__UNSUBSCRIBE_URL__", unsubscribeLink);
+        String templateHtml = emailTemplates.render(emailTemplates.getNotificationTemplateHtml().replace("__CONTENT__", content), ImmutableMap.<String, String>builder()
+                .putAll(values(configAdmin, transaction, true))
+                .put("__BUTTON_TEXT__", "VIEW BALANCE")
+                .put("__BUTTON_URL__", link)
+                .put("__UNSUBSCRIBE_URL__", unsubscribeLink)
+                .build());
+        String templateText = emailTemplates.render(emailTemplates.getNotificationTemplateText().replace("__CONTENT__", content), ImmutableMap.<String, String>builder()
+                .putAll(values(configAdmin, transaction, false))
+                .put("__BUTTON_TEXT__", "VIEW BALANCE")
+                .put("__BUTTON_URL__", link)
+                .put("__UNSUBSCRIBE_URL__", unsubscribeLink)
+                .build());
 
         return new Email(
                 user.getEmail(),
@@ -95,17 +85,9 @@ public class OnCreditChange {
     public BrowserPush browserPush(ConfigAdmin configAdmin, UserModel user, TransactionModel transaction, String link, String authToken) {
         checkArgument(!Strings.isNullOrEmpty(user.getBrowserPushToken()));
 
-        String subject = config.subjectTemplate();
-        String content = config.template();
-
-        subject = subject.replace("__action_type__", transaction.getAmount() >= 0 ? "credited" : "debited");
-        content = content.replace("__action_type__", transaction.getAmount() >= 0 ? "credited" : "debited");
-
-        String amountFormatted = emailTemplates.sanitize(CreditViewUtil.creditView(transaction.getAmount(), configAdmin.getUsers().getCredits()));
-        subject = subject.replace("__amount__", amountFormatted);
-        content = content.replace("__amount__", amountFormatted);
-
-        content = content.replace("__summary__", emailTemplates.sanitize(transaction.getSummary()));
+        ImmutableMap<String, String> values = values(configAdmin, transaction, false);
+        String subject = emailTemplates.render(config.subjectTemplate(), values);
+        String content = emailTemplates.render(config.template(), values);
 
         return new BrowserPush(
                 user.getBrowserPushToken(),
@@ -118,14 +100,7 @@ public class OnCreditChange {
     }
 
     public String inAppDescription(ConfigAdmin configAdmin, UserModel user, TransactionModel transaction) {
-        String subject = config.subjectTemplate();
-
-        subject = subject.replace("__action_type__", transaction.getAmount() >= 0 ? "credited" : "debited");
-
-        String amountFormatted = CreditViewUtil.creditView(transaction.getAmount(), configAdmin.getUsers().getCredits());
-        subject = subject.replace("__amount__", amountFormatted + "");
-
-        return subject;
+        return emailTemplates.render(config.subjectTemplate(), values(configAdmin, transaction, false));
     }
 
     public static Module module() {

@@ -3,6 +3,7 @@
 package com.smotana.clearflask.core.push.message;
 
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableMap;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.Module;
@@ -44,18 +45,15 @@ public class EmailVerify {
         String subject = config.subjectTemplate();
         String content = config.contentTemplate();
 
-        String projectName = emailTemplates.sanitize(projectUtil.getProjectName(configAdmin));
-        String contentHtml = content.replace("__project_name__", emailTemplates.escapeHtml(projectName));
-        String contentText = content.replace("__project_name__", projectName);
-
-        String templateHtml = emailTemplates.getVerificationTemplateHtml();
-        String templateText = emailTemplates.getVerificationTemplateText();
-
-        templateHtml = templateHtml.replace("__CONTENT__", contentHtml);
-        templateText = templateText.replace("__CONTENT__", contentText);
-
-        templateHtml = templateHtml.replace("__TOKEN__", token);
-        templateText = templateText.replace("__TOKEN__", token);
+        String projectName = emailTemplates.nameForEmail(projectUtil.getProjectName(configAdmin));
+        String templateHtml = emailTemplates.render(emailTemplates.getVerificationTemplateHtml().replace("__CONTENT__", content), ImmutableMap.<String, String>builder()
+                .put("__project_name__", emailTemplates.escapeHtml(projectName))
+                .put("__TOKEN__", token)
+                .build());
+        String templateText = emailTemplates.render(emailTemplates.getVerificationTemplateText().replace("__CONTENT__", content), ImmutableMap.<String, String>builder()
+                .put("__project_name__", projectName)
+                .put("__TOKEN__", token)
+                .build());
 
         return new Email(
                 email,

@@ -173,6 +173,9 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         sanitizer.postTitle(ideaCreateAdmin.getTitle());
         sanitizer.content(ideaCreateAdmin.getDescription());
         sanitizer.content(ideaCreateAdmin.getAdminNotes());
+        if (ideaCreateAdmin.getNotifySubscribers() != null) {
+            sanitizer.notifySubscribers(ideaCreateAdmin.getNotifySubscribers());
+        }
 
         // Validate that only admins/mods can set visibility to Private
         // (method is already @RolesAllowed, but extra check for clarity)

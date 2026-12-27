@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.core.push.message;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.Module;
@@ -57,30 +58,23 @@ public class OnTrialEnding {
         String contentText = config.contentText();
 
         String nameSanitized = emailTemplates.sanitize(account.getName());
-        contentHtml = contentHtml.replace("__NAME__", emailTemplates.escapeHtml(nameSanitized));
-        contentText = contentText.replace("__NAME__", nameSanitized);
-
         String planName = planStore.prettifyPlanName(account.getPlanid());
-        contentHtml = contentHtml.replace("__PLAN_NAME__", emailTemplates.escapeHtml(planName));
-        contentText = contentText.replace("__PLAN_NAME__", planName);
-
         String trialEndStr = trialEnd.atZone(ZoneId.of(configApp.zoneId()))
                 .format(DateTimeFormatter.ofPattern("MMM d"));
-        contentHtml = contentHtml.replace("__TRIAL_END_DATE__", trialEndStr);
-        contentText = contentText.replace("__TRIAL_END_DATE__", trialEndStr);
-
-        String templateHtml = emailTemplates.getNotificationNoUnsubLargeTemplateHtml();
-        String templateText = emailTemplates.getNotificationNoUnsubTemplateText();
-
-        templateHtml = templateHtml.replace("__CONTENT__", contentHtml);
-        templateText = templateText.replace("__CONTENT__", contentText);
-
-        String buttonText = "Billing";
-        templateHtml = templateHtml.replace("__BUTTON_TEXT__", buttonText);
-        templateText = templateText.replace("__BUTTON_TEXT__", buttonText);
-
-        templateHtml = templateHtml.replace("__BUTTON_URL__", link);
-        templateText = templateText.replace("__BUTTON_URL__", link);
+        String templateHtml = emailTemplates.render(emailTemplates.getNotificationNoUnsubLargeTemplateHtml().replace("__CONTENT__", contentHtml), ImmutableMap.<String, String>builder()
+                .put("__NAME__", emailTemplates.escapeHtml(nameSanitized))
+                .put("__PLAN_NAME__", emailTemplates.escapeHtml(planName))
+                .put("__TRIAL_END_DATE__", trialEndStr)
+                .put("__BUTTON_TEXT__", "Billing")
+                .put("__BUTTON_URL__", link)
+                .build());
+        String templateText = emailTemplates.render(emailTemplates.getNotificationNoUnsubTemplateText().replace("__CONTENT__", contentText), ImmutableMap.<String, String>builder()
+                .put("__NAME__", nameSanitized)
+                .put("__PLAN_NAME__", planName)
+                .put("__TRIAL_END_DATE__", trialEndStr)
+                .put("__BUTTON_TEXT__", "Billing")
+                .put("__BUTTON_URL__", link)
+                .build());
 
         return new Email(
                 account.getEmail(),

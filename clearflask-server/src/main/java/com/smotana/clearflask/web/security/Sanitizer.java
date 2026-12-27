@@ -13,6 +13,7 @@ import com.google.inject.Module;
 import com.google.inject.Singleton;
 import com.kik.config.ice.ConfigSystem;
 import com.kik.config.ice.annotations.DefaultValue;
+import com.smotana.clearflask.api.model.NotifySubscribers;
 import com.smotana.clearflask.core.ServiceInjector.Environment;
 import com.smotana.clearflask.store.ContentStore;
 import com.smotana.clearflask.util.EmailUtil;
@@ -80,6 +81,8 @@ public class Sanitizer {
     public static final long POST_TITLE_MAX_LENGTH = 100;
     public static final long CONTENT_MAX_LENGTH = 10_000;
     public static final long NAME_MAX_LENGTH = 30;
+    public static final long NOTIFY_TITLE_MAX_LENGTH = 100;
+    public static final long NOTIFY_BODY_MAX_LENGTH = 2_000;
     /**
      * If changed, also change in api-project.yaml
      */
@@ -173,6 +176,15 @@ public class Sanitizer {
         }
         if (postTitle.length() > POST_TITLE_MAX_LENGTH) {
             throw new ApiException(BAD_REQUEST, "Title is too long, must be at most " + POST_TITLE_MAX_LENGTH + " characters");
+        }
+    }
+
+    public void notifySubscribers(NotifySubscribers notifySubscribers) {
+        if (Strings.nullToEmpty(notifySubscribers.getTitle()).length() > NOTIFY_TITLE_MAX_LENGTH) {
+            throw new ApiException(BAD_REQUEST, "Notification title is too long, must be at most " + NOTIFY_TITLE_MAX_LENGTH + " characters");
+        }
+        if (Strings.nullToEmpty(notifySubscribers.getBody()).length() > NOTIFY_BODY_MAX_LENGTH) {
+            throw new ApiException(BAD_REQUEST, "Notification body is too long, must be at most " + NOTIFY_BODY_MAX_LENGTH + " characters");
         }
     }
 

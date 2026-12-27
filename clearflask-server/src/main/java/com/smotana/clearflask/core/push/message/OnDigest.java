@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.core.push.message;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.Module;
@@ -43,18 +44,18 @@ public class OnDigest {
     private EmailTemplates emailTemplates;
 
     public Email email(Account account, Digest digest) {
-        String subject = config.subjectTemplate()
-                .replace("__PROJECT_NAMES__", digest.getProjects().stream()
+        String subject = emailTemplates.render(config.subjectTemplate(), ImmutableMap.of(
+                "__PROJECT_NAMES__", digest.getProjects().stream()
                         .map(DigestProject::getName)
-                        .map(emailTemplates::sanitize)
+                        .map(emailTemplates::nameForEmail)
                         // Delimited by commas
                         .reduce((a, b) -> a + ", " + b)
                         // Max length otherwise ...
                         .map(projectNames -> StringUtils.abbreviate(
                                 projectNames,
                                 25))
-                        .orElse("ClearFlask"))
-                .replace("__DATE_RANGE__", digest.getFrom() + " - " + digest.getTo());
+                        .orElse("ClearFlask"),
+                "__DATE_RANGE__", digest.getFrom() + " - " + digest.getTo()));
 
         StringBuilder projectsHtml = new StringBuilder();
         StringBuilder projectsText = new StringBuilder();
@@ -67,43 +68,44 @@ public class OnDigest {
                 StringBuilder itemsText = new StringBuilder();
                 for (DigestItem digestItem : digestSection.getItems()) {
                     String itemTextSanitized = emailTemplates.sanitize(digestItem.getText());
-                    itemsHtml.append(emailTemplates.getDigestProjectSectionItemTemplateHtml()
-                            .replace("__ITEM_TEXT__", emailTemplates.escapeHtml(itemTextSanitized))
-                            .replace("__ITEM_LINK__", digestItem.getLink() + "?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken));
-                    itemsText.append(emailTemplates.getDigestProjectSectionItemTemplateText()
-                            .replace("__ITEM_TEXT__", itemTextSanitized)
-                            .replace("__ITEM_LINK__", digestItem.getLink() + "?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken));
+                    String itemLink = digestItem.getLink() + "?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
+                    itemsHtml.append(emailTemplates.render(emailTemplates.getDigestProjectSectionItemTemplateHtml(), ImmutableMap.of(
+                            "__ITEM_TEXT__", emailTemplates.escapeHtml(itemTextSanitized),
+                            "__ITEM_LINK__", itemLink)));
+                    itemsText.append(emailTemplates.render(emailTemplates.getDigestProjectSectionItemTemplateText(), ImmutableMap.of(
+                            "__ITEM_TEXT__", itemTextSanitized,
+                            "__ITEM_LINK__", itemLink)));
                 }
                 String sectionNameSanitized = emailTemplates.sanitize(digestSection.getSectionName());
-                sectionsHtml.append(emailTemplates.getDigestProjectSectionTemplateHtml()
-                        .replace("__SECTION_NAME__", emailTemplates.escapeHtml(sectionNameSanitized))
-                        .replace("__ITEMS__", itemsHtml.toString()));
-                sectionsText.append(emailTemplates.getDigestProjectSectionTemplateText()
-                        .replace("__SECTION_NAME__", sectionNameSanitized)
-                        .replace("__ITEMS__", itemsText.toString()));
+                sectionsHtml.append(emailTemplates.render(emailTemplates.getDigestProjectSectionTemplateHtml(), ImmutableMap.of(
+                        "__SECTION_NAME__", emailTemplates.escapeHtml(sectionNameSanitized),
+                        "__ITEMS__", itemsHtml.toString())));
+                sectionsText.append(emailTemplates.render(emailTemplates.getDigestProjectSectionTemplateText(), ImmutableMap.of(
+                        "__SECTION_NAME__", sectionNameSanitized,
+                        "__ITEMS__", itemsText.toString())));
             }
-            String projectNameSanitized = emailTemplates.sanitize(digestProject.getName());
-            projectsHtml.append(emailTemplates.getDigestProjectTemplateHtml()
-                    .replace("__PROJECT_NAME__", emailTemplates.escapeHtml(projectNameSanitized))
-                    .replace("__PROJECT_LINK__", digestProject.getLink())
-                    .replace("__SECTIONS__", sectionsHtml.toString()));
-            projectsText.append(emailTemplates.getDigestProjectTemplateText()
-                    .replace("__PROJECT_NAME__", projectNameSanitized)
-                    .replace("__PROJECT_LINK__", digestProject.getLink())
-                    .replace("__SECTIONS__", sectionsText.toString()));
+            String projectName = emailTemplates.nameForEmail(digestProject.getName());
+            projectsHtml.append(emailTemplates.render(emailTemplates.getDigestProjectTemplateHtml(), ImmutableMap.of(
+                    "__PROJECT_NAME__", emailTemplates.escapeHtml(projectName),
+                    "__PROJECT_LINK__", digestProject.getLink(),
+                    "__SECTIONS__", sectionsHtml.toString())));
+            projectsText.append(emailTemplates.render(emailTemplates.getDigestProjectTemplateText(), ImmutableMap.of(
+                    "__PROJECT_NAME__", projectName,
+                    "__PROJECT_LINK__", digestProject.getLink(),
+                    "__SECTIONS__", sectionsText.toString())));
         }
 
         String unsubscribeLink = "https://" + configApp.domain() + "/dashboard/settings/account/notifications";
-        String templateHtml = emailTemplates.getDigestTemplateHtml()
-                .replace("__FROM__", digest.getFrom())
-                .replace("__TO__", digest.getTo())
-                .replace("__PROJECTS__", projectsHtml.toString())
-                .replace("__UNSUBSCRIBE_LINK__", unsubscribeLink);
-        String templateText = emailTemplates.getDigestTemplateText()
-                .replace("__FROM__", digest.getFrom())
-                .replace("__TO__", digest.getTo())
-                .replace("__PROJECTS__", projectsText.toString())
-                .replace("__UNSUBSCRIBE_LINK__", unsubscribeLink);
+        String templateHtml = emailTemplates.render(emailTemplates.getDigestTemplateHtml(), ImmutableMap.of(
+                "__FROM__", digest.getFrom(),
+                "__TO__", digest.getTo(),
+                "__PROJECTS__", projectsHtml.toString(),
+                "__UNSUBSCRIBE_LINK__", unsubscribeLink));
+        String templateText = emailTemplates.render(emailTemplates.getDigestTemplateText(), ImmutableMap.of(
+                "__FROM__", digest.getFrom(),
+                "__TO__", digest.getTo(),
+                "__PROJECTS__", projectsText.toString(),
+                "__UNSUBSCRIBE_LINK__", unsubscribeLink));
 
         return new Email(
                 account.getEmail(),

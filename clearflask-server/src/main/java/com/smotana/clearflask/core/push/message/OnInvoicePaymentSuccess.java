@@ -3,6 +3,7 @@
 package com.smotana.clearflask.core.push.message;
 
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableMap;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.Module;
@@ -49,18 +50,14 @@ public class OnInvoicePaymentSuccess {
         String subject = isCardExpiringSoon ? config.subjectTemplateExpiring() : config.subjectTemplate();
         String content = isCardExpiringSoon ? config.contentExpiring() : config.content();
 
-        String templateHtml = emailTemplates.getNotificationTemplateHtml();
-        String templateText = emailTemplates.getNotificationTemplateText();
-
-        templateHtml = templateHtml.replace("__CONTENT__", content);
-        templateText = templateText.replace("__CONTENT__", content);
-
-        String buttonText = "See Invoice";
-        templateHtml = templateHtml.replace("__BUTTON_TEXT__", buttonText);
-        templateText = templateText.replace("__BUTTON_TEXT__", buttonText);
-
-        templateHtml = templateHtml.replace("__BUTTON_URL__", link);
-        templateText = templateText.replace("__BUTTON_URL__", link);
+        String templateHtml = emailTemplates.render(emailTemplates.getNotificationTemplateHtml().replace("__CONTENT__", content), ImmutableMap.<String, String>builder()
+                .put("__BUTTON_TEXT__", "See Invoice")
+                .put("__BUTTON_URL__", link)
+                .build());
+        String templateText = emailTemplates.render(emailTemplates.getNotificationTemplateText().replace("__CONTENT__", content), ImmutableMap.<String, String>builder()
+                .put("__BUTTON_TEXT__", "See Invoice")
+                .put("__BUTTON_URL__", link)
+                .build());
 
         return new Email(
                 accountEmail,

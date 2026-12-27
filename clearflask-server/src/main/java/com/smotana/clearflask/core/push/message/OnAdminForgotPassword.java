@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.core.push.message;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.Module;
@@ -53,22 +54,17 @@ public class OnAdminForgotPassword {
         String contentText = config.contentText();
 
         String nameSanitized = emailTemplates.sanitize(account.getName());
-        contentHtml = contentHtml.replace("__NAME__", emailTemplates.escapeHtml(nameSanitized));
-        contentText = contentText.replace("__NAME__", nameSanitized);
-
-        String templateHtml = emailTemplates.getNotificationNoUnsubTemplateHtml();
-        String templateText = emailTemplates.getNotificationNoUnsubTemplateText();
-
-        templateHtml = templateHtml.replace("__CONTENT__", contentHtml);
-        templateText = templateText.replace("__CONTENT__", contentText);
-
-        String buttonText = "Reset Password";
-        templateHtml = templateHtml.replace("__BUTTON_TEXT__", buttonText);
-        templateText = templateText.replace("__BUTTON_TEXT__", buttonText);
-
         String fullLink = link + "?token=" + URLEncoder.encode(resetToken, StandardCharsets.UTF_8);
-        templateHtml = templateHtml.replace("__BUTTON_URL__", fullLink);
-        templateText = templateText.replace("__BUTTON_URL__", fullLink);
+        String templateHtml = emailTemplates.render(emailTemplates.getNotificationNoUnsubTemplateHtml().replace("__CONTENT__", contentHtml), ImmutableMap.<String, String>builder()
+                .put("__NAME__", emailTemplates.escapeHtml(nameSanitized))
+                .put("__BUTTON_TEXT__", "Reset Password")
+                .put("__BUTTON_URL__", fullLink)
+                .build());
+        String templateText = emailTemplates.render(emailTemplates.getNotificationNoUnsubTemplateText().replace("__CONTENT__", contentText), ImmutableMap.<String, String>builder()
+                .put("__NAME__", nameSanitized)
+                .put("__BUTTON_TEXT__", "Reset Password")
+                .put("__BUTTON_URL__", fullLink)
+                .build());
 
         return new Email(
                 account.getEmail(),

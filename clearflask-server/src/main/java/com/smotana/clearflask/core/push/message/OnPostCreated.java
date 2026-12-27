@@ -3,6 +3,7 @@
 package com.smotana.clearflask.core.push.message;
 
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableMap;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.Module;
@@ -13,8 +14,11 @@ import com.smotana.clearflask.core.push.provider.BrowserPushService.BrowserPush;
 import com.smotana.clearflask.core.push.provider.EmailService.Email;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.UserStore.UserModel;
+import com.smotana.clearflask.util.ProjectUtil;
 import com.smotana.clearflask.web.Application;
+import com.smotana.clearflask.web.security.Sanitizer;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang.StringUtils;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.smotana.clearflask.core.push.NotificationServiceImpl.AUTH_TOKEN_PARAM_NAME;
@@ -26,29 +30,33 @@ public class OnPostCreated {
     private Application.Config configApp;
     @Inject
     private EmailTemplates emailTemplates;
+    @Inject
+    private ProjectUtil projectUtil;
 
     public Email email(NotifySubscribers notifySubscribers, ConfigAdmin configAdmin, UserModel user, String link, String authToken) {
         checkArgument(!Strings.isNullOrEmpty(user.getEmail()));
 
-        String subject = emailTemplates.sanitize(notifySubscribers.getTitle());
-        String content = emailTemplates.sanitize(notifySubscribers.getBody());
-
-        String templateHtml = emailTemplates.getNotificationTemplateHtml();
-        String templateText = emailTemplates.getNotificationTemplateText();
-
-        templateHtml = templateHtml.replace("__CONTENT__", emailTemplates.escapeHtml(content));
-        templateText = templateText.replace("__CONTENT__", content);
-
-        templateHtml = templateHtml.replace("__BUTTON_TEXT__", "VIEW");
-        templateText = templateText.replace("__BUTTON_TEXT__", "VIEW");
+        // Written by the project's admins, so the email itself has to say which project it comes from
+        String projectName = emailTemplates.nameForEmail(projectUtil.getProjectName(configAdmin));
+        String subject = "[" + projectName + "] " + StringUtils.abbreviate(emailTemplates.sanitize(notifySubscribers.getTitle()), (int) Sanitizer.NOTIFY_TITLE_MAX_LENGTH);
+        // Integrations pass on text of any length
+        String content = StringUtils.abbreviate(emailTemplates.sanitize(notifySubscribers.getBody()), (int) Sanitizer.NOTIFY_BODY_MAX_LENGTH);
+        String origin = "Update from " + projectName + ", sent through ClearFlask because you subscribed.";
 
         link += "?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
-        templateHtml = templateHtml.replace("__BUTTON_URL__", link);
-        templateText = templateText.replace("__BUTTON_URL__", link);
-
         String unsubscribeLink = "https://" + ProjectStore.Project.getHostname(configAdmin, configApp) + "/account?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
-        templateHtml = templateHtml.replace("__UNSUBSCRIBE_URL__", unsubscribeLink);
-        templateText = templateText.replace("__UNSUBSCRIBE_URL__", unsubscribeLink);
+        ImmutableMap<String, String> linkValues = ImmutableMap.of(
+                "__BUTTON_TEXT__", "VIEW",
+                "__BUTTON_URL__", link,
+                "__UNSUBSCRIBE_URL__", unsubscribeLink);
+        String templateHtml = emailTemplates.render(emailTemplates.getNotificationTemplateHtml(), ImmutableMap.<String, String>builder()
+                .put("__CONTENT__", emailTemplates.escapeHtml(content) + "<br><br>" + emailTemplates.escapeHtml(origin))
+                .putAll(linkValues)
+                .build());
+        String templateText = emailTemplates.render(emailTemplates.getNotificationTemplateText(), ImmutableMap.<String, String>builder()
+                .put("__CONTENT__", content + "\n\n" + origin)
+                .putAll(linkValues)
+                .build());
 
         return new Email(
                 user.getEmail(),
@@ -56,7 +64,8 @@ public class OnPostCreated {
                 templateHtml,
                 templateText,
                 configAdmin.getProjectId(),
-                "POST_CREATED"
+                "POST_CREATED",
+                projectName
         );
     }
 
