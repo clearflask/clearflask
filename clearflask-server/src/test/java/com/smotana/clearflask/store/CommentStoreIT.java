@@ -23,6 +23,7 @@ import com.smotana.clearflask.store.mysql.MysqlUtil;
 import com.smotana.clearflask.testutil.AbstractIT;
 import com.smotana.clearflask.util.*;
 import com.smotana.clearflask.web.security.Sanitizer;
+import com.smotana.clearflask.web.security.SuperAdminPredicate;
 import com.smotana.clearflask.web.util.WebhookServiceImpl;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.Test;
@@ -73,6 +74,7 @@ public class CommentStoreIT extends AbstractIT {
                 DynamoElasticUserStore.module(),
                 DynamoVoteStore.module(),
                 Sanitizer.module(),
+                SuperAdminPredicate.module(),
                 MysqlUtil.module(),
                 ElasticUtil.module(),
                 DynamoElasticIdeaStore.module(),

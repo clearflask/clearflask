@@ -17,6 +17,7 @@ import com.smotana.clearflask.util.IntercomUtil;
 import com.smotana.clearflask.util.MustacheProvider;
 import com.smotana.clearflask.util.ProjectUpgrader;
 import com.smotana.clearflask.web.security.Sanitizer;
+import com.smotana.clearflask.web.security.SuperAdminPredicate;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.Test;
 import org.mockito.MockedStatic;
@@ -60,6 +61,7 @@ public class LlmPromptStoreTest extends AbstractTest {
         install(InMemoryDynamoDbProvider.module());
         install(SingleTableProvider.module());
         install(Sanitizer.module());
+        install(SuperAdminPredicate.module());
         install(IntercomUtil.module());
         install(ChatwootUtil.module());
     }

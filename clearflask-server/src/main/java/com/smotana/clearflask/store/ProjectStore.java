@@ -242,6 +242,11 @@ public interface ProjectStore {
          * applies instead.
          */
         Long resolveUntilEpochSec;
+
+        /**
+         * When the slug was claimed. Missing if claimed before this was tracked.
+         */
+        Long claimedEpochSec;
     }
 
     /**

@@ -7,6 +7,7 @@ import com.smotana.clearflask.core.ServiceInjector.Environment;
 import com.smotana.clearflask.store.AccountStore;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.UserStore;
+import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.resource.AccountResource;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
@@ -166,7 +167,7 @@ public class SuperAdminSessionFallbackTest {
     }
 
     @Test
-    public void userSessionIsIgnoredOnHostOfAnotherProject() throws Exception {
+    public void userSessionIsOnlyAcceptedOnHostOfItsProject() throws Exception {
         Fixture f = new Fixture();
         f.userSession("mine");
         ProjectStore.Project mine = mock(ProjectStore.Project.class);
@@ -178,9 +179,15 @@ public class SuperAdminSessionFallbackTest {
         when(f.projects.getProjectBySlug("other.example.com", true)).thenReturn(Optional.of(other));
 
         assertTrue(f.hasUserSession("mine", null));
-        assertTrue(f.hasUserSession("mine", "example.com"));
-        assertTrue(f.hasUserSession("mine", "mine.example.com"));
-        assertFalse(f.hasUserSession("mine", "other.example.com"));
+        when(f.projects.getProjectBySlug("feedback.customer.com", true)).thenReturn(Optional.of(mine));
+        for (String host : new String[]{"example.com", "Example.com.", "localhost", "clearflask-server", "127.0.0.1", "[::1]",
+                "mine.example.com", "feedback.customer.com"}) {
+            assertTrue(host, f.hasUserSession("mine", host));
+        }
+        // Hosts that lead nowhere are not trusted either
+        for (String host : new String[]{"other.example.com", "released.example.com", "released.customer.com"}) {
+            assertFalse(host, f.hasUserSession("mine", host));
+        }
         inject(f.filter, "env", Environment.PRODUCTION_SELF_HOST);
         assertTrue(f.hasUserSession("mine", "other.example.com"));
     }
@@ -215,6 +222,9 @@ public class SuperAdminSessionFallbackTest {
             when(accounts.getSession(anyString())).thenReturn(Optional.empty());
             inject(filter, "request", request);
             inject(filter, "env", Environment.TEST);
+            Application.Config configApp = mock(Application.Config.class);
+            when(configApp.domain()).thenReturn("example.com");
+            inject(filter, "configApp", configApp);
             inject(filter, "accountStore", accounts);
             inject(filter, "projectStore", projects);
             inject(filter, "userStore", users);

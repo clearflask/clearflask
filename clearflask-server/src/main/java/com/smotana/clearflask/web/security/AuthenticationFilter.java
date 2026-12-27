@@ -3,6 +3,7 @@
 package com.smotana.clearflask.web.security;
 
 import com.google.common.base.Strings;
+import com.google.common.net.InetAddresses;
 import com.google.inject.AbstractModule;
 import com.google.inject.Module;
 import com.kik.config.ice.ConfigSystem;
@@ -16,6 +17,7 @@ import com.smotana.clearflask.store.AccountStore.AccountSession;
 import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.UserStore.UserSession;
 import com.smotana.clearflask.util.IpUtil;
+import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.resource.AccountResource;
 import com.smotana.clearflask.web.resource.UserResource;
 import javax.inject.Inject;
@@ -32,6 +34,7 @@ import javax.ws.rs.core.Cookie;
 import javax.ws.rs.ext.Provider;
 import java.io.IOException;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.regex.Pattern;
 
@@ -56,6 +59,8 @@ public class AuthenticationFilter implements ContainerRequestFilter {
     protected HttpServletResponse response;
     @Inject
     private Config config;
+    @Inject
+    private Application.Config configApp;
     @Inject
     private Environment env;
     @Inject
@@ -175,19 +180,25 @@ public class AuthenticationFilter implements ContainerRequestFilter {
         return authenticateUserCookie(
                 userStore,
                 requestContext.getCookies().get(UserResource.USER_AUTH_COOKIE_NAME_PREFIX + projectId))
-                .filter(session -> !isHostOfAnotherProject(projectId));
+                .filter(session -> !isForeignHost(projectId));
     }
 
     /**
-     * A hostname can change hands while browsers still hold the previous project's sessions for it. Hosts which do not
-     * lead to any project, such as the dashboard, are fine. Self-host may serve several projects from any hostname.
+     * A hostname can change hands while browsers still hold the previous project's sessions for it. A hostname leading
+     * nowhere is foreign too, a page of its last project may still be open. The exceptions are the dashboard and
+     * internal hosts, which never belong to a project. Self-host may serve several projects from any hostname.
      */
-    private boolean isHostOfAnotherProject(String projectId) {
+    private boolean isForeignHost(String projectId) {
         if (env.isSelfHostLike() || Strings.isNullOrEmpty(request.getServerName())) {
             return false;
         }
-        return projectStore.getProjectBySlug(request.getServerName(), true)
-                .filter(project -> !projectId.equals(project.getProjectId()))
+        String host = request.getServerName().toLowerCase(Locale.ROOT).replaceFirst("\\.$", "");
+        if (host.equals(configApp.domain()) || host.indexOf('.') == -1 || InetAddresses.isUriInetAddress(host)) {
+            return false;
+        }
+        return !projectStore.getProjectBySlug(host, true)
+                .map(Project::getProjectId)
+                .filter(projectId::equals)
                 .isPresent();
     }
 

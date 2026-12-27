@@ -22,12 +22,14 @@ import com.smotana.clearflask.testutil.AbstractTest;
 import com.smotana.clearflask.util.*;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.security.Sanitizer;
+import com.smotana.clearflask.web.security.SuperAdminPredicate;
 import io.dataspray.singletable.TableSchema;
 import io.dataspray.singletable.SingleTable;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.Test;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Optional;
 
 import static org.junit.Assert.*;
@@ -59,6 +61,7 @@ public class ProjectStoreTest extends AbstractTest {
                 InMemoryDynamoDbProvider.module(),
                 SingleTableProvider.module(),
                 Sanitizer.module(),
+                SuperAdminPredicate.module(),
                 IntercomUtil.module(),
                 ChatwootUtil.module()
         ).with(new AbstractModule() {
@@ -68,6 +71,11 @@ public class ProjectStoreTest extends AbstractTest {
                 install(ConfigSystem.overrideModule(DynamoProjectStore.Config.class, om -> {
                     om.override(om.id().enableConfigCacheRead()).withValue(true);
                     om.override(om.id().enableSlugCacheRead()).withValue(true);
+                    // Collections have to be in the raw format as in a config file
+                    om.<Object>override(om.id().allowedCustomDomainsUnderOwnDomain()).withValue("allowed-host.localhost:8080,another.localhost:8080");
+                }));
+                install(ConfigSystem.overrideModule(SuperAdminPredicate.Config.class, om -> {
+                    om.override(om.id().superAdminEmailRegex()).withValue("^super@example\\.com$");
                 }));
             }
         }));
@@ -219,7 +227,7 @@ public class ProjectStoreTest extends AbstractTest {
         attacker = attacker.toBuilder().config(attacker.getConfig().toBuilder()
                 .slug("victim.localhost:8080").build()).build();
         store.createProject(IdUtil.randomId(), "attacker", attacker);
-        assertEquals(Optional.of("attacker"), store.getProjectBySlug("victim.localhost:8080", true).map(Project::getProjectId));
+        assertResolves(null, "victim.localhost:8080");
 
         VersionedConfigAdmin victim = ModelUtil.createEmptyConfig("victim");
         victim = victim.toBuilder().config(victim.getConfig().toBuilder().slug("victim").build()).build();
@@ -230,6 +238,59 @@ public class ProjectStoreTest extends AbstractTest {
             assertEquals(Optional.of("victim"), store.getProjectBySlug("victim", useCache).map(Project::getProjectId));
             assertEquals(Optional.empty(), store.getProjectBySlug("other.localhost:8080", useCache).map(Project::getProjectId));
         }
+
+        store.deleteProject("victim");
+        assertResolves(null, "victim.localhost:8080");
+    }
+
+    @Test(timeout = 10_000L)
+    public void testOwnPortalsUnderOwnDomain() throws Exception {
+        store.createProject("super", "own", config("own", "own", "feedback.localhost:8080", "v1"));
+        store.createProject("other", "allowed", config("allowed", "allowed", "allowed-host.localhost:8080", "v1"));
+        assertResolves(null, "feedback.localhost:8080");
+        assertResolves("allowed", "allowed-host.localhost:8080");
+
+        AccountStore.Account account = mock(AccountStore.Account.class);
+        when(account.getEmail()).thenReturn("super@example.com");
+        when(account.getEmailVerified()).thenReturn(false);
+        when(accounts.getAccount("super", true)).thenReturn(Optional.of(account));
+        assertResolves(null, "feedback.localhost:8080");
+        when(account.getEmailVerified()).thenReturn(null);
+        assertResolves("own", "feedback.localhost:8080");
+    }
+
+    @Test(timeout = 10_000L)
+    public void testBrieflyHeldSlugIsNotReserved() throws Exception {
+        store.createProject("account", "project", config("project", "foo", null, "v1"));
+        store.createProject("other", "other", config("other", "other", null, "v1"));
+
+        // Taking a name back in turns does not make it count as held for long
+        for (int i = 0; i < 3; i++) {
+            store.updateConfig("project", Optional.empty(), config("project", "bar", null, "a" + i), false);
+            assertResolves("project", "foo");
+            ageSlugRow("foo", Duration.ofHours(20));
+            store.updateConfig("project", Optional.empty(), config("project", "foo", null, "b" + i), false);
+        }
+        store.updateConfig("project", Optional.empty(), config("project", "baz", null, "v2"), false);
+        assertConflict(() -> store.updateConfig("other", Optional.empty(), config("other", "foo", null, "v2"), false));
+        ageSlugRow("foo", Duration.ofDays(2));
+        assertResolves(null, "foo");
+        store.updateConfig("other", Optional.empty(), config("other", "foo", null, "v2"), false);
+        assertResolves("other", "foo");
+    }
+
+    @Test(timeout = 10_000L)
+    public void testReservationSurvivesBriefTakeBack() throws Exception {
+        store.createProject("account", "project", config("project", "foo", null, "v1"));
+        store.createProject("other", "other", config("other", "other", null, "v1"));
+        // Claimed before this was tracked
+        setSlugClaimed("foo", null);
+        store.updateConfig("project", Optional.empty(), config("project", "bar", null, "v2"), false);
+        ageSlugRow("foo", Duration.ofDays(2));
+        store.createProject("account", "sibling", config("sibling", "foo", null, "v1"));
+        store.updateConfig("sibling", Optional.empty(), config("sibling", "baz", null, "v2"), false);
+        ageSlugRow("foo", Duration.ofDays(2));
+        assertConflict(() -> store.updateConfig("other", Optional.empty(), config("other", "foo", null, "v2"), false));
     }
 
     @Test(timeout = 10_000L)
@@ -261,6 +322,7 @@ public class ProjectStoreTest extends AbstractTest {
     @Test(timeout = 10_000L)
     public void testReleasedSlugStaysReserved() throws Exception {
         store.createProject("account", "project", config("project", "foo", null, "v1"));
+        setSlugClaimed("foo", Instant.now().minus(Duration.ofDays(2)).getEpochSecond());
         store.updateConfig("project", Optional.empty(), config("project", "bar", null, "v2"), false);
         assertResolves("project", "foo");
 
@@ -345,7 +407,7 @@ public class ProjectStoreTest extends AbstractTest {
     public void testHostnameIsNormalizedOnLookup() throws Exception {
         store.createProject("account", "victim", config("victim", "foo", "feedback.example.com", "v1"));
         TableSchema<ProjectStore.SlugModel> slugSchema = singleTable.parseTableSchema(ProjectStore.SlugModel.class);
-        slugSchema.table().putItem(slugSchema.toItem(new ProjectStore.SlugModel("feedback.example.com.", "attacker", null, null)));
+        slugSchema.table().putItem(slugSchema.toItem(new ProjectStore.SlugModel("feedback.example.com.", "attacker", null, null, null)));
         assertResolves("victim", "feedback.example.com.");
         assertResolves("victim", "Feedback.Example.com");
     }
@@ -393,6 +455,11 @@ public class ProjectStoreTest extends AbstractTest {
     private ProjectStore.SlugModel getSlugRow(String slug) {
         TableSchema<ProjectStore.SlugModel> schema = singleTable.parseTableSchema(ProjectStore.SlugModel.class);
         return schema.fromItem(schema.table().getItem(schema.primaryKey(java.util.Map.of("slug", slug))));
+    }
+
+    private void setSlugClaimed(String slug, Long claimedEpochSec) {
+        TableSchema<ProjectStore.SlugModel> schema = singleTable.parseTableSchema(ProjectStore.SlugModel.class);
+        schema.table().putItem(schema.toItem(getSlugRow(slug).toBuilder().claimedEpochSec(claimedEpochSec).build()));
     }
 
     /**

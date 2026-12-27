@@ -31,6 +31,7 @@ import com.smotana.clearflask.util.*;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
 import com.smotana.clearflask.web.security.Sanitizer;
+import com.smotana.clearflask.web.security.SuperAdminPredicate;
 import io.dataspray.singletable.IndexSchema;
 import io.dataspray.singletable.ShardPageResult;
 import io.dataspray.singletable.SingleTable;
@@ -87,6 +88,20 @@ public class DynamoProjectStore implements ProjectStore {
         @DefaultValue("P310D")
         Duration slugReserveAfterMigration();
 
+        /**
+         * A slug held for less than this is not reserved once released. Otherwise a single project could block any
+         * number of names for everyone else by renaming repeatedly.
+         */
+        @DefaultValue("P1D")
+        Duration slugReserveMinHeld();
+
+        /**
+         * Hosted service only, hostnames under our own domain which may be used as a project's custom domain even if
+         * the project is not owned by a super admin.
+         */
+        @DefaultValue(value = "", innerType = String.class)
+        Set<String> allowedCustomDomainsUnderOwnDomain();
+
         @DefaultValue("true")
         boolean enableConfigCacheRead();
 
@@ -120,6 +135,8 @@ public class DynamoProjectStore implements ProjectStore {
     private ProjectUtil projectUtil;
     @Inject
     private com.smotana.clearflask.store.AccountStore accountStore;
+    @Inject
+    private SuperAdminPredicate superAdminPredicate;
     @Inject
     private ConfigSchemaUpgrader configSchemaUpgrader;
     @Inject
@@ -172,15 +189,38 @@ public class DynamoProjectStore implements ProjectStore {
             slugModelOpt = getSlugModel(slug, useCache)
                     .filter(DynamoProjectStore::isResolving)
                     .or(() -> subdomainOpt.flatMap(subdomain -> getSlugModel(subdomain, useCache)));
-        } else {
+        } else if (subdomainOpt.isPresent()) {
             // A subdomain belongs to the project owning the bare slug. It must take precedence, otherwise
             // a project with a custom domain set to that hostname would shadow it.
-            slugModelOpt = subdomainOpt.flatMap(subdomain -> getSlugModel(subdomain, useCache))
-                    .or(() -> getSlugModel(slug, useCache));
+            slugModelOpt = getSlugModel(subdomainOpt.get(), useCache)
+                    .or(() -> getSlugModel(slug, useCache)
+                            .filter(slugModel -> isAllowedUnderOwnDomain(slugModel, useCache)));
+        } else {
+            slugModelOpt = getSlugModel(slug, useCache);
         }
         return slugModelOpt
                 .filter(DynamoProjectStore::isResolving)
                 .flatMap(slugModel -> getProject(slugModel.getProjectId(), useCache));
+    }
+
+    /**
+     * Custom domains under our own domain can no longer be saved, but our own portals and rows of other projects saved
+     * in the past may still exist.
+     */
+    private boolean isAllowedUnderOwnDomain(SlugModel slugModel, boolean useCache) {
+        if (Optional.ofNullable(config.allowedCustomDomainsUnderOwnDomain()).orElse(ImmutableSet.of()).contains(slugModel.getSlug())
+                || getProject(slugModel.getProjectId(), useCache)
+                .flatMap(project -> accountStore.getAccount(project.getAccountId(), true))
+                .filter(account -> !Boolean.FALSE.equals(account.getEmailVerified()))
+                .filter(account -> superAdminPredicate.isEmailSuperAdmin(account.getEmail()))
+                .isPresent()) {
+            return true;
+        }
+        if (LogUtil.rateLimitAllowLog("projectStore-customDomainUnderOwnDomain-" + slugModel.getSlug())) {
+            log.warn("Ignoring custom domain {} of project {}, it is under our own domain and not allowed by config",
+                    slugModel.getSlug(), slugModel.getProjectId());
+        }
+        return false;
     }
 
     private Optional<SlugModel> getSlugModel(String slug, boolean useCache) {
@@ -247,12 +287,24 @@ public class DynamoProjectStore implements ProjectStore {
             }
         }
 
+        // Taking back a reserved slug must not shorten its next reservation. On the other hand, a slug which was not
+        // reserved starts over, otherwise names could be aged by taking them back in turns.
+        Long claimedEpochSec = existingOpt.isPresent() && isHeldOrReserved(existingOpt.get())
+                ? existingOpt.get().getClaimedEpochSec()
+                : (Long) Instant.now().getEpochSecond();
+
         return new Put()
                 .withTableName(slugSchema.tableName())
-                .withItem(slugSchema.toAttrMap(new SlugModel(slug, projectId, null, null)))
+                .withItem(slugSchema.toAttrMap(new SlugModel(slug, projectId, null, null, claimedEpochSec)))
                 .withConditionExpression(condition)
                 .withExpressionAttributeNames(nameMap.build())
                 .withExpressionAttributeValues(valMap.build());
+    }
+
+    private static boolean isHeldOrReserved(SlugModel slugModel) {
+        return slugModel.getTtlInEpochSec() == null
+                || slugModel.getResolveUntilEpochSec() == null
+                || (slugModel.getTtlInEpochSec() > slugModel.getResolveUntilEpochSec() && !isPast(slugModel.getTtlInEpochSec()));
     }
 
     private boolean canTakeOver(SlugModel released, String accountId, boolean isSuperAdmin) {
@@ -485,15 +537,20 @@ public class DynamoProjectStore implements ProjectStore {
                 .withUpdateExpression(updateExpression)
                 .withConditionExpression(conditionExpression)));
 
-        Instant resolveUntil = Instant.now().plus(config.slugExpireAfterMigration());
+        Instant now = Instant.now();
+        Instant resolveUntil = now.plus(config.slugExpireAfterMigration());
         slugsToRelease.forEach(slug -> {
+            Long claimedEpochSec = getSlugModel(slug, false).map(SlugModel::getClaimedEpochSec).orElse(null);
+            boolean isReserved = claimedEpochSec == null
+                    || !Instant.ofEpochSecond(claimedEpochSec).plus(config.slugReserveMinHeld()).isAfter(now);
             transactionsBuilder.add(new TransactWriteItem().withPut(new Put()
                     .withTableName(slugSchema.tableName())
                     .withItem(slugSchema.toAttrMap(new SlugModel(
                             slug,
                             projectId,
-                            resolveUntil.plus(config.slugReserveAfterMigration()).getEpochSecond(),
-                            resolveUntil.getEpochSecond())))
+                            (isReserved ? resolveUntil.plus(config.slugReserveAfterMigration()) : resolveUntil).getEpochSecond(),
+                            resolveUntil.getEpochSecond(),
+                            claimedEpochSec)))
                     .withConditionExpression("attribute_not_exists(#partitionKey) OR #projectId = :projectId")
                     .withExpressionAttributeNames(Map.of(
                             "#partitionKey", slugSchema.partitionKeyName(),
