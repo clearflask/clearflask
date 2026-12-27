@@ -113,10 +113,15 @@ public interface ProjectStore {
 
     ImmutableList<InvitationModel> getInvitations(String projectId);
 
+    default String acceptInvitation(String invitationId, String accepteeAccountId) {
+        return acceptInvitation(invitationId, accepteeAccountId, Optional.empty());
+    }
+
     /**
+     * @param teammatesMax Limit of people on the project including its owner
      * @return projectId
      */
-    String acceptInvitation(String invitationId, String accepteeAccountId);
+    String acceptInvitation(String invitationId, String accepteeAccountId, Optional<Long> teammatesMax);
 
     void revokeInvitation(String projectId, String invitationId);
 
@@ -165,13 +170,24 @@ public interface ProjectStore {
         Optional<IdeaStatus> getStatus(String categoryId, String statusId);
 
         /**
-         * Whether the status has disablePublicDisplay set to true. Posts in it should be hidden from non-admin users.
+         * Whether the status has disablePublicDisplay set to true, or had when it was removed. Posts in it should be
+         * hidden from non-admin users.
          */
         default boolean isStatusHidden(String categoryId, @Nullable String statusId) {
             return !Strings.isNullOrEmpty(statusId)
                     && getStatus(categoryId, statusId)
                     .filter(status -> status.getDisablePublicDisplay() == Boolean.TRUE)
                     .isPresent();
+        }
+
+        /**
+         * Status of newly created posts. Empty if the category has none or it refers to a status that was removed.
+         */
+        default Optional<String> getEntryStatusId(String categoryId) {
+            return getCategory(categoryId)
+                    .map(category -> category.getWorkflow().getEntryStatus())
+                    .filter(statusId -> !Strings.isNullOrEmpty(statusId))
+                    .filter(statusId -> getStatus(categoryId, statusId).isPresent());
         }
 
         /**
@@ -266,6 +282,12 @@ public interface ProjectStore {
          * Only set once project deletion has started
          */
         Boolean deleting;
+
+        /**
+         * Category and status id of statuses that were hidden from public when they were removed. Posts keep their
+         * status and have to stay hidden. Null if none were removed.
+         */
+        ImmutableSet<String> removedHiddenStatuses;
     }
 
     @Value

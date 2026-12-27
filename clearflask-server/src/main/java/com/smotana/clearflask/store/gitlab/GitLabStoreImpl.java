@@ -688,9 +688,7 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                         null,
                         integration.getCreateWithCategoryId(),
                         Optional.ofNullable(Strings.emptyToNull(integration.getInitialStatusId()))
-                                .or(() -> project.getCategory(integration.getCreateWithCategoryId())
-                                        .map(Category::getWorkflow)
-                                        .flatMap(workflow -> Optional.ofNullable(workflow.getEntryStatus())))
+                                .or(() -> project.getEntryStatusId(integration.getCreateWithCategoryId()))
                                 .orElse(null),
                         integration.getCreateWithTags() != null
                                 ? ImmutableSet.copyOf(integration.getCreateWithTags())
