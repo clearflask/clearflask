@@ -12,6 +12,7 @@ import com.google.inject.Inject;
 import com.google.inject.name.Names;
 import com.google.inject.util.Modules;
 import com.kik.config.ice.ConfigSystem;
+import com.smotana.clearflask.api.model.TransactionType;
 import com.smotana.clearflask.store.VoteStore.*;
 import com.smotana.clearflask.store.dynamo.InMemoryDynamoDbProvider;
 import com.smotana.clearflask.store.dynamo.SingleTableProvider;
@@ -321,5 +322,16 @@ public class VoteStoreTest extends AbstractTest {
         } while (cursor.isPresent());
         assertFalse(expectedTransactionIterator.hasPrevious());
         assertEquals(expectedTransactions.size() + 1, pages);
+    }
+
+    @Test(timeout = 10_000L)
+    public void testTransactionTypeOfVoteInAnyCase() {
+        VoteStore.TransactionModel transaction = MockModelUtil.getRandomTransaction();
+        for (String type : new String[]{"vote", "VOTE"}) {
+            assertEquals(TransactionType.VOTE,
+                    transaction.toBuilder().transactionType(type).build().toTransaction().getTransactionType());
+        }
+        assertEquals(TransactionType.ADJUSTMENT,
+                transaction.toBuilder().transactionType("unknown").build().toTransaction().getTransactionType());
     }
 }

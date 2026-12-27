@@ -18,6 +18,7 @@ import lombok.NonNull;
 import lombok.Value;
 
 import java.time.Instant;
+import java.util.Locale;
 import java.util.Optional;
 
 import static io.dataspray.singletable.TableType.Gsi;
@@ -225,7 +226,7 @@ public interface VoteStore {
                     getTransactionId(),
                     getCreated(),
                     getAmount(),
-                    Enums.getIfPresent(TransactionType.class, getTransactionType())
+                    Enums.getIfPresent(TransactionType.class, getTransactionType().toUpperCase(Locale.ROOT))
                             .or(TransactionType.ADJUSTMENT),
                     getTargetId(),
                     getSummary());
