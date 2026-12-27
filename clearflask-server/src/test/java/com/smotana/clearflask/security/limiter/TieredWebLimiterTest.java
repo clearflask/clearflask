@@ -277,7 +277,31 @@ public class TieredWebLimiterTest extends AbstractTest {
         }
     }
 
+    @Test(timeout = 10_000L)
+    public void challengeKeyIsSharedAcrossPaths() {
+        Limit limit = createLimit(Optional.empty(), Optional.of(2), "talk");
+        limiter.filter(createRequestContext("convo/new/message", Optional.empty()), resourceInfo, limit, "127.0.0.1", "127.0.0.1");
+        limiter.filter(createRequestContext("convo/New/message", Optional.empty()), resourceInfo, limit, "127.0.0.1", "127.0.0.1");
+        assertChallenged(createRequestContext("convo/some-id/message", Optional.empty()), limit);
+    }
+
+    @Test(timeout = 10_000L)
+    public void talkMessagesShareOneChallengeCounter() throws Exception {
+        Limit limit = java.util.Arrays.stream(com.smotana.clearflask.web.resource.LlmResource.class.getMethods())
+                .filter(method -> method.getName().equals("messageCreateAdmin") && method.isAnnotationPresent(Limit.class))
+                .findAny().orElseThrow()
+                .getAnnotation(Limit.class);
+        for (int i = 0; i < limit.challengeAfter(); i++) {
+            limiter.challenge(createRequestContext("convo/" + i + "/message", Optional.empty()), resourceInfo, limit, "127.0.0.1", "127.0.0.1");
+        }
+        assertChallenged(createRequestContext("convo/another/message", Optional.empty()), limit);
+    }
+
     private Limit createLimit(Optional<Integer> requiredPermitsOpt, Optional<Integer> challengeAfterOpt) {
+        return createLimit(requiredPermitsOpt, challengeAfterOpt, "");
+    }
+
+    private Limit createLimit(Optional<Integer> requiredPermitsOpt, Optional<Integer> challengeAfterOpt, String challengeKey) {
         return new Limit() {
             @Override
             public Class<? extends Annotation> annotationType() {
@@ -293,14 +317,23 @@ public class TieredWebLimiterTest extends AbstractTest {
             public int challengeAfter() {
                 return challengeAfterOpt.orElse(-1);
             }
+
+            @Override
+            public String challengeKey() {
+                return challengeKey;
+            }
         };
     }
 
     private ContainerRequestContext createRequestContext(Optional<String> solutionOpt) {
+        return createRequestContext("/path/to/resource", solutionOpt);
+    }
+
+    private ContainerRequestContext createRequestContext(String path, Optional<String> solutionOpt) {
         UriInfo uriInfo = Mockito.mock(UriInfo.class);
         Mockito.when(uriInfo
                         .getPathParameters())
-                .thenReturn(new MultivaluedHashMap<>());
+                .thenReturn(new MultivaluedHashMap<>(java.util.Map.of("path", path)));
         ContainerRequestContext contextMock = Mockito.mock(ContainerRequestContext.class);
         Mockito.when(contextMock
                         .getHeaderString(TieredWebLimiter.SOLUTION_HEADER))

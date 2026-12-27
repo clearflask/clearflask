@@ -49,6 +49,7 @@ import com.smotana.clearflask.security.limiter.Limit;
 import com.smotana.clearflask.store.ContentStore;
 import com.smotana.clearflask.store.IdeaStore;
 import com.smotana.clearflask.store.IdeaStore.IdeaModel;
+import com.smotana.clearflask.store.NotificationStore;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.ProjectStore.WebhookListener.ResourceType;
@@ -116,6 +117,8 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
     private Config config;
     @Inject
     private UserStore userStore;
+    @Inject
+    private NotificationStore notificationStore;
     @Inject
     private VoteStore voteStore;
     @Inject
@@ -549,6 +552,14 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         } catch (Exception ex) {
             log.warn("Failed to delete profile pictures of deleted users in project {}", projectId, ex);
         }
+        userIds.forEach(userId -> {
+            try {
+                notificationStore.notificationClearAll(projectId, userId);
+            } catch (Exception ex) {
+                // Non-fatal, notifications also expire on their own
+                log.warn("Failed to clear notifications of deleted user {} in project {}", userId, projectId, ex);
+            }
+        });
     }
 
     @PermitAll

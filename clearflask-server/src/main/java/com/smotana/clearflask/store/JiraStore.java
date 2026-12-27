@@ -76,7 +76,8 @@ public interface JiraStore {
     void removeIntegrationConfig(String projectId);
 
     /**
-     * Remove the webhook registered with Jira.
+     * Remove the webhook registered with Jira. If Jira cannot be reached or no valid authorization is left, the
+     * webhook is remembered so that removing it can be retried on its next event or when connecting again.
      *
      * @param projectId      ClearFlask project ID
      * @param cloudId        Jira Cloud instance ID
@@ -249,5 +250,14 @@ public interface JiraStore {
          * registered before tokens existed are re-registered on the project's next config save; null means not yet.
          */
         Boolean hasToken;
+
+        /** Account whose authorization registered the webhook, null for webhooks registered before this was stored. */
+        String accountId;
+
+        /**
+         * Set once removing the webhook from Jira has failed. The record is kept to retry until then, which is when
+         * Jira drops the webhook on its own.
+         */
+        Long ttlInEpochSec;
     }
 }

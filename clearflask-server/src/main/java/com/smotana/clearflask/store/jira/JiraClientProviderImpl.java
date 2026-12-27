@@ -27,6 +27,7 @@ import org.apache.http.HttpEntity;
 import org.apache.http.client.entity.UrlEncodedFormEntity;
 import org.apache.http.client.methods.CloseableHttpResponse;
 import org.apache.http.client.methods.HttpDelete;
+import org.apache.http.client.methods.HttpEntityEnclosingRequestBase;
 import org.apache.http.client.methods.HttpGet;
 import org.apache.http.client.methods.HttpPost;
 import org.apache.http.client.methods.HttpPut;
@@ -39,6 +40,7 @@ import org.apache.http.util.EntityUtils;
 import rx.Observable;
 
 import java.io.IOException;
+import java.net.URI;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -251,6 +253,17 @@ public class JiraClientProviderImpl implements JiraClientProvider {
             log.warn("Jira per-cloud rate-limiter kicked in for cloudId {}", cloudId);
         }
         return success;
+    }
+
+    private static class HttpDeleteWithBody extends HttpEntityEnclosingRequestBase {
+        HttpDeleteWithBody(String uri) {
+            setURI(URI.create(uri));
+        }
+
+        @Override
+        public String getMethod() {
+            return HttpDelete.METHOD_NAME;
+        }
     }
 
     /**
@@ -643,25 +656,16 @@ public class JiraClientProviderImpl implements JiraClientProvider {
 
         @Override
         public void deleteWebhook(String webhookId) throws IOException {
-            HttpDelete request = new HttpDelete(baseUrl + "/rest/api/3/webhook");
-            request.setHeader("Content-Type", "application/json");
-
             JsonObject body = new JsonObject();
             JsonArray webhookIds = new JsonArray();
             webhookIds.add(Long.parseLong(webhookId));
             body.add("webhookIds", webhookIds);
 
-            // DELETE with body requires special handling
-            // Jira uses POST with _method=DELETE or specific endpoint
-            // For now, use the bulk delete endpoint
-            HttpPost deleteRequest = new HttpPost(baseUrl + "/rest/api/3/webhook");
-            deleteRequest.setHeader("Content-Type", "application/json");
-            deleteRequest.setEntity(new StringEntity(gson.toJson(body), Charsets.UTF_8));
-
-            // Actually Jira uses DELETE /rest/webhooks/1.0/webhook/{webhookId}
-            String webhookDeleteUrl = baseUrl + "/rest/webhooks/1.0/webhook/" + webhookId;
-            HttpDelete actualDelete = new HttpDelete(webhookDeleteUrl);
-            executeRequest(actualDelete, Void.class);
+            // Webhooks registered by an OAuth app can only be deleted by id in the request body
+            HttpDeleteWithBody request = new HttpDeleteWithBody(baseUrl + "/rest/api/3/webhook");
+            request.setHeader("Content-Type", "application/json");
+            request.setEntity(new StringEntity(gson.toJson(body), Charsets.UTF_8));
+            executeRequest(request, Void.class);
         }
 
         @Override

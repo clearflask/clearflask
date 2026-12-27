@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.web.resource;
 
+import com.smotana.clearflask.api.model.ConvoMessageCreate;
 import com.smotana.clearflask.api.model.SubscriptionStatus;
 import com.smotana.clearflask.core.ServiceInjector.Environment;
 import com.smotana.clearflask.store.AccountStore;
@@ -19,6 +20,7 @@ import javax.annotation.security.RolesAllowed;
 import javax.servlet.http.HttpServletRequest;
 import javax.ws.rs.container.ContainerRequestContext;
 import javax.ws.rs.core.MultivaluedHashMap;
+import javax.ws.rs.core.Response;
 import javax.ws.rs.core.SecurityContext;
 import javax.ws.rs.core.UriInfo;
 import javax.ws.rs.sse.SseEventSink;
@@ -94,7 +96,31 @@ public class LlmAuthorizationTest {
 
         resource.messageStreamGetAdmin("project", "own-conversation", "message", null, mock(SseEventSink.class));
 
-        verify(agent).awaitAnswer(eq("project"), eq("own-conversation"), eq("message"), any());
+        verify(agent).awaitAnswer(eq("project"), eq("caller"), eq("own-conversation"), eq("message"), any());
+    }
+
+    @Test
+    public void rejectedQuestionDoesNotCreateConversation() throws Exception {
+        LlmResource resource = new LlmResource();
+        resource.securityContext = authenticate(true, true);
+        LlmHistoryStore history = mock(LlmHistoryStore.class);
+        LlmAgentStore agent = mock(LlmAgentStore.class);
+        AccountStore accounts = mock(AccountStore.class);
+        when(accounts.getAccount("caller", true)).thenReturn(Optional.of(mock(AccountStore.Account.class)));
+        inject(resource, "llmHistoryStore", history);
+        inject(resource, "llmAgentStore", agent);
+        inject(resource, "accountStore", accounts);
+
+        ApiException tooLong = assertThrows(ApiException.class, () -> resource.messageCreateAdmin("project", "new",
+                ConvoMessageCreate.builder().content("a".repeat(LlmResource.MESSAGE_MAX_LENGTH + 1)).build()));
+        assertEquals(400, tooLong.getStatus().getStatusCode());
+
+        doThrow(new ApiException(Response.Status.TOO_MANY_REQUESTS, "limit")).when(agent).checkCanAsk("project");
+        assertThrows(ApiException.class, () -> resource.messageCreateAdmin("project", "new",
+                ConvoMessageCreate.builder().content("hello").build()));
+
+        verifyNoInteractions(history);
+        verify(agent, never()).ask(any(), any(), any(), any(), any());
     }
 
     private boolean allowed(SecurityContext context, Method method) {

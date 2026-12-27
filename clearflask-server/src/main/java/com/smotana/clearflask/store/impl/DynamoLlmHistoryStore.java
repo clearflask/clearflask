@@ -4,6 +4,7 @@ import com.amazonaws.services.dynamodbv2.document.DynamoDB;
 import com.amazonaws.services.dynamodbv2.document.RangeKeyCondition;
 import com.amazonaws.services.dynamodbv2.document.TableWriteItems;
 import com.amazonaws.services.dynamodbv2.document.spec.DeleteItemSpec;
+import com.amazonaws.services.dynamodbv2.document.spec.GetItemSpec;
 import com.amazonaws.services.dynamodbv2.document.spec.QuerySpec;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -14,6 +15,7 @@ import com.google.inject.Module;
 import com.google.inject.Singleton;
 import com.smotana.clearflask.api.model.ConvoMessage.AuthorTypeEnum;
 import com.smotana.clearflask.store.LlmHistoryStore;
+import com.smotana.clearflask.store.LlmMemoryStore;
 import io.dataspray.singletable.IndexSchema;
 import io.dataspray.singletable.SingleTable;
 import io.dataspray.singletable.TableSchema;
@@ -34,6 +36,8 @@ public class DynamoLlmHistoryStore implements LlmHistoryStore {
     private DynamoDB dynamoDoc;
     @Inject
     private SingleTable singleTable;
+    @Inject
+    private LlmMemoryStore llmMemoryStore;
 
     private TableSchema<ConvoModel> convoSchema;
     private IndexSchema<ConvoModel> convoByProjectIdSchema;
@@ -59,10 +63,12 @@ public class DynamoLlmHistoryStore implements LlmHistoryStore {
 
     @Override
     public Optional<ConvoModel> getConvo(String projectId, String userId, String convoId) {
-        return Optional.ofNullable(convoSchema.fromItem(convoSchema.table().getItem(convoSchema.primaryKey(Map.of(
-                "convoId", convoId,
-                "projectId", projectId,
-                "userId", userId)))));
+        return Optional.ofNullable(convoSchema.fromItem(convoSchema.table().getItem(new GetItemSpec()
+                .withConsistentRead(true)
+                .withPrimaryKey(convoSchema.primaryKey(Map.of(
+                        "convoId", convoId,
+                        "projectId", projectId,
+                        "userId", userId))))));
     }
 
     @Override
@@ -82,11 +88,10 @@ public class DynamoLlmHistoryStore implements LlmHistoryStore {
 
     @Override
     public void deleteConvo(String projectId, String userId, String convoId) {
-        convoSchema.table().deleteItem(new DeleteItemSpec()
-                .withPrimaryKey(convoSchema.primaryKey(Map.of(
-                        "convoId", convoId,
-                        "projectId", projectId,
-                        "userId", userId))));
+        // Messages are stored by convo id alone, ownership can only be verified on the convo itself
+        if (getConvo(projectId, userId, convoId).isEmpty()) {
+            return;
+        }
 
         Iterables.partition(
                         StreamSupport.stream(messageSchema.table().query(new QuerySpec()
@@ -108,6 +113,15 @@ public class DynamoLlmHistoryStore implements LlmHistoryStore {
                             .forEach(tableWriteItems::addPrimaryKeyToDelete);
                     singleTable.retryUnprocessed(dynamoDoc.batchWriteItem(tableWriteItems));
                 });
+
+        llmMemoryStore.delete(convoId);
+
+        // Delete last, so that a partial failure can be retried
+        convoSchema.table().deleteItem(new DeleteItemSpec()
+                .withPrimaryKey(convoSchema.primaryKey(Map.of(
+                        "convoId", convoId,
+                        "projectId", projectId,
+                        "userId", userId))));
     }
 
     @Override
@@ -130,9 +144,11 @@ public class DynamoLlmHistoryStore implements LlmHistoryStore {
 
     @Override
     public Optional<MessageModel> getMessage(String convoId, String messageId) {
-        return Optional.ofNullable(messageSchema.fromItem(messageSchema.table().getItem(messageSchema.primaryKey(Map.of(
-                "convoId", convoId,
-                "messageId", messageId)))));
+        return Optional.ofNullable(messageSchema.fromItem(messageSchema.table().getItem(new GetItemSpec()
+                .withConsistentRead(true)
+                .withPrimaryKey(messageSchema.primaryKey(Map.of(
+                        "convoId", convoId,
+                        "messageId", messageId))))));
     }
 
     @Override

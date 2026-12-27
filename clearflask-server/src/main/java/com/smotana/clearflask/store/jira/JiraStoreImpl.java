@@ -93,6 +93,9 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
     private static final Duration ITEM_INFO_RETRY_DELAY = Duration.ofMillis(300L);
     private static final Pattern JIRA_COMMENT_ID_PATTERN = Pattern.compile("^jira-(\\d+)-(.+)$");
 
+    /** Jira drops webhooks registered by an OAuth app after this time unless they are extended, which we do not do. */
+    private static final Duration WEBHOOK_LIFETIME = Duration.ofDays(30);
+
     public interface Config {
         @DefaultValue("true")
         boolean enabled();
@@ -329,19 +332,7 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
             try {
                 log.info("Refreshing Jira access token for account {} cloudId {} (expires in {} seconds)",
                         accountId, cloudId, expiresIn);
-                OAuthTokens refreshedTokens = jiraClientProvider.refreshAccessToken(auth.getRefreshToken());
-
-                // Update authorization with new tokens
-                JiraAuthorization updatedAuth = JiraAuthorization.builder()
-                        .accountId(accountId)
-                        .cloudId(cloudId)
-                        .accessToken(refreshedTokens.getAccessToken())
-                        .refreshToken(refreshedTokens.getRefreshToken())
-                        .ttlInEpochSec(now + refreshedTokens.getExpiresIn())
-                        .build();
-
-                jiraAuthorizationSchema.table().putItem(jiraAuthorizationSchema.toItem(updatedAuth));
-                return Optional.of(updatedAuth);
+                return Optional.of(refreshAuthorization(auth));
             } catch (IOException e) {
                 log.error("Failed to refresh Jira access token for account {} cloudId {}", accountId, cloudId, e);
                 // Return expired auth anyway - API call might still work or will fail gracefully
@@ -352,6 +343,22 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
         return authOpt;
     }
 
+    private JiraAuthorization refreshAuthorization(JiraAuthorization auth) throws IOException {
+        OAuthTokens refreshedTokens = jiraClientProvider.refreshAccessToken(auth.getRefreshToken());
+
+        // Update authorization with new tokens
+        JiraAuthorization updatedAuth = JiraAuthorization.builder()
+                .accountId(auth.getAccountId())
+                .cloudId(auth.getCloudId())
+                .accessToken(refreshedTokens.getAccessToken())
+                .refreshToken(refreshedTokens.getRefreshToken())
+                .ttlInEpochSec(Instant.now().getEpochSecond() + refreshedTokens.getExpiresIn())
+                .build();
+
+        jiraAuthorizationSchema.table().putItem(jiraAuthorizationSchema.toItem(updatedAuth));
+        return updatedAuth;
+    }
+
     @Extern
     @Override
     public void setupConfigJiraIntegration(String accountId, Optional<ConfigAdmin> configPrevious, ConfigAdmin configAdmin) {
@@ -360,17 +367,17 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
             return;
         }
 
-        // Remove previous webhook if configuration changed
+        // Remove previous webhook if configuration changed or was removed
         if (configPrevious.isPresent()
                 && configPrevious.get().getJira() != null
-                && configAdmin.getJira() != null
-                && (!configPrevious.get().getJira().getCloudId().equals(configAdmin.getJira().getCloudId())
+                && (configAdmin.getJira() == null
+                    || !configPrevious.get().getJira().getCloudId().equals(configAdmin.getJira().getCloudId())
                     || !configPrevious.get().getJira().getProjectKey().equals(configAdmin.getJira().getProjectKey()))) {
             try {
-                removeIntegrationWebhook(
+                removeWebhook(
                         configAdmin.getProjectId(),
                         configPrevious.get().getJira().getCloudId(),
-                        configPrevious.get().getJira().getProjectKey());
+                        Optional.of(accountId));
             } catch (Exception e) {
                 log.warn("Failed to remove previous Jira webhook for project {}", configAdmin.getProjectId(), e);
             }
@@ -389,17 +396,13 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
         if (!needsWebhookSetup && configAdmin.getJira() != null) {
             Optional<JiraWebhook> existingWebhookOpt = getWebhook(configAdmin.getProjectId(), configAdmin.getJira().getCloudId());
             if (existingWebhookOpt.isPresent() && existingWebhookOpt.get().getHasToken() != Boolean.TRUE) {
-                try {
-                    removeIntegrationWebhook(
-                            configAdmin.getProjectId(),
-                            configAdmin.getJira().getCloudId(),
-                            configAdmin.getJira().getProjectKey());
+                if (getAuthorization(accountId, configAdmin.getJira().getCloudId()).isPresent()) {
                     needsWebhookSetup = true;
                     log.info("Re-registering Jira webhook with a per-project token for project {} cloudId {}",
                             configAdmin.getProjectId(), configAdmin.getJira().getCloudId());
-                } catch (Exception e) {
-                    log.warn("Failed to remove legacy Jira webhook for project {}, leaving it in place",
-                            configAdmin.getProjectId(), e);
+                } else {
+                    log.warn("No Jira authorization to replace legacy webhook for project {}, leaving it in place",
+                            configAdmin.getProjectId());
                 }
             }
         }
@@ -410,6 +413,9 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
                 log.warn("No Jira authorization found for cloudId {}", configAdmin.getJira().getCloudId());
                 throw new ApiException(Response.Status.BAD_REQUEST, "Jira authorization expired, please re-authenticate");
             }
+
+            // A webhook that could not be removed earlier would otherwise deliver every event a second time
+            removeWebhook(configAdmin.getProjectId(), configAdmin.getJira().getCloudId(), Optional.of(accountId));
 
             try {
                 JiraClient client = jiraClientProvider.getClient(
@@ -447,6 +453,7 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
                         .webhookId(registration.getId())
                         .jiraProjectKey(configAdmin.getJira().getProjectKey())
                         .hasToken(true)
+                        .accountId(accountId)
                         .build();
 
                 dynamoDoc.getTable(jiraWebhookSchema.tableName())
@@ -490,31 +497,79 @@ public class JiraStoreImpl extends ManagedService implements JiraStore {
 
     @Override
     public void removeIntegrationWebhook(String projectId, String cloudId, String jiraProjectKey) {
-        // Find and delete webhook
+        removeWebhook(projectId, cloudId, Optional.empty());
+    }
+
+    private void removeWebhook(String projectId, String cloudId, Optional<String> callerAccountIdOpt) {
         Optional<JiraWebhook> webhookOpt = getWebhook(projectId, cloudId);
+        if (webhookOpt.isEmpty()) {
+            return;
+        }
+        JiraWebhook webhook = webhookOpt.get();
 
-        if (webhookOpt.isPresent()) {
-            // Get project to find account for authorization
-            Optional<Project> projectOpt = projectStore.getProject(projectId, false);
-            if (projectOpt.isPresent()) {
-                Optional<JiraAuthorization> authOpt = getAuthorization(
-                        projectOpt.get().getAccountId(), cloudId);
-                if (authOpt.isPresent()) {
-                    try {
-                        JiraClient client = jiraClientProvider.getClient(cloudId, authOpt.get().getAccessToken());
-                        client.getApiClient().deleteWebhook(webhookOpt.get().getWebhookId());
-                    } catch (IOException e) {
-                        log.warn("Failed to delete Jira webhook {} for project {}",
-                                webhookOpt.get().getWebhookId(), projectId, e);
-                    }
-                }
+        // Any admin of the project may have connected Jira, not only its owner
+        Optional<Project> projectOpt = projectStore.getProject(projectId, false);
+        ImmutableSet.Builder<String> accountIds = ImmutableSet.builder();
+        Optional.ofNullable(webhook.getAccountId()).ifPresent(accountIds::add);
+        callerAccountIdOpt.ifPresent(accountIds::add);
+        projectOpt.ifPresent(project -> accountIds
+                .add(project.getAccountId())
+                .addAll(project.getModel().getAdminsAccountIds()));
+
+        boolean removed = false;
+        for (String accountId : accountIds.build()) {
+            // Jira accepts but ignores the removal of a webhook registered by someone else, so a success
+            // is only conclusive for the account that registered it
+            if (removed && webhook.getAccountId() != null) {
+                break;
             }
+            Optional<JiraAuthorization> authOpt = getAuthorizationWithRefresh(accountId, cloudId);
+            if (authOpt.isPresent()) {
+                removed |= deleteRemoteWebhook(webhook, authOpt.get());
+            }
+        }
 
-            // Delete from DynamoDB
+        if (removed) {
             dynamoDoc.getTable(jiraWebhookSchema.tableName())
                     .deleteItem(jiraWebhookSchema.primaryKey(ImmutableMap.of(
                             "projectId", projectId,
                             "cloudId", cloudId)));
+            return;
+        }
+
+        if (LogUtil.rateLimitAllowLog("jirastore-webhook-not-removed")) {
+            log.warn("Jira webhook {} of project {} cloudId {} could not be removed, it stays in Jira for now",
+                    webhook.getWebhookId(), projectId, cloudId);
+        }
+        if (webhook.getTtlInEpochSec() == null) {
+            dynamoDoc.getTable(jiraWebhookSchema.tableName())
+                    .putItem(jiraWebhookSchema.toItem(webhook.toBuilder()
+                            .ttlInEpochSec(Instant.now().plus(WEBHOOK_LIFETIME).getEpochSecond())
+                            .build()));
+        }
+    }
+
+    private boolean deleteRemoteWebhook(JiraWebhook webhook, JiraAuthorization auth) {
+        try {
+            jiraClientProvider.getClient(auth.getCloudId(), auth.getAccessToken())
+                    .getApiClient().deleteWebhook(webhook.getWebhookId());
+            return true;
+        } catch (Exception e) {
+            log.warn("Failed to delete Jira webhook {} for project {}",
+                    webhook.getWebhookId(), webhook.getProjectId(), e);
+        }
+        if (Strings.isNullOrEmpty(auth.getRefreshToken())) {
+            return false;
+        }
+        // The access token expires well before the stored authorization does
+        try {
+            jiraClientProvider.getClient(auth.getCloudId(), refreshAuthorization(auth).getAccessToken())
+                    .getApiClient().deleteWebhook(webhook.getWebhookId());
+            return true;
+        } catch (Exception e) {
+            log.warn("Failed to delete Jira webhook {} for project {} with refreshed authorization",
+                    webhook.getWebhookId(), webhook.getProjectId(), e);
+            return false;
         }
     }
 

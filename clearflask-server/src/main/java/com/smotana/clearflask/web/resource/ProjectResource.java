@@ -16,6 +16,7 @@ import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.RateLimiter;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.inject.AbstractModule;
 import com.google.inject.Injector;
 import com.google.inject.Module;
@@ -34,6 +35,7 @@ import com.smotana.clearflask.core.push.NotificationService;
 import com.smotana.clearflask.security.limiter.Limit;
 import com.smotana.clearflask.store.*;
 import com.smotana.clearflask.store.AccountStore.Account;
+import com.smotana.clearflask.store.CertStore.KeypairModel.KeypairType;
 import com.smotana.clearflask.store.IdeaStore.IdeaModel;
 import com.smotana.clearflask.store.ProjectStore.InvitationModel;
 import com.smotana.clearflask.store.ProjectStore.Project;
@@ -41,6 +43,7 @@ import com.smotana.clearflask.store.ProjectStore.SearchEngine;
 import com.smotana.clearflask.store.UserStore.UserModel;
 import com.smotana.clearflask.store.elastic.DefaultElasticSearchProvider;
 import com.smotana.clearflask.store.elastic.ElasticUtil;
+import com.smotana.clearflask.store.gitlab.GitLabStoreImpl;
 import com.smotana.clearflask.store.impl.DynamoElasticAccountStore;
 import com.smotana.clearflask.store.impl.DynamoElasticCommentStore;
 import com.smotana.clearflask.store.impl.DynamoElasticIdeaStore;
@@ -92,7 +95,10 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -148,6 +154,10 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         /** Lifetime of the signed link that takes an account holder from the dashboard to their portal as moderator. */
         @DefaultValue("PT5M")
         Duration portalLoginLinkExpiry();
+
+        /** How long deleting a project waits for third parties to remove its webhooks. */
+        @DefaultValue("PT15S")
+        Duration integrationRemovalTimeout();
     }
 
     @Context
@@ -202,7 +212,13 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
     private SlackStore slackStore;
     @Inject
     private ContentStore contentStore;
+    @Inject
+    private LlmHistoryStore llmHistoryStore;
+    @Inject
+    private CertStore certStore;
 
+    private final ExecutorService integrationRemovalExecutor = Executors.newCachedThreadPool(new ThreadFactoryBuilder()
+            .setDaemon(true).setNameFormat("ProjectResource-integration-removal-%d").build());
     private final KeyedConcurrencyLimit importLimit = new KeyedConcurrencyLimit();
     private final KeyedConcurrencyLimit exportLimit = new KeyedConcurrencyLimit();
 
@@ -675,15 +691,12 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
     public void projectDeleteAdmin(Account account, String projectId) {
         // Capture the teammate admins before the project is deleted so we can scrub their
         // back-references afterwards (mirror of deleteAccount's admins scrub).
-        ImmutableSet<String> adminsAccountIds = projectStore.getProject(projectId, false)
+        Optional<Project> projectOpt = projectStore.getProject(projectId, false);
+        ImmutableSet<String> adminsAccountIds = projectOpt
                 .map(project -> project.getModel().getAdminsAccountIds())
                 .orElse(ImmutableSet.of());
-        // Reads the project's config, so it has to run before the project is deleted
-        try {
-            slackStore.removeIntegration(projectId);
-        } catch (Exception ex) {
-            log.warn("Failed to remove Slack integration of deleted project {}", projectId, ex);
-        }
+        // Authorization to remove webhooks can only be looked up while the project still exists
+        projectOpt.ifPresent(this::removeIntegrations);
         try {
             projectStore.markProjectDeleting(projectId);
             ListenableFuture<Void> userFuture = userStore.deleteAllForProject(projectId);
@@ -696,6 +709,9 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
             } catch (Exception ex) {
                 log.warn("Failed to delete uploaded content of project {}", projectId, ex);
             }
+            bestEffortCleanup(projectId, "AI conversations", () -> llmHistoryStore.deleteForProject(projectId));
+            bestEffortCleanup(projectId, "invitations", () -> projectStore.getInvitations(projectId)
+                    .forEach(invitation -> projectStore.revokeInvitation(projectId, invitation.getInvitationId())));
             projectStore.deleteProject(projectId);
             ListenableFuture<Void> projectFuture = accountStore.removeProject(account.getAccountId(), projectId).getIndexingFuture();
             billing.recordUsage(Billing.UsageType.POST_DELETED, account.getAccountId(), projectId);
@@ -714,6 +730,54 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                 log.warn("Failed to scrub deleted project {} from admin {} external projects", projectId, adminAccountId, ex);
             }
         });
+        projectOpt.map(project -> project.getVersionedConfigAdmin().getConfig().getDomain())
+                .filter(domain -> !Strings.isNullOrEmpty(domain))
+                .ifPresent(domain -> bestEffortCleanup(projectId, "certificate", () -> deleteCustomDomainCert(domain)));
+    }
+
+    private void removeIntegrations(Project project) {
+        String projectId = project.getProjectId();
+        ConfigAdmin projectConfig = project.getVersionedConfigAdmin().getConfig();
+        ImmutableList.Builder<Callable<Object>> removals = ImmutableList.builder();
+        project.getGitHubIntegration().ifPresent(gitHub -> removals.add(Executors.callable(() -> bestEffortCleanup(projectId, "GitHub integration",
+                () -> gitHubStore.removeIntegrationWebhook(projectId, gitHub.getInstallationId(), gitHub.getRepositoryId())))));
+        project.getGitLabIntegration().ifPresent(gitLab -> removals.add(Executors.callable(() -> bestEffortCleanup(projectId, "GitLab integration",
+                () -> gitLabStore.removeIntegrationWebhook(
+                        projectId,
+                        Strings.isNullOrEmpty(gitLab.getGitlabInstanceUrl()) ? GitLabStoreImpl.DEFAULT_GITLAB_URL : gitLab.getGitlabInstanceUrl(),
+                        gitLab.getProjectId())))));
+        if (projectConfig.getJira() != null) {
+            removals.add(Executors.callable(() -> bestEffortCleanup(projectId, "Jira integration", () -> jiraStore.removeIntegrationConfig(projectId))));
+        }
+        // Also removes what an earlier disconnect or an unfinished setup left behind
+        removals.add(Executors.callable(() -> bestEffortCleanup(projectId, "Slack integration", () -> slackStore.removeIntegration(projectId))));
+        try {
+            // A slow third party must not block the deletion
+            integrationRemovalExecutor.invokeAll(removals.build(), config.integrationRemovalTimeout().toMillis(), TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private void deleteCustomDomainCert(String domain) {
+        // Our own domains share certificates between projects
+        if (!domain.contains(".")
+                || domain.equals(configApp.domain())
+                || domain.endsWith("." + configApp.domain())
+                || projectStore.getProjectBySlug(domain, false).isPresent()) {
+            return;
+        }
+        certStore.deleteCert(domain);
+        certStore.deleteKeypair(KeypairType.CERT, domain);
+        certStore.deleteKeypair(KeypairType.ACCOUNT, domain);
+    }
+
+    private void bestEffortCleanup(String projectId, String what, Runnable cleanup) {
+        try {
+            cleanup.run();
+        } catch (Exception ex) {
+            log.warn("Failed to clean up {} of deleted project {}", what, projectId, ex);
+        }
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN})

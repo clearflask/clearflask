@@ -183,7 +183,7 @@ public class TieredWebLimiter implements Limiter {
         // Challenge
         if (limit.challengeAfter() >= 0) {
             // Append request context to targe to make attempts resource independent
-            String challengeTarget = target + "-" + resourceKey(requestContext, resourceInfo);
+            String challengeTarget = target + "-" + resourceKey(requestContext, resourceInfo, limit);
             Optional<String> solutionOpt = Optional.ofNullable(Strings.emptyToNull(requestContext.getHeaderString(SOLUTION_HEADER)));
             Optional<String> newChallengeOpt = challengeLimiter.process(limit.challengeAfter(), remoteIp, challengeTarget, solutionOpt);
             if (newChallengeOpt.isPresent()) {
@@ -202,7 +202,10 @@ public class TieredWebLimiter implements Limiter {
      * Identifies the endpoint and its path parameters, e.g. project. The raw path must not be used: a client can
      * append matrix parameters or a slash to it and still reach the same endpoint. Hashed to bound memory use.
      */
-    private String resourceKey(ContainerRequestContext requestContext, ResourceInfo resourceInfo) {
+    private String resourceKey(ContainerRequestContext requestContext, ResourceInfo resourceInfo, Limit limit) {
+        if (!Strings.isNullOrEmpty(limit.challengeKey())) {
+            return limit.challengeKey();
+        }
         Hasher hasher = Hashing.sha256().newHasher();
         Stream.concat(
                         Stream.of(resourceInfo.getResourceClass().getName(), resourceInfo.getResourceMethod().toGenericString()),

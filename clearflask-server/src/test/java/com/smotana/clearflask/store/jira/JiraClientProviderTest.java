@@ -17,6 +17,7 @@ import com.smotana.clearflask.store.jira.JiraClientProvider.JiraUnauthorizedExce
 import com.smotana.clearflask.store.jira.JiraClientProvider.RegisterWebhookRequest;
 import com.smotana.clearflask.testutil.AbstractTest;
 import com.smotana.clearflask.security.limiter.rate.RateLimiter;
+import org.apache.http.HttpEntityEnclosingRequest;
 import org.apache.http.HttpVersion;
 import org.apache.http.client.methods.CloseableHttpResponse;
 import org.apache.http.client.methods.HttpPost;
@@ -119,6 +120,18 @@ public class JiraClientProviderTest extends AbstractTest {
             respond(status, "{}");
             assertFalse(assertThrows(IOException.class, () -> client.getIssueInfo("CF-1")) instanceof JiraUnauthorizedException);
         }
+    }
+
+    @Test(timeout = 20_000L)
+    public void deletesWebhookByIdInBody() throws Exception {
+        respond(202, "{}");
+        client.deleteWebhook("123");
+
+        ArgumentCaptor<HttpUriRequest> request = ArgumentCaptor.forClass(HttpUriRequest.class);
+        verify(httpClient).execute(request.capture());
+        assertEquals("DELETE", request.getValue().getMethod());
+        assertTrue(request.getValue().getURI().getPath().endsWith("/cloud/rest/api/3/webhook"));
+        assertEquals("{\"webhookIds\":[123]}", EntityUtils.toString(((HttpEntityEnclosingRequest) request.getValue()).getEntity()));
     }
 
     private void respond(String body) throws Exception {

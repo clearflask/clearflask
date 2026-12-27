@@ -104,6 +104,13 @@ public class DynamoLlmMemoryStore implements LlmMemoryStore {
         this.messagesModelCache.put(convoId, messagesModel);
     }
 
+    @Override
+    public void delete(String convoId) {
+        messagesSchema.table().deleteItem(messagesSchema.primaryKey(Map.of(
+                "convoId", convoId)));
+        this.messagesModelCache.invalidate(convoId);
+    }
+
     private MessagesModel fetchMessagesModel(String convoId) {
         return Optional.ofNullable(messagesSchema.fromItem(messagesSchema.table().getItem(messagesSchema.primaryKey(Map.of(
                         "convoId", convoId)))))
