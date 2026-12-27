@@ -266,6 +266,31 @@ public class ProjectStoreTest extends AbstractTest {
                 .build(), version);
     }
 
+    @Test(timeout = 10_000L)
+    public void supportFollowsStatusUnlessItWasDeleted() throws Exception {
+        String projectId = "deletedStatus";
+        VersionedConfigAdmin config = ModelUtil.createEmptyConfig(projectId);
+        Category category = config.getConfig().getContent().getCategories().get(0);
+        config = config.toBuilder().config(config.getConfig().toBuilder()
+                .content(config.getConfig().getContent().toBuilder()
+                        .categories(ImmutableList.of(category.toBuilder().categoryId("a").workflow(new Workflow(null, ImmutableList.of(
+                                status("open", null),
+                                status("closed", null).toBuilder().disableVoting(true).disableExpressions(true).disableFunding(true).build()))).build()))
+                        .build())
+                .build()).build();
+        Project project = store.createProject(IdUtil.randomId(), projectId, config);
+
+        for (Optional<String> statusIdOpt : ImmutableList.of(Optional.<String>empty(), Optional.of("open"), Optional.of("deleted"), Optional.of("closed"))) {
+            boolean isAllowed = !statusIdOpt.equals(Optional.of("closed"));
+            assertEquals(isAllowed, project.isVotingAllowed(VoteStore.VoteValue.Upvote, "a", statusIdOpt));
+            assertEquals(isAllowed, project.isExpressingAllowed("a", statusIdOpt));
+            assertEquals(isAllowed, project.isFundingAllowed("a", statusIdOpt));
+            assertFalse(project.isVotingAllowed(VoteStore.VoteValue.Upvote, "deleted", statusIdOpt));
+            assertFalse(project.isExpressingAllowed("deleted", statusIdOpt));
+            assertFalse(project.isFundingAllowed("deleted", statusIdOpt));
+        }
+    }
+
     private static IdeaStatus status(String statusId, Boolean disablePublicDisplay) {
         return new IdeaStatus(statusId, statusId, null, "#bbddaa", false, false, false, false, false, disablePublicDisplay);
     }

@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.store.gitlab;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListeningExecutorService;
+import com.google.gson.Gson;
+import com.smotana.clearflask.api.model.IdeaUpdateAdmin;
 import com.smotana.clearflask.api.model.IdeaVisibility;
 import com.smotana.clearflask.store.CommentStore;
 import com.smotana.clearflask.store.IdeaStore;
@@ -98,6 +101,47 @@ public class GitLabStoreImplTest {
     }
 
     @Test
+    public void sentNoteDoesNotRunCommandsNorComeBack() throws Exception {
+        MarkdownAndQuillUtil markdown = mock(MarkdownAndQuillUtil.class);
+        when(markdown.quillToMarkdown(any())).thenReturn("text\n/close\n  /assign me\nand/or");
+        when(markdown.markdownSign(any(), any(), any())).thenCallRealMethod();
+        String noteText = store.toNoteText(markdown.markdownSign("user", "wrote", markdown.quillToMarkdown("")));
+        assertEquals("**user** wrote:\n\ntext\n\\/close\n  \\/assign me\nand/or\n\n<!-- clearflask -->", noteText);
+
+        when(commentStore.getComment("project", POST_ID, COMMENT_ID)).thenReturn(Optional.empty());
+        note("", noteText);
+        verify(commentStore, never()).createCommentAndUpvoteIfNotExists(any());
+        note("", "text");
+        verify(commentStore).createCommentAndUpvoteIfNotExists(any());
+    }
+
+    @Test
+    public void statusIsKeptWhenIssueFollowsIt() throws Exception {
+        com.smotana.clearflask.api.model.GitLabStatusSync statusSync = mock(com.smotana.clearflask.api.model.GitLabStatusSync.class);
+        when(statusSync.getOpenStatus()).thenReturn("open");
+        when(statusSync.getClosedStatus()).thenReturn("closed");
+        when(statusSync.getClosedStatuses()).thenReturn(ImmutableList.of("completed"));
+        when(project.getGitLabIntegration().get().getStatusSync()).thenReturn(statusSync);
+
+        issue("completed", "close");
+        issue("planned", "reopen");
+        verify(ideaStore, never()).updateIdea(any(), any(), any(IdeaUpdateAdmin.class), any());
+
+        issue("planned", "close");
+        issue("completed", "reopen");
+        issue("closed", "reopen");
+        verify(ideaStore, times(3)).updateIdea(any(), any(), any(IdeaUpdateAdmin.class), any());
+    }
+
+    private void issue(String statusId, String action) throws Exception {
+        when(ideaStore.getIdea("project", POST_ID)).thenReturn(Optional.of(MockModelUtil.getRandomIdea().toBuilder().statusId(statusId).build()));
+        when(ideaStore.updateIdea(any(), any(), any(IdeaUpdateAdmin.class), any())).thenReturn(new IdeaStore.IdeaAndIndexingFuture(MockModelUtil.getRandomIdea(), Futures.immediateFuture(null)));
+        store.glIssueEvent(project, new JacksonJson().unmarshal(IssueEvent.class, "{\"object_kind\":\"issue\",\"project\":{\"id\":1},"
+                + "\"user\":{\"id\":9,\"name\":\"author\"},"
+                + "\"object_attributes\":{\"id\":70,\"iid\":7,\"title\":\"title\",\"description\":\"text\",\"action\":\"" + action + "\"}}"));
+    }
+
+    @Test
     public void privatePostIsNotSyncedOutward() throws Exception {
         IdeaModel post = MockModelUtil.getRandomIdea().toBuilder().ideaId(POST_ID).visibility(IdeaVisibility.PRIVATE).build();
         assertEquals(Optional.empty(), store.cfCommentCreatedAsync(project, post, MockModelUtil.getRandomComment(), MockModelUtil.getRandomUser()).get());
@@ -164,9 +208,13 @@ public class GitLabStoreImplTest {
     }
 
     private void note(String email) throws Exception {
+        note(email, "text");
+    }
+
+    private void note(String email, String text) throws Exception {
         store.glNoteEvent(project, new JacksonJson().unmarshal(NoteEvent.class, "{\"object_kind\":\"note\",\"project\":{\"id\":1},\"issue\":{\"iid\":7,\"id\":70},"
                 + "\"user\":{\"id\":9,\"name\":\"author\",\"email\":\"" + email + "\"},"
-                + "\"object_attributes\":{\"id\":5,\"note\":\"text\"}}"));
+                + "\"object_attributes\":{\"id\":5,\"note\":" + new Gson().toJson(text) + "}}"));
     }
 
     private void inject(String name, Object value) throws Exception {

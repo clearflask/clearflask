@@ -40,6 +40,7 @@ import com.smotana.clearflask.store.mysql.model.tables.JooqComment;
 import com.smotana.clearflask.store.mysql.model.tables.JooqCommentParentId;
 import com.smotana.clearflask.store.mysql.model.tables.records.JooqCommentParentIdRecord;
 import com.smotana.clearflask.store.mysql.model.tables.records.JooqCommentRecord;
+import com.smotana.clearflask.util.ExplicitNull;
 import com.smotana.clearflask.util.Extern;
 import com.smotana.clearflask.util.LogUtil;
 import com.smotana.clearflask.util.ServerSecret;
@@ -87,7 +88,7 @@ import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.CompletionStage;
 import java.util.function.Consumer;
-import java.util.function.Predicate;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
@@ -131,6 +132,7 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
 
     private static final String COMMENT_INDEX = "comment";
     private static final String COMMENT_PARENT_ID_INDEX = "comment_parent_id";
+    private static final long SEARCH_LIMIT_MAX = 50L;
 
     @Inject
     private Config config;
@@ -524,7 +526,7 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
         Optional<SortOrder> sortOrderElasticOpt;
         org.jooq.SortOrder sortOrderMysql;
         if (commentSearchAdmin.getSortBy() != null) {
-            switch (commentSearchAdmin.getSortOrder()) {
+            switch (Optional.ofNullable(commentSearchAdmin.getSortOrder()).orElse(CommentSearchAdmin.SortOrderEnum.DESC)) {
                 case ASC:
                     sortOrderElasticOpt = Optional.of(SortOrder.ASC);
                     sortOrderMysql = org.jooq.SortOrder.ASC;
@@ -567,7 +569,9 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
             sortFieldsMysql = ImmutableList.of();
         }
 
-        int pageSize = Math.max(1, Math.min(Math.min(Optional.ofNullable(commentSearchAdmin.getLimit()).orElse(10L).intValue(), DYNAMO_READ_BATCH_MAX_SIZE), 50));
+        Optional<Integer> limitOpt = Optional.ofNullable(commentSearchAdmin.getLimit())
+                .map(limit -> (int) Math.max(1L, Math.min(limit, SEARCH_LIMIT_MAX)));
+        int pageSize = limitOpt.orElse(10);
         if (Strings.isNullOrEmpty(commentSearchAdmin.getSearchText())
                 && Strings.isNullOrEmpty(commentSearchAdmin.getFilterAuthorId())
                 && sortFieldsElastic.isEmpty()) {
@@ -644,23 +648,37 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
                                 .add(JooqComment.COMMENT.POSTID.asc(), JooqComment.COMMENT.COMMENTID.asc())
                                 .build())
                         .offset(mysqlUtil.offset(cursorOpt))
-                        .limit(mysqlUtil.pageSizeMax(configSearch, Optional.empty()))
+                        .limit(mysqlUtil.pageSizeMax(configSearch, limitOpt))
                         .stream()
                         .map(hit -> commentSchema.primaryKey(ImmutableMap.of(
                                 "projectId", projectId,
                                 "ideaId", hit.component1(),
                                 "commentId", hit.component2())))
                         .toArray(PrimaryKey[]::new);
-                nextCursorOpt = mysqlUtil.nextCursor(configSearch, cursorOpt, Optional.empty(), primaryKeys.length);
+                nextCursorOpt = mysqlUtil.nextCursor(configSearch, cursorOpt, limitOpt, primaryKeys.length);
             }
 
             if (primaryKeys.length == 0) {
-                return new SearchCommentsResponse(ImmutableList.of(), cursorOpt);
+                return new SearchCommentsResponse(ImmutableList.of(), Optional.empty());
             }
 
-            ImmutableList<CommentModel> comments = singleTable.retryUnprocessed(dynamoDoc.batchGetItem(new TableKeysAndAttributes(commentSchema.tableName())
+            // Items are not returned in the order they were requested
+            Map<PrimaryKey, CommentModel> commentsByKey = singleTable.retryUnprocessed(dynamoDoc.batchGetItem(new TableKeysAndAttributes(commentSchema.tableName())
                             .withPrimaryKeys(primaryKeys)))
                     .map(i -> commentSchema.fromItem(i))
+                    .collect(Collectors.toMap(
+                            comment -> commentSchema.primaryKey(ImmutableMap.of(
+                                    "projectId", comment.getProjectId(),
+                                    "ideaId", comment.getIdeaId(),
+                                    "commentId", comment.getCommentId())),
+                            Function.identity()));
+            boolean isSearchByContent = !Strings.isNullOrEmpty(commentSearchAdmin.getSearchText())
+                    || !Strings.isNullOrEmpty(commentSearchAdmin.getFilterAuthorId());
+            ImmutableList<CommentModel> comments = Arrays.stream(primaryKeys)
+                    .map(commentsByKey::get)
+                    .filter(Objects::nonNull)
+                    // Comments deleted in the past kept their author and content in the ElasticSearch index
+                    .filter(comment -> !isSearchByContent || !comment.isDeleted())
                     .collect(ImmutableList.toImmutableList());
 
             return new SearchCommentsResponse(comments, nextCursorOpt);
@@ -668,7 +686,7 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
     }
 
     @Override
-    public ImmutableSet<CommentModel> getCommentsForPost(String projectId, String ideaId, ImmutableSet<String> mergedPostIds, Optional<String> parentCommentIdOpt, ImmutableSet<String> excludeChildrenCommentIds) {
+    public ImmutableSet<CommentModel> getCommentsForPost(String projectId, String ideaId, ImmutableSet<String> mergedPostIds, Optional<String> parentCommentIdOpt, ImmutableSet<String> excludeChildrenCommentIds, Optional<Instant> createdUntilOpt) {
         // If we have a post with merged posts, we need to query them individually
         Map<String, Set<String>> postIdToCommentIds = Maps.newHashMap();
 
@@ -676,6 +694,11 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
         int fetchMax = isInitial
                 ? config.searchInitialFetchMax()
                 : config.searchSubsequentFetchMax();
+
+        // Excluded are children the client already has. Their replies are excluded too, otherwise they could fill up
+        // every page and the remaining children would never be reached. Some of the ids are actually merged post ids.
+        ImmutableSet<String> excludePostIds = Sets.intersection(excludeChildrenCommentIds, mergedPostIds).immutableCopy();
+        ImmutableSet<String> excludeCommentIds = Sets.difference(excludeChildrenCommentIds, mergedPostIds).immutableCopy();
 
         SearchEngine searchEngine = projectStore.getSearchEngineForProject(projectId);
         if (searchEngine.isReadElastic()) {
@@ -691,14 +714,17 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
                 }
                 parentCommentIdOpt.ifPresent(parentCommentId -> queryBuilder.must(QueryBuilders
                         .termQuery("parentCommentIds", parentCommentId)));
+                if (!excludePostIds.isEmpty()) {
+                    queryBuilder.mustNot(QueryBuilders.termsQuery("ideaId", excludePostIds.toArray()));
+                }
             }
-            // Some comment ids are actually merged post ids
-            Set<String> excludeCommentIds = Sets.difference(excludeChildrenCommentIds, mergedPostIds);
             if (!excludeCommentIds.isEmpty()) {
-                // A single clause, the number of clauses in a query is limited
-                queryBuilder.mustNot(QueryBuilders
-                        .termsQuery("commentId", excludeCommentIds.toArray()));
+                // Single clauses, the number of clauses in a query is limited
+                queryBuilder.mustNot(QueryBuilders.idsQuery().addIds(excludeCommentIds.toArray(String[]::new)));
+                queryBuilder.mustNot(QueryBuilders.termsQuery("parentCommentIds", excludeCommentIds.toArray()));
             }
+            createdUntilOpt.ifPresent(createdUntil -> queryBuilder.must(QueryBuilders
+                    .rangeQuery("created").lte(createdUntil.getEpochSecond())));
             int searchInitialDepthLimit = config.searchInitialDepthLimit();
             if (isInitial && searchInitialDepthLimit >= 0) {
                 queryBuilder.must(QueryBuilders
@@ -758,12 +784,23 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
                     selectFields.add(JooqCommentParentId.COMMENT_PARENT_ID.PARENTCOMMENTID);
                     conditions = conditions.and(JooqCommentParentId.COMMENT_PARENT_ID.PARENTCOMMENTID.eq(parentCommentIdOpt.get()));
                 }
+                if (!excludePostIds.isEmpty()) {
+                    conditions = conditions.and(JooqComment.COMMENT.POSTID.notIn(excludePostIds));
+                }
             }
-            if (!excludeChildrenCommentIds.isEmpty()) {
-                conditions = conditions.and(JooqComment.COMMENT.COMMENTID.notIn(excludeChildrenCommentIds.stream()
-                        // Filter out comments which are actually merged post ids
-                        .filter(Predicate.not(mergedPostIds::contains))
-                        .toArray(String[]::new)));
+            if (!excludeCommentIds.isEmpty()) {
+                JooqCommentParentId excludedParent = JooqCommentParentId.COMMENT_PARENT_ID.as("excluded_parent");
+                conditions = conditions
+                        .and(JooqComment.COMMENT.COMMENTID.notIn(excludeCommentIds))
+                        .andNotExists(DSL.selectOne()
+                                .from(excludedParent)
+                                .where(excludedParent.PROJECTID.eq(JooqComment.COMMENT.PROJECTID)
+                                        .and(excludedParent.POSTID.eq(JooqComment.COMMENT.POSTID))
+                                        .and(excludedParent.COMMENTID.eq(JooqComment.COMMENT.COMMENTID))
+                                        .and(excludedParent.PARENTCOMMENTID.in(excludeCommentIds))));
+            }
+            if (createdUntilOpt.isPresent()) {
+                conditions = conditions.and(JooqComment.COMMENT.CREATED.le(createdUntilOpt.get()));
             }
             int searchInitialDepthLimit = config.searchInitialDepthLimit();
             if (isInitial && searchInitialDepthLimit >= 0) {
@@ -781,7 +818,7 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
                     .limit(fetchMax)
                     .forEach(record -> {
                         String postId = record.get(0, String.class);
-                        Set<String> commentIds = postIdToCommentIds.computeIfAbsent(postId, Sets::newHashSet);
+                        Set<String> commentIds = postIdToCommentIds.computeIfAbsent(postId, k -> Sets.newHashSet());
                         record.intoStream()
                                 .skip(1) // First record is post id
                                 .filter(Objects::nonNull)
@@ -791,8 +828,25 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
         }
 
         return postIdToCommentIds.entrySet().stream()
-                .flatMap(e -> getComments(projectId, e.getKey(), e.getValue()).values().stream())
+                .flatMap(e -> getCommentsAndParents(projectId, e.getKey(), e.getValue(), parentCommentIdOpt))
+                // Search index of ElasticSearch is only precise to a second
+                .filter(comment -> createdUntilOpt.isEmpty() || !comment.getCreated().isAfter(createdUntilOpt.get()))
                 .collect(ImmutableSet.toImmutableSet());
+    }
+
+    /**
+     * A reply is only displayed under its parent, so parents up to the one that was requested have to be included.
+     */
+    private Stream<CommentModel> getCommentsAndParents(String projectId, String ideaId, Set<String> commentIds, Optional<String> parentCommentIdOpt) {
+        ImmutableMap<String, CommentModel> comments = getComments(projectId, ideaId, commentIds);
+        ImmutableSet<String> missingParentIds = comments.values().stream()
+                .map(CommentModel::getParentCommentIds)
+                .flatMap(parentIds -> parentIds.subList(parentCommentIdOpt.map(parentIds::indexOf).orElse(-1) + 1, parentIds.size()).stream())
+                .filter(parentId -> !comments.containsKey(parentId))
+                .collect(ImmutableSet.toImmutableSet());
+        return Stream.concat(
+                comments.values().stream(),
+                getComments(projectId, ideaId, missingParentIds).values().stream());
     }
 
     @Override
@@ -811,13 +865,24 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
     }
 
     @Override
-    public CommentAndIndexingFuture<Void> updateComment(String projectId, String ideaId, String commentId, Instant updated, CommentUpdate commentUpdate) {
-        return updateCommentIfNotDeleted(projectId, ideaId, commentId, updated, commentUpdate)
+    public CommentAndIndexingFuture<Void> updateComment(String projectId, String ideaId, String commentId, Instant updated, CommentUpdate commentUpdate, Optional<Boolean> authorIsModOpt) {
+        return updateCommentIfNotDeleted(projectId, ideaId, commentId, updated, commentUpdate, authorIsModOpt)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Comment not found"));
     }
 
     @Override
     public Optional<CommentAndIndexingFuture<Void>> updateCommentIfNotDeleted(String projectId, String ideaId, String commentId, Instant updated, CommentUpdate commentUpdate) {
+        return updateCommentIfNotDeleted(projectId, ideaId, commentId, updated, commentUpdate, Optional.empty());
+    }
+
+    private Optional<CommentAndIndexingFuture<Void>> updateCommentIfNotDeleted(String projectId, String ideaId, String commentId, Instant updated, CommentUpdate commentUpdate, Optional<Boolean> authorIsModOpt) {
+        List<AttributeUpdate> attributeUpdates = Lists.newArrayList(
+                new AttributeUpdate("edited")
+                        .put(commentSchema.toDynamoValue("edited", updated)),
+                new AttributeUpdate("content")
+                        .put(commentSchema.toDynamoValue("content", commentUpdate.getContent())));
+        authorIsModOpt.ifPresent(authorIsMod -> attributeUpdates.add(new AttributeUpdate("authorIsMod")
+                .put(commentSchema.toDynamoValue("authorIsMod", authorIsMod))));
         CommentModel comment;
         try {
             comment = commentSchema.fromItem(commentSchema.table().updateItem(new UpdateItemSpec()
@@ -828,10 +893,7 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
                             .withReturnValues(ReturnValue.ALL_NEW)
                             // Deleting a comment keeps the row but removes the author
                             .withExpected(new Expected("authorUserId").exists())
-                            .addAttributeUpdate(new AttributeUpdate("edited")
-                                    .put(commentSchema.toDynamoValue("edited", updated)))
-                            .addAttributeUpdate(new AttributeUpdate("content")
-                                    .put(commentSchema.toDynamoValue("content", commentUpdate.getContent()))))
+                            .withAttributeUpdate(attributeUpdates))
                     .getItem());
         } catch (ConditionalCheckFailedException ex) {
             return Optional.empty();
@@ -842,6 +904,7 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
         if (searchEngine.isWriteElastic()) {
             elastic.get().updateAsync(new UpdateRequest(elasticUtil.getIndexName(COMMENT_INDEX, projectId), commentId)
                             .doc(gson.toJson(ImmutableMap.of(
+                                    "authorIsMod", orNull(comment.getAuthorIsMod()),
                                     "edited", comment.getEdited().getEpochSecond(),
                                     "content", comment.getContentAsText(sanitizer)
                             )), XContentType.JSON)
@@ -852,6 +915,7 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
         }
         if (searchEngine.isWriteMysql()) {
             CompletionStage<Integer> completionStage = mysql.get().update(JooqComment.COMMENT)
+                    .set(JooqComment.COMMENT.AUTHORISMOD, comment.getAuthorIsMod())
                     .set(JooqComment.COMMENT.EDITED, comment.getEdited())
                     .set(JooqComment.COMMENT.CONTENT, comment.getContentAsText(sanitizer))
                     .where(JooqComment.COMMENT.PROJECTID.eq(comment.getProjectId())
@@ -1069,6 +1133,9 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
                 .conditionExists()
                 .remove("authorUserId")
                 .remove("authorName")
+                .remove("authorIsMod")
+                .remove("authorPic")
+                .remove("authorPicUrl")
                 .remove("content")
                 .set("edited", Instant.now())
                 .build();
@@ -1087,14 +1154,14 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
         SettableFuture<Void> indexingFuture = SettableFuture.create();
         SearchEngine searchEngine = projectStore.getSearchEngineForProject(projectId);
         if (searchEngine.isWriteElastic()) {
-            // Use a hashmap to allow null values
-            Map<String, Object> updates = Maps.newHashMap();
-            updates.put("authorUserId", null);
-            updates.put("authorName", null);
-            updates.put("content", null);
-            updates.put("edited", comment.getEdited().getEpochSecond());
             elastic.get().updateAsync(new UpdateRequest(elasticUtil.getIndexName(COMMENT_INDEX, projectId), commentId)
-                            .doc(gson.toJson(updates), XContentType.JSON)
+                            .doc(gson.toJson(ImmutableMap.of(
+                                    "authorUserId", ExplicitNull.get(),
+                                    "authorName", ExplicitNull.get(),
+                                    "authorIsMod", ExplicitNull.get(),
+                                    "content", ExplicitNull.get(),
+                                    "edited", comment.getEdited().getEpochSecond()
+                            )), XContentType.JSON)
                             .setRefreshPolicy(config.elasticForceRefresh() ? WriteRequest.RefreshPolicy.IMMEDIATE : WriteRequest.RefreshPolicy.WAIT_UNTIL),
                     RequestOptions.DEFAULT,
                     searchEngine.isReadElastic() ? ActionListeners.onFailureRetry(indexingFuture, f -> indexComment(f, comment.getProjectId(), comment.getIdeaId(), comment.getCommentId()))

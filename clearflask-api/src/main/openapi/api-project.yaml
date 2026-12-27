@@ -151,6 +151,8 @@ components:
                 x-clearflask-prop: { order: 6, name: 'Min decimals', description: 'Minimum amount of decimals to display regardless of value' }
                 type: integer
                 format: int64
+                minimum: 0
+                maximum: 20
               maximumFractionDigits:
                 x-clearflask-prop: { order: 7, name: 'Max decimals', description: 'Maximum amount of decimals to display regardless of value' }
                 type: integer

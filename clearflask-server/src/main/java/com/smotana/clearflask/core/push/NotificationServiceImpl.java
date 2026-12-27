@@ -32,6 +32,7 @@ import com.smotana.clearflask.core.push.provider.BrowserPushService.BrowserPush;
 import com.smotana.clearflask.core.push.provider.EmailService;
 import com.smotana.clearflask.store.AccountStore.Account;
 import com.smotana.clearflask.store.CommentStore.CommentModel;
+import com.smotana.clearflask.store.IdeaStore;
 import com.smotana.clearflask.store.IdeaStore.IdeaModel;
 import com.smotana.clearflask.store.NotificationStore;
 import com.smotana.clearflask.store.NotificationStore.NotificationModel;
@@ -151,6 +152,8 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
     private UserStore userStore;
     @Inject
     private Provider<ProjectStore> projectStoreProvider;
+    @Inject
+    private Provider<IdeaStore> ideaStoreProvider;
     @Inject
     private OnCommentReply onCommentReply;
     @Inject
@@ -401,6 +404,14 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             }
             if (!getRecipientFilter(idea, true).test(userOpt.get())) {
                 log.trace("Not sending notification, user cannot view the post");
+                return;
+            }
+            // Comments of a merged post are written inside the post it was merged into
+            if (!Strings.isNullOrEmpty(idea.getMergedToPostId())
+                    && !ideaStoreProvider.get().getIdea(idea.getProjectId(), idea.getMergedToPostId())
+                    .filter(parentIdea -> getRecipientFilter(parentIdea, true).test(userOpt.get()))
+                    .isPresent()) {
+                log.trace("Not sending notification, user cannot view the parent post");
                 return;
             }
             Optional<UserModel> recipientOpt = getRecipient(projectStoreProvider.get().getProject(idea.getProjectId(), true), userOpt.get());

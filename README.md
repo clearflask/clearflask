@@ -510,6 +510,9 @@ property:
 
 - `config-selfhost.cfg:com.smotana.clearflask.web.util.WebhookServiceImpl$Config.enabled`: `true`
 
+With the all-in-one image, `authCookieSecure` also decides whether links to uploaded images use HTTP or HTTPS. To choose it separately, set
+`com.smotana.clearflask.store.impl.LocalDiskContentStore$Config.scheme` to `http` or `https`.
+
 #### Dashboard account
 
 For you to manage the dashboard, set the email whose account becomes super-admin. This does not restrict who can sign up:

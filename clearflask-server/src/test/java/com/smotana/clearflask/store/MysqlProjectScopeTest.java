@@ -8,6 +8,7 @@ import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.name.Names;
 import com.google.inject.util.Modules;
+import com.smotana.clearflask.api.model.CommentSearchAdmin;
 import com.smotana.clearflask.api.model.IdeaSearch;
 import com.smotana.clearflask.api.model.IdeaSearchAdmin;
 import com.smotana.clearflask.store.CommentStore.CommentModel;
@@ -20,6 +21,8 @@ import com.smotana.clearflask.store.impl.DynamoElasticCommentStore;
 import com.smotana.clearflask.store.impl.DynamoElasticIdeaStore;
 import com.smotana.clearflask.store.impl.DynamoVoteStore;
 import com.smotana.clearflask.store.mysql.MysqlUtil;
+import com.smotana.clearflask.store.mysql.model.tables.JooqComment;
+import com.smotana.clearflask.store.mysql.model.tables.JooqCommentParentId;
 import com.smotana.clearflask.testutil.AbstractTest;
 import com.smotana.clearflask.util.IdUtil;
 import com.smotana.clearflask.util.ServerSecret;
@@ -28,7 +31,11 @@ import com.smotana.clearflask.web.security.Sanitizer;
 import com.smotana.clearflask.web.util.WebhookService;
 import org.elasticsearch.client.RestHighLevelClient;
 import org.jooq.DSLContext;
+import org.jooq.Record3;
+import org.jooq.Result;
 import org.jooq.SQLDialect;
+import org.jooq.conf.Settings;
+import org.jooq.conf.StatementType;
 import org.jooq.impl.DSL;
 import org.jooq.tools.jdbc.MockConnection;
 import org.jooq.tools.jdbc.MockResult;
@@ -36,6 +43,8 @@ import org.junit.Before;
 import org.junit.Test;
 
 import javax.ws.rs.core.Response;
+import java.time.Instant;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -65,6 +74,7 @@ public class MysqlProjectScopeTest extends AbstractTest {
     private final String projectId = "project-" + IdUtil.randomId();
     private final String userId = IdUtil.randomId();
     private final List<String> selects = new CopyOnWriteArrayList<>();
+    private final List<CommentModel> foundComments = new CopyOnWriteArrayList<>();
 
     @Override
     protected void configure() {
@@ -81,8 +91,16 @@ public class MysqlProjectScopeTest extends AbstractTest {
                 return new MockResult[]{new MockResult(1, null)};
             }
             selects.add(DSL.using(SQLDialect.MYSQL).query(ctx.sql(), ctx.bindings()).toString());
-            return new MockResult[]{new MockResult(0, DSL.using(SQLDialect.MYSQL).newResult())};
-        }), SQLDialect.MYSQL));
+            if (foundComments.isEmpty()) {
+                return new MockResult[]{new MockResult(0, DSL.using(SQLDialect.MYSQL).newResult())};
+            }
+            Result<Record3<String, String, String>> result = DSL.using(SQLDialect.MYSQL).newResult(
+                    JooqComment.COMMENT.POSTID, JooqComment.COMMENT.COMMENTID, JooqCommentParentId.COMMENT_PARENT_ID.PARENTCOMMENTID);
+            foundComments.forEach(comment -> result.add(DSL.using(SQLDialect.MYSQL)
+                    .newRecord(JooqComment.COMMENT.POSTID, JooqComment.COMMENT.COMMENTID, JooqCommentParentId.COMMENT_PARENT_ID.PARENTCOMMENTID)
+                    .values(comment.getIdeaId(), comment.getCommentId(), comment.getParentCommentIds().stream().findFirst().orElse(null))));
+            return new MockResult[]{new MockResult(result.size(), result)};
+        }), SQLDialect.MYSQL, new Settings().withStatementType(StatementType.STATIC_STATEMENT)));
         install(Modules.override(
                 InMemoryDynamoDbProvider.module(),
                 SingleTableProvider.module(),
@@ -145,6 +163,79 @@ public class MysqlProjectScopeTest extends AbstractTest {
         commentStore.getCommentsForPost(projectId, "post", ImmutableSet.of("merged"), Optional.of("comment"), ImmutableSet.of());
         assertSelectsLimitedToProject("comment", 3);
         assertTrue(selects.get(2), selects.get(2).contains("`comment_parent_id`.`projectId` = `comment`.`projectId`"));
+    }
+
+    @Test(timeout = 30_000L)
+    public void commentPageLeavesOutListedCommentsWithReplies() {
+        Instant createdUntil = Instant.parse("2026-01-02T03:04:05.678Z");
+        commentStore.getCommentsForPost(projectId, "post", ImmutableSet.of("merged"), Optional.empty(), ImmutableSet.of("listed", "merged"), Optional.of(createdUntil));
+        String select = selects.get(0);
+        assertTrue(select, select.contains("`comment`.`commentId` not in ('listed')"));
+        assertTrue(select, select.contains("`comment`.`postId` not in ('merged')"));
+        assertTrue(select, select.contains("not (exists") || select.contains("not exists"));
+        assertTrue(select, select.contains("`excluded_parent`.`parentCommentId` in ('listed')"));
+        assertTrue(select, select.contains("`comment`.`created` <= "));
+    }
+
+    @Test(timeout = 30_000L)
+    public void replyIsReturnedWithItsParents() {
+        String ideaId = createIdea();
+        CommentModel root = createComment(ideaId, ImmutableList.of());
+        CommentModel child = createComment(ideaId, ImmutableList.of(root.getCommentId()));
+        CommentModel reply = createComment(ideaId, ImmutableList.of(root.getCommentId(), child.getCommentId()));
+        foundComments.add(reply);
+        assertEquals(ids(root, child, reply), ids(commentStore.getCommentsForPost(projectId, ideaId, ImmutableSet.of(), Optional.empty(), ImmutableSet.of())
+                .toArray(new CommentModel[0])));
+        assertEquals(ids(root, child, reply), ids(commentStore.getCommentsForPost(projectId, ideaId, ImmutableSet.of(), Optional.of(root.getCommentId()), ImmutableSet.of())
+                .toArray(new CommentModel[0])));
+    }
+
+    @Test(timeout = 30_000L)
+    public void commentSearchKeepsOrderAndSkipsDeleted() {
+        String ideaId = createIdea();
+        for (int i = 0; i < 10; i++) {
+            foundComments.add(createComment(ideaId, ImmutableList.of()));
+        }
+        CommentModel deleted = foundComments.get(3);
+        commentStore.markAsDeletedComment(projectId, ideaId, deleted.getCommentId());
+        assertEquals(foundComments.stream().map(CommentModel::getCommentId).collect(ImmutableList.toImmutableList()),
+                commentStore.searchComments(projectId, CommentSearchAdmin.builder().build(), false, Optional.empty())
+                        .getComments().stream().map(CommentModel::getCommentId).collect(ImmutableList.toImmutableList()));
+        assertEquals(9, commentStore.searchComments(projectId, CommentSearchAdmin.builder().filterAuthorId("author").build(), false, Optional.empty())
+                .getComments().size());
+    }
+
+    private String createIdea() {
+        IdeaStore.IdeaModel idea = MockModelUtil.getRandomIdea().toBuilder().projectId(projectId).build();
+        ideaStore.createIdea(idea);
+        return idea.getIdeaId();
+    }
+
+    private CommentModel createComment(String ideaId, ImmutableList<String> parentCommentIds) {
+        return commentStore.createCommentAndUpvote(MockModelUtil.getRandomComment().toBuilder()
+                .projectId(projectId)
+                .ideaId(ideaId)
+                .commentId(IdUtil.randomId())
+                .parentCommentIds(parentCommentIds)
+                .level(parentCommentIds.size())
+                .build()).getCommentModel();
+    }
+
+    private static ImmutableSet<String> ids(CommentModel... comments) {
+        return Arrays.stream(comments).map(CommentModel::getCommentId).collect(ImmutableSet.toImmutableSet());
+    }
+
+    @Test(timeout = 30_000L)
+    public void commentSearchFollowsLimitAndDefaultsOrder() {
+        commentStore.searchComments(projectId, CommentSearchAdmin.builder()
+                .sortBy(CommentSearchAdmin.SortByEnum.CREATED)
+                .limit(7L)
+                .build(), false, Optional.empty());
+        String select = selects.get(0);
+        assertTrue(select, select.contains("`comment`.`created` desc"));
+        assertTrue(select, select.contains("limit 7"));
+        assertEquals(Optional.empty(), commentStore.searchComments(projectId, CommentSearchAdmin.builder()
+                .searchText("missing").build(), false, Optional.empty()).getCursorOpt());
     }
 
     @Test(timeout = 30_000L)

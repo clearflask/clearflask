@@ -72,6 +72,7 @@ import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -1426,6 +1427,18 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                     return Optional.empty();
                 }
 
+                // Further updates change this reply instead of adding another one
+                commentMappingSchema.table().putItem(commentMappingSchema.toItem(SlackCommentMapping.builder()
+                        .projectId(project.getProjectId())
+                        .channelId(postMapping.getChannelId())
+                        .threadTs(postMapping.getMessageTs())
+                        .messageTs(postResponse.getTs())
+                        .postId(idea.getIdeaId())
+                        .commentId(comment.getCommentId())
+                        .teamId(client.getTeamId())
+                        .createdEpochMs(Instant.now().toEpochMilli())
+                        .build()));
+
                 return Optional.of(new SlackMessageResult(
                         postMapping.getChannelId(),
                         postResponse.getTs(),
@@ -1932,7 +1945,8 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                         .spliterator(), false)
                 .flatMap(p -> StreamSupport.stream(p.spliterator(), false))
                 .map(commentMappingByCommentIdSchema::fromItem)
-                .findFirst();
+                // Comment may have been posted again after its reply could not be updated
+                .max(Comparator.comparingLong(SlackCommentMapping::getCreatedEpochMs));
     }
 
     private <T> ListenableFuture<T> submit(Callable<T> callable) {

@@ -127,6 +127,6 @@ public interface ContentStore {
         }
 
         private static final int NAME_MAX_LENGTH = 255;
-        private static final Pattern NAME_PATTERN = Pattern.compile("(?!\\.{1,2}$)[A-Za-z0-9._-]+");
+        private static final Pattern NAME_PATTERN = Pattern.compile("(?!\\.{1,2}$)[A-Za-z0-9._:-]+");
     }
 }

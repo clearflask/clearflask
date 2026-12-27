@@ -50,6 +50,7 @@ import javax.inject.Singleton;
 import javax.ws.rs.BadRequestException;
 import javax.ws.rs.Path;
 import javax.ws.rs.core.Response;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -134,7 +135,13 @@ public class VoteResource extends AbstractResource implements VoteApi, VoteAdmin
         String userId = getExtendedPrincipal().flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedUserSessionOpt)
                 .map(UserSession::getUserId).orElseThrow(BadRequestException::new);
         Project project = projectStore.getProject(projectId, true).orElseThrow(BadRequestException::new);
-        assertIdeaVisible(project, ideaStore.getIdea(projectId, ideaId).orElseThrow(BadRequestException::new));
+        IdeaModel idea = assertIdeaVisible(project, ideaStore.getIdea(projectId, ideaId).orElseThrow(BadRequestException::new));
+        Optional<Instant> readableUntilOpt = getCommentsReadableUntil(project, ideaStore, idea);
+        if (readableUntilOpt.isPresent() && commentStore.getComment(projectId, ideaId, commentId)
+                .filter(comment -> !comment.getCreated().isAfter(readableUntilOpt.get()))
+                .isEmpty()) {
+            throw new ApiException(Response.Status.NOT_FOUND, "Comment not found");
+        }
 
         VoteValue vote = VoteValue.fromVoteOption(commentVoteUpdate.getVote());
         CommentModel comment = commentStore.voteComment(projectId, ideaId, commentId, userId, vote)
@@ -252,7 +259,8 @@ public class VoteResource extends AbstractResource implements VoteApi, VoteAdmin
         Optional<Transaction> transactionOpt = Optional.empty();
         Optional<Balance> balanceOpt = Optional.empty();
         if (voteUpdate.getFundDiff() != null && voteUpdate.getFundDiff() != 0L) {
-            if (!project.isFundingAllowed(idea.getCategoryId(), Optional.ofNullable(idea.getStatusId()))) {
+            if (!project.isFundingAllowed(idea.getCategoryId(), Optional.ofNullable(idea.getStatusId()))
+                    && !(voteUpdate.getFundDiff() < 0 && isRefundAllowed(project, idea))) {
                 throw new ApiException(Response.Status.BAD_REQUEST, "Funding not allowed");
             }
             boolean isIdeaAuthor = userId.equals(idea.getAuthorUserId());
@@ -290,9 +298,19 @@ public class VoteResource extends AbstractResource implements VoteApi, VoteAdmin
                         voteOptionOpt.orElse(null),
                         expressionOpt.map(ImmutableList::copyOf).orElse(null),
                         fundAmountOpt.orElse(null)),
-                withReadableReferences(project, ideaStore, idea).toIdea(sanitizer),
+                toIdeaWithReadableNotes(withReadableReferences(project, ideaStore, idea)),
                 balanceOpt.orElse(null),
                 transactionOpt.orElse(null));
+    }
+
+    /**
+     * Credits can be taken back even if posts of the category cannot be funded anymore, unless the status keeps them.
+     */
+    private boolean isRefundAllowed(Project project, IdeaModel idea) {
+        return Optional.ofNullable(idea.getStatusId())
+                .flatMap(statusId -> project.getStatus(idea.getCategoryId(), statusId))
+                .map(IdeaStatus::getDisableFunding)
+                .orElse(false) != Boolean.TRUE;
     }
 
     /**
@@ -343,7 +361,7 @@ public class VoteResource extends AbstractResource implements VoteApi, VoteAdmin
                 || Character.isISOControl(codePoint));
     }
 
-    @RolesAllowed({Role.PROJECT_MODERATOR_ACTIVE})
+    @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE, Role.PROJECT_MODERATOR_ACTIVE})
     @Limit(requiredPermits = 10)
     @Override
     public IdeaVoteUpdateAdminResponse ideaVoteUpdateAdmin(String projectId, String ideaId, IdeaVoteUpdateAdmin voteUpdateAdmin) {
@@ -376,7 +394,7 @@ public class VoteResource extends AbstractResource implements VoteApi, VoteAdmin
         webhookService.eventPostVoteChanged(idea, () -> voter, voteUpdateAdmin.getVote());
 
         return new IdeaVoteUpdateAdminResponse(
-                idea.toIdea(sanitizer),
+                idea.toIdeaAdmin(sanitizer),
                 voter.toUserAdmin(sanitizer));
     }
 

@@ -12,6 +12,7 @@ import com.smotana.clearflask.billing.Billing;
 import com.smotana.clearflask.core.push.NotificationService;
 import com.smotana.clearflask.web.util.WebhookService;
 import com.smotana.clearflask.store.IdeaStore;
+import com.smotana.clearflask.store.JiraStore;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.SlackStore;
 import com.smotana.clearflask.store.UserStore;
@@ -74,6 +75,7 @@ public class PrivatePostCreateNotificationTest {
         inject("billing", mock(Billing.class));
         inject("webhookService", mock(WebhookService.class));
         inject("slackStore", mock(SlackStore.class));
+        inject("jiraStore", mock(JiraStore.class));
     }
 
     @Test

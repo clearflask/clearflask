@@ -49,6 +49,14 @@ export const creditGetFormat = (val: number, credits: Client.Credits): Client.Cr
   });
 };
 
+const fractionDigitsMax = 20;
+
+/**
+ * Other values throw an error, including on the settings page that is needed to correct them.
+ * If changed, also change CreditViewUtil.java
+ */
+const clampFractionDigits = (digits?: number): number => Math.max(0, Math.min(Math.trunc(digits || 0), fractionDigitsMax));
+
 /** If changed, also change CreditViewUtil.java */
 export const creditFormatVal = (val: number, format: Client.CreditFormatterEntry, suppressSuffix: boolean = false) => {
   var result: any = val;
@@ -60,12 +68,12 @@ export const creditFormatVal = (val: number, format: Client.CreditFormatterEntry
   }
 
   if (format.maximumFractionDigits !== undefined) {
-    const exp = Math.pow(10, format.maximumFractionDigits);
+    const exp = Math.pow(10, Math.min(format.maximumFractionDigits, fractionDigitsMax));
     result = Math.floor(result * exp) / exp;
   }
 
   result = result.toLocaleString('en-US', {
-    minimumFractionDigits: format.minimumFractionDigits || undefined,
+    minimumFractionDigits: clampFractionDigits(format.minimumFractionDigits),
   });
 
   result = `${format.prefix || ''}${result}${!!format.suffix && !suppressSuffix ? format.suffix : ''}`;

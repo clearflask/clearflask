@@ -1217,7 +1217,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         if (!contentUrl.isValidName()) {
             return contentUrl.getUrl();
         }
-        String path = "images/" + contentUrl.getUserId() + "/" + contentUrl.getFileName();
+        String path = "images/" + contentUrl.getUserId().replace(':', '_') + "/" + contentUrl.getFileName();
         images.putIfAbsent(path, contentUrl);
         return path;
     }

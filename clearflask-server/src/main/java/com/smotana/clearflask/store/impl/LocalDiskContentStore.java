@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.store.impl;
 
-import com.amazonaws.auth.internal.SignerConstants;
 import com.amazonaws.services.s3.Headers;
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.io.BaseEncoding;
+import com.google.common.base.Strings;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.Module;
@@ -16,38 +15,24 @@ import com.smotana.clearflask.core.ManagedService;
 import com.smotana.clearflask.store.ContentStore;
 import com.smotana.clearflask.util.IdUtil;
 import com.smotana.clearflask.web.Application;
+import com.smotana.clearflask.web.security.AuthCookieImpl;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
 
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.core.Response;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.URI;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
-import java.nio.file.attribute.BasicFileAttributes;
-import java.security.MessageDigest;
-import java.security.SecureRandom;
 import java.time.Duration;
-import java.time.Instant;
-import java.time.ZoneOffset;
-import java.time.format.DateTimeFormatter;
-import java.time.temporal.ChronoUnit;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.Optional;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * A {@link ContentStore} that keeps uploaded content on the local filesystem instead of S3.
@@ -63,17 +48,9 @@ import java.util.regex.Pattern;
 @Slf4j
 public class LocalDiskContentStore extends ManagedService implements ContentStore {
 
-    private static final String KEY_PREFIX = "img/ugc/";
-    private static final Pattern CONTENT_TYPE_URL_MATCHER_S3 = Pattern.compile("^(?<scheme>[^:]+)://(?<domain>[^/]+)/" + KEY_PREFIX + "(?<projectId>[^/]+)/(?<userId>[^/]+)/(?<fileName>[^/?]+\\.(?<extension>[^.?]+))(?<query>\\?[^#]*)?$");
-    private static final Pattern CONTENT_TYPE_URL_MATCHER_PROXY = Pattern.compile("^(?<scheme>[^:]+)://(?<domain>[^/]+)/api" + Application.RESOURCE_VERSION + "/project/(?<projectId>[^/]+)/content/proxy/userId/(?<userId>[^/]+)/file/(?<fileName>[^/?]+\\.(?<extension>[^.?]+))(?<query>\\?[^#]*)?$");
-    /** Reject any path segment that could escape the base directory or nest into subdirectories. */
-    private static final Pattern SAFE_SEGMENT = Pattern.compile("(?!\\.{1,2}$)[A-Za-z0-9._-]+");
-
-    private static final String HMAC_SHA256 = "HmacSHA256";
-    private static final int SIGNING_KEY_BYTES = 32;
-    /** Kept next to the content, outside of {@link #KEY_PREFIX}, so links survive a restart without configuration. */
+    /** Kept next to the content, outside of {@link ContentLinks#KEY_PREFIX}, so links survive a restart without configuration. */
     private static final String SIGNING_KEY_FILE_NAME = ".url-signing-key";
-    private static final DateTimeFormatter SIGN_DATE_FORMAT = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'").withZone(ZoneOffset.UTC);
+
 
     public interface Config {
         @DefaultValue("/opt/clearflask/content")
@@ -83,7 +60,8 @@ public class LocalDiskContentStore extends ManagedService implements ContentStor
         @DefaultValue("content.clearflask.selfhost")
         String hostname();
 
-        @DefaultValue("https")
+        /** Scheme of links to content. If empty, follows whether the install uses HTTPS according to the cookie setting. */
+        @DefaultValue("")
         String scheme();
 
         /** Links stay valid for up to one hour longer as their expiry is rounded up. */
@@ -95,6 +73,8 @@ public class LocalDiskContentStore extends ManagedService implements ContentStor
     private Application.Config configApp;
     @Inject
     private Config config;
+    @Inject(optional = true)
+    private AuthCookieImpl.Config configAuthCookie;
 
     private byte[] signingKey;
 
@@ -112,13 +92,12 @@ public class LocalDiskContentStore extends ManagedService implements ContentStor
     }
 
     private byte[] loadOrCreateSigningKey() {
-        byte[] key = new byte[SIGNING_KEY_BYTES];
-        new SecureRandom().nextBytes(key);
+        byte[] key = ContentLinks.generateSigningKey();
         Path keyPath = baseDirPath().resolve(SIGNING_KEY_FILE_NAME);
         try {
             if (Files.exists(keyPath)) {
                 byte[] existingKey = Files.readAllBytes(keyPath);
-                if (existingKey.length == SIGNING_KEY_BYTES) {
+                if (existingKey.length == ContentLinks.SIGNING_KEY_BYTES) {
                     return existingKey;
                 }
             }
@@ -135,7 +114,10 @@ public class LocalDiskContentStore extends ManagedService implements ContentStor
 
     @Override
     public String getScheme() {
-        return config.scheme();
+        if (!Strings.isNullOrEmpty(config.scheme())) {
+            return config.scheme();
+        }
+        return configAuthCookie == null || configAuthCookie.authCookieSecure() ? "https" : "http";
     }
 
     @Override
@@ -169,7 +151,7 @@ public class LocalDiskContentStore extends ManagedService implements ContentStor
     @Override
     public void proxy(String projectId, String userId, String object, String xAmzSecurityToken, String xAmzAlgorithm, String xAmzDate, String xAmzSignedHeaders, String xAmzExpires, String xAmzCredential, String xAmzSignature) throws WebApplicationException {
         Path filePath = resolveKeyToPath(getContentKey(projectId, userId, object));
-        if (!isSignatureValid(projectId, userId, object, xAmzDate, xAmzExpires, xAmzSignature)) {
+        if (!ContentLinks.isSignatureValid(getSigningKey(), projectId, userId, object, xAmzDate, xAmzExpires, xAmzSignature)) {
             throw new WebApplicationException(Response.Status.FORBIDDEN);
         }
         if (!Files.isRegularFile(filePath)) {
@@ -236,6 +218,10 @@ public class LocalDiskContentStore extends ManagedService implements ContentStor
     @SneakyThrows
     public void deleteProfilePics(String projectId, Collection<String> userIds) {
         for (String userId : userIds) {
+            if (!ContentLinks.isSafeSegment(userId)) {
+                // Could not have uploaded anything, must not prevent deletion for others
+                continue;
+            }
             for (ContentType contentType : ContentType.values()) {
                 Files.deleteIfExists(resolveKeyToPath(getContentKey(projectId, userId, contentType.getProfilePicFileName())));
             }
@@ -254,12 +240,12 @@ public class LocalDiskContentStore extends ManagedService implements ContentStor
 
     @Override
     public void deleteAllForUser(String projectId, String userId) {
-        deleteRecursively(resolveKeyToPath(KEY_PREFIX + safe(projectId) + "/" + safe(userId)));
+        deleteRecursively(resolveKeyToPath(ContentLinks.KEY_PREFIX + safe(projectId) + "/" + safe(userId)));
     }
 
     @Override
     public void deleteAllForProject(String projectId) {
-        deleteRecursively(resolveKeyToPath(KEY_PREFIX + safe(projectId)));
+        deleteRecursively(resolveKeyToPath(ContentLinks.KEY_PREFIX + safe(projectId)));
     }
 
     @SneakyThrows
@@ -289,84 +275,28 @@ public class LocalDiskContentStore extends ManagedService implements ContentStor
     }
 
     @Override
-    @SneakyThrows
     public String signUrl(ContentUrl contentUrl) {
-        // Same link within the hour so that browsers can reuse already loaded images
-        Instant signedAt = Instant.now().truncatedTo(ChronoUnit.HOURS);
-        String date = SIGN_DATE_FORMAT.format(signedAt);
-        String expires = Long.toString(config.signedUrlExpiry().plusHours(1).getSeconds());
-        String signature = sign(contentUrl.getProjectId(), contentUrl.getUserId(), contentUrl.getFileName(), date, expires);
-        return new URI(
-                config.scheme(),
-                configApp.domain(),
-                "/api" + Application.RESOURCE_VERSION + "/project/" + contentUrl.getProjectId() + "/content/proxy/userId/" + contentUrl.getUserId() + "/file/" + contentUrl.getFileName(),
-                SignerConstants.X_AMZ_DATE + "=" + date
-                        + "&" + SignerConstants.X_AMZ_EXPIRES + "=" + expires
-                        + "&" + SignerConstants.X_AMZ_SIGNATURE + "=" + signature,
-                null)
-                .toString();
-    }
-
-    @SneakyThrows
-    private String sign(String projectId, String userId, String fileName, String date, String expires) {
-        Mac mac = Mac.getInstance(HMAC_SHA256);
-        mac.init(new SecretKeySpec(getSigningKey(), HMAC_SHA256));
-        return BaseEncoding.base16().lowerCase().encode(mac.doFinal(
-                String.join("\n", projectId, userId, fileName, date, expires).getBytes(StandardCharsets.UTF_8)));
-    }
-
-    private boolean isSignatureValid(String projectId, String userId, String fileName, String date, String expires, String signature) {
-        if (date == null || expires == null || signature == null
-                || !MessageDigest.isEqual(
-                sign(projectId, userId, fileName, date, expires).getBytes(StandardCharsets.UTF_8),
-                signature.getBytes(StandardCharsets.UTF_8))) {
-            return false;
-        }
-        // Signed by us, so the format is known to be valid
-        return Instant.now().isBefore(SIGN_DATE_FORMAT.parse(date, Instant::from).plusSeconds(Long.parseLong(expires)));
+        return ContentLinks.signProxyUrl(getSigningKey(), getScheme(), configApp.domain(), contentUrl, config.signedUrlExpiry());
     }
 
     @Override
     public Optional<ContentUrl> parseContentUrl(String url) {
-        boolean isProxied = false;
-        Matcher matcher = CONTENT_TYPE_URL_MATCHER_S3.matcher(url);
-        if (!matcher.matches()) {
-            isProxied = true;
-            matcher = CONTENT_TYPE_URL_MATCHER_PROXY.matcher(url);
-        }
-        if (!matcher.matches()) {
-            return Optional.empty();
-        }
-        String scheme = matcher.group("scheme");
-        String domain = matcher.group("domain");
-        String projectId = matcher.group("projectId");
-        String userId = matcher.group("userId");
-        String fileName = matcher.group("fileName");
-        String extension = matcher.group("extension");
-        String key = KEY_PREFIX + projectId + "/" + userId + "/" + fileName;
-        String query = matcher.group("query");
-        ContentType contentType = ContentType.EXTENSION_TO_CONTENT_TYPE.getOrDefault(extension, ContentType.UNKNOWN);
-        if (!config.scheme().equals(scheme)) {
-            return Optional.empty();
-        }
-        if (!isProxied && !config.hostname().equals(domain)) {
-            return Optional.empty();
-        }
-        if (isProxied && !configApp.domain().equals(domain)) {
-            return Optional.empty();
-        }
-        return Optional.of(new ContentUrl(url, key, fileName, query, projectId, userId, contentType));
+        return ContentLinks.parse(url, getStoredUrlPrefix(), config.hostname(), configApp.domain(), true);
+    }
+
+    private String getStoredUrlPrefix() {
+        return getScheme() + "://" + config.hostname() + "/";
     }
 
     @VisibleForTesting
     public ContentUrl generateContentUrl(String projectId, String userId, ContentType contentType, String fileName) {
         String key = getContentKey(projectId, userId, fileName);
-        String url = config.scheme() + "://" + config.hostname() + "/" + key;
+        String url = getStoredUrlPrefix() + key;
         return new ContentUrl(url, key, fileName, null, projectId, userId, contentType);
     }
 
     private String getContentKey(String projectId, String userId, String fileName) {
-        return KEY_PREFIX + safe(projectId) + "/" + safe(userId) + "/" + safe(fileName);
+        return ContentLinks.KEY_PREFIX + safe(projectId) + "/" + safe(userId) + "/" + safe(fileName);
     }
 
     private ContentType contentTypeForFileName(String fileName) {
@@ -391,7 +321,7 @@ public class LocalDiskContentStore extends ManagedService implements ContentStor
 
     /** Rejects path segments containing separators or traversal so they can't escape the base dir. */
     private String safe(String segment) {
-        if (segment == null || !SAFE_SEGMENT.matcher(segment).matches()) {
+        if (!ContentLinks.isSafeSegment(segment)) {
             throw new WebApplicationException(Response.Status.BAD_REQUEST);
         }
         return segment;

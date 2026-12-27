@@ -7,6 +7,7 @@ import com.amazonaws.services.dynamodbv2.document.DynamoDB;
 import com.amazonaws.services.dynamodbv2.document.TableWriteItems;
 import com.amazonaws.services.dynamodbv2.document.spec.GetItemSpec;
 import com.amazonaws.services.dynamodbv2.model.ConditionalCheckFailedException;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Charsets;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
@@ -64,6 +65,7 @@ import org.gitlab4j.api.webhook.IssueEvent;
 import org.gitlab4j.api.webhook.NoteEvent;
 import org.gitlab4j.api.webhook.ReleaseEvent;
 
+import javax.annotation.Nullable;
 import javax.ws.rs.core.Response;
 import java.awt.*;
 import java.io.IOException;
@@ -92,6 +94,8 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
 
     public static final String USER_GUID_GITLAB_PREFIX = "gl-";
     public static final String DEFAULT_GITLAB_URL = "https://gitlab.com";
+    /** Not visible in GitLab. Notes are written as whoever connected GitLab, so the author does not tell them apart. */
+    private static final String NOTE_MARKER = "<!-- clearflask -->";
 
     public interface Config {
         @DefaultValue("true")
@@ -722,7 +726,9 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                                 : GitLabStatusSync::getClosedStatus);
                 if (switchToStatusOpt.isPresent()) {
                     Optional<IdeaModel> ideaOpt = ideaStore.getIdea(project.getProjectId(), ideaId);
-                    if (ideaOpt.isPresent() && !switchToStatusOpt.get().equals(ideaOpt.get().getStatusId())) {
+                    if (ideaOpt.isPresent()
+                            && !switchToStatusOpt.get().equals(ideaOpt.get().getStatusId())
+                            && !isIssueStateOfStatus(integration.getStatusSync(), "close".equals(action), ideaOpt.get().getStatusId())) {
                         return Optional.of(ideaStore.updateIdea(project.getProjectId(), ideaId, IdeaUpdateAdmin.builder()
                                 .statusId(switchToStatusOpt.get())
                                 .build(), Optional.empty()));
@@ -768,6 +774,11 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
 
         // Only handle notes on issues
         if (noteEvent.getIssue() == null) {
+            return Optional.empty();
+        }
+
+        // Sent by us, it is already on the portal
+        if (Strings.nullToEmpty(noteEvent.getObjectAttributes().getNote()).trim().endsWith(NOTE_MARKER)) {
             return Optional.empty();
         }
 
@@ -926,8 +937,8 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
 
             String instanceUrl = Strings.isNullOrEmpty(integration.get().getGitlabInstanceUrl())
                     ? DEFAULT_GITLAB_URL : integration.get().getGitlabInstanceUrl();
-            Optional<GitLabAuthorization> authOpt = getAccountAuthorizationForProject(
-                    project.getAccountId(), instanceUrl, integration.get().getProjectId());
+            Optional<GitLabAuthorization> authOpt = getAccountAuthorizationForProjectByProjectId(
+                    project.getProjectId(), instanceUrl, integration.get().getProjectId());
             if (authOpt.isEmpty()) {
                 log.warn("No GitLab authorization found for project {}", project.getProjectId());
                 return Optional.empty();
@@ -953,7 +964,7 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                 Note note = client.getApi().getNotesApi().createIssueNote(
                         integration.get().getProjectId(),
                         gitLabIssueMetadataOpt.get().getIssueIid(),
-                        noteContent);
+                        toNoteText(noteContent));
                 return Optional.of(note);
             } catch (GitLabApiException ex) {
                 if (ex.getHttpStatus() == 403) {
@@ -1002,8 +1013,8 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
         return submit(() -> {
             String instanceUrl = Strings.isNullOrEmpty(integration.get().getGitlabInstanceUrl())
                     ? DEFAULT_GITLAB_URL : integration.get().getGitlabInstanceUrl();
-            Optional<GitLabAuthorization> authOpt = getAccountAuthorizationForProject(
-                    project.getAccountId(), instanceUrl, integration.get().getProjectId());
+            Optional<GitLabAuthorization> authOpt = getAccountAuthorizationForProjectByProjectId(
+                    project.getProjectId(), instanceUrl, integration.get().getProjectId());
             if (authOpt.isEmpty()) {
                 log.warn("No GitLab authorization found for project {}", project.getProjectId());
                 return Optional.empty();
@@ -1028,10 +1039,10 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                     Note note = client.getApi().getNotesApi().createIssueNote(
                             integration.get().getProjectId(),
                             gitLabIssueMetadataOpt.get().getIssueIid(),
-                            markdownAndQuillUtil.markdownSign(
+                            toNoteText(markdownAndQuillUtil.markdownSign(
                                     idea.getResponseAuthorName(),
                                     "wrote",
-                                    markdownAndQuillUtil.quillToMarkdown(idea.getResponseSanitized(sanitizer))));
+                                    markdownAndQuillUtil.quillToMarkdown(idea.getResponseSanitized(sanitizer)))));
                     responseNoteOpt = Optional.of(note);
                 }
 
@@ -1116,6 +1127,28 @@ public class GitLabStoreImpl extends ManagedService implements GitLabStore {
                 throw new RuntimeException(ex);
             }
         });
+    }
+
+    /**
+     * Issue is closed and re-opened also by us following a change of the post status. The post must then keep the
+     * status it was given rather than be switched to the one for issues closed and re-opened in GitLab.
+     */
+    private boolean isIssueStateOfStatus(GitLabStatusSync statusSync, boolean isClosed, @Nullable String statusId) {
+        if (statusId == null || statusSync.getClosedStatuses() == null || statusSync.getClosedStatuses().isEmpty()) {
+            return false;
+        }
+        boolean isClosedStatus = statusSync.getClosedStatuses().contains(statusId);
+        return isClosed
+                ? isClosedStatus
+                : !isClosedStatus && !statusId.equals(statusSync.getClosedStatus());
+    }
+
+    /**
+     * A line starting with a slash is a command in GitLab, which would run with permissions of whoever connected GitLab.
+     */
+    @VisibleForTesting
+    String toNoteText(String markdown) {
+        return markdown.replaceAll("(?m)^(\\s*)/", "$1\\\\/") + "\n\n" + NOTE_MARKER;
     }
 
     private Optional<IdeaStore.GitLabIssueMetadata> getMetadataFromLinkedIdea(Project project, IdeaModel idea) {

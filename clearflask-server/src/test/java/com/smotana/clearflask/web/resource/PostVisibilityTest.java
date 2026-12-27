@@ -13,6 +13,7 @@ import com.smotana.clearflask.store.CommentStore;
 import com.smotana.clearflask.store.CommentStore.CommentModel;
 import com.smotana.clearflask.store.CommentStore.SearchCommentsResponse;
 import com.smotana.clearflask.store.GitHubStore;
+import com.smotana.clearflask.store.GitLabStore;
 import com.smotana.clearflask.store.IdeaStore;
 import com.smotana.clearflask.store.IdeaStore.IdeaModel;
 import com.smotana.clearflask.store.IdeaStore.SearchResponse;
@@ -53,6 +54,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.atMost;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.verify;
@@ -182,7 +184,7 @@ public class PostVisibilityTest {
     public void ideaUpdateRemovesReferences() throws Exception {
         IdeaResource resource = init(new IdeaResource());
         logIn(AUTHOR_ID);
-        when(ideaStore.updateIdea(any(), any(), any(IdeaUpdate.class)))
+        when(ideaStore.updateIdeaByAuthor(any(), any(), any(IdeaUpdate.class), any()))
                 .thenReturn(new IdeaStore.IdeaAndIndexingFuture(ideas.get("public"), null));
         // Author of a post in a hidden status can still read it
         assertEquals(ImmutableList.of("hidden", "linked"), resource.ideaUpdate(PROJECT_ID, "public", IdeaUpdate.builder().title("title").build()).getMergedPostIds());
@@ -194,7 +196,7 @@ public class PostVisibilityTest {
         IdeaResource resource = init(new IdeaResource());
         NotificationService notificationService = mock(NotificationService.class);
         inject(resource, "notificationService", notificationService);
-        for (Class<?> service : ImmutableList.of(GitHubStore.class, JiraStore.class, SlackStore.class, WebhookService.class)) {
+        for (Class<?> service : ImmutableList.of(GitHubStore.class, GitLabStore.class, JiraStore.class, SlackStore.class, WebhookService.class)) {
             String name = service.getSimpleName();
             inject(resource, Character.toLowerCase(name.charAt(0)) + name.substring(1), mock(service));
         }
@@ -346,38 +348,127 @@ public class PostVisibilityTest {
     @Test
     public void ideaCommentSearchOmitsUnreadableMergedPosts() throws Exception {
         CommentResource resource = init(new CommentResource());
-        when(commentStore.getCommentsForPost(any(), any(), any(), any(), any())).thenReturn(ImmutableSet.of());
+        when(commentStore.getCommentsForPost(any(), any(), any(), any(), any(), any())).thenReturn(ImmutableSet.of());
 
         for (IdeaCommentSearch search : ImmutableList.of(
                 new IdeaCommentSearch(null, null),
-                new IdeaCommentSearch("private", null),
                 new IdeaCommentSearch(null, ImmutableList.of("comment")))) {
             assertEquals(ImmutableList.of("linked"), resource.ideaCommentSearch(PROJECT_ID, "public", search).getResults().stream()
                     .map(CommentWithVote::getCommentId).collect(Collectors.toList()));
         }
-        verify(commentStore, never()).getCommentsForPost(any(), any(), eq(ideas.get("public").getMergedPostIds()), any(), any());
+        // Merged posts are not replies to a comment
+        assertEquals(ImmutableList.of(), resource.ideaCommentSearch(PROJECT_ID, "public", new IdeaCommentSearch("comment", null)).getResults());
+        verify(commentStore, never()).getCommentsForPost(any(), any(), eq(ideas.get("public").getMergedPostIds()), any(), any(), any());
 
         logIn(USER_ID, Role.PROJECT_MODERATOR);
         assertEquals(ImmutableList.of("private", "hidden", "linked"), resource.ideaCommentSearch(PROJECT_ID, "public", new IdeaCommentSearch(null, null)).getResults().stream()
                 .map(CommentWithVote::getCommentId).collect(Collectors.toList()));
-        verify(commentStore).getCommentsForPost(any(), any(), eq(ideas.get("public").getMergedPostIds()), any(), any());
+        verify(commentStore).getCommentsForPost(any(), any(), eq(ideas.get("public").getMergedPostIds()), any(), any(), any());
+    }
+
+    @Test
+    public void commentsWrittenAfterMergeFollowParent() throws Exception {
+        CommentResource resource = init(new CommentResource());
+        when(commentStore.getCommentsForPost(any(), any(), any(), any(), any(), any())).thenReturn(ImmutableSet.of());
+        IdeaCommentSearch search = new IdeaCommentSearch(null, null);
+        for (String ideaId : ImmutableList.of("merged-to-private", "merged-to-public")) {
+            Instant mergedAt = ideas.get(ideaId).getMergedToPostTime();
+            CommentModel before = comment(ideaId).toBuilder().created(mergedAt.minusSeconds(1)).build();
+            CommentModel after = comment(ideaId).toBuilder().created(mergedAt.plusSeconds(1)).build();
+            when(commentStore.searchComments(any(), any(), anyBoolean(), any())).thenReturn(new SearchCommentsResponse(ImmutableList.of(before, after), Optional.empty()));
+            boolean isReadable = "merged-to-public".equals(ideaId);
+
+            logIn(USER_ID);
+            resource.ideaCommentSearch(PROJECT_ID, ideaId, search);
+            verify(commentStore).getCommentsForPost(any(), eq(ideaId), any(), any(), any(), eq(isReadable ? Optional.empty() : Optional.of(mergedAt)));
+            assertEquals(isReadable ? 2 : 1, resource.commentSearch(PROJECT_ID, CommentSearch.builder().filterAuthorId(AUTHOR_ID).build(), null).getResults().size());
+            assertVoteOnComment(before, true);
+            assertVoteOnComment(after, isReadable);
+
+            logIn(USER_ID, Role.PROJECT_MODERATOR);
+            clearInvocations(commentStore);
+            resource.ideaCommentSearch(PROJECT_ID, ideaId, search);
+            verify(commentStore).getCommentsForPost(any(), eq(ideaId), any(), any(), any(), eq(Optional.empty()));
+            assertEquals(2, resource.commentSearch(PROJECT_ID, CommentSearch.builder().filterAuthorId(AUTHOR_ID).build(), null).getResults().size());
+            assertVoteOnComment(after, true);
+        }
+    }
+
+    private void assertVoteOnComment(CommentModel comment, boolean isAllowed) throws Exception {
+        VoteResource resource = init(new VoteResource());
+        clearInvocations(commentStore);
+        when(commentStore.getComment(PROJECT_ID, comment.getIdeaId(), comment.getCommentId())).thenReturn(Optional.of(comment));
+        when(commentStore.voteComment(any(), any(), any(), any(), any())).thenReturn(new CommentStore.CommentAndIndexingFuture<>(comment, null));
+        ThrowingRunnable vote = () -> resource.commentVoteUpdate(PROJECT_ID, comment.getIdeaId(), comment.getCommentId(), new CommentVoteUpdate(VoteOption.UPVOTE));
+        if (isAllowed) {
+            try {
+                vote.run();
+            } catch (Throwable th) {
+                throw new AssertionError(th);
+            }
+        } else {
+            assertNotFound(vote);
+            verify(commentStore, never()).voteComment(any(), any(), any(), any(), any());
+        }
+    }
+
+    @Test
+    public void adminNotesAreShownToModeratorsOnly() throws Exception {
+        add(post("noted").adminNotes("note").build());
+        for (String userId : new String[]{null, USER_ID, AUTHOR_ID}) {
+            logIn(userId);
+            assertAdminNotes(null);
+        }
+        logIn(USER_ID, Role.PROJECT_MODERATOR);
+        assertAdminNotes("note");
+        // Project admin without a user
+        logIn(null, Role.PROJECT_ADMIN);
+        assertAdminNotes("note");
+    }
+
+    private void assertAdminNotes(String expected) throws Exception {
+        IdeaResource resource = init(new IdeaResource());
+        when(ideaStore.searchIdeas(any(), any(IdeaSearch.class), any(), any(), any()))
+                .thenReturn(new SearchResponse(ImmutableList.of("noted"), Optional.empty(), 1L, false));
+        assertEquals(expected, resource.ideaGet(PROJECT_ID, "noted").getAdminNotes());
+        assertEquals(expected, resource.ideaGetAll(PROJECT_ID, new IdeaGetAll(ImmutableList.of("noted"))).getResults().get(0).getAdminNotes());
+        assertEquals(expected, resource.ideaSearch(PROJECT_ID, IdeaSearch.builder().build(), null).getResults().get(0).getAdminNotes());
+        if (securityContext.getUserPrincipal() instanceof ExtendedSecurityContext.ExtendedPrincipal
+                && ((ExtendedSecurityContext.ExtendedPrincipal) securityContext.getUserPrincipal()).getAuthenticatedUserSessionOpt().isPresent()) {
+            VoteResource voteResource = init(new VoteResource());
+            inject(voteResource, "billing", mock(Billing.class));
+            inject(voteResource, "webhookService", mock(WebhookService.class));
+            assertEquals(expected, voteResource.ideaVoteUpdate(PROJECT_ID, "noted", new IdeaVoteUpdate(null, null, null)).getIdea().getAdminNotes());
+        }
+    }
+
+    @Test
+    public void ownPostSupportIsShownWithoutBloom() throws Exception {
+        IdeaResource resource = init(new IdeaResource());
+        logIn(AUTHOR_ID);
+        when(voteStore.fundSearch(eq(PROJECT_ID), eq(AUTHOR_ID), any())).thenReturn(ImmutableMap.of(
+                "public", new VoteStore.FundModel(AUTHOR_ID, PROJECT_ID, "public", 200L)));
+        when(ideaStore.searchIdeas(any(), any(IdeaSearch.class), any(), any(), any()))
+                .thenReturn(new SearchResponse(ImmutableList.of("public"), Optional.empty(), 1L, false));
+        assertEquals(Long.valueOf(200L), resource.ideaSearch(PROJECT_ID, IdeaSearch.builder().fundedByMeAndActive(true).build(), null)
+                .getResults().get(0).getVote().getFundAmount());
     }
 
     @Test
     public void ideaCommentSearchWithManyMergedPosts() throws Exception {
         CommentResource resource = init(new CommentResource());
-        when(commentStore.getCommentsForPost(any(), any(), any(), any(), any())).thenReturn(ImmutableSet.of());
+        when(commentStore.getCommentsForPost(any(), any(), any(), any(), any(), any())).thenReturn(ImmutableSet.of());
         ImmutableSet<String> mergedPostIds = IntStream.range(0, 250).mapToObj(i -> "merged-" + i).collect(ImmutableSet.toImmutableSet());
         mergedPostIds.forEach(id -> add(post(id).build()));
         add(post("popular").mergedPostIds(mergedPostIds).build());
         resource.ideaCommentSearch(PROJECT_ID, "popular", new IdeaCommentSearch(null, null));
-        verify(commentStore).getCommentsForPost(any(), any(), eq(mergedPostIds), any(), any());
+        verify(commentStore).getCommentsForPost(any(), any(), eq(mergedPostIds), any(), any(), any());
     }
 
     @Test
     public void commentsOfUnreadablePosts() throws Exception {
         CommentResource resource = init(new CommentResource());
-        when(commentStore.getCommentsForPost(any(), any(), any(), any(), any())).thenReturn(ImmutableSet.of());
+        when(commentStore.getCommentsForPost(any(), any(), any(), any(), any(), any())).thenReturn(ImmutableSet.of());
         when(commentStore.searchComments(any(), any(), anyBoolean(), any())).thenReturn(new SearchCommentsResponse(
                 ImmutableList.of(comment("private"), comment("hidden"), comment("public")), Optional.empty()));
         IdeaCommentSearch search = new IdeaCommentSearch(null, null);

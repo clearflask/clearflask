@@ -18,7 +18,9 @@ import lombok.NonNull;
 import lombok.Value;
 
 import java.time.Instant;
+import java.util.Locale;
 import java.util.Optional;
+import java.util.function.Predicate;
 
 import static io.dataspray.singletable.TableType.Gsi;
 import static io.dataspray.singletable.TableType.Primary;
@@ -101,16 +103,24 @@ public interface VoteStore {
         return IdUtil.randomAscId();
     }
 
+    default TransactionModel balanceAdjust(String projectId, String userId, long balanceDiff, String summary, Optional<String> idempotentKey) {
+        return balanceAdjust(projectId, userId, balanceDiff, TransactionType.ADJUSTMENT, summary, idempotentKey);
+    }
+
     /**
      * Changes the balance of the user and records the transaction, all or nothing. Follow up with
      * {@link UserStore#indexUserBalance}.
      */
-    TransactionModel balanceAdjust(String projectId, String userId, long balanceDiff, String summary, Optional<String> idempotentKey);
+    TransactionModel balanceAdjust(String projectId, String userId, long balanceDiff, TransactionType transactionType, String summary, Optional<String> idempotentKey);
+
+    default TransactionModel balanceAdjustTransaction(String projectId, String userId, long balanceDiff, String summary, Optional<String> idempotentKey) {
+        return balanceAdjustTransaction(projectId, userId, balanceDiff, TransactionType.ADJUSTMENT, summary, idempotentKey);
+    }
 
     /**
      * Records a balance change that was already made, such as the starting balance of a new user.
      */
-    TransactionModel balanceAdjustTransaction(String projectId, String userId, long balanceDiff, String summary, Optional<String> idempotentKey);
+    TransactionModel balanceAdjustTransaction(String projectId, String userId, long balanceDiff, TransactionType transactionType, String summary, Optional<String> idempotentKey);
 
     FundTransfer fundTransferBetweenTargets(String projectId, String userId, String fromTargetId, String toTargetId);
 
@@ -136,8 +146,17 @@ public interface VoteStore {
     /**
      * Ordered by created desc.
      */
-    ListResponse<TransactionModel> transactionList(String projectId, String userId, Optional<String> cursorOpt);
+    default ListResponse<TransactionModel> transactionList(String projectId, String userId, Optional<String> cursorOpt) {
+        return transactionList(projectId, userId, transaction -> true, cursorOpt);
+    }
 
+    /**
+     * May return fewer results than there are, even none, as long as a cursor is present.
+     */
+    ListResponse<TransactionModel> transactionList(String projectId, String userId, Predicate<TransactionModel> filter, Optional<String> cursorOpt);
+
+    /** Same as transactionList, across all users of the project. */
+    ListResponse<TransactionModel> transactionListForProject(String projectId, Predicate<TransactionModel> filter, Optional<String> cursorOpt);
 
     void deleteAllForProject(String projectId);
 
@@ -297,7 +316,8 @@ public interface VoteStore {
                     getTransactionId(),
                     getCreated(),
                     getAmount(),
-                    Enums.getIfPresent(TransactionType.class, getTransactionType())
+                    // Stored in either case
+                    Enums.getIfPresent(TransactionType.class, getTransactionType().toUpperCase(Locale.ROOT))
                             .or(TransactionType.ADJUSTMENT),
                     getTargetId(),
                     getSummary());

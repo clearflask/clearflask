@@ -79,6 +79,66 @@ public class ImageNormalizationLimitsTest extends AbstractTest {
     }
 
     @Test(timeout = 10_000L)
+    public void appliesOrientation() throws Exception {
+        // Corners of a 40x20 image: red top left, green top right, blue bottom left, white bottom right
+        BufferedImage image = new BufferedImage(40, 20, BufferedImage.TYPE_INT_RGB);
+        for (int x = 0; x < 40; x++) {
+            for (int y = 0; y < 20; y++) {
+                image.setRGB(x, y, y < 10 ? x < 20 ? 0xFF0000 : 0x00FF00 : x < 20 ? 0x0000FF : 0xFFFFFF);
+            }
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ImageIO.write(image, "jpeg", out);
+        byte[] jpeg = out.toByteArray();
+
+        // Clockwise from top left
+        String[] expected = {"RGWB", "RGWB", "GRBW", "WBRG", "BWGR", "RBWG", "BRGW", "WGRB", "GWBR", "RGWB"};
+        for (int orientation = 0; orientation < expected.length; orientation++) {
+            for (ByteOrder byteOrder : new ByteOrder[]{ByteOrder.BIG_ENDIAN, ByteOrder.LITTLE_ENDIAN}) {
+                byte[] normalized = normalization.normalize("project", withOrientation(jpeg, orientation, byteOrder)).getData();
+                assertEquals("orientation " + orientation, expected[orientation], corners(ImageIO.read(new ByteArrayInputStream(normalized))));
+            }
+        }
+        assertEquals("RGWB", corners(ImageIO.read(new ByteArrayInputStream(normalization.normalize("project", jpeg).getData()))));
+
+        // Limits apply to the image as displayed
+        BufferedImage resized = ImageIO.read(new ByteArrayInputStream(normalization.normalize("project", withOrientation(jpeg, 6, ByteOrder.BIG_ENDIAN), 10, 1000).getData()));
+        assertEquals(10, resized.getWidth());
+        assertEquals(20, resized.getHeight());
+
+        // Directory outside of the header
+        byte[] malformed = withOrientation(jpeg, 6, ByteOrder.BIG_ENDIAN);
+        malformed[16] = 0x7F;
+        assertEquals("RGWB", corners(ImageIO.read(new ByteArrayInputStream(normalization.normalize("project", malformed).getData()))));
+    }
+
+    private static byte[] withOrientation(byte[] jpeg, int orientation, ByteOrder byteOrder) {
+        ByteBuffer tiff = ByteBuffer.allocate(26).order(byteOrder)
+                .put((byte) (byteOrder == ByteOrder.BIG_ENDIAN ? 'M' : 'I'))
+                .put((byte) (byteOrder == ByteOrder.BIG_ENDIAN ? 'M' : 'I'))
+                .putShort((short) 42).putInt(8)
+                .putShort((short) 1).putShort((short) 0x0112).putShort((short) 3).putInt(1).putShort((short) orientation).putShort((short) 0)
+                .putInt(0);
+        return ByteBuffer.allocate(jpeg.length + 10 + 26)
+                .put(jpeg, 0, 2)
+                .putShort((short) 0xFFE1).putShort((short) (8 + 26)).put("Exif".getBytes(StandardCharsets.UTF_8)).putShort((short) 0)
+                .put(tiff.array())
+                .put(jpeg, 2, jpeg.length - 2).array();
+    }
+
+    private static String corners(BufferedImage image) {
+        int right = image.getWidth() - 3;
+        int bottom = image.getHeight() - 3;
+        StringBuilder corners = new StringBuilder();
+        for (int rgb : new int[]{image.getRGB(2, 2), image.getRGB(right, 2), image.getRGB(right, bottom), image.getRGB(2, bottom)}) {
+            boolean isRed = (rgb >> 16 & 0xFF) > 128;
+            boolean isGreen = (rgb >> 8 & 0xFF) > 128;
+            corners.append(isRed && isGreen ? 'W' : isRed ? 'R' : isGreen ? 'G' : 'B');
+        }
+        return corners.toString();
+    }
+
+    @Test(timeout = 10_000L)
     public void rejectsTiffAndGarbage() throws Exception {
         ByteArrayOutputStream tiff = new ByteArrayOutputStream();
         ImageIO.write(new BufferedImage(20, 20, BufferedImage.TYPE_INT_RGB), "tiff", tiff);

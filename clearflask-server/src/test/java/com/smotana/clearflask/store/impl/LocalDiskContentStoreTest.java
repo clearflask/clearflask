@@ -3,6 +3,7 @@
 package com.smotana.clearflask.store.impl;
 
 import com.amazonaws.auth.internal.SignerConstants;
+import com.google.common.collect.ImmutableList;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.util.Modules;
@@ -86,7 +87,9 @@ public class LocalDiskContentStoreTest extends AbstractTest {
         ContentUrl contentUrl = upload();
         for (String storedUrl : new String[]{
                 contentUrl.getUrl(),
+                contentUrl.getUrl().replace("https://", "http://"),
                 PROXY_URL,
+                PROXY_URL.replace("https://localhost:8080/", "http://previous.example.com/"),
                 PROXY_URL + "?X-Amz-Date=20200101T000000Z&X-Amz-Expires=60&X-Amz-Signature=old"}) {
             Optional<String> signedUrlOpt = store.signUrl(PROJECT_ID, storedUrl);
             assertTrue(storedUrl, signedUrlOpt.isPresent());
@@ -97,6 +100,26 @@ public class LocalDiskContentStoreTest extends AbstractTest {
 
         store.deleteAsUser(PROJECT_ID, USER_ID, store.signUrl(contentUrl));
         assertEquals(404, get(store.signUrl(contentUrl)));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testLinkToPreviousDomainDoesNotLeadThere() throws Exception {
+        assertEquals("https://content.clearflask.selfhost/img/ugc/my-project/my-user/profilepic.jpeg",
+                store.parseContentUrl(PROXY_URL.replace("localhost:8080", "previous.example.com")).get().getUrl());
+        assertEquals(PROXY_URL, store.parseContentUrl(PROXY_URL).get().getUrl());
+        assertEquals(Optional.empty(), store.parseContentUrl("https://example.com/img/ugc/my-project/my-user/profilepic.jpeg"));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testUserIdWithColon() throws Exception {
+        String userId = "jira-712020:1b2c3d4e";
+        ContentUrl contentUrl = store.upload(PROJECT_ID, userId, ContentType.JPEG, new ByteArrayInputStream(new byte[]{1, 2, 3}), 3, FILE_NAME);
+        String signedUrl = store.signUrl(contentUrl);
+        assertEquals(200, get(signedUrl));
+        assertEquals(200, get(store.signUrl(PROJECT_ID, signedUrl).get()));
+
+        store.deleteProfilePics(PROJECT_ID, ImmutableList.of("a/b", userId));
+        assertEquals(404, get(signedUrl));
     }
 
     @Test(timeout = 10_000L)
@@ -122,7 +145,7 @@ public class LocalDiskContentStoreTest extends AbstractTest {
         for (String path : new String[]{
                 USER_ID + "/missing.jpeg", USER_ID + "/" + "a".repeat(300) + ".jpeg", "a".repeat(300) + "/a.jpeg",
                 "../a.jpeg", USER_ID + "/a\0.jpeg", USER_ID + "/a%2Fb.jpeg"}) {
-            assertEquals(path, Optional.empty(), store.read(store.parseContentUrl(prefix + path).get()));
+            assertEquals(path, Optional.empty(), store.parseContentUrl(prefix + path).flatMap(store::read));
         }
     }
 

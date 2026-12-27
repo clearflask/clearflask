@@ -102,6 +102,8 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     private JiraStore jiraStore;
     @Inject
     private SlackStore slackStore;
+    @Inject
+    private GitLabStore gitLabStore;
 
     @RolesAllowed({Role.PROJECT_USER})
     @Limit(requiredPermits = 30, challengeAfter = 20)
@@ -352,6 +354,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         webhookService.eventPostNew(ideaModel, author);
         slackStore.cfPostCreatedAsync(project, ideaModel, author);
         billing.recordUsage(UsageType.POST, project.getAccountId(), projectId, author);
+        jiraStore.cfPostCreatedAsync(project, ideaModel, author);
         return ideaModel.toIdeaWithVote(
                 IdeaVote.builder().vote(votingAllowed ? VoteOption.UPVOTE : null).build(),
                 sanitizer);
@@ -367,13 +370,14 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                 .flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedUserSessionOpt)
                 .map(UserSession::getUserId)
                 .flatMap(userId -> userStore.getUser(projectId, userId));
-        return ideaStore.getIdea(projectId, ideaId)
+        Optional<IdeaModel> ideaOpt = ideaStore.getIdea(projectId, ideaId);
+        return ideaOpt
                 .filter(ideaModel -> isIdeaReadable(project, ideaModel))
                 .map(ideaModel -> withReadableReferences(project, ideaStore, ideaModel))
                 .map(ideaModel -> userOpt.map(user -> toIdeaWithVote(user, ideaModel))
-                        .orElseGet(() -> ideaModel.toIdeaWithVote(
+                        .orElseGet(() -> withReadableNotes(ideaModel.toIdeaWithVote(
                                 IdeaVote.builder().build(),
-                                sanitizer)))
+                                sanitizer), adminNotesReader().apply(ideaModel))))
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Idea not found"));
     }
 
@@ -397,15 +401,16 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                 .filter(ideaReadableFilter(project))
                 .collect(ImmutableList.toImmutableList()));
         Sanitizer listSanitizer = sanitizer.forList();
+        Function<IdeaModel, Optional<String>> adminNotesReader = adminNotesReader();
         return new IdeaGetAllResponse(userOpt.map(user -> toIdeasWithVotes(user, ideaModels))
                 .orElseGet(() -> ideaModels.stream()
-                        .map(ideaModel -> ideaModel.toIdeaWithVote(
+                        .map(ideaModel -> withReadableNotes(ideaModel.toIdeaWithVote(
                                 new IdeaVote(null, null, null),
-                                listSanitizer))
+                                listSanitizer), adminNotesReader.apply(ideaModel)))
                         .collect(ImmutableList.toImmutableList())));
     }
 
-    @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE})
+    @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE, Role.PROJECT_MODERATOR_ACTIVE})
     @Limit(requiredPermits = 1)
     @Override
     public Idea ideaGetAdmin(String projectId, String ideaId) {
@@ -425,7 +430,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         return ideaStore.histogram(projectId, ideaHistogramSearchAdmin);
     }
 
-    @RolesAllowed({Role.PROJECT_MODERATOR_ACTIVE})
+    @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE, Role.PROJECT_MODERATOR_ACTIVE})
     @Limit(requiredPermits = 10)
     @Override
     public IdeaConnectResponse ideaLinkAdmin(String projectId, String ideaId, String parentIdeaId) {
@@ -435,7 +440,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         return new IdeaConnectResponse(linkResponse.getIdea().toIdeaAdmin(sanitizer), linkResponse.getParentIdea().toIdeaAdmin(sanitizer));
     }
 
-    @RolesAllowed({Role.PROJECT_MODERATOR_ACTIVE})
+    @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE, Role.PROJECT_MODERATOR_ACTIVE})
     @Limit(requiredPermits = 10)
     @Override
     public IdeaConnectResponse ideaUnLinkAdmin(String projectId, String ideaId, String parentIdeaId) {
@@ -472,11 +477,11 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         }
         IdeaStore.MergeResponse mergeResponse = ideaStore.mergeIdeas(projectId, ideaId, parentIdeaId, false, project::getCategoryExpressionWeight);
         return new IdeaConnectResponse(
-                withReadableReferences(project, ideaStore, mergeResponse.getIdea()).toIdea(sanitizer),
-                withReadableReferences(project, ideaStore, mergeResponse.getParentIdea()).toIdea(sanitizer));
+                toIdeaWithReadableNotes(withReadableReferences(project, ideaStore, mergeResponse.getIdea())),
+                toIdeaWithReadableNotes(withReadableReferences(project, ideaStore, mergeResponse.getParentIdea())));
     }
 
-    @RolesAllowed({Role.PROJECT_MODERATOR_ACTIVE})
+    @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE, Role.PROJECT_MODERATOR_ACTIVE})
     @Limit(requiredPermits = 10)
     @Override
     public IdeaConnectResponse ideaMergeAdmin(String projectId, String ideaId, String parentIdeaId) {
@@ -486,7 +491,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         return new IdeaConnectResponse(mergeResponse.getIdea().toIdeaAdmin(sanitizer), mergeResponse.getParentIdea().toIdeaAdmin(sanitizer));
     }
 
-    @RolesAllowed({Role.PROJECT_MODERATOR_ACTIVE})
+    @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE, Role.PROJECT_MODERATOR_ACTIVE})
     @Limit(requiredPermits = 10)
     @Override
     public IdeaConnectResponse ideaUnMergeAdmin(String projectId, String ideaId, String parentIdeaId) {
@@ -580,13 +585,14 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
 
         ImmutableList<IdeaModel> ideaModels = withReadableReferences(project, ideaStore, ImmutableList.copyOf(visibleIdeas.values()));
         Sanitizer listSanitizer = sanitizer.forList();
+        Function<IdeaModel, Optional<String>> adminNotesReader = adminNotesReader();
         return new IdeaWithVoteSearchResponse(
                 nextCursorOpt.orElse(null),
                 userOpt.map(user -> toIdeasWithVotes(user, ideaModels))
                         .orElseGet(() -> ideaModels.stream()
-                                .map(ideaModel -> ideaModel.toIdeaWithVote(
+                                .map(ideaModel -> withReadableNotes(ideaModel.toIdeaWithVote(
                                         new IdeaVote(null, null, null),
-                                        listSanitizer))
+                                        listSanitizer), adminNotesReader.apply(ideaModel)))
                                 .collect(ImmutableList.toImmutableList())),
                 // The total of the search index may include posts that are not visible, only count what is returned
                 new Hits(
@@ -662,8 +668,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
             sanitizer.externalUrl(ideaUpdate.getExternalUrl());
         }
 
-        return withReadableReferences(project, ideaStore, ideaStore.updateIdea(projectId, ideaId, ideaUpdate).getIdea())
-                .toIdea(sanitizer);
+        return toIdeaWithReadableNotes(withReadableReferences(project, ideaStore, ideaStore.updateIdeaByAuthor(projectId, ideaId, ideaUpdate, Optional.of(isCurrentUserMod(userStore, projectId))).getIdea()));
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE, Role.PROJECT_MODERATOR_ACTIVE})
@@ -739,6 +744,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         if (statusChanged || responseChanged) {
             gitHubStore.cfStatusAndOrResponseChangedAsync(project, idea, statusChanged, responseChanged);
             jiraStore.cfStatusAndOrResponseChangedAsync(project, idea, statusChanged, responseChanged);
+            gitLabStore.cfStatusAndOrResponseChangedAsync(project, idea, statusChanged, responseChanged);
         }
         if (statusChanged) {
             slackStore.cfPostStatusChangedAsync(project, idea);
@@ -758,7 +764,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         return idea.toIdeaAdmin(sanitizer);
     }
 
-    @RolesAllowed({Role.PROJECT_MODERATOR})
+    @RolesAllowed({Role.PROJECT_ADMIN, Role.PROJECT_MODERATOR})
     @Limit(requiredPermits = 1)
     @Override
     public IdeaVotersAdminResponse ideaVotersGetAdmin(String projectId, String ideaId, String cursor) {
@@ -996,6 +1002,10 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         return toIdeasWithVotes(user, ImmutableList.of(idea)).get(0);
     }
 
+    private static IdeaWithVote withReadableNotes(IdeaWithVote idea, Optional<String> adminNotesOpt) {
+        return adminNotesOpt.isEmpty() ? idea : idea.toBuilder().adminNotes(adminNotesOpt.get()).build();
+    }
+
     private ImmutableList<IdeaWithVote> toIdeasWithVotes(UserModel user, ImmutableCollection<IdeaModel> ideas) {
         ImmutableMap<String, VoteStore.VoteModel> voteResults = voteStore.voteSearch(user.getProjectId(), user.getUserId(),
                 filterIdeaIds(ideas, mightHaveSupported(user, user.getVoteBloom())));
@@ -1005,6 +1015,7 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                 filterIdeaIds(ideas, mightHaveSupported(user, user.getFundBloom())));
 
         Sanitizer listSanitizer = sanitizer.forList();
+        Function<IdeaModel, Optional<String>> adminNotesReader = adminNotesReader();
         return ideas.stream()
                 .map(idea -> {
                     IdeaVote.IdeaVoteBuilder voteBuilder = IdeaVote.builder();
@@ -1020,9 +1031,9 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                     if (fundModel != null) {
                         voteBuilder.fundAmount(fundModel.getFundAmount());
                     }
-                    return idea.toIdeaWithVote(
+                    return withReadableNotes(idea.toIdeaWithVote(
                             voteBuilder.build(),
-                            listSanitizer);
+                            listSanitizer), adminNotesReader.apply(idea));
                 })
                 .collect(ImmutableList.toImmutableList());
     }
