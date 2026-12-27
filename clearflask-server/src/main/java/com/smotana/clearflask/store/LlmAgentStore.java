@@ -8,6 +8,11 @@ import java.util.Optional;
 public interface LlmAgentStore {
 
     /**
+     * Throws if a question cannot be asked at this time: AI is not enabled or the project owner is out of tokens.
+     */
+    void checkCanAsk(String projectId);
+
+    /**
      * Ask a question to AI
      *
      * @return Message ID of the response. Use {@link #awaitAnswer} to retrieve it.
@@ -20,8 +25,9 @@ public interface LlmAgentStore {
 
     /**
      * Will asynchronously stream messages, otherwise will synchronously reply; always assume asynchronous.
+     * Throws if the message neither exists nor is being generated, or if the account has too many open streams.
      */
-    void awaitAnswer(String projectId, String convoId, String messageId, AnswerSubscriber subscriber);
+    void awaitAnswer(String projectId, String accountId, String convoId, String messageId, AnswerSubscriber subscriber);
 
     /**
      * Similar to the LangChain StreamingResponseHandler, but differs in that the completed message may be an AI message
@@ -32,8 +38,14 @@ public interface LlmAgentStore {
         void onNext(String nextToken);
 
         /**
-         * At least once guarantee to be called. May contain an AI message or a System message on error.
+         * Called once the answer is available. May contain an AI message or a System message on error.
          */
         void onComplete(MessageModel message);
+
+        /**
+         * No further calls will be made. Always called for a subscriber accepted by {@link #awaitAnswer}, including
+         * when the answer never arrived.
+         */
+        void onClose();
     }
 }

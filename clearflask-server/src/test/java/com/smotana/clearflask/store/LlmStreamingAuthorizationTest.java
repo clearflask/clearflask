@@ -3,6 +3,7 @@ package com.smotana.clearflask.store;
 import com.google.common.collect.ImmutableList;
 import com.smotana.clearflask.api.model.ConvoMessage;
 import com.smotana.clearflask.store.impl.LangChainLlmAgentStore;
+import com.smotana.clearflask.web.ApiException;
 import dev.langchain4j.data.message.SystemMessage;
 import dev.langchain4j.model.StreamingResponseHandler;
 import dev.langchain4j.model.openai.OpenAiStreamingChatModel;
@@ -10,8 +11,10 @@ import org.junit.Test;
 import org.mockito.ArgumentCaptor;
 
 import java.lang.reflect.Field;
+import java.time.Duration;
 import java.util.Optional;
 
+import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
@@ -22,6 +25,8 @@ public class LlmStreamingAuthorizationTest {
         LangChainLlmAgentStore store = new LangChainLlmAgentStore();
         LangChainLlmAgentStore.Config config = mock(LangChainLlmAgentStore.Config.class);
         when(config.openAiApiKey()).thenReturn("test-key");
+        when(config.answerTimeout()).thenReturn(Duration.ofMinutes(5));
+        when(config.maxStreamsPerAccount()).thenReturn(10);
         LlmHistoryStore history = mock(LlmHistoryStore.class);
         when(history.genMessageId()).thenReturn("question", "response");
         LlmHistoryStore.MessageModel question = mock(LlmHistoryStore.MessageModel.class);
@@ -48,9 +53,9 @@ public class LlmStreamingAuthorizationTest {
         LlmAgentStore.AnswerSubscriber owner = mock(LlmAgentStore.AnswerSubscriber.class);
         LlmAgentStore.AnswerSubscriber otherProject = mock(LlmAgentStore.AnswerSubscriber.class);
         LlmAgentStore.AnswerSubscriber otherConversation = mock(LlmAgentStore.AnswerSubscriber.class);
-        store.awaitAnswer("project", "conversation", "response", owner);
-        store.awaitAnswer("other-project", "conversation", "response", otherProject);
-        store.awaitAnswer("project", "other-conversation", "response", otherConversation);
+        store.awaitAnswer("project", "account", "conversation", "response", owner);
+        assertThrows(ApiException.class, () -> store.awaitAnswer("other-project", "account", "conversation", "response", otherProject));
+        assertThrows(ApiException.class, () -> store.awaitAnswer("project", "account", "other-conversation", "response", otherConversation));
 
         handler.getValue().onNext("private response");
 

@@ -48,6 +48,9 @@ import java.util.Optional;
 @Path(Application.RESOURCE_VERSION)
 public class LlmResource extends AbstractResource implements LlmAdminApi, LlmSuperAdminApi {
 
+    /** If changed, also change in api-llm.yaml */
+    static final int MESSAGE_MAX_LENGTH = 10_000;
+
     @Context
     private Sse sse;
     @Inject
@@ -115,7 +118,7 @@ public class LlmResource extends AbstractResource implements LlmAdminApi, LlmSup
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE})
-    @Limit(requiredPermits = 100, challengeAfter = 30)
+    @Limit(requiredPermits = 100, challengeAfter = 30, challengeKey = "llmMessageCreate")
     @Override
     public CreateMessageResponse messageCreateAdmin(String projectId, String convoId, ConvoMessageCreate convoMessageCreate) {
         String accountId = getAuthenticatedAccountId();
@@ -125,6 +128,13 @@ public class LlmResource extends AbstractResource implements LlmAdminApi, LlmSup
         if (promptOverrideOpt.isPresent() && !superAdminPredicate.isEmailSuperAdmin(account.getEmail())) {
             throw new ApiException(Response.Status.BAD_REQUEST, "Override prompt is only allowed for super admins");
         }
+
+        if (convoMessageCreate.getContent().length() > MESSAGE_MAX_LENGTH) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Message is too long, please shorten it to " + MESSAGE_MAX_LENGTH + " characters");
+        }
+
+        // Check before a new convo is created so a rejected question does not leave an empty one behind
+        llmAgentStore.checkCanAsk(projectId);
 
         final ConvoModel convoModel;
         if ("new".equalsIgnoreCase(convoId)) {
@@ -152,10 +162,11 @@ public class LlmResource extends AbstractResource implements LlmAdminApi, LlmSup
     @Produces({"text/event-stream"})
     public void messageStreamGetAdmin(@PathParam("projectId") @NotNull String projectId, @PathParam("convoId") @NotNull String convoId, @PathParam("messageId") @NotNull String messageId, @Context Sse sse, @Context SseEventSink eventSink) {
         try {
+            String accountId = getAuthenticatedAccountId();
             // Streaming must enforce the same conversation ownership as the history endpoints.
-            llmHistoryStore.getConvo(projectId, getAuthenticatedAccountId(), convoId)
+            llmHistoryStore.getConvo(projectId, accountId, convoId)
                     .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Convo not found"));
-            llmAgentStore.awaitAnswer(projectId, convoId, messageId, new LlmAgentStore.AnswerSubscriber() {
+            llmAgentStore.awaitAnswer(projectId, accountId, convoId, messageId, new LlmAgentStore.AnswerSubscriber() {
 
                 @Override
                 public void onNext(String nextToken) {
@@ -178,10 +189,14 @@ public class LlmResource extends AbstractResource implements LlmAdminApi, LlmSup
                     }
                     log.trace("Message complete {}", messageModel);
                     eventSink.send(sse.newEventBuilder()
-                                    .name("message")
-                                    .data(gson.toJson(messageModel.toConvoMessage()))
-                                    .build())
-                            .thenRun(eventSink::close);
+                            .name("message")
+                            .data(gson.toJson(messageModel.toConvoMessage()))
+                            .build());
+                }
+
+                @Override
+                public void onClose() {
+                    eventSink.close();
                 }
             });
         } catch (Exception ex) {

@@ -46,6 +46,7 @@ components:
       properties:
         content:
           type: string
+          maxLength: 10000
         overridePrompt:
           # Superadmin only
           type: string
