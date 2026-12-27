@@ -41,6 +41,8 @@ import java.util.regex.Pattern;
  * file so platforms that configure via environment (Railway, PikaPods, Elestio, plain docker)
  * work without hand-editing Java properties files. Environment always wins over the file.
  *
+ * 3. On every boot, copies settings filled in under a wrong name that the template used to document.
+ *
  * The connect token is only overridden via {@code CLEARFLASK_CONNECT_TOKEN} since Connect must be
  * given the same value; generating one unilaterally would break Connect-Server communication.
  */
@@ -75,6 +77,22 @@ public class SelfHostConfigBootstrap {
     private static final String KEY_SUPER_ADMIN_REGEX = "com.smotana.clearflask.web.security.SuperAdminPredicate$Config.superAdminEmailRegex";
     private static final String KEY_SMTP_HOST = "com.smotana.clearflask.core.push.provider.EmailServiceImpl$Config.smtpHost";
     private static final String KEY_EMAIL_USE_SERVICE = "com.smotana.clearflask.core.push.provider.EmailServiceImpl$Config.useService";
+
+    /** Names the template used to document, which nothing reads, with the ones that are read. */
+    private static final ImmutableMap<String, String> MISNAMED_KEYS = ImmutableMap.<String, String>builder()
+            .put("com.smotana.clearflask.store.github.GitHubClientProviderImplImpl$Config.appId",
+                    "com.smotana.clearflask.store.github.GitHubClientProviderImpl$Config.appId")
+            .put("com.smotana.clearflask.store.github.GitHubClientProviderImplImpl$Config.privateKeyPem",
+                    "com.smotana.clearflask.store.github.GitHubClientProviderImpl$Config.privateKeyPem")
+            .put("com.smotana.clearflask.store.jira.JiraStoreImpl$Config.clientId",
+                    "com.smotana.clearflask.store.jira.JiraClientProviderImpl$Config.clientId")
+            .put("com.smotana.clearflask.store.jira.JiraStoreImpl$Config.clientSecret",
+                    "com.smotana.clearflask.store.jira.JiraClientProviderImpl$Config.clientSecret")
+            .put("com.smotana.clearflask.store.slack.SlackStoreImpl$Config.clientId",
+                    "com.smotana.clearflask.store.slack.SlackClientProviderImpl$Config.clientId")
+            .put("com.smotana.clearflask.store.slack.SlackStoreImpl$Config.clientSecret",
+                    "com.smotana.clearflask.store.slack.SlackClientProviderImpl$Config.clientSecret")
+            .build();
 
     /** Environment variables applied verbatim to a single config property. */
     private static final ImmutableMap<String, String> ENV_TO_PROPERTY = ImmutableMap.<String, String>builder()
@@ -131,6 +149,7 @@ public class SelfHostConfigBootstrap {
                 warnIfTemplateSecretsPresent(lines);
             }
 
+            changed |= copyMisnamedProperties(lines);
             changed |= applyEnvOverrides(lines, getenv);
 
             if (changed) {
@@ -214,6 +233,19 @@ public class SelfHostConfigBootstrap {
                             + " See the Self Hosting section of the README for generation commands.",
                     affected.size(), String.join(", ", affected));
         }
+    }
+
+    /** A setting already present under its correct name is left alone. Returns whether lines changed. */
+    private static boolean copyMisnamedProperties(List<String> lines) {
+        boolean changed = false;
+        for (Map.Entry<String, String> entry : MISNAMED_KEYS.entrySet()) {
+            Optional<String> valueOpt = getProperty(lines, entry.getKey());
+            if (valueOpt.isPresent() && getProperty(lines, entry.getValue()).isEmpty()) {
+                changed |= setProperty(lines, entry.getValue(), valueOpt.get());
+                log.warn("Config setting {} has no effect, copied it to {}", entry.getKey(), entry.getValue());
+            }
+        }
+        return changed;
     }
 
     /** Applies CLEARFLASK_* environment variables onto config lines. Returns whether lines changed. */

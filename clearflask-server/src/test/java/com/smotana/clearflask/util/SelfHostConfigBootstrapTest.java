@@ -89,6 +89,24 @@ public class SelfHostConfigBootstrapTest {
     }
 
     @Test(timeout = 30_000L)
+    public void testCopiesMisnamedSettings() throws Exception {
+        Files.write(configFile.toPath(), ImmutableList.of(
+                "com.smotana.clearflask.store.jira.JiraStoreImpl$Config.clientId=jira-id",
+                "com.smotana.clearflask.store.slack.SlackStoreImpl$Config.clientId=wrong",
+                "com.smotana.clearflask.store.slack.SlackClientProviderImpl$Config.clientId=slack-id"),
+                java.nio.file.StandardOpenOption.APPEND);
+        run(false, ImmutableMap.of());
+
+        String content = read();
+        assertEquals("jira-id", getProperty(content, "com.smotana.clearflask.store.jira.JiraClientProviderImpl$Config.clientId"));
+        assertEquals("slack-id", getProperty(content, "com.smotana.clearflask.store.slack.SlackClientProviderImpl$Config.clientId"));
+        assertFalse(content.contains("\ncom.smotana.clearflask.store.github.GitHubClientProviderImpl$Config.appId="));
+
+        run(false, ImmutableMap.of());
+        assertEquals(content, read());
+    }
+
+    @Test(timeout = 30_000L)
     public void testEnvOverrides() throws Exception {
         run(false, ImmutableMap.<String, String>builder()
                 .put("CLEARFLASK_DOMAIN", "feedback.example.com")

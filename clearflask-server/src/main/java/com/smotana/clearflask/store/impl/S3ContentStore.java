@@ -108,6 +108,26 @@ public class S3ContentStore extends ManagedService implements ContentStore {
         if (config.createBucket()) {
             s3.createBucket(config.bucketName());
         }
+        warnIfSignedUrlsAreNotRecognized();
+    }
+
+    /** Images are dropped from content unless the configured scheme and hostname match the links S3 generates. */
+    @VisibleForTesting
+    boolean warnIfSignedUrlsAreNotRecognized() {
+        String signedUrl;
+        try {
+            signedUrl = signUrl(generateContentUrl("project", "user", ContentType.JPEG, "check.jpeg"));
+        } catch (Exception ex) {
+            log.warn("Could not verify the S3 scheme and hostname settings", ex);
+            return false;
+        }
+        if (parseContentUrl(signedUrl).isPresent()) {
+            return false;
+        }
+        URI signedUri = URI.create(signedUrl);
+        log.error("Uploaded images will not be shown: S3 links start with {}://{} but the configured scheme and hostname are {}://{}",
+                signedUri.getScheme(), signedUri.getRawAuthority(), config.scheme(), config.hostname());
+        return true;
     }
 
     @Override
