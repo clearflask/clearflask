@@ -28,6 +28,7 @@ const styles = (theme: Theme) => createStyles({
 const useStyles = makeStyles(styles);
 
 export const CookieConsenter = () => {
+  const isConfLoaded = useSelector<ReduxState, boolean>(state => !!state.conf.conf);
   const cookieConsentBuiltIn = useSelector<ReduxState, Client.BuiltIn | undefined>(state => state.conf.conf?.cookieConsent?.builtIn, shallowEqual);
   const cookieConsentCookieYes = useSelector<ReduxState, Client.CookieYes | undefined>(state => state.conf.conf?.cookieConsent?.cookieYes, shallowEqual);
   if (cookieConsentBuiltIn) {
@@ -39,7 +40,8 @@ export const CookieConsenter = () => {
       <BannerCookieYes opts={cookieConsentCookieYes} />
     );
   } else {
-    trackingImplicitConsent();
+    // A private project has no config until logged in, whether consent is required is not known yet
+    if (isConfLoaded) trackingImplicitConsent();
     return null;
   }
 }
