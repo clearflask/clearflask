@@ -18,6 +18,7 @@ import v8 from 'v8';
 import {isSelfHostLike} from '../common/util/detectEnv';
 import {getI18n} from '../i18n-ssr';
 import acmeChallenge from './acmeChallenge';
+import { getClientKey } from './banlist';
 import {injectClientGlobals} from './clientGlobals';
 import connectConfig from './config';
 import httpx from './httpx';
@@ -28,6 +29,7 @@ import {connectTokenHeader, createApiProxy} from './apiProxy';
 import {getRequestBodyLimits} from './requestBody';
 import requestGuard from './requestGuard';
 import {asyncHandler, getHostname, getHstsPolicy, hostCacheControl, isUnframeable} from './requestUtil';
+import { createRobotsCheck } from './robots';
 
 // Reports go to ClearFlask, so self-hosted installations do not send any
 if (!isSelfHostLike()) {
@@ -66,6 +68,12 @@ function replaceAndSend(res, filePath) {
     });
   }
 }
+
+const checkRobots = createRobotsCheck(async slug => !!(await ServerConnect.get().dispatch().robotsConnect({
+  slug,
+}, undefined, {
+  [connectTokenHeader]: connectConfig.connectToken,
+})).index);
 
 function addHealthRoute(server: express.Express, serverApi: ReturnType<typeof createApiProxy>) {
   server.get('/api/health', function (req, res) {
@@ -127,21 +135,20 @@ function createApp(serverApi: ReturnType<typeof createApiProxy>) {
 
   serverApp.get('/robots.txt', asyncHandler(async (req, res) => {
     res.header('Cache-Control', hostCacheControl(req.headers, 'public, max-age=0'));
-    var doIndex = true;
     const hostname = getHostname(req.headers);
-    if (hostname !== connectConfig.parentDomain.toLowerCase()) {
-      try {
-        doIndex = !!(await ServerConnect.get().dispatch().robotsConnect({
-          slug: hostname,
-        }, undefined, {
-          [connectTokenHeader]: connectConfig.connectToken,
-        })).index;
-      } catch (er) {
-        console.log('Failed to check robots connect for slug', hostname, er);
-      }
+    const result = hostname === connectConfig.parentDomain.toLowerCase()
+      ? 'allow'
+      : await checkRobots(hostname, getClientKey(
+        req.socket.remoteAddress,
+        req.get('x-forwarded-for'),
+        process.env.CLEARFLASK_TRUSTED_PROXY_COUNT));
+    if (result === 'limited') {
+      res.header('Retry-After', '60');
+      res.sendStatus(429);
+      return;
     }
     res.sendFile(path.resolve(connectConfig.publicPath,
-      doIndex ? 'robots.txt' : 'robots-deny.txt'));
+      result === 'allow' ? 'robots.txt' : 'robots-deny.txt'));
   }));
 
   if (connectConfig.parentDomain !== 'clearflask.com') {

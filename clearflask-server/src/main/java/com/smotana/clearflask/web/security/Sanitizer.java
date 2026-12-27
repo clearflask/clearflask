@@ -32,10 +32,12 @@ import javax.mail.internet.InternetAddress;
 import javax.ws.rs.core.Response;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -86,6 +88,22 @@ public class Sanitizer {
     public static final long POST_TITLE_MAX_LENGTH = 100;
     public static final long CONTENT_MAX_LENGTH = 10_000;
     public static final long NAME_MAX_LENGTH = 30;
+    /** Names from single sign-on and integrations are cut rather than rejected, and may be longer than what can be typed in */
+    public static final int NAME_STORED_MAX_LENGTH = 100;
+    /** Responses saved before their length was limited to CONTENT_MAX_LENGTH are cut when displayed */
+    private static final int RESPONSE_STORED_MAX_LENGTH = 50_000;
+    /**
+     * Total length of signed image links within one content. A signature may be thousands of characters long, while the
+     * link it is made from is short.
+     */
+    private static final int SIGNED_URLS_MAX_LENGTH = 50_000;
+    /** Same, within all contents of one response */
+    private static final int SIGNED_URLS_RESPONSE_MAX_LENGTH = 1_000_000;
+    public static final int ID_MAX_LENGTH = 255;
+    private static final int POST_TAGS_MAX = 200;
+    private static final int POST_LINKS_MAX = 50;
+    private static final int SEARCH_FILTER_IDS_MAX = 500;
+    private static final int SEARCH_EXCLUDE_IDS_MAX = 5_000;
     public static final long NOTIFY_TITLE_MAX_LENGTH = 100;
     public static final long NOTIFY_BODY_MAX_LENGTH = 2_000;
     private static final long PIC_MAX_LENGTH = 50;
@@ -107,10 +125,13 @@ public class Sanitizer {
     private static final long SEARCH_TEXT_MAX_LENGTH = 200;
     /** Ends at characters and entities that delimit a URL within HTML, CSS, JS or Liquid */
     private static final Pattern EMBEDDED_URL_PATTERN = Pattern.compile("https?://(?:(?!&(?:quot|apos|#39|lt|gt);)[^\\s\"'`<>(){}|\\\\^])++");
+    private static final Pattern IMG_SRC_PATTERN = Pattern.compile("(\\ssrc\\s*+=\\s*+[\"'])([^\"'<>\\s]++)");
     private static final Pattern IS_NUMERIC_PATTERN = Pattern.compile("^[0-9]+$");
 
     private Predicate<String> subdomainPredicate;
     private PolicyFactory richHtmlPolicyFactory;
+    /** Only set by {@link #forList} */
+    private AtomicInteger listSignedUrlsLength;
 
     @Inject
     private void setup() {
@@ -139,6 +160,21 @@ public class Sanitizer {
 
                 .allowElements("div", "br", "a", "strong", "s", "em", "u", "ul", "ol", "li", "pre", "blockquote", "h2", "h3", "h4", "img")
                 .toFactory();
+    }
+
+    /**
+     * Use for a single response with many posts or comments, limits the total length of signed image links within.
+     */
+    public Sanitizer forList() {
+        Sanitizer sanitizer = new Sanitizer();
+        sanitizer.config = config;
+        sanitizer.configApp = configApp;
+        sanitizer.env = env;
+        sanitizer.contentStore = contentStore;
+        sanitizer.subdomainPredicate = subdomainPredicate;
+        sanitizer.richHtmlPolicyFactory = richHtmlPolicyFactory;
+        sanitizer.listSignedUrlsLength = new AtomicInteger();
+        return sanitizer;
     }
 
     public void email(String email) {
@@ -207,10 +243,95 @@ public class Sanitizer {
         }
     }
 
-    public void content(String content) {
-        if (content != null && content.length() > CONTENT_MAX_LENGTH) {
+    /**
+     * Images are sent back with the signature they were displayed with. It is not counted nor stored, as it is longer
+     * than the rest of the link, expires and is added again when displayed.
+     *
+     * @return Content to store
+     */
+    public String content(String content) {
+        String unsigned = removeImageSignatures(content);
+        if (unsigned != null && unsigned.length() > CONTENT_MAX_LENGTH) {
             throw new ApiException(BAD_REQUEST, "Content is too long, must be at most " + CONTENT_MAX_LENGTH + " characters");
         }
+        return unsigned;
+    }
+
+    private String removeImageSignatures(String html) {
+        if (html == null) {
+            return null;
+        }
+        return IMG_SRC_PATTERN.matcher(html).replaceAll(match -> {
+            String url = match.group(2);
+            int queryIndex = url.indexOf('?');
+            // Without the HTML sanitizer, links are not signed again when displayed
+            if (queryIndex == -1
+                    || contentStore.parseContentUrl(url.substring(0, queryIndex)).isEmpty()
+                    || !config.htmlSanitizerEnabled()) {
+                return Matcher.quoteReplacement(match.group());
+            }
+            return Matcher.quoteReplacement(match.group(1) + url.substring(0, queryIndex));
+        });
+    }
+
+    public void coverImg(String coverImg) {
+        if (coverImg != null && coverImg.length() > PIC_URL_MAX_LENGTH) {
+            throw new ApiException(BAD_REQUEST, "Cover image URL is too long, must be at most " + PIC_URL_MAX_LENGTH + " characters");
+        }
+    }
+
+    public static String limitStoredName(String name) {
+        return truncate(name, NAME_STORED_MAX_LENGTH);
+    }
+
+    public String limitStoredResponse(String response) {
+        if (response == null || response.length() <= RESPONSE_STORED_MAX_LENGTH) {
+            return response;
+        }
+        return truncate(removeImageSignatures(response), RESPONSE_STORED_MAX_LENGTH);
+    }
+
+    private static String truncate(String str, int maxLength) {
+        if (str == null || str.length() <= maxLength) {
+            return str;
+        }
+        return str.substring(0, Character.isHighSurrogate(str.charAt(maxLength - 1)) ? maxLength - 1 : maxLength);
+    }
+
+    public static boolean isIdValid(String id) {
+        return id == null || id.length() <= ID_MAX_LENGTH;
+    }
+
+    public void id(String id) {
+        if (!isIdValid(id)) {
+            throw new ApiException(BAD_REQUEST, "ID is too long, must be at most " + ID_MAX_LENGTH + " characters");
+        }
+    }
+
+    public void postTagIds(Collection<String> tagIds) {
+        ids(tagIds, POST_TAGS_MAX, "tags");
+    }
+
+    public void postLinkIds(Collection<String> postIds) {
+        ids(postIds, POST_LINKS_MAX, "linked posts");
+    }
+
+    public void searchFilterIds(Collection<String> ids) {
+        ids(ids, SEARCH_FILTER_IDS_MAX, "values to filter by");
+    }
+
+    public void searchExcludeIds(Collection<String> ids) {
+        ids(ids, SEARCH_EXCLUDE_IDS_MAX, "values to exclude");
+    }
+
+    private void ids(Collection<String> ids, int max, String name) {
+        if (ids == null) {
+            return;
+        }
+        if (ids.size() > max) {
+            throw new ApiException(BAD_REQUEST, "Too many " + name + ", must be at most " + max);
+        }
+        ids.forEach(this::id);
     }
 
     public void postTitle(String postTitle) {
@@ -436,9 +557,28 @@ public class Sanitizer {
      * - Attach S3 presigned URL query params.
      */
     private PolicyFactory contentSignUrlsPolicy(String projectId) {
+        Map<String, Optional<String>> signedUrls = Maps.newHashMap();
+        AtomicInteger signedUrlsLength = new AtomicInteger();
         return new HtmlPolicyBuilder()
                 .allowAttributes("src")
-                .matching((elementName, attributeName, value) -> contentStore.signUrl(projectId, value).orElse(null))
+                .matching((elementName, attributeName, value) -> {
+                    if (signedUrlsLength.get() >= SIGNED_URLS_MAX_LENGTH
+                            || (listSignedUrlsLength != null && listSignedUrlsLength.get() >= SIGNED_URLS_RESPONSE_MAX_LENGTH)) {
+                        // Does not load, but unlike a removed image it is not lost if the content is edited and saved
+                        return contentStore.parseContentUrl(value)
+                                .filter(contentUrl -> projectId.equals(contentUrl.getProjectId()))
+                                .map(contentUrl -> value)
+                                .orElse(null);
+                    }
+                    Optional<String> signedUrlOpt = signedUrls.computeIfAbsent(value, url -> contentStore.signUrl(projectId, url));
+                    signedUrlOpt.ifPresent(signedUrl -> {
+                        signedUrlsLength.addAndGet(signedUrl.length());
+                        if (listSignedUrlsLength != null) {
+                            listSignedUrlsLength.addAndGet(signedUrl.length());
+                        }
+                    });
+                    return signedUrlOpt.orElse(null);
+                })
                 .onElements("img")
 
                 .allowAttributes("width")

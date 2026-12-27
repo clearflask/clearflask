@@ -13,6 +13,7 @@ import com.smotana.clearflask.billing.Billing;
 import com.smotana.clearflask.core.push.NotificationService;
 import com.smotana.clearflask.store.CommentStore;
 import com.smotana.clearflask.store.CommentStore.CommentModel;
+import com.smotana.clearflask.store.DraftStore;
 import com.smotana.clearflask.store.IdeaStore;
 import com.smotana.clearflask.store.IdeaStore.IdeaModel;
 import com.smotana.clearflask.store.MockModelUtil;
@@ -31,6 +32,7 @@ import javax.ws.rs.core.Response;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -291,6 +293,138 @@ public class ContentIntegrityTest {
         resource.ideaUpdateAdmin(PROJECT_ID, IDEA_ID, IdeaUpdateAdmin.builder()
                 .suppressNotifications(true).tagIds(ImmutableList.of("deleted-tag", "tag1")).build());
         verify(ideaStore).updateIdea(anyString(), anyString(), any(), any());
+    }
+
+    @Test
+    public void adminPostFields_sizeIsLimited() throws Exception {
+        mocks.put(Sanitizer.class, new Sanitizer());
+        IdeaResource resource = init(new IdeaResource());
+        IdeaCreateAdmin valid = IdeaCreateAdmin.builder()
+                .authorUserId(USER_ID).title("title").categoryId("open").tagIds(ImmutableList.of()).build();
+        for (IdeaCreateAdmin create : ImmutableList.of(
+                valid.toBuilder().response("'".repeat(10_001)).build(),
+                valid.toBuilder().coverImg("c".repeat(4_097)).build(),
+                valid.toBuilder().statusId("s".repeat(256)).build(),
+                valid.toBuilder().tagIds(ids(201)).build(),
+                valid.toBuilder().linkedFromPostIds(Collections.nCopies(51, "post")).build())) {
+            assertStatus(Response.Status.BAD_REQUEST, () -> resource.ideaCreateAdmin(PROJECT_ID, create, null));
+            assertStatus(Response.Status.BAD_REQUEST, () -> resource.ideaDraftCreateAdmin(PROJECT_ID, create));
+            assertStatus(Response.Status.BAD_REQUEST, () -> resource.ideaDraftUpdateAdmin(PROJECT_ID, "draft", create));
+        }
+        for (IdeaUpdateAdmin update : ImmutableList.of(
+                IdeaUpdateAdmin.builder().response("'".repeat(10_001)).build(),
+                IdeaUpdateAdmin.builder().coverImg("c".repeat(4_097)).build(),
+                IdeaUpdateAdmin.builder().statusId("s".repeat(256)).build(),
+                IdeaUpdateAdmin.builder().tagIds(ids(201)).build())) {
+            assertStatus(Response.Status.BAD_REQUEST, () -> resource.ideaUpdateAdmin(PROJECT_ID, IDEA_ID, update));
+        }
+        assertStatus(Response.Status.BAD_REQUEST, () -> createIdea("open", Collections.nCopies(201, "tag1").toArray(String[]::new)));
+        verify(ideaStore, never()).createIdea(any());
+        verify(ideaStore, never()).updateIdea(anyString(), anyString(), any(), any());
+    }
+
+    @Test
+    public void contentIsStoredAsReturnedBySanitizer() throws Exception {
+        Sanitizer sanitizer = mockFor(Sanitizer.class);
+        when(sanitizer.content(any())).thenAnswer(i -> i.getArgument(0) == null ? null : i.getArgument(0) + "-stored");
+        when(sanitizer.signCoverImg(any(), any())).thenReturn(Optional.empty());
+        DraftStore draftStore = mockFor(DraftStore.class);
+        IdeaResource ideaResource = init(new IdeaResource());
+        CommentResource commentResource = init(new CommentResource());
+        IdeaCreateAdmin create = IdeaCreateAdmin.builder()
+                .authorUserId(USER_ID).title("title").categoryId("open").tagIds(ImmutableList.of())
+                .description("d").response("r").build();
+        IdeaCreateAdmin stored = create.toBuilder().description("d-stored").response("r-stored").build();
+
+        ideaResource.ideaCreateAdmin(PROJECT_ID, create, null);
+        verify(ideaStore).createIdea(argThat(idea -> "d-stored".equals(idea.getDescriptionAsUnsafeHtml()) && "r-stored".equals(idea.getResponseAsUnsafeHtml())));
+        ideaResource.ideaCreate(PROJECT_ID, IdeaCreate.builder()
+                .authorUserId(USER_ID).title("title").categoryId("open").tagIds(ImmutableList.of()).description("user").build());
+        verify(ideaStore).createIdea(argThat(idea -> "user-stored".equals(idea.getDescriptionAsUnsafeHtml())));
+
+        ideaResource.ideaUpdateAdmin(PROJECT_ID, IDEA_ID, IdeaUpdateAdmin.builder().suppressNotifications(true).response("r").build());
+        verify(ideaStore).updateIdea(eq(PROJECT_ID), eq(IDEA_ID), eq(IdeaUpdateAdmin.builder().suppressNotifications(true).response("r-stored").build()), any());
+        ideaResource.ideaUpdate(PROJECT_ID, IDEA_ID, IdeaUpdate.builder().description("d").build());
+        verify(ideaStore).updateIdea(PROJECT_ID, IDEA_ID, IdeaUpdate.builder().description("d-stored").build());
+
+        assertAllowed(() -> ideaResource.ideaDraftCreateAdmin(PROJECT_ID, create));
+        verify(draftStore).setDraft(PROJECT_ID, USER_ID, Optional.empty(), stored);
+        assertAllowed(() -> ideaResource.ideaDraftUpdateAdmin(PROJECT_ID, "draft", create));
+        verify(draftStore).setDraft(PROJECT_ID, USER_ID, Optional.of("draft"), stored);
+
+        assertAllowed(() -> commentResource.commentUpdate(PROJECT_ID, IDEA_ID, "comment", new CommentUpdate("c")));
+        verify(commentStore).updateComment(eq(PROJECT_ID), eq(IDEA_ID), eq("comment"), any(), eq(new CommentUpdate("c-stored")));
+        assertAllowed(() -> commentResource.commentCreateAdmin(PROJECT_ID, IDEA_ID, CommentCreateAdmin.builder().authorUserId(USER_ID).content("c").build()));
+        verify(commentStore).createCommentAndUpvote(argThat(comment -> "c-stored".equals(comment.getContentAsUnsafeHtml())));
+    }
+
+    @Test
+    public void draftWithoutTitleIsAllowed() throws Exception {
+        mocks.put(Sanitizer.class, new Sanitizer());
+        DraftStore draftStore = mockFor(DraftStore.class);
+        assertAllowed(() -> init(new IdeaResource()).ideaDraftUpdateAdmin(PROJECT_ID, "draft", IdeaCreateAdmin.builder()
+                .authorUserId(USER_ID).title("").categoryId("open").tagIds(ImmutableList.of()).build()));
+        verify(draftStore).setDraft(any(), any(), any(), any());
+    }
+
+    @Test
+    public void ideaCreateAdmin_linksEachPostOnce() throws Exception {
+        init(new IdeaResource()).ideaCreateAdmin(PROJECT_ID, IdeaCreateAdmin.builder()
+                .authorUserId(USER_ID).title("title").categoryId("open").tagIds(ImmutableList.of())
+                .linkedFromPostIds(ImmutableList.of("a", "b", "a", "", "a")).build(), null);
+        verify(ideaStore, times(2)).linkIdeas(anyString(), anyString(), anyString(), anyBoolean(), any());
+        verify(ideaStore).linkIdeas(eq(PROJECT_ID), eq("a"), eq("new-idea"), eq(false), any());
+        verify(ideaStore).linkIdeas(eq(PROJECT_ID), eq("b"), eq("new-idea"), eq(false), any());
+    }
+
+    @Test
+    public void unknownStatusIsRejected() throws Exception {
+        IdeaResource resource = init(new IdeaResource());
+        IdeaCreateAdmin create = IdeaCreateAdmin.builder()
+                .authorUserId(USER_ID).title("title").categoryId("open").tagIds(ImmutableList.of()).build();
+        assertStatus(Response.Status.BAD_REQUEST, () -> resource.ideaCreateAdmin(PROJECT_ID, create.toBuilder().statusId("unknown").build(), null));
+        verify(ideaStore, never()).createIdea(any());
+        givenStatus("known", false, false);
+        resource.ideaCreateAdmin(PROJECT_ID, create.toBuilder().statusId("known").build(), null);
+        verify(ideaStore).createIdea(any());
+
+        givenIdea("open", "deleted-status");
+        assertStatus(Response.Status.BAD_REQUEST, () -> resource.ideaUpdateAdmin(PROJECT_ID, IDEA_ID, IdeaUpdateAdmin.builder()
+                .suppressNotifications(true).statusId("unknown").build()));
+        verify(ideaStore, never()).updateIdea(anyString(), anyString(), any(), any());
+        for (String statusId : new String[]{"known", "deleted-status"}) {
+            resource.ideaUpdateAdmin(PROJECT_ID, IDEA_ID, IdeaUpdateAdmin.builder()
+                    .suppressNotifications(true).statusId(statusId).build());
+        }
+        verify(ideaStore, times(2)).updateIdea(anyString(), anyString(), any(), any());
+    }
+
+    @Test
+    public void searchLists_sizeIsLimited() throws Exception {
+        mocks.put(Sanitizer.class, new Sanitizer());
+        IdeaResource ideaResource = init(new IdeaResource());
+        List<String> many = Collections.nCopies(501, "");
+        for (IdeaSearch search : ImmutableList.of(
+                IdeaSearch.builder().filterCategoryIds(many).build(),
+                IdeaSearch.builder().filterStatusIds(many).build(),
+                IdeaSearch.builder().filterTagIds(many).build(),
+                IdeaSearch.builder().filterAuthorId("a".repeat(256)).build())) {
+            assertStatus(Response.Status.BAD_REQUEST, () -> ideaResource.ideaSearch(PROJECT_ID, search, null));
+        }
+        for (IdeaSearchAdmin search : ImmutableList.of(
+                IdeaSearchAdmin.builder().filterCategoryIds(many).build(),
+                IdeaSearchAdmin.builder().filterStatusIds(many).build(),
+                IdeaSearchAdmin.builder().filterTagIds(many).build())) {
+            assertStatus(Response.Status.BAD_REQUEST, () -> ideaResource.ideaSearchAdmin(PROJECT_ID, search, null));
+            assertStatus(Response.Status.BAD_REQUEST, () -> ideaResource.ideaDeleteBulkAdmin(PROJECT_ID, search));
+        }
+        assertStatus(Response.Status.BAD_REQUEST, () -> ideaResource.ideaHistogramAdmin(PROJECT_ID, IdeaHistogramSearchAdmin.builder().filterTagIds(many).build()));
+        assertStatus(Response.Status.BAD_REQUEST, () -> ideaResource.ideaDraftSearchAdmin(PROJECT_ID, IdeaDraftSearch.builder().filterCategoryIds(many).build(), null));
+        assertStatus(Response.Status.BAD_REQUEST, () -> ideaResource.ideaGetAll(PROJECT_ID, new IdeaGetAll(ids(101))));
+        verify(ideaStore, never()).getIdeas(any(), any());
+        CommentResource commentResource = init(new CommentResource());
+        assertStatus(Response.Status.BAD_REQUEST, () -> commentResource.ideaCommentSearch(PROJECT_ID, IDEA_ID, new IdeaCommentSearch(null, ids(5_001))));
+        verifyNoInteractions(commentStore);
     }
 
     private void createIdea(String categoryId, String... tagIds) {

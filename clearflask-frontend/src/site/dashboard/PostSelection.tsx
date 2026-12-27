@@ -28,6 +28,7 @@ interface Props {
   initialSelectAny?: boolean;
   initialPostIds?: string[];
   onChange?: (postIds: string[]) => void;
+  allowChange?: (postIds: string[]) => boolean;
   suppressInitialOnChange?: boolean;
   searchIfEmpty?: boolean;
   allowClear?: boolean;
@@ -149,6 +150,7 @@ class PostSelection extends Component<Props & ConnectProps & WithStyles<typeof s
         }}
         value={selectedPostLabels || []}
         onValueChange={(labels) => {
+          if (this.props.allowChange?.(labels.map(label => label.value)) === false) return;
           this.setState({
             selectedLabels: labels,
             input: undefined,

@@ -658,13 +658,13 @@ public class DynamoElasticCommentStore extends ManagedService implements Comment
                 parentCommentIdOpt.ifPresent(parentCommentId -> queryBuilder.must(QueryBuilders
                         .termQuery("parentCommentIds", parentCommentId)));
             }
-            excludeChildrenCommentIds.forEach(excludeChildrenCommentId -> {
-                if (mergedPostIds.contains(excludeChildrenCommentId)) {
-                    return; // comment id is actually a merged post id
-                }
+            // Some comment ids are actually merged post ids
+            Set<String> excludeCommentIds = Sets.difference(excludeChildrenCommentIds, mergedPostIds);
+            if (!excludeCommentIds.isEmpty()) {
+                // A single clause, the number of clauses in a query is limited
                 queryBuilder.mustNot(QueryBuilders
-                        .termQuery("commentId", excludeChildrenCommentId));
-            });
+                        .termsQuery("commentId", excludeCommentIds.toArray()));
+            }
             int searchInitialDepthLimit = config.searchInitialDepthLimit();
             if (isInitial && searchInitialDepthLimit >= 0) {
                 queryBuilder.must(QueryBuilders

@@ -54,6 +54,11 @@ public interface ProjectStore {
      */
     SearchEngine getSearchEngineForProject(String projectId);
 
+    /**
+     * Throws if a project with this config could not be loaded again.
+     */
+    void validateConfig(ConfigAdmin configAdmin);
+
     Project createProject(String accountId, String projectId, VersionedConfigAdmin versionedConfigAdmin);
 
     void updateConfig(String projectId, Optional<String> previousVersion, VersionedConfigAdmin versionedConfigAdmin, boolean isSuperAdmin);

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Matus Faro <matus@matus.io>
 // SPDX-License-Identifier: Apache-2.0
 import * as Admin from '../../api/admin';
-import { PostCreateForm } from './PostCreateForm';
+import { PostCreateForm, PostLinksMax } from './PostCreateForm';
 
 const submit = async (draft: Partial<Admin.IdeaDraftAdmin>) => {
   const ideaCreateAdmin = jest.fn().mockResolvedValue({ ideaId: 'post' });
@@ -40,4 +40,22 @@ test('public post keeps its announcement', async () => {
   const { ideaCreateAdmin } = await submit({ visibility: Admin.IdeaVisibility.Public, notifySubscribers });
   expect(ideaCreateAdmin.visibility).toBe(Admin.IdeaVisibility.Public);
   expect(ideaCreateAdmin.notifySubscribers).toEqual(notifySubscribers);
+});
+
+test('linked posts are limited, an existing draft over the limit can be reduced', () => {
+  const enqueueSnackbar = jest.fn();
+  const externalControlRef: any = {};
+  const ids = (count: number) => Array.from(Array(count), (_, i) => `post${i}`);
+  const form = new PostCreateForm({ externalControlRef, enqueueSnackbar, draft: { linkedFromPostIds: ids(PostLinksMax + 5) } } as any);
+  form.setState = jest.fn();
+
+  externalControlRef.current.update({ draftFieldLinkedFromPostIds: ids(PostLinksMax + 6) });
+  expect(form.setState).not.toHaveBeenCalled();
+  expect(enqueueSnackbar).toHaveBeenCalledTimes(1);
+
+  externalControlRef.current.update({ draftFieldLinkedFromPostIds: ids(PostLinksMax + 4) });
+  externalControlRef.current.update({ draftFieldLinkedFromPostIds: ids(PostLinksMax) });
+  externalControlRef.current.update({ draftFieldTitle: 'Title' });
+  expect(form.setState).toHaveBeenCalledTimes(3);
+  expect(enqueueSnackbar).toHaveBeenCalledTimes(1);
 });

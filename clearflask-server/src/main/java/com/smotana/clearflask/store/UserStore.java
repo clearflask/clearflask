@@ -387,6 +387,10 @@ public interface UserStore {
         }
 
         /** Posts and comments copy these, don't spread values stored before their length was limited */
+        public String getName() {
+            return Sanitizer.limitStoredName(name);
+        }
+
         public String getPic() {
             return Sanitizer.isPicValid(pic) ? pic : null;
         }
@@ -396,7 +400,7 @@ public interface UserStore {
         }
 
         public String getNameOrEmailOrId() {
-            return Optional.ofNullable(Strings.emptyToNull(name))
+            return Optional.ofNullable(Strings.emptyToNull(getName()))
                     .or(() -> Optional.ofNullable(Strings.emptyToNull(email)))
                     .orElse(userId);
         }

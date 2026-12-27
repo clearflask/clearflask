@@ -434,6 +434,7 @@ public class PostVisibilityTest {
         resource.securityContext = securityContext;
         resource.sanitizer = mock(Sanitizer.class);
         when(resource.sanitizer.signCoverImg(any(), any())).thenReturn(Optional.empty());
+        when(resource.sanitizer.forList()).thenReturn(resource.sanitizer);
         DynamoElasticCommentStore.Config configCommentStore = mock(DynamoElasticCommentStore.Config.class);
         when(configCommentStore.searchInitialFetchMax()).thenReturn(20);
         when(configCommentStore.searchSubsequentFetchMax()).thenReturn(50);

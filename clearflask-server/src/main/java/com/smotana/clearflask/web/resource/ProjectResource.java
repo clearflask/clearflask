@@ -376,6 +376,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         if (!projectId.equals(configAdmin.getProjectId())) {
             throw new ApiException(Response.Status.BAD_REQUEST, "Mismatching project ID");
         }
+        projectStore.validateConfig(configAdmin);
         String accountId = getExtendedPrincipal()
                 .flatMap(ExtendedPrincipal::getAuthenticatedAccountIdOpt)
                 .get();
@@ -662,6 +663,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
         String projectId = projectStore.genProjectId(configAdmin.getSlug());
         configAdmin = configAdmin.toBuilder().projectId(projectId).build();
 
+        projectStore.validateConfig(configAdmin);
         sanitizer.subdomain(configAdmin.getSlug(), isSuperAdmin);
         Optional.ofNullable(Strings.emptyToNull(configAdmin.getDomain())).ifPresent(domain -> sanitizer.domain(domain, isSuperAdmin));
         validateOutboundUrls(Optional.empty(), configAdmin);
