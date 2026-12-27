@@ -21,7 +21,8 @@ public interface TokenVerifyStore {
 
     /**
      * Reserves the next login or signup email for this recipient across server instances. Kept separate per purpose and
-     * project so that requests on one project cannot hold back emails of another.
+     * project so that requests on one project cannot hold back emails of another. Spellings of an address that differ in
+     * case share a reservation, so tokens sent this way have to be bound to the lower-case address.
      */
     boolean tryAcquireVerificationEmail(String purpose, String projectId, String recipient);
 

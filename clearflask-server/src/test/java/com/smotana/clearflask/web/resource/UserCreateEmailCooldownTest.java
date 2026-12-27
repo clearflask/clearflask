@@ -8,6 +8,7 @@ import com.smotana.clearflask.api.model.IdeaCreateAdmin;
 import com.smotana.clearflask.api.model.NotifySubscribers;
 import com.smotana.clearflask.api.model.UserCreate;
 import com.smotana.clearflask.api.model.UserCreateResponse;
+import com.smotana.clearflask.api.model.UserLogin;
 import com.smotana.clearflask.core.push.NotificationService;
 import com.smotana.clearflask.security.limiter.Limit;
 import com.smotana.clearflask.store.ProjectStore;
@@ -26,6 +27,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
@@ -81,6 +83,48 @@ public class UserCreateEmailCooldownTest {
         assertEquals(first, second);
         verify(notificationService, times(1)).onEmailLogin(any(), any(), any());
         verify(tokenVerifyStore, times(1)).createToken(any(), any(), any());
+    }
+
+    @Test
+    public void codeRequestedForOneSpellingWorksForAnother() {
+        when(tokenVerifyStore.tryAcquireVerificationEmail(any(), any(), any())).thenReturn(true, false);
+        resource.userCreate("project", UserCreate.builder().email("USER@example.test").build());
+        resource.userCreate("project", UserCreate.builder().email(EMAIL).build());
+        verify(tokenVerifyStore, times(1)).createToken(any(), any(), any());
+        verify(tokenVerifyStore).createToken("userCreateEmailVerify", "project", EMAIL);
+        verify(notificationService).onEmailVerify(any(), eq("USER@example.test"), any());
+
+        assertInvalidCode("User@Example.test");
+        verify(tokenVerifyStore).useToken("code", "userCreateEmailVerify", "project", EMAIL);
+        // Issued before codes were bound to the lower-case address
+        verify(tokenVerifyStore).useToken("code", "userCreateEmailVerify", "project", "User@Example.test");
+    }
+
+    @Test
+    public void loginCodeRequestedForOneSpellingWorksForAnother() {
+        UserStore.UserModel user = mock(UserStore.UserModel.class);
+        when(userStore.getUserByIdentifier(any(), any(), any())).thenReturn(Optional.of(user));
+        when(tokenVerifyStore.tryAcquireVerificationEmail(any(), any(), any())).thenReturn(true);
+        resource.userCreate("project", UserCreate.builder().email("USER@example.test").build());
+        verify(tokenVerifyStore).createToken("loginViaEmail", "project", EMAIL);
+
+        try {
+            resource.userLogin("project", UserLogin.builder().email("User@Example.test").token("code").build());
+            fail("Expected rejection");
+        } catch (ApiException ex) {
+            assertEquals(Response.Status.UNAUTHORIZED, ex.getStatus());
+        }
+        verify(tokenVerifyStore).useToken("code", "loginViaEmail", "project", EMAIL);
+        verify(tokenVerifyStore).useToken("code", "loginViaEmail", "project", "User@Example.test");
+    }
+
+    private void assertInvalidCode(String email) {
+        try {
+            resource.userCreate("project", UserCreate.builder().email(email).emailVerification("code").build());
+            fail("Expected rejection");
+        } catch (ApiException ex) {
+            assertEquals(Response.Status.BAD_REQUEST, ex.getStatus());
+        }
     }
 
     @Test

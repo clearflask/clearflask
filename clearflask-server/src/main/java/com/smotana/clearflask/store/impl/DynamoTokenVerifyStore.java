@@ -8,6 +8,7 @@ import com.amazonaws.services.dynamodbv2.document.utils.NameMap;
 import com.amazonaws.services.dynamodbv2.document.utils.ValueMap;
 import com.amazonaws.services.dynamodbv2.model.ConditionalCheckFailedException;
 import com.amazonaws.services.dynamodbv2.model.ReturnValue;
+import com.google.common.base.Ascii;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.hash.Hashing;
 import com.google.inject.AbstractModule;
@@ -120,7 +121,7 @@ public class DynamoTokenVerifyStore implements TokenVerifyStore {
     @Override
     public boolean tryAcquireVerificationEmail(String purpose, String projectId, String recipient) {
         // An email address cannot contain a newline, so this never matches a recovery key
-        return tryAcquireEmail(String.join("\n", purpose, projectId, recipient.toLowerCase(Locale.ROOT)), config.verificationEmailCooldown());
+        return tryAcquireEmail(String.join("\n", purpose, projectId, Ascii.toLowerCase(recipient)), config.verificationEmailCooldown());
     }
 
     private boolean tryAcquireEmail(String key, Duration duration) {
