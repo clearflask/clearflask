@@ -6,6 +6,7 @@ import reduxPromiseMiddleware from 'redux-promise-middleware';
 import thunk from 'redux-thunk';
 import * as ConfigEditor from '../common/config/configEditor';
 import { AllTourActions, reducerTour, ReduxStateTour, stateTourDefault } from '../common/tour';
+import WebNotification from '../common/notification/webNotification';
 import Cache from '../common/util/cache';
 import debounce from '../common/util/debounce';
 import { detectEnv, Environment } from '../common/util/detectEnv';
@@ -129,6 +130,7 @@ export default class ServerAdmin {
       if (!bind) throw new Error('Cannot find project by ID: ' + projectId);
       const versionedConfigAdmin: Admin.VersionedConfigAdmin = bind.config;
       const loggedInUser: Client.UserMeWithBalance = bind.user;
+      WebNotification.getInstance().setServerPublicKey(bind.browserPushPublicKey);
       const server = new Server(
         projectId,
         { suppressSetTitle: true });

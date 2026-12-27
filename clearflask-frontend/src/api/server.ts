@@ -443,6 +443,7 @@ export interface StateConf {
   conf?: Client.Config;
   onboardBefore?: Client.Onboarding;
   ver?: string;
+  browserPushPublicKey?: string;
   rejectionMessage?: string;
 }
 
@@ -452,9 +453,9 @@ function reducerConf(state: StateConf = stateConfDefault, action: AllActions): S
   switch (action.type) {
     case Client.configBindSlugActionStatus.Pending:
     case Client.configAndUserBindSlugActionStatus.Pending:
-      return {
       // Binding again must not take down the page, with whatever was typed in it
       if (state.conf) return state;
+      return {
         status: Status.PENDING,
         rejectionMessage: undefined,
       };
@@ -468,6 +469,7 @@ function reducerConf(state: StateConf = stateConfDefault, action: AllActions): S
         rejectionMessage: undefined,
         conf: versionedConfigAdmin.config,
         ver: versionedConfigAdmin.version,
+        browserPushPublicKey: state.browserPushPublicKey,
       };
     case Client.configBindSlugActionStatus.Fulfilled:
     case Client.configAndUserBindSlugActionStatus.Fulfilled:
@@ -477,13 +479,14 @@ function reducerConf(state: StateConf = stateConfDefault, action: AllActions): S
         conf: action.payload.config?.config,
         onboardBefore: action.payload.onboardBefore,
         ver: action.payload.config?.version,
+        browserPushPublicKey: action.payload.browserPushPublicKey,
       };
     case Client.configBindSlugActionStatus.Rejected:
     case Client.configAndUserBindSlugActionStatus.Rejected:
+      if (state.conf) return state;
       return {
         status: Status.REJECTED,
         rejectionMessage: action.payload.userFacingMessage,
-      if (state.conf) return state;
       };
     default:
       return state;
@@ -521,15 +524,12 @@ export interface StateIdeas {
       ideaIds?: string[],
       cursor?: string,
       filterStatusIds?: string[],
+      invertStatus?: boolean,
     }
   };
   maxFundAmountSeen: number;
-      invertStatus?: boolean,
 }
 
-const stateIdeasDefault = {
-  byId: {},
-  bySearch: {},
 type StateIdeasSearch = StateIdeas['bySearch'][string];
 
 /** Drops searches whose results may now include a post with the given status */
@@ -561,6 +561,9 @@ const removeFromSearches = (
 const isOutdatedPage = (requestCursor: string | undefined, currentCursor: string | undefined): boolean =>
   requestCursor !== undefined && requestCursor !== currentCursor;
 
+const stateIdeasDefault = {
+  byId: {},
+  bySearch: {},
   maxFundAmountSeen: 0,
 };
 
@@ -654,9 +657,6 @@ function reducerIdeas(state: StateIdeas = stateIdeasDefault, action: AllActions)
     case Admin.ideaUnMergeAdminActionStatus.Fulfilled:
     case Admin.ideaLinkAdminActionStatus.Fulfilled:
     case Admin.ideaUnLinkAdminActionStatus.Fulfilled:
-      return {
-        ...state,
-        byId: {
       var bySearchAfterConnect = state.bySearch;
       if (action.type === Client.ideaMergeActionStatus.Fulfilled || action.type === Admin.ideaMergeAdminActionStatus.Fulfilled) {
         // Searches do not include merged posts
@@ -664,9 +664,12 @@ function reducerIdeas(state: StateIdeas = stateIdeasDefault, action: AllActions)
       } else if (action.type === Admin.ideaUnMergeAdminActionStatus.Fulfilled) {
         bySearchAfterConnect = invalidateSearchesByStatus(state.bySearch, action.payload.idea.statusId);
       }
+      return {
+        ...state,
+        bySearch: bySearchAfterConnect,
+        byId: {
           ...state.byId,
           [action.payload.idea.ideaId]: {
-        bySearch: bySearchAfterConnect,
             idea: action.payload.idea,
             status: Status.FULFILLED,
           },
@@ -808,13 +811,13 @@ function reducerIdeas(state: StateIdeas = stateIdeasDefault, action: AllActions)
       var filterStatusIds = action.type === Admin.ideaSearchAdminActionStatus.Fulfilled
         ? action.meta.request.ideaSearchAdmin.filterStatusIds
         : action.meta.request.ideaSearch.filterStatusIds;
-      return {
-        ...state,
-        byId: {
       var invertStatus = action.type === Admin.ideaSearchAdminActionStatus.Fulfilled
         ? action.meta.request.ideaSearchAdmin.invertStatus
         : action.meta.request.ideaSearch.invertStatus;
       if (isOutdatedPage(action.meta.request.cursor, state.bySearch[searchKey]?.cursor)) return state;
+      return {
+        ...state,
+        byId: {
           ...state.byId,
           ...(action.payload.results as Client.Idea[]).reduce<any>(
             (ideasById, idea) => {
@@ -838,10 +841,10 @@ function reducerIdeas(state: StateIdeas = stateIdeasDefault, action: AllActions)
               ),
             cursor: action.payload.cursor,
             filterStatusIds,
+            invertStatus,
           },
         },
         maxFundAmountSeen: Math.max(
-            invertStatus,
           (action.payload.results as Client.Idea[]).reduce((max, idea) => Math.max(max, idea.funded || 0), 0) || 0,
           state.maxFundAmountSeen),
       };
@@ -933,10 +936,10 @@ function reducerIdeas(state: StateIdeas = stateIdeasDefault, action: AllActions)
           expressions[e] = (expressions[e] || 0) - 1;
           if (expressions[e] <= 0) delete expressions[e];
         });
+        idea.idea.expressions = expressions;
       }
       return {
         ...state,
-        idea.idea.expressions = expressions;
         byId: {
           ...state.byId,
           [action.meta.request.ideaId]: {
@@ -1101,10 +1104,10 @@ function reducerDrafts(state: StateDrafts = stateDraftsDefault, action: AllActio
       };
     case Admin.ideaDraftSearchAdminActionStatus.Fulfilled:
       searchKey = getSearchKey(action.meta.request.ideaDraftSearch);
+      if (isOutdatedPage(action.meta.request.cursor, state.bySearch[searchKey]?.cursor)) return state;
       return {
         ...state,
         byId: {
-      if (isOutdatedPage(action.meta.request.cursor, state.bySearch[searchKey]?.cursor)) return state;
           ...state.byId,
           ...action.payload.results.reduce<any>(
             (draftsById, draft) => {
@@ -1322,10 +1325,10 @@ function reducerComments(state: StateComments = stateCommentsDefault, action: Al
       };
     case Client.commentSearchActionStatus.Fulfilled:
       searchKey = getSearchKey(action.meta.request.commentSearch);
+      if (isOutdatedPage(action.meta.request.cursor, state.bySearch[searchKey]?.cursor)) return state;
       return {
         ...state,
         byId: {
-      if (isOutdatedPage(action.meta.request.cursor, state.bySearch[searchKey]?.cursor)) return state;
           ...state.byId,
           ...action.payload.results.reduce(
             (commentsById, comment) => {
@@ -1377,10 +1380,10 @@ function reducerComments(state: StateComments = stateCommentsDefault, action: Al
       };
     case Admin.commentSearchAdminActionStatus.Fulfilled:
       searchKey = getSearchKey(action.meta.request.commentSearchAdmin);
+      if (isOutdatedPage(action.meta.request.cursor, state.bySearchAdmin[searchKey]?.cursor)) return state;
       return {
         ...state,
         byId: {
-      if (isOutdatedPage(action.meta.request.cursor, state.bySearchAdmin[searchKey]?.cursor)) return state;
           ...state.byId,
           ...action.payload.results.reduce(
             (commentsById, comment) => {
@@ -1440,11 +1443,11 @@ export interface StateUsers {
     status?: Status;
     user?: Client.UserMe,
   };
+  /** User the content in this store was loaded for. Unlike loggedIn, it is kept if the session ends without signing out. */
+  viewerUserId?: string;
 }
 
 const stateUsersDefault = {
-  /** User the content in this store was loaded for. Unlike loggedIn, it is kept if the session ends without signing out. */
-  viewerUserId?: string;
   byId: {},
   bySearch: {},
   loggedIn: {},
@@ -1479,10 +1482,10 @@ function reducerUsers(state: StateUsers = stateUsersDefault, action: AllActions)
       };
     case Admin.userSearchAdminActionStatus.Fulfilled:
       searchKey = getSearchKey(action.meta.request.userSearchAdmin);
+      if (isOutdatedPage(action.meta.request.cursor, state.bySearch[searchKey]?.cursor)) return state;
       return {
         ...state,
         byId: {
-      if (isOutdatedPage(action.meta.request.cursor, state.bySearch[searchKey]?.cursor)) return state;
           ...state.byId,
           ...action.payload.results.reduce(
             (usersById, user) => {
@@ -1531,15 +1534,12 @@ function reducerUsers(state: StateUsers = stateUsersDefault, action: AllActions)
         byId: {
           ...state.byId,
           [action.meta.request.userId]: {
+            ...state.byId[action.meta.request.userId],
             status: Status.PENDING,
           },
         },
-            ...state.byId[action.meta.request.userId],
       };
     case Admin.userUpdateAdminActionStatus.Rejected:
-    case Client.userGetActionStatus.Rejected:
-    case Admin.userGetAdminActionStatus.Rejected:
-      return {
       return {
         ...state,
         byId: {
@@ -1550,6 +1550,9 @@ function reducerUsers(state: StateUsers = stateUsersDefault, action: AllActions)
           },
         },
       };
+    case Client.userGetActionStatus.Rejected:
+    case Admin.userGetAdminActionStatus.Rejected:
+      return {
         ...state,
         byId: {
           ...state.byId,
@@ -1580,9 +1583,6 @@ function reducerUsers(state: StateUsers = stateUsersDefault, action: AllActions)
           },
         } : {}),
       };
-    case Client.userBindActionStatus.Pending:
-    case Client.userBindSlugActionStatus.Pending:
-    case Client.configAndUserBindSlugActionStatus.Pending:
     case Admin.userCreateAdminActionStatus.Fulfilled:
       return {
         ...state,
@@ -1595,13 +1595,16 @@ function reducerUsers(state: StateUsers = stateUsersDefault, action: AllActions)
         },
         bySearch: {},
       };
+    case Client.userBindActionStatus.Pending:
+    case Client.userBindSlugActionStatus.Pending:
+    case Client.configAndUserBindSlugActionStatus.Pending:
       return {
         ...state,
         loggedIn: {
+          ...state.loggedIn,
           status: Status.PENDING,
         },
       };
-          ...state.loggedIn,
     case Client.userBindActionStatus.Rejected:
     case Client.userBindSlugActionStatus.Rejected:
     case Client.configAndUserBindSlugActionStatus.Rejected:
@@ -1635,10 +1638,10 @@ function reducerUsers(state: StateUsers = stateUsersDefault, action: AllActions)
           user: action.payload.user,
           status: Status.FULFILLED,
         },
+        viewerUserId: action.payload.user.userId,
       };
     case Client.userCreateActionStatus.Fulfilled:
     case Client.userLoginActionStatus.Fulfilled:
-        viewerUserId: action.payload.user.userId,
     case Client.userUpdateActionStatus.Fulfilled:
     case Client.categorySubscribeActionStatus.Fulfilled:
       const user = action.type === Client.userCreateActionStatus.Fulfilled
@@ -1657,10 +1660,10 @@ function reducerUsers(state: StateUsers = stateUsersDefault, action: AllActions)
           user,
           status: Status.FULFILLED,
         },
+        viewerUserId: user.userId,
       };
     case Admin.userDeleteAdminActionStatus.Fulfilled:
       const { [action.meta.request.userId]: removedUser, ...byIdWithoutDeleted } = state.byId;
-        viewerUserId: user.userId,
       return {
         ...state,
         byId: byIdWithoutDeleted,
@@ -1673,16 +1676,13 @@ function reducerUsers(state: StateUsers = stateUsersDefault, action: AllActions)
         ...state,
         byId: byIdWithoutLoggedOut,
         loggedIn: {},
+        viewerUserId: undefined,
       };
     default:
       return state;
-        viewerUserId: undefined,
   }
 }
 
-export interface StateVotes {
-  statusByIdeaId: { [ideaId: string]: Status };
-  votesByIdeaId: { [ideaId: string]: Client.VoteOption };
 /** Votes are shown before the server accepts them, which needs to be undone if it does not */
 const getPreviousVoteMeta = (state: ReduxState, meta?: any): { previousVote?: Partial<Client.IdeaVote> } => {
   switch (meta?.action) {
@@ -1703,6 +1703,9 @@ const getPreviousVoteMeta = (state: ReduxState, meta?: any): { previousVote?: Pa
 };
 const getPreviousVote = (action: { meta: any }): Partial<Client.IdeaVote> => action.meta.previousVote || {};
 
+export interface StateVotes {
+  statusByIdeaId: { [ideaId: string]: Status };
+  votesByIdeaId: { [ideaId: string]: Client.VoteOption };
   votersSearchByIdeaId: {
     [ideaId: string]: {
       status?: Status;
@@ -1926,10 +1929,10 @@ function reducerVotes(state: StateVotes = stateVotesDefault, action: AllActions)
         },
       };
     case Admin.ideaVotersGetAdminActionStatus.Fulfilled:
+      if (isOutdatedPage(action.meta.request.cursor, state.votersSearchByIdeaId[action.meta.request.ideaId]?.cursor)) return state;
       return {
         ...state,
         votersSearchByIdeaId: {
-      if (isOutdatedPage(action.meta.request.cursor, state.votersSearchByIdeaId[action.meta.request.ideaId]?.cursor)) return state;
           ...state.votersSearchByIdeaId,
           [action.meta.request.ideaId]: {
             ...state.votersSearchByIdeaId[action.meta.request.ideaId],
@@ -2135,10 +2138,10 @@ function reducerCredits(state: StateCredits = stateCreditsDefault, action: AllAc
         },
       };
     case Client.transactionSearchActionStatus.Fulfilled:
+      if (isOutdatedPage(action.meta.request.cursor, state.transactionSearch.cursor)) return state;
       return {
         ...state,
         transactionSearch: {
-      if (isOutdatedPage(action.meta.request.cursor, state.transactionSearch.cursor)) return state;
           status: Status.FULFILLED,
           searchKey: getSearchKey(action.meta.request.transactionSearch),
           transactions: (action.meta.request.cursor !== undefined && action.meta.request.cursor === state.transactionSearch.cursor)
@@ -2247,10 +2250,10 @@ function reducerNotifications(state: StateNotifications = stateNotificationsDefa
         },
       };
     case Client.notificationSearchActionStatus.Fulfilled:
+      if (isOutdatedPage(action.meta.request.cursor, state.notificationSearch.cursor)) return state;
       return {
         ...state,
         notificationSearch: {
-      if (isOutdatedPage(action.meta.request.cursor, state.notificationSearch.cursor)) return state;
           status: Status.FULFILLED,
           notifications: (action.meta.request.cursor !== undefined && action.meta.request.cursor === state.notificationSearch.cursor)
             ? [ // Append results

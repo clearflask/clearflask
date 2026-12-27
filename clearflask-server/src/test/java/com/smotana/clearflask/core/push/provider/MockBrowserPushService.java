@@ -8,6 +8,7 @@ import com.google.inject.Module;
 import com.google.inject.Singleton;
 import lombok.extern.slf4j.Slf4j;
 
+import java.util.Optional;
 import java.util.concurrent.BlockingQueue;
 import java.util.function.Consumer;
 
@@ -25,6 +26,11 @@ public class MockBrowserPushService implements BrowserPushService {
         log.info("Send {}", browserPush);
         this.onSend.accept(browserPush);
         this.sent.add(browserPush);
+    }
+
+    @Override
+    public Optional<String> getPublicKey() {
+        return Optional.empty();
     }
 
     public static Module module() {

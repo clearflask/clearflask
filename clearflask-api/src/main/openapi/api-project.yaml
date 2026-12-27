@@ -1509,6 +1509,9 @@ components:
                   $ref: 'api-project.yaml#/components/schemas/VersionedConfig'
                 onboardBefore: # For private projects, you have to first onboard before receiving config
                   $ref: 'api-project.yaml#/components/schemas/onboarding'
+                browserPushPublicKey:
+                  description: Key browsers have to subscribe with to receive notifications from this server
+                  type: string
                 user:
                   $ref: 'api-user.yaml#/components/schemas/UserMeWithBalance'
       '404':
@@ -1539,6 +1542,9 @@ components:
                   $ref: 'api-project.yaml#/components/schemas/VersionedConfig'
                 onboardBefore:
                   $ref: 'api-project.yaml#/components/schemas/onboarding'
+                browserPushPublicKey:
+                  description: Key browsers have to subscribe with to receive notifications from this server
+                  type: string
       '404':
         $ref: 'api-client.yaml#/components/responses/NotFound'
 /slug/{slug}/bind/user:
@@ -1597,6 +1603,9 @@ components:
                         $ref: 'api-user.yaml#/components/schemas/UserMeWithBalance'
                       isExternal:
                         type: boolean
+                      browserPushPublicKey:
+                        description: Key browsers have to subscribe with to receive notifications from this server
+                        type: string
 /project/admin:
   post:
     operationId: projectCreateAdmin

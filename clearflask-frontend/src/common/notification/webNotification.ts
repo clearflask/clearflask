@@ -20,7 +20,7 @@ export interface WebNotificationError {
   userFacingMsg?: string;
 }
 
-// Also set in config-aws.cfg
+// Used if the server does not provide its key. Also set in config-aws.cfg
 const KEY_PUBLIC = 'BP7Bm7jiQKOFKJTO2LEDVidsA_OtlHfsIeFZLZjc015R8iARXNX5QL5yWd3XGxmRkhII5kQrv97IjMQHpVJDO2U=';
 const KEY_DEV_PUBLIC = 'BP9VGiKBRz1O5xzZDh_QBS8t9HJHITCmh4qr4M07gSiA03IFoFiusd4DMmILjWoUOwEnlStidlofxldYb1-qLJ0';
 export const KEY_DEV_PRIVATE = '6xIMnmOfFz4xxsSw1h0ZhPCYuCfed56oNA7AEOSfHWE';
@@ -33,6 +33,7 @@ export default class WebNotification {
   status: Status = Status.Unsupported;
   swRegistration?: ServiceWorkerRegistration;
   token?: string;
+  serverPublicKey?: string;
 
   constructor(isMock: boolean = false, status: Status = Status.Unsupported, mockAskPermission?: () => Promise<WebNotificationSubscription | WebNotificationError>) {
     this.isMock = isMock;
@@ -48,6 +49,11 @@ export default class WebNotification {
   }
   static getMockInstance(status: Status = Status.Unsupported, mockAskPermission?: () => Promise<WebNotificationSubscription | WebNotificationError>): WebNotification {
     return new this(true, status, mockAskPermission);
+  }
+
+  /** Browsers have to subscribe with the key of the server that will send to them */
+  setServerPublicKey(publicKey?: string) {
+    this.serverPublicKey = publicKey;
   }
 
   getStatus(): Status {
@@ -117,6 +123,11 @@ export default class WebNotification {
 
     var pushSubscription: PushSubscription;
     try {
+      // Browsers refuse to replace a subscription made with another key
+      const existingSubscription = await this.swRegistration.pushManager.getSubscription();
+      if (existingSubscription && this._isOtherKey(existingSubscription)) {
+        await existingSubscription.unsubscribe();
+      }
       pushSubscription = await this.swRegistration.pushManager.subscribe({
         userVisibleOnly: true,
         applicationServerKey: this._urlB64ToUint8Array(this._getPublicKey()),
@@ -135,6 +146,19 @@ export default class WebNotification {
       type: 'success',
       token: JSON.stringify(pushSubscription),
     };
+  }
+
+  /** Returns the new token if the existing subscription could not be used by the server and was replaced */
+  async renewIfKeyChanged(): Promise<string | undefined> {
+    try {
+      const subscription = await this._getSubscription();
+      if (this.status !== Status.Granted || !subscription || !this._isOtherKey(subscription)) return undefined;
+      const result = await this.askPermission();
+      return result.type === 'success' ? result.token : undefined;
+    } catch (err) {
+      console.log('Failed to renew notification subscription', err);
+      return undefined;
+    }
   }
 
   async isSubscribed(): Promise<boolean> {
@@ -179,7 +203,16 @@ export default class WebNotification {
     }
   }
 
+  _isOtherKey(subscription: PushSubscription): boolean {
+    const subscribedKey = subscription.options?.applicationServerKey;
+    if (!subscribedKey) return false;
+    const subscribedBytes = new Uint8Array(subscribedKey);
+    const bytes = this._urlB64ToUint8Array(this._getPublicKey());
+    return subscribedBytes.length !== bytes.length || subscribedBytes.some((b, i) => b !== bytes[i]);
+  }
+
   _getPublicKey() {
+    if (this.serverPublicKey) return this.serverPublicKey;
     switch (detectEnv()) {
       case Environment.DEVELOPMENT_FRONTEND:
       case Environment.DEVELOPMENT_LOCAL:

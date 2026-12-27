@@ -8,9 +8,14 @@ import lombok.NonNull;
 import lombok.ToString;
 import lombok.Value;
 
+import java.util.Optional;
+
 public interface BrowserPushService {
 
     void send(BrowserPush browserPush);
+
+    /** Subscriptions made with any other key are refused by push services */
+    Optional<String> getPublicKey();
 
     @Value
     @Builder(toBuilder = true)

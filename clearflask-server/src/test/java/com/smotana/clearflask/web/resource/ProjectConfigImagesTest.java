@@ -12,6 +12,7 @@ import com.smotana.clearflask.api.model.TemplatePageFooters;
 import com.smotana.clearflask.api.model.TemplatePages;
 import com.smotana.clearflask.api.model.VersionedConfig;
 import com.smotana.clearflask.api.model.VersionedConfigAdmin;
+import com.smotana.clearflask.core.push.provider.BrowserPushService;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.util.GsonProvider;
 import com.smotana.clearflask.util.ModelUtil;
@@ -74,9 +75,13 @@ public class ProjectConfigImagesTest {
         ProjectResource resource = new ProjectResource();
         set(resource, ProjectResource.class, "projectStore", projectStore);
         set(resource, AbstractResource.class, "sanitizer", sanitizer);
+        BrowserPushService browserPushService = mock(BrowserPushService.class);
+        when(browserPushService.getPublicKey()).thenReturn(Optional.of("push-key"));
+        set(resource, ProjectResource.class, "browserPushService", browserPushService);
 
         assertEquals(new VersionedConfigAdmin(expected, "version"), resource.configGetAdmin(PROJECT_ID));
         assertEquals(toConfig(gson, expected), resource.configBindSlug("slug").getConfig().getConfig());
+        assertEquals("push-key", resource.configBindSlug("slug").getBrowserPushPublicKey());
     }
 
     private static Config toConfig(Gson gson, ConfigAdmin configAdmin) {

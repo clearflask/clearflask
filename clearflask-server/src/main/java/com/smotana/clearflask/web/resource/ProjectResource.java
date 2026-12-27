@@ -36,6 +36,7 @@ import com.smotana.clearflask.billing.RequiresUpgradeException;
 import com.smotana.clearflask.billing.SelfHostPlanStore;
 import com.smotana.clearflask.core.ServiceInjector.Environment;
 import com.smotana.clearflask.core.push.NotificationService;
+import com.smotana.clearflask.core.push.provider.BrowserPushService;
 import com.smotana.clearflask.security.limiter.Limit;
 import com.smotana.clearflask.store.*;
 import com.smotana.clearflask.store.AccountStore.Account;
@@ -217,6 +218,8 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
     @Inject
     private NotificationService notificationService;
     @Inject
+    private BrowserPushService browserPushService;
+    @Inject
     private DateUtil dateUtil;
     @Inject
     private ElasticUtil elasticUtil;
@@ -249,13 +252,15 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
             return new ConfigBindSlugResult(
                     project.getProjectId(),
                     null,
-                    project.getVersionedConfig().getConfig().getUsers().getOnboarding());
+                    project.getVersionedConfig().getConfig().getUsers().getOnboarding(),
+                    browserPushService.getPublicKey().orElse(null));
         }
 
         return new ConfigBindSlugResult(
                 project.getProjectId(),
                 signImages(project.getVersionedConfig()),
-                null);
+                null,
+                browserPushService.getPublicKey().orElse(null));
     }
 
     @PermitAll
@@ -307,6 +312,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                     project.getProjectId(),
                     null,
                     project.getVersionedConfig().getConfig().getUsers().getOnboarding(),
+                    browserPushService.getPublicKey().orElse(null),
                     null);
         }
 
@@ -314,6 +320,7 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                 project.getProjectId(),
                 signImages(project.getVersionedConfig()),
                 null,
+                browserPushService.getPublicKey().orElse(null),
                 loggedInUserOpt.map(loggedInUser -> loggedInUser.toUserMeWithBalance(project.getIntercomEmailToIdentityFun(), sanitizer))
                         .orElse(null));
     }
@@ -365,7 +372,8 @@ public class ProjectResource extends AbstractResource implements ProjectApi, Pro
                                     return user;
                                 })
                                 .toUserMeWithBalance(project.getIntercomEmailToIdentityFun(), sanitizer),
-                        account.getExternalProjectIds().contains(project.getProjectId()))));
+                        account.getExternalProjectIds().contains(project.getProjectId()),
+                        browserPushService.getPublicKey().orElse(null))));
 
         return new ConfigAndBindAllResult(byProjectId);
     }
