@@ -1,0 +1,117 @@
+// SPDX-FileCopyrightText: 2026 Matus Faro
+// SPDX-License-Identifier: Apache-2.0
+package com.smotana.clearflask.store.gitlab;
+
+import com.google.common.util.concurrent.ListeningExecutorService;
+import com.smotana.clearflask.api.model.IdeaVisibility;
+import com.smotana.clearflask.store.CommentStore;
+import com.smotana.clearflask.store.IdeaStore;
+import com.smotana.clearflask.store.IdeaStore.IdeaModel;
+import com.smotana.clearflask.store.MockModelUtil;
+import com.smotana.clearflask.store.ProjectStore.Project;
+import com.smotana.clearflask.store.UserStore;
+import com.smotana.clearflask.util.MarkdownAndQuillUtil;
+import org.gitlab4j.api.utils.JacksonJson;
+import org.gitlab4j.api.webhook.NoteEvent;
+import org.junit.Before;
+import org.junit.Test;
+import org.mockito.ArgumentCaptor;
+
+import java.lang.reflect.Field;
+import java.util.Optional;
+import java.util.concurrent.Callable;
+import java.util.function.Supplier;
+
+import static org.junit.Assert.assertEquals;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.*;
+
+public class GitLabStoreImplTest {
+
+    private static final String POST_ID = "gitlab-7-70-1";
+    private static final String COMMENT_ID = "gitlab-5";
+
+    private final GitLabStoreImpl store = new GitLabStoreImpl();
+    private final IdeaStore ideaStore = mock(IdeaStore.class);
+    private final CommentStore commentStore = mock(CommentStore.class);
+    private final UserStore userStore = mock(UserStore.class);
+    private final ListeningExecutorService executor = mock(ListeningExecutorService.class);
+    private final Project project = mock(Project.class);
+
+    @Before
+    public void setup() throws Exception {
+        GitLabStoreImpl.Config config = mock(GitLabStoreImpl.Config.class);
+        when(config.enabled()).thenReturn(true);
+        MarkdownAndQuillUtil markdown = mock(MarkdownAndQuillUtil.class);
+        when(markdown.markdownToQuill(any(), any(), any(), any())).thenReturn("content");
+        inject("config", config);
+        inject("ideaStore", ideaStore);
+        inject("commentStore", commentStore);
+        inject("userStore", userStore);
+        inject("markdownAndQuillUtil", markdown);
+        inject("executor", executor);
+        com.smotana.clearflask.api.model.GitLab integration = mock(com.smotana.clearflask.api.model.GitLab.class);
+        when(integration.getProjectId()).thenReturn(1L);
+        when(integration.getCommentSync()).thenReturn(true);
+        when(integration.getResponseSync()).thenReturn(true);
+        when(project.getProjectId()).thenReturn("project");
+        when(project.getGitLabIntegration()).thenReturn(Optional.of(integration));
+        when(ideaStore.genDeterministicIdeaIdForGitlabIssue(anyLong(), anyLong(), anyLong())).thenReturn(POST_ID);
+        when(ideaStore.extractGitLabIssueFromIdeaId(POST_ID)).thenReturn(Optional.of(new IdeaStore.GitLabIssueMetadata(7, 70, 1)));
+        when(ideaStore.getIdea("project", POST_ID)).thenReturn(Optional.of(MockModelUtil.getRandomIdea()));
+        when(commentStore.genDeterministicCommentIdForGitlabNote(5L)).thenReturn(COMMENT_ID);
+        when(commentStore.createCommentAndUpvoteIfNotExists(any())).thenReturn(Optional.empty());
+        when(commentStore.updateCommentIfNotDeleted(any(), any(), any(), any(), any())).thenReturn(Optional.empty());
+        when(userStore.importCreateOrGet(any(), any(), any(), any(), eq(false))).thenReturn(MockModelUtil.getRandomUser());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void onlyRealEmailsAreUsed() throws Exception {
+        when(commentStore.getComment("project", POST_ID, COMMENT_ID)).thenReturn(Optional.empty());
+        for (String email : new String[]{"[REDACTED]", "", "author@example.com"}) {
+            note(email);
+        }
+        ArgumentCaptor<Supplier<Optional<String>>> emails = ArgumentCaptor.forClass(Supplier.class);
+        verify(userStore, times(3)).importCreateOrGet(eq("project"), eq("gl-9"), emails.capture(), any(), eq(false));
+        assertEquals(Optional.empty(), emails.getAllValues().get(0).get());
+        assertEquals(Optional.empty(), emails.getAllValues().get(1).get());
+        assertEquals(Optional.of("author@example.com"), emails.getAllValues().get(2).get());
+    }
+
+    @Test
+    public void knownNoteOnlyUpdatesContent() throws Exception {
+        when(commentStore.getComment("project", POST_ID, COMMENT_ID)).thenReturn(Optional.of(MockModelUtil.getRandomComment()));
+        note("");
+        verify(commentStore).updateCommentIfNotDeleted(eq("project"), eq(POST_ID), eq(COMMENT_ID), any(), any());
+        verify(commentStore, never()).createCommentAndUpvoteIfNotExists(any());
+        verifyNoInteractions(userStore);
+    }
+
+    @Test
+    public void privatePostIsNotSyncedOutward() throws Exception {
+        IdeaModel post = MockModelUtil.getRandomIdea().toBuilder().ideaId(POST_ID).visibility(IdeaVisibility.PRIVATE).build();
+        assertEquals(Optional.empty(), store.cfCommentCreatedAsync(project, post, MockModelUtil.getRandomComment(), MockModelUtil.getRandomUser()).get());
+        assertEquals(Optional.empty(), store.cfStatusAndOrResponseChangedAsync(project, post, false, true).get());
+        verifyNoInteractions(executor);
+
+        post = post.toBuilder().visibility(null).build();
+        store.cfCommentCreatedAsync(project, post, MockModelUtil.getRandomComment(), MockModelUtil.getRandomUser());
+        store.cfStatusAndOrResponseChangedAsync(project, post, false, true);
+        verify(executor, times(2)).submit(any(Callable.class));
+    }
+
+    private void note(String email) throws Exception {
+        store.glNoteEvent(project, new JacksonJson().unmarshal(NoteEvent.class, "{\"object_kind\":\"note\",\"project\":{\"id\":1},\"issue\":{\"iid\":7,\"id\":70},"
+                + "\"user\":{\"id\":9,\"name\":\"author\",\"email\":\"" + email + "\"},"
+                + "\"object_attributes\":{\"id\":5,\"note\":\"text\"}}"));
+    }
+
+    private void inject(String name, Object value) throws Exception {
+        Field field = GitLabStoreImpl.class.getDeclaredField(name);
+        field.setAccessible(true);
+        field.set(store, value);
+    }
+}

@@ -702,7 +702,7 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
 
             if (commentMappingOpt.isPresent()) {
                 try {
-                    commentStore.updateComment(project.getProjectId(),
+                    commentStore.updateCommentIfNotDeleted(project.getProjectId(),
                             commentMappingOpt.get().getPostId(),
                             commentMappingOpt.get().getCommentId(),
                             Instant.now(),
@@ -1295,7 +1295,8 @@ public class SlackStoreImpl extends ManagedService implements SlackStore {
                 null, // voteBloom
                 null, // commentVoteBloom
                 null, // isTracked
-                ImmutableSet.of() // subscribedCategoryIds
+                ImmutableSet.of(), // subscribedCategoryIds
+                true // importedOnly
         )).getUser();
     }
 
