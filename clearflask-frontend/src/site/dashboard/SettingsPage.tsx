@@ -114,6 +114,7 @@ export class SettingsPage extends Component<Props & ConnectProps & WithStyles<ty
                 <Grid item xs={12} sm={8}><UpdatableField
                   isPassword
                   value=""
+                  helperText="Changing your password does not reset your API token"
                   onSave={newPassword => ServerAdmin.get().dispatchAdmin().then(d => d.accountUpdateAdmin({
                     accountUpdateAdmin: { password: saltHashPassword(newPassword) },
                   }))}

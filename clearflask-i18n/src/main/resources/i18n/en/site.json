@@ -236,5 +236,6 @@
   "request-new-link": "Request new link",
   "reset-your-password": "Reset your password",
   "new-password": "New password",
-  "reset-password": "Reset password"
+  "reset-password": "Reset password",
+  "password-reset-api-token-notice": "This signs you out everywhere else. Your API token keeps working if your email address is verified; otherwise it may be removed. You can reset it or create a new one on the API page."
 }

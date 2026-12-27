@@ -58,6 +58,9 @@ public interface UserStore {
 
     UserAndIndexingFuture updateUser(String projectId, String userId, UserUpdate updates);
 
+    /** Remembers that the user behind this guid was a moderator, see {@link UserModel#getFormerModGuid()}. */
+    UserModel setFormerModGuid(String projectId, String userId, String guid);
+
     UserModel userVoteUpdateBloom(String projectId, String userId, String ideaId);
 
     /** Replaces the stored password hash without any other side effect; for upgrading the hash scheme after a successful login. */
@@ -271,6 +274,44 @@ public interface UserStore {
 
         @NonNull
         ImmutableSet<String> subscribedCategoryIds;
+
+        /**
+         * The ssoGuid at the time an account lost access to the project and with it the moderator role. The role may
+         * only be given back while this still matches ssoGuid, otherwise another identity has since been linked.
+         */
+        String formerModGuid;
+
+        public UserModel(
+                String projectId,
+                String userId,
+                String ssoGuid,
+                Boolean isMod,
+                String name,
+                String email,
+                Boolean emailVerified,
+                Instant emailLastUpdated,
+                String password,
+                Instant authTokenValidityStart,
+                boolean emailNotify,
+                long balance,
+                String iosPushToken,
+                String androidPushToken,
+                String browserPushToken,
+                Instant created,
+                String pic,
+                String picUrl,
+                byte[] expressBloom,
+                byte[] fundBloom,
+                byte[] voteBloom,
+                byte[] commentVoteBloom,
+                Boolean isTracked,
+                ImmutableSet<String> subscribedCategoryIds) {
+            this(projectId, userId, ssoGuid, isMod, name, email,
+                    emailVerified, emailLastUpdated, password, authTokenValidityStart, emailNotify, balance,
+                    iosPushToken, androidPushToken, browserPushToken, created, pic, picUrl,
+                    expressBloom, fundBloom, voteBloom, commentVoteBloom, isTracked, subscribedCategoryIds,
+                    null);
+        }
 
         public String getNameOrEmailOrId() {
             return Optional.ofNullable(Strings.emptyToNull(name))

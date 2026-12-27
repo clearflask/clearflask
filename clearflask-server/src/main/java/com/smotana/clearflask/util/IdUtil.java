@@ -6,6 +6,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang.RandomStringUtils;
 import org.apache.commons.lang.StringUtils;
 
+import java.security.SecureRandom;
 import java.util.UUID;
 
 /**
@@ -15,6 +16,9 @@ import java.util.UUID;
 public class IdUtil {
     private static final int CONTENT_UNIQUE_CONTENT_MAX_LENGTH = 50;
     public static final int CONTENT_UNIQUE_MAX_LENGTH = CONTENT_UNIQUE_CONTENT_MAX_LENGTH + 4;
+    private static final int CONTENT_SECRET_RANDOM_LENGTH = 12;
+    private static final char[] CONTENT_SECRET_RANDOM_CHARS = "0123456789abcdefghijklmnopqrstuvwxyz".toCharArray();
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     public static final int UUID_DASHLESS_MAX_LENGTH = 32;
 
     public static String randomId() {
@@ -26,11 +30,7 @@ public class IdUtil {
     }
 
     public static String contentUnique(String content) {
-        String contentPart = StringUtils.left(content, CONTENT_UNIQUE_CONTENT_MAX_LENGTH)
-                .toLowerCase()
-                .replaceAll("[^0-9a-z ]+", "")
-                .replaceAll(" +", "-")
-                .trim();
+        String contentPart = contentPart(content, CONTENT_UNIQUE_CONTENT_MAX_LENGTH);
         int randomChars;
         if (contentPart.length() < 5) {
             randomChars = 8;
@@ -43,6 +43,21 @@ public class IdUtil {
         }
         return (contentPart + '-' + RandomStringUtils.randomAlphanumeric(randomChars))
                 .toLowerCase();
+    }
+
+    /** Same shape and maximum length as {@link #contentUnique}, but cannot be guessed by knowing the content. */
+    public static String contentSecret(String content) {
+        return contentPart(content, CONTENT_UNIQUE_MAX_LENGTH - 1 - CONTENT_SECRET_RANDOM_LENGTH)
+                + '-' + RandomStringUtils.random(CONTENT_SECRET_RANDOM_LENGTH, 0, CONTENT_SECRET_RANDOM_CHARS.length,
+                false, false, CONTENT_SECRET_RANDOM_CHARS, SECURE_RANDOM);
+    }
+
+    private static String contentPart(String content, int maxLength) {
+        return StringUtils.left(content, maxLength)
+                .toLowerCase()
+                .replaceAll("[^0-9a-z ]+", "")
+                .replaceAll(" +", "-")
+                .trim();
     }
 
     public static String randomId(int charCount) {

@@ -959,16 +959,23 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
             generationCondition = "#generation = :expectedGeneration";
         }
 
+        String updateExpression = "SET #password = :password, #generation = :generation";
+        NameMap names = new NameMap()
+                .with("#password", "password")
+                .with("#email", "email")
+                .with("#generation", "passwordResetGeneration");
+        if (Boolean.FALSE.equals(expectedAccount.getEmailVerified())) {
+            updateExpression += REMOVE_API_KEY_EXPRESSION;
+            names.putAll(removeApiKeyNames());
+        }
+
         Account account;
         try {
             account = accountSchema.fromItem(accountSchema.table().updateItem(new UpdateItemSpec()
                             .withPrimaryKey(accountSchema.primaryKey(Map.of("accountId", accountId)))
                             .withConditionExpression("#password = :expectedPassword AND #email = :expectedEmail AND " + generationCondition)
-                            .withUpdateExpression("SET #password = :password, #generation = :generation")
-                            .withNameMap(new NameMap()
-                                    .with("#password", "password")
-                                    .with("#email", "email")
-                                    .with("#generation", "passwordResetGeneration"))
+                            .withUpdateExpression(updateExpression)
+                            .withNameMap(names)
                             .withValueMap(values)
                             .withReturnValues(ReturnValue.ALL_NEW))
                     .getItem());
@@ -1070,6 +1077,14 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
     @Extern
     @Override
     public Account verifyEmail(String accountId, String expectedEmail) {
+        String updateExpression = "SET #verified = :verified";
+        Map<String, String> names = new HashMap<>(Map.of(
+                "#pk", accountSchema.partitionKeyName(), "#email", "email", "#verified", "emailVerified"));
+        // Legacy accounts have no flag; those keep the API key their integrations use
+        if (getAccount(accountId, false).map(Account::getEmailVerified).filter(Boolean.FALSE::equals).isPresent()) {
+            updateExpression += REMOVE_API_KEY_EXPRESSION;
+            names.putAll(removeApiKeyNames());
+        }
         try {
             dynamo.transactWriteItems(new TransactWriteItemsRequest().withTransactItems(
                     new TransactWriteItem().withPut(new Put()
@@ -1083,8 +1098,8 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
                             .withTableName(accountSchema.tableName())
                             .withKey(ItemUtils.toAttributeValueMap(accountSchema.primaryKey(Map.of("accountId", accountId))))
                             .withConditionExpression("attribute_exists(#pk) AND #email = :email")
-                            .withUpdateExpression("SET #verified = :verified")
-                            .withExpressionAttributeNames(Map.of("#pk", accountSchema.partitionKeyName(), "#email", "email", "#verified", "emailVerified"))
+                            .withUpdateExpression(updateExpression)
+                            .withExpressionAttributeNames(names)
                             .withExpressionAttributeValues(Map.of(":email", accountSchema.toAttrValue("email", expectedEmail),
                                     ":verified", accountSchema.toAttrValue("emailVerified", true))))));
         } catch (TransactionCanceledException ex) {
@@ -1149,6 +1164,16 @@ public class DynamoElasticAccountStore extends ManagedService implements Account
                 .withReturnValues(ReturnValue.ALL_NEW)).getItem());
         accountCache.put(accountId, Optional.of(account));
         return account;
+    }
+
+    private static final String REMOVE_API_KEY_EXPRESSION = " REMOVE #apiKey, #apiKeyIndexPk, #apiKeyIndexSk";
+
+    /** The index attributes have to go too, otherwise the key keeps resolving to the account */
+    private Map<String, String> removeApiKeyNames() {
+        return Map.of(
+                "#apiKey", "apiKey",
+                "#apiKeyIndexPk", accountByApiKeySchema.partitionKeyName(),
+                "#apiKeyIndexSk", accountByApiKeySchema.rangeKeyName());
     }
 
     @Override

@@ -3,6 +3,7 @@
 package com.smotana.clearflask.store;
 
 import com.amazonaws.services.dynamodbv2.AmazonDynamoDB;
+import com.amazonaws.services.dynamodbv2.document.DynamoDB;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
 import com.smotana.clearflask.api.model.SubscriptionStatus;
@@ -35,7 +36,7 @@ public class AdminEmailAccountStoreTest extends AbstractTest {
         DynamoElasticAccountStore.Config config = mock(DynamoElasticAccountStore.Config.class);
         when(config.configCacheExpireAfterWrite()).thenReturn(Duration.ofMinutes(1));
         inject(store, "config", config); inject(store, "configApp", mock(Application.Config.class));
-        inject(store, "singleTable", singleTable); inject(store, "dynamo", dynamo);
+        inject(store, "singleTable", singleTable); inject(store, "dynamo", dynamo); inject(store, "dynamoDoc", new DynamoDB(dynamo));
         Method start = DynamoElasticAccountStore.class.getDeclaredMethod("serviceStart"); start.setAccessible(true); start.invoke(store);
     }
     private AccountStore.Account seed(String id, String email, Boolean verified) {
@@ -103,6 +104,45 @@ public class AdminEmailAccountStoreTest extends AbstractTest {
         assertNull(store.getAccount("legacy", false).orElseThrow().getEmailVerified());
         assertTrue(store.claimEmailVerificationSend("legacy", "Legacy@Example.com", 1, 60).isPresent());
         assertEquals(Boolean.TRUE, store.verifyEmail("legacy", "Legacy@Example.com").getEmailVerified());
+    }
+    private AccountStore.Account seedWithKey(String id, Boolean verified) {
+        AccountStore.Account account = seed(id, id + "@example.com", verified).toBuilder().password("old-hash").build();
+        var schema = singleTable.parseTableSchema(AccountStore.Account.class);
+        schema.table().putItem(schema.toItem(account));
+        account = store.updateApiKey(id, "key-" + id);
+        assertEquals(id, store.getAccountByApiKey("key-" + id).orElseThrow().getAccountId());
+        return account;
+    }
+    @Test public void verifyingEmailDropsKeySetWhileUnverified() {
+        AccountStore.Account account = seedWithKey("owner", false);
+        assertNull(store.verifyEmail("owner", account.getEmail()).getApiKey());
+        assertFalse(store.getAccountByApiKey("key-owner").isPresent());
+        store.updateApiKey("owner", "new-key");
+        assertEquals("owner", store.getAccountByApiKey("new-key").orElseThrow().getAccountId());
+    }
+    @Test public void verifyingUnverifiedEmailWithoutKeySucceeds() {
+        seed("owner", "owner@example.com", false);
+        assertEquals(Boolean.TRUE, store.verifyEmail("owner", "owner@example.com").getEmailVerified());
+    }
+    @Test public void verifyingLegacyAccountKeepsKey() {
+        AccountStore.Account account = seedWithKey("legacy", null);
+        store.verifyEmail("legacy", account.getEmail());
+        assertTrue(store.getAccountByApiKey("key-legacy").isPresent());
+    }
+    @Test public void passwordResetDropsKeyOnlyWhileUnverified() {
+        AccountStore.Account unverified = seedWithKey("unverified", false);
+        assertNull(store.resetPassword(unverified, "new-hash").orElseThrow().getApiKey());
+        assertFalse(store.getAccountByApiKey("key-unverified").isPresent());
+        for (Boolean verified : new Boolean[]{true, null}) {
+            AccountStore.Account account = seedWithKey("id-" + verified, verified);
+            assertTrue(store.resetPassword(account, "new-hash").isPresent());
+            assertTrue(store.getAccountByApiKey("key-id-" + verified).isPresent());
+        }
+    }
+    @Test public void staleResetKeepsKey() {
+        AccountStore.Account account = seedWithKey("owner", false);
+        assertFalse(store.resetPassword(account.toBuilder().password("other-hash").build(), "new-hash").isPresent());
+        assertTrue(store.getAccountByApiKey("key-owner").isPresent());
     }
     private static void inject(Object target, String field, Object value) throws Exception {
         Field f = target.getClass().getDeclaredField(field); f.setAccessible(true); f.set(target, value);
