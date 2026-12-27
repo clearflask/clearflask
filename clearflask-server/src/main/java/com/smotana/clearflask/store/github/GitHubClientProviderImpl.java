@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.store.github;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
@@ -18,12 +19,18 @@ import com.smotana.clearflask.util.CacheUtil;
 import com.smotana.clearflask.util.LogUtil;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
+import okhttp3.OkHttpClient;
 import org.bouncycastle.jce.provider.BouncyCastleProvider;
 import org.kohsuke.github.GHAppInstallationToken;
 import org.kohsuke.github.GHPermissionType;
 import org.kohsuke.github.GitHub;
+import org.kohsuke.github.GitHubAbuseLimitHandler;
 import org.kohsuke.github.GitHubBuilder;
+import org.kohsuke.github.GitHubRateLimitHandler;
+import org.kohsuke.github.HttpException;
+import org.kohsuke.github.connector.GitHubConnectorResponse;
 import org.kohsuke.github.extras.authorization.JWTTokenProvider;
+import org.kohsuke.github.extras.okhttp3.OkHttpGitHubConnector;
 import rx.Observable;
 
 import java.io.IOException;
@@ -38,6 +45,18 @@ import java.util.stream.Stream;
 @Slf4j
 @Singleton
 public class GitHubClientProviderImpl implements GitHubClientProvider {
+
+    private static final int TOO_MANY_REQUESTS = 429;
+    /**
+     * Only the whole call is limited. The client resends a request after a socket timeout, which could for example post
+     * the same comment twice.
+     */
+    private static final OkHttpClient HTTP_CLIENT = new OkHttpClient.Builder()
+            .connectTimeout(Duration.ofSeconds(10L))
+            .readTimeout(Duration.ZERO)
+            .writeTimeout(Duration.ZERO)
+            .callTimeout(Duration.ofSeconds(30L))
+            .build();
 
     public interface Config {
         @DefaultValue("140255")
@@ -106,7 +125,7 @@ public class GitHubClientProviderImpl implements GitHubClientProvider {
                             }
                         }
                         installationToken.getExpiresAt();
-                        GitHub client = new GitHubBuilder()
+                        GitHub client = newClientBuilder()
                                 .withAppInstallationToken(installationToken.getToken())
                                 .build();
                         return new GitHubInstallation(
@@ -122,6 +141,34 @@ public class GitHubClientProviderImpl implements GitHubClientProvider {
                 .forEach(o -> o.subscribe(v -> rateLimiter.clearAll()));
     }
 
+    /** By default the client sleeps on the calling thread until a rate limit resets, which can take an hour. */
+    @VisibleForTesting
+    static GitHubBuilder newClientBuilder() {
+        return new GitHubBuilder()
+                .withConnector(new OkHttpGitHubConnector(HTTP_CLIENT))
+                .withRateLimitHandler(new GitHubRateLimitHandler() {
+                    @Override
+                    public void onError(GitHubConnectorResponse response) throws IOException {
+                        throw rateLimitException(response);
+                    }
+                })
+                .withAbuseLimitHandler(new GitHubAbuseLimitHandler() {
+                    @Override
+                    public void onError(GitHubConnectorResponse response) throws IOException {
+                        throw rateLimitException(response);
+                    }
+                });
+    }
+
+    /** GitHub mostly answers with 403 here, same as for a lost permission. Callers must be able to tell them apart. */
+    private static HttpException rateLimitException(GitHubConnectorResponse response) {
+        return new HttpException("GitHub rate limit reached", TOO_MANY_REQUESTS, "Too Many Requests", response.request().url().toString());
+    }
+
+    static boolean isRateLimited(Throwable th) {
+        return th instanceof HttpException && ((HttpException) th).getResponseCode() == TOO_MANY_REQUESTS;
+    }
+
     @Override
     public String getAppId() {
         return config.appId();
@@ -131,7 +178,7 @@ public class GitHubClientProviderImpl implements GitHubClientProvider {
     @Override
     public GitHub getAppClient() throws IOException {
         if (clientOpt.isEmpty()) {
-            clientOpt = Optional.of(new GitHubBuilder()
+            clientOpt = Optional.of(newClientBuilder()
                     .withAuthorizationProvider(getAppJwtToken())
                     .build());
         }
@@ -140,7 +187,7 @@ public class GitHubClientProviderImpl implements GitHubClientProvider {
 
     @Override
     public GitHub getOauthClient(String accessToken) throws IOException {
-        return new GitHubBuilder()
+        return newClientBuilder()
                 .withOAuthToken(accessToken)
                 .build();
     }

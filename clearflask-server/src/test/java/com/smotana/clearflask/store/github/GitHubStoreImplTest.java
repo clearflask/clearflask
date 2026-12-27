@@ -4,6 +4,7 @@ package com.smotana.clearflask.store.github;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.Futures;
+import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.MoreExecutors;
 import com.smotana.clearflask.api.model.AvailableRepo;
 import com.smotana.clearflask.api.model.Category;
@@ -15,10 +16,12 @@ import com.smotana.clearflask.store.CommentStore.CommentModel;
 import com.smotana.clearflask.store.IdeaStore;
 import com.smotana.clearflask.store.IdeaStore.IdeaModel;
 import com.smotana.clearflask.store.MockModelUtil;
+import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.util.ColorUtil;
 import com.smotana.clearflask.util.MarkdownAndQuillUtil;
+import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.security.Sanitizer;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.Before;
@@ -30,6 +33,7 @@ import org.kohsuke.github.GHLabel;
 import org.kohsuke.github.GHRepository;
 import org.kohsuke.github.GitHub;
 import org.kohsuke.github.GitHubBuilder;
+import org.kohsuke.github.HttpException;
 import org.kohsuke.github.PagedIterable;
 
 import java.io.StringReader;
@@ -37,10 +41,20 @@ import java.lang.reflect.Field;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -287,6 +301,72 @@ public class GitHubStoreImplTest {
         store.cfStatusAndOrResponseChangedAsync(project, post(null), true, false);
 
         verify(repository).createLabel(eq("Internal"), any(), any());
+    }
+
+    @Test
+    public void rateLimitIsNotLostPermission() throws Exception {
+        ProjectStore projectStore = mock(ProjectStore.class);
+        inject("projectStore", projectStore);
+        GitHub client = clientProvider.getInstallationClient(10L).getClient();
+        when(client.getRepositoryById(1L)).thenThrow(new HttpException("rate limit", 429, "Too Many Requests", "url"));
+
+        ApiException ex = assertThrows(ApiException.class, () -> store.removeIntegrationWebhook(PROJECT_ID, 10L, 1L));
+        assertEquals(503, ex.getStatus().getStatusCode());
+
+        ListenableFuture<?> comment = comment(project);
+        assertThrows(ExecutionException.class, comment::get);
+        verifyNoInteractions(projectStore);
+    }
+
+    @Test(timeout = 10_000L)
+    public void slowInstallationTakesOneThread() throws Exception {
+        ExecutorService pool = Executors.newCachedThreadPool();
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger started = new AtomicInteger();
+        try {
+            inject("executor", MoreExecutors.listeningDecorator(pool));
+            when(issue.comment(any())).thenAnswer(invocation -> {
+                started.incrementAndGet();
+                release.await();
+                return null;
+            });
+            List<ListenableFuture<?>> slow = new ArrayList<>();
+            for (int i = 0; i < 5; i++) {
+                slow.add(comment(project));
+            }
+
+            GHIssue otherIssue = mock(GHIssue.class);
+            GHRepository otherRepository = mock(GHRepository.class);
+            GitHub otherClient = mock(GitHub.class);
+            when(otherRepository.getIssue(7)).thenReturn(otherIssue);
+            when(otherClient.getRepositoryById(1L)).thenReturn(otherRepository);
+            when(clientProvider.getInstallationClient(11L)).thenReturn(new GitHubClientProvider.GitHubInstallation(otherClient, () -> true));
+            com.smotana.clearflask.api.model.GitHub otherIntegration = mock(com.smotana.clearflask.api.model.GitHub.class);
+            when(otherIntegration.getInstallationId()).thenReturn(11L);
+            when(otherIntegration.getRepositoryId()).thenReturn(1L);
+            when(otherIntegration.getCommentSync()).thenReturn(true);
+            Project otherProject = mock(Project.class);
+            when(otherProject.getProjectId()).thenReturn("other");
+            when(otherProject.getGitHubIntegration()).thenReturn(Optional.of(otherIntegration));
+            // A mock cannot return the posted comment
+            assertThrows(ExecutionException.class, comment(otherProject)::get);
+            verify(otherIssue).comment(any());
+
+            assertTrue(started.get() <= 1);
+            assertEquals(2, ((ThreadPoolExecutor) pool).getLargestPoolSize());
+            release.countDown();
+            for (ListenableFuture<?> future : slow) {
+                assertThrows(ExecutionException.class, future::get);
+            }
+            assertEquals(5, started.get());
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    private ListenableFuture<?> comment(Project project) {
+        return store.cfCommentCreatedAsync(project, post(null), MockModelUtil.getRandomComment(), MockModelUtil.getRandomUser());
     }
 
     private void verifyOnlyLabelRemoved(GHLabel label) throws Exception {

@@ -10,6 +10,9 @@ import com.amazonaws.services.dynamodbv2.model.ConditionalCheckFailedException;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Charsets;
 import com.google.common.base.Strings;
+import com.google.common.cache.CacheBuilder;
+import com.google.common.cache.CacheLoader;
+import com.google.common.cache.LoadingCache;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -50,6 +53,7 @@ import com.smotana.clearflask.web.security.Sanitizer;
 import io.dataspray.singletable.SingleTable;
 import io.dataspray.singletable.TableSchema;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.http.client.config.RequestConfig;
 import org.apache.http.client.entity.UrlEncodedFormEntity;
 import org.apache.http.client.methods.CloseableHttpResponse;
 import org.apache.http.client.methods.HttpPost;
@@ -76,6 +80,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.Executor;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -144,6 +149,10 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
     private final JsonPath commentAppIdJsonPath = JsonPath.compile("comment.performed_via_github_app.id");
     private TableSchema<GitHubAuthorization> gitHubAuthorizationSchema;
     private ListeningExecutorService executor;
+    /** One task at a time for each installation, so that a slow or busy one does not take over the threads. */
+    private final LoadingCache<Long, Executor> executorByInstallationId = CacheBuilder.newBuilder()
+            .weakValues()
+            .build(CacheLoader.from(installationId -> MoreExecutors.newSequentialExecutor(executor)));
 
     @Override
     protected void serviceStart() throws Exception {
@@ -167,7 +176,12 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
             log.debug("Not enabled, skipping");
             throw new ApiException(Response.Status.SERVICE_UNAVAILABLE, "GitHub integration is disabled");
         }
-        try (CloseableHttpClient client = HttpClientBuilder.create().build()) {
+        try (CloseableHttpClient client = HttpClientBuilder.create()
+                .setDefaultRequestConfig(RequestConfig.custom()
+                        .setConnectTimeout((int) Duration.ofSeconds(10L).toMillis())
+                        .setSocketTimeout((int) Duration.ofSeconds(30L).toMillis())
+                        .build())
+                .build()) {
             HttpPost reqAuthorize = new HttpPost("https://github.com/login/oauth/access_token");
             reqAuthorize.setHeader("Accept", "application/json");
             reqAuthorize.setEntity(new UrlEncodedFormEntity(ImmutableList.of(
@@ -213,7 +227,7 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
         } catch (HttpException ex) {
             log.warn("GitHub refused a repo listing call for accountId {}, response status {}",
                     accountId, ex.getResponseCode(), ex);
-            throw new ApiException(Response.Status.FORBIDDEN,
+            throw toApiException(Response.Status.FORBIDDEN,
                     "GitHub refused the request with status " + ex.getResponseCode()
                             + ". Check the app is still installed on your repository, then link it again.", ex);
         } catch (IOException ex) {
@@ -347,9 +361,9 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                         projectId, installationId, repositoryId);
                 return;
             }
-            throw new ApiException(Response.Status.INTERNAL_SERVER_ERROR, "Failed to remove webhook", ex);
+            throw toApiException(Response.Status.INTERNAL_SERVER_ERROR, "Failed to remove webhook", ex);
         } catch (IOException ex) {
-            throw new ApiException(Response.Status.INTERNAL_SERVER_ERROR, "Failed to remove webhook", ex);
+            throw toApiException(Response.Status.INTERNAL_SERVER_ERROR, "Failed to remove webhook", ex);
         }
     }
 
@@ -362,7 +376,7 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
         try {
             installationClient = gitHubClientProvider.getInstallationClient(authorization.getInstallationId()).getClient();
         } catch (IOException ex) {
-            throw new ApiException(Response.Status.UNAUTHORIZED, "Access denied on GitHub Installation", ex);
+            throw toApiException(Response.Status.UNAUTHORIZED, "Access denied on GitHub Installation", ex);
         }
         GHRepository repository;
         try {
@@ -370,7 +384,7 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
         } catch (IOException ex) {
             log.warn("Linking repo failed, could not get repository by id. projectId {}, authorization {}",
                     projectId, authorization, ex);
-            throw new ApiException(Response.Status.BAD_REQUEST, "Could not access GitHub repository", ex);
+            throw toApiException(Response.Status.BAD_REQUEST, "Could not access GitHub repository", ex);
         }
         try {
             repository.createHook(
@@ -393,8 +407,14 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
         } catch (IOException ex) {
             log.warn("Linking repo failed, could not create webhook. projectId {}, authorization {}",
                     projectId, authorization, ex);
-            throw new ApiException(Response.Status.BAD_REQUEST, "Could not create GitHub repository webhook", ex);
+            throw toApiException(Response.Status.BAD_REQUEST, "Could not create GitHub repository webhook", ex);
         }
+    }
+
+    private ApiException toApiException(Response.Status status, String userFacingMessage, IOException ex) {
+        return GitHubClientProviderImpl.isRateLimited(ex)
+                ? new ApiException(Response.Status.SERVICE_UNAVAILABLE, "GitHub is limiting requests to your repository, please try again later", ex)
+                : new ApiException(status, userFacingMessage, ex);
     }
 
     private URL getWebhookUrl(String projectId, long installationId, long repositoryId) throws MalformedURLException {
@@ -706,7 +726,7 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
             return Futures.immediateFuture(Optional.empty());
         }
 
-        return submit(() -> {
+        return submit(integration.get().getInstallationId(), () -> {
             Optional<CommentModel> parentCommentOpt = comment.getParentCommentIds().isEmpty() ? Optional.empty()
                     : commentStore.getComment(project.getProjectId(), idea.getIdeaId(),
                     comment.getParentCommentIds().get(comment.getParentCommentIds().size() - 1));
@@ -776,7 +796,7 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
             return Futures.immediateFuture(Optional.empty());
         }
 
-        return submit(() -> {
+        return submit(integration.get().getInstallationId(), () -> {
             GitHubClientProvider.GitHubInstallation installation = gitHubClientProvider.getInstallationClient(integration.get().getInstallationId());
             if (!installation.getRateLimiter().tryAcquire()) {
                 return Optional.empty();
@@ -884,22 +904,22 @@ public class GitHubStoreImpl extends ManagedService implements GitHubStore {
                         return Optional.ofNullable(Strings.emptyToNull(ghUser.getName()));
                     } catch (IOException e) {
                         log.warn("Failed to fetch name from GH user, ghUser ID {} projectId {}", ghUser.getId(), projectId);
-                        return Optional.empty();
+                        return Optional.ofNullable(Strings.emptyToNull(ghUser.getLogin()));
                     }
                 },
                 // GitHub only lets users publish an email they verified
                 true);
     }
 
-    private <T> ListenableFuture<T> submit(Callable<T> task) {
-        return executor.submit(() -> {
+    private <T> ListenableFuture<T> submit(long installationId, Callable<T> task) {
+        return Futures.submit(() -> {
             try {
                 return task.call();
             } catch (Throwable th) {
                 log.warn("Failed to complete GitHub Integration task", th);
                 throw th;
             }
-        });
+        }, executorByInstallationId.getUnchecked(installationId));
     }
 
     private boolean isPostedByOurApp(String payload) {
