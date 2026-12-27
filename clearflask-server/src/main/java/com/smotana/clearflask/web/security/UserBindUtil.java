@@ -6,6 +6,8 @@ import com.google.common.base.Strings;
 import com.google.inject.AbstractModule;
 import com.google.inject.Inject;
 import com.google.inject.Module;
+import com.smotana.clearflask.api.model.ConfigAdmin;
+import com.smotana.clearflask.api.model.EmailSignup;
 import com.smotana.clearflask.api.model.NotificationMethodsOauth;
 import com.smotana.clearflask.api.model.UserBindOauthToken;
 import com.smotana.clearflask.store.AccountStore;
@@ -81,7 +83,8 @@ public class UserBindUtil {
         if (authTokenOpt.isPresent()) {
             Optional<UserModel> tokenUserOpt = userStore.verifyToken(authTokenOpt.get())
                     // All projects share the signing key, a token is only good for the project it was issued for
-                    .filter(tokenUser -> projectId.equals(tokenUser.getProjectId()));
+                    .filter(tokenUser -> projectId.equals(tokenUser.getProjectId()))
+                    .filter(this::tryAdmit);
             if (tokenUserOpt.isPresent()
                     && (!userOpt.isPresent() || !userOpt.get().getUserId().equals(tokenUserOpt.get().getUserId()))) {
                 userOpt = tokenUserOpt;
@@ -182,6 +185,39 @@ public class UserBindUtil {
         }
 
         return userOpt;
+    }
+
+    /**
+     * Whether a user that proved to own their email may sign in. Users created by an integration as the author of
+     * imported content may only do so if they could have signed up with that email themselves.
+     */
+    public boolean tryAdmit(UserModel user) {
+        if (!user.isImportedAuthorOnly()) {
+            return true;
+        }
+        if (!canSignIn(user)) {
+            log.info("Refused sign in of imported user {} projectId {}", user.getUserId(), user.getProjectId());
+            return false;
+        }
+        userStore.admitImportedUser(user.getProjectId(), user.getUserId());
+        return true;
+    }
+
+    /** Same as {@link #tryAdmit} without admitting the user yet. */
+    public boolean canSignIn(UserModel user) {
+        return !user.isImportedAuthorOnly()
+                || projectStore.getProject(user.getProjectId(), true)
+                .map(project -> isEmailSignupOpen(project.getVersionedConfigAdmin().getConfig(), user.getEmail()))
+                .orElse(false);
+    }
+
+    private static boolean isEmailSignupOpen(ConfigAdmin configAdmin, String email) {
+        EmailSignup emailSignup = configAdmin.getUsers().getOnboarding().getNotificationMethods().getEmail();
+        return !Strings.isNullOrEmpty(email)
+                && emailSignup != null
+                && emailSignup.getMode() != EmailSignup.ModeEnum.LOGINONLY
+                && (emailSignup.getAllowedDomains() == null
+                || emailSignup.getAllowedDomains().contains(email.substring(email.indexOf("@") + 1)));
     }
 
     public static Module module() {

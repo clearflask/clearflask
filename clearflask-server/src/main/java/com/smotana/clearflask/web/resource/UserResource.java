@@ -140,6 +140,10 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             return;
         }
 
+        if (!userBindUtil.canSignIn(user)) {
+            return;
+        }
+
         if (Strings.isNullOrEmpty(user.getEmail()) || !tokenVerifyStore.tryAcquireRecoveryEmail(user.getEmail())) {
             return;
         }
@@ -188,7 +192,8 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         // If email already exists, ask to login via email link
         if (!Strings.isNullOrEmpty(userCreate.getEmail())) {
             Optional<UserModel> existingUserOpt = userStore.getUserByIdentifier(projectId, UserStore.IdentifierType.EMAIL, userCreate.getEmail());
-            if (existingUserOpt.isPresent()) {
+            // If not allowed to sign in, the sign up rules below reject it same as an unknown email
+            if (existingUserOpt.isPresent() && userBindUtil.canSignIn(existingUserOpt.get())) {
                 TokenVerifyStore.Token token = tokenVerifyStore.createToken("loginViaEmail", projectId, userCreate.getEmail());
                 notificationService.onEmailLogin(
                         project.getVersionedConfigAdmin().getConfig(),
@@ -467,6 +472,9 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             boolean loginViaEmailVerified = tokenVerifyStore.useToken(userLogin.getToken(), "loginViaEmail", projectId, userLogin.getEmail());
             if (!loginViaEmailVerified) {
                 log.info("Account login incorrect token for email {}", user.getEmail());
+                throw new ApiException(Response.Status.UNAUTHORIZED, "Email or password incorrect");
+            }
+            if (!userBindUtil.tryAdmit(user)) {
                 throw new ApiException(Response.Status.UNAUTHORIZED, "Email or password incorrect");
             }
             log.debug("Successful user login for email {} via token", userLogin.getEmail());

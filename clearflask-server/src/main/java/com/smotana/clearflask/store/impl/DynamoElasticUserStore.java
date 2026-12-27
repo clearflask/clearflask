@@ -1389,12 +1389,39 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                 .orElseThrow();
     }
 
+    @Override
+    public UserModel importCreateOrGet(String projectId, String guid, Supplier<Optional<String>> emailOptSupplier, Supplier<Optional<String>> nameOptSupplier, boolean canLinkModerator) {
+        return createOrGet(projectId, guid, emailOptSupplier, nameOptSupplier, false,
+                existingUser -> canLinkModerator || existingUser.getIsMod() != Boolean.TRUE, true)
+                .or(() -> createOrGet(projectId, guid, Optional::empty, nameOptSupplier, false, existingUser -> false, true))
+                .orElseThrow();
+    }
+
+    @Override
+    public void admitImportedUser(String projectId, String userId) {
+        userSchema.table().updateItem(new UpdateItemSpec()
+                .withPrimaryKey(userSchema.primaryKey(Map.of(
+                        "projectId", projectId,
+                        "userId", userId)))
+                .withExpected(new Expected(userSchema.partitionKeyName()).exists())
+                .addAttributeUpdate(new AttributeUpdate("importedOnly")
+                        .put(userSchema.toDynamoValue("importedOnly", false))));
+    }
+
+    private Optional<UserModel> createOrGet(String projectId, String guid, Supplier<Optional<String>> emailOptSupplier, Supplier<Optional<String>> nameOptSupplier, boolean isMod, Predicate<UserModel> canLinkByEmail) {
+        return createOrGet(projectId, guid, emailOptSupplier, nameOptSupplier, isMod, canLinkByEmail, false);
+    }
+
     /**
      * @param canLinkByEmail Whether a user that exists under the same email, but not under this guid, may be taken over
      *                       by it. Empty is returned if not.
+     * @param isImport       Whether the user is needed as an author of imported content as opposed to signing in.
      */
-    private Optional<UserModel> createOrGet(String projectId, String guid, Supplier<Optional<String>> emailOptSupplier, Supplier<Optional<String>> nameOptSupplier, boolean isMod, Predicate<UserModel> canLinkByEmail) {
+    private Optional<UserModel> createOrGet(String projectId, String guid, Supplier<Optional<String>> emailOptSupplier, Supplier<Optional<String>> nameOptSupplier, boolean isMod, Predicate<UserModel> canLinkByEmail, boolean isImport) {
         Optional<UserModel> userOpt = getUserByIdentifier(projectId, IdentifierType.GUID, guid);
+        if (!isImport && userOpt.isPresent() && userOpt.get().isImportedAuthorOnly()) {
+            admitImportedUser(projectId, userOpt.get().getUserId());
+        }
         Optional<String> emailOpt = emailOptSupplier.get();
         if (!userOpt.isPresent() && emailOpt.isPresent()) {
             userOpt = getUserByIdentifier(projectId, IdentifierType.EMAIL, emailOpt.get());
@@ -1422,13 +1449,17 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                                     .withKey(ItemUtils.toAttributeValueMap(userSchema.primaryKey(Map.of(
                                             "userId", userOpt.get().getUserId(),
                                             "projectId", projectId))))
-                                    .withUpdateExpression("SET #ssoGuid = :ssoGuid")
+                                    .withUpdateExpression("SET #ssoGuid = :ssoGuid, #importedOnly = :importedOnly")
                                     .withConditionExpression("attribute_exists(#partitionKey)")
                                     .withExpressionAttributeNames(Map.of(
                                             "#partitionKey", userSchema.partitionKeyName(),
-                                            "#ssoGuid", "ssoGuid"))
+                                            "#ssoGuid", "ssoGuid",
+                                            "#importedOnly", "importedOnly"))
                                     .withExpressionAttributeValues(Map.of(
-                                            ":ssoGuid", userSchema.toAttrValue("ssoGuid", guid))))));
+                                            ":ssoGuid", userSchema.toAttrValue("ssoGuid", guid),
+                                            // An existing member doesn't lose access by being matched to an imported author
+                                            ":importedOnly", userSchema.toAttrValue("importedOnly",
+                                                    isImport && userOpt.get().isImportedAuthorOnly()))))));
                 } catch (TransactionCanceledException ex) {
                     if (ex.getCancellationReasons().stream().map(CancellationReason::getCode).anyMatch("ConditionalCheckFailed"::equals)) {
                         throw new ApiException(Response.Status.CONFLICT, "User with your email already exists", ex);
@@ -1463,7 +1494,8 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                     null,
                     null,
                     null,  // isTracked
-                    ImmutableSet.of()))
+                    ImmutableSet.of(),
+                    isImport))
                     .getUser());
         }
         return userOpt;
