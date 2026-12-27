@@ -12,6 +12,7 @@ import java.util.Optional;
 import static com.smotana.clearflask.util.JsonPathUtil.findFirstAsString;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 @Slf4j
@@ -133,6 +134,9 @@ public class JsonPathUtilTest {
                 "$..a..v",
                 "$.a[0,0][0,0]",
                 "$['a','a']['v','v']",
+                "$..['a'" + ",'a'".repeat(57) + "].b",
+                "$..['a'" + ",'a'".repeat(57) + "].*.b",
+                "['a','b','c','d','e','f']",
                 "$.a.length()",
                 "$.concat($..*, $..*)",
                 "$.a[?]",
@@ -163,6 +167,70 @@ public class JsonPathUtilTest {
             fail("Expected document to be rejected");
         } catch (JsonPathException ex) {
             // Expected
+        }
+    }
+
+    @Test(timeout = 60_000L)
+    public void boundsRepeatedVisits() {
+        String longKeys = "\"" + "k".repeat(1000) + "\"";
+        String objects = "{\"a\":{}},".repeat(100_000) + "{}";
+        for (String input : ImmutableList.of(
+                "{" + longKeys + ":[" + objects + "]}",
+                "[".repeat(100) + objects + "]".repeat(100),
+                "{\"a\":".repeat(100) + "[" + objects + "]" + "}".repeat(100),
+                "[".repeat(200) + "\"\"," .repeat(300_000) + "\"\"" + "]".repeat(200))) {
+            for (String path : ImmutableList.of(
+                    "$..b",
+                    "$..*",
+                    "$..['a','a','a','a','a'].b",
+                    "$..['a','a','a','a','a'].*.b",
+                    "$.." + "*" + ".*".repeat(120) + ".b",
+                    "$..*" + "[:]".repeat(80) + ".b",
+                    "$..[?(@.a && @.a && @.a && @.a && @.a && @.a && @.a && @.a && @.a && @.a && @.a && @.b)].b")) {
+                long start = System.nanoTime();
+                String outcome;
+                try {
+                    outcome = findFirstAsString(path, input).toString();
+                } catch (JsonPathException ex) {
+                    outcome = ex.getMessage();
+                }
+                long tookMs = (System.nanoTime() - start) / 1_000_000;
+                log.info("Took {}ms for {}: {}", tookMs, path, outcome);
+                assertTrue("Took " + tookMs + "ms: " + path, tookMs < 5_000);
+            }
+        }
+    }
+
+    @Test(timeout = 10_000L)
+    public void allowsDeepScanOfLargeDocument() {
+        assertEquals(Optional.of("1"), findFirstAsString("$..id", "[" + "{\"a\":[]},".repeat(100_000) + "{\"id\":1}]"));
+        assertEquals(Optional.of("1"), findFirstAsString("$..['id','key']", "[" + "{\"a\":[]},".repeat(100_000) + "{\"id\":1,\"key\":2}]"));
+    }
+
+    @Test(timeout = 1_000L)
+    public void rejectsLongNumbers() {
+        assertEquals(Optional.of("7".repeat(1000)), findFirstAsString("id", "{\"id\":" + "7".repeat(1000) + "}"));
+        for (String number : ImmutableList.of(
+                "7".repeat(1_000_000),
+                "-" + "7".repeat(1_000_000),
+                "1." + "7".repeat(1_000_000),
+                "1e" + "7".repeat(1_000_000))) {
+            try {
+                findFirstAsString("id", "{\"id\":" + number + "}");
+                fail("Expected document to be rejected");
+            } catch (JsonPathException ex) {
+                // Expected
+            }
+        }
+    }
+
+    @Test(timeout = 1_000L)
+    public void reportsNumbersThatCannotBeCompared() {
+        try {
+            JsonPathUtil.Document document = JsonPathUtil.parse("{\"data\":[{\"id\":1e999999999}]}");
+            assertEquals(Optional.empty(), document.findFirstAsString("$.data[?(@.id < 5)].id"));
+        } catch (JsonPathException ex) {
+            // Either is handled by the caller
         }
     }
 }

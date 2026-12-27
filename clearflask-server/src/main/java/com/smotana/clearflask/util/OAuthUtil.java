@@ -146,14 +146,17 @@ public class OAuthUtil {
             }
 
             try {
-                Optional<String> guidOpt = JsonPathUtil.findFirstAsString(guidJsonPath, profileResponse);
+                JsonPathUtil.Document profile = JsonPathUtil.parse(profileResponse);
+                Optional<String> guidOpt = profile.findFirstAsString(guidJsonPath);
                 if (guidOpt.isEmpty()) {
                     log.debug("OAuth provider failed parsing guid from profile, projectId {} url {} jsonPath {}",
                             projectId, reqProfile.getURI(), guidJsonPath);
                     return Optional.empty();
                 }
-                Optional<String> nameOpt = nameJsonPathOpt.flatMap(jsonPath -> JsonPathUtil.findFirstAsString(jsonPath, profileResponse));
-                Optional<String> emailOpt = emailJsonPathOpt.flatMap(jsonPath -> JsonPathUtil.findFirstAsString(jsonPath, emailResponse));
+                Optional<String> nameOpt = nameJsonPathOpt.flatMap(profile::findFirstAsString);
+                Optional<String> emailOpt = emailJsonPathOpt.flatMap(jsonPath ->
+                        (emailResponse.equals(profileResponse) ? profile : JsonPathUtil.parse(emailResponse))
+                                .findFirstAsString(jsonPath));
                 boolean emailVerified = emailOpt.isPresent()
                         && isEmailVerified(emailUrlOpt.orElse(userProfileUrl), emailJsonPathOpt.get(), emailResponse);
                 return Optional.of(new OAuthResult(guidOpt.get(), nameOpt, emailOpt, emailVerified));
