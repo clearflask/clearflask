@@ -494,7 +494,7 @@ if (!connectConfig.disableAutoFetchCertificate) {
     const serverHttpListener = express();
     addHealthRoute(serverHttpListener, serverApi)
     addAcmeRoute(serverHttpListener);
-    serverHttpListener.use('*', serverApp);
+    serverHttpListener.use(serverApp);
 
     // Http
     const serverHttp = http.createServer(serverHttpListener);
