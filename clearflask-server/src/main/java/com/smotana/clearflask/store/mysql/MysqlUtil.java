@@ -16,7 +16,6 @@ import com.smotana.clearflask.store.impl.DynamoElasticIdeaStore.SearchIdeasCondi
 import com.smotana.clearflask.util.MathUtil;
 import com.smotana.clearflask.util.ServerSecret;
 import lombok.SneakyThrows;
-import lombok.Value;
 import lombok.extern.slf4j.Slf4j;
 import org.jetbrains.annotations.NotNull;
 import org.jooq.*;
@@ -29,15 +28,18 @@ import java.io.Reader;
 import java.io.StringReader;
 import java.sql.SQLException;
 import java.sql.SQLSyntaxErrorException;
+import java.time.DayOfWeek;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
-import java.util.Comparator;
+import java.time.temporal.TemporalAdjusters;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 @Slf4j
 @Singleton
@@ -48,19 +50,28 @@ public class MysqlUtil {
     @Named("cursor")
     private ServerSecret serverSecretCursor;
 
-    private final Pattern similarTextExtractor = Pattern.compile("(\\w{2,})");
+    private final Pattern similarTextExtractor = Pattern.compile("(\\w{2,})", Pattern.UNICODE_CHARACTER_CLASS);
 
     @SafeVarargs
     public final Condition similarToCondition(String text, TableField<?, String>... fields) {
-        Matcher matcher = similarTextExtractor.matcher(text);
+        String textTrimmed = text.trim();
+        if (textTrimmed.isEmpty()) {
+            return DSL.noCondition();
+        }
+        Matcher matcher = similarTextExtractor.matcher(textTrimmed);
         Condition condition = DSL.noCondition();
         int words = 0;
         while (matcher.find() && ++words <= 6) {
-            for (TableField<?, String> field : fields) {
-                condition = condition.or(field.like("%" + matcher.group(1) + "%"));
-            }
+            condition = condition.or(anyContains(matcher.group(1), fields));
         }
-        return condition;
+        // Nothing but short words or symbols
+        return words == 0 ? anyContains(textTrimmed, fields) : condition;
+    }
+
+    private Condition anyContains(String text, TableField<?, String>... fields) {
+        return Arrays.stream(fields)
+                .map(field -> (Condition) field.contains(text))
+                .reduce(DSL.noCondition(), Condition::or);
     }
 
     public CompletionStage<Integer> sequentialBatch(Queries queries) {
@@ -114,22 +125,6 @@ public class MysqlUtil {
         }
     }
 
-    @Value
-    public static class Join {
-        Table table;
-        JoinType type;
-        Condition on;
-    }
-
-    public <R extends org.jooq.Record> Table<R> join(Table<R> table, ImmutableList<Join> joins) {
-        Table returnTable = table;
-        for (Join join : joins) {
-            returnTable = returnTable.join(join.getTable(), join.getType())
-                    .on(join.getOn());
-        }
-        return (Table<R>) returnTable;
-    }
-
     @SneakyThrows
     public <R extends org.jooq.Record> HistogramResponse histogram(
             Table<R> table,
@@ -139,23 +134,23 @@ public class MysqlUtil {
             Optional<LocalDate> endOpt,
             Optional<HistogramInterval> intervalOpt,
             Optional<SearchIdeasConditions> searchIdeasOpt) {
-        Field<Integer> intervalField;
+        Function<LocalDate, LocalDate> toIntervalStart;
         switch (intervalOpt.orElse(HistogramInterval.DAY)) {
             case YEAR:
-                intervalField = DSL.year(aggregateFieldName);
+                toIntervalStart = date -> date.withDayOfYear(1);
                 break;
             case QUARTER:
-                intervalField = DSL.quarter(aggregateFieldName);
+                toIntervalStart = date -> date.with(date.getMonth().firstMonthOfQuarter()).withDayOfMonth(1);
                 break;
             case MONTH:
-                intervalField = DSL.month(aggregateFieldName);
+                toIntervalStart = date -> date.withDayOfMonth(1);
                 break;
             case WEEK:
-                intervalField = DSL.week(aggregateFieldName);
+                toIntervalStart = date -> date.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY));
                 break;
             case DAY:
             default:
-                intervalField = DSL.day(aggregateFieldName);
+                toIntervalStart = Function.identity();
                 break;
         }
 
@@ -176,24 +171,29 @@ public class MysqlUtil {
                         DSL.month(aggregateFieldName),
                         DSL.day(aggregateFieldName),
                         DSL.countDistinct(table.getPrimaryKey().getFieldsArray()))
-                .from(join(table, searchIdeasOpt.map(SearchIdeasConditions::getJoins).orElse(ImmutableList.of())))
+                .from(table)
                 .where(projectIdCondition, and(
                         searchIdeasOpt.map(SearchIdeasConditions::getConditions),
                         searchIdeasOpt.map(SearchIdeasConditions::getConditionsRange),
                         startBoundOpt,
                         endBoundOpt))
-                .groupBy(intervalField)
+                .groupBy(
+                        DSL.year(aggregateFieldName),
+                        DSL.month(aggregateFieldName),
+                        DSL.day(aggregateFieldName))
                 .fetchAsync()
                 .thenAcceptAsync(result -> histogramBuilder.points(result.stream()
-                        .map(record -> new HistogramResponsePoints(
-                                LocalDate.of(record.component1(), record.component2(), record.component3()),
-                                record.component4().longValue()))
-                        .sorted(Comparator.comparing(HistogramResponsePoints::getTs))
+                        .collect(Collectors.groupingBy(
+                                record -> toIntervalStart.apply(LocalDate.of(record.component1(), record.component2(), record.component3())),
+                                TreeMap::new,
+                                Collectors.summingLong(record -> record.component4().longValue())))
+                        .entrySet().stream()
+                        .map(entry -> new HistogramResponsePoints(entry.getKey(), entry.getValue()))
                         .collect(ImmutableList.toImmutableList())));
 
         CompletionStage<Void> hitsCompletionStage = mysql.get().select(
                         DSL.countDistinct(table.getPrimaryKey().getFieldsArray()))
-                .from(join(table, searchIdeasOpt.map(SearchIdeasConditions::getJoins).orElse(ImmutableList.of())))
+                .from(table)
                 .where(projectIdCondition, and(searchIdeasOpt.map(SearchIdeasConditions::getConditions)))
                 .fetchAsync()
                 .thenAcceptAsync(result -> histogramBuilder.hits(

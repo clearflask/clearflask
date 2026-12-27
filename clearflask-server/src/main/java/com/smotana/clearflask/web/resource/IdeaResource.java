@@ -842,6 +842,8 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     public void ideaDeleteBulkAdmin(String projectId, IdeaSearchAdmin ideaSearchAdmin) {
         sanitizeSearch(ideaSearchAdmin);
 
+        sanitizer.searchTextForDelete(ideaSearchAdmin.getSearchText());
+
         // Limit is the maximum number of posts to delete. Without a limit, all matching posts are deleted.
         long limit = ideaSearchAdmin.getLimit() == null ? Long.MAX_VALUE : Math.max(0L, ideaSearchAdmin.getLimit());
         IdeaSearchAdmin pageSearch = ideaSearchAdmin.toBuilder()

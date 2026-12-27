@@ -367,6 +367,13 @@ public class Sanitizer {
         }
     }
 
+    /** Text without anything to search for must not end up deleting everything. */
+    public void searchTextForDelete(String searchText) {
+        if (!Strings.isNullOrEmpty(searchText) && searchText.isBlank()) {
+            throw new ApiException(BAD_REQUEST, "Search text is blank");
+        }
+    }
+
     public void domain(String domain, boolean isSuperAdmin) {
         if (Strings.isNullOrEmpty(domain)) {
             throw new ApiException(BAD_REQUEST, "Custom domain is empty");

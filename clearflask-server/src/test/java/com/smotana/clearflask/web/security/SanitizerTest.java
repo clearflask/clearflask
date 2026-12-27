@@ -341,6 +341,20 @@ public class SanitizerTest extends AbstractTest {
     }
 
     @Test(timeout = 10_000L)
+    public void testExternalUrl() throws Exception {
+        for (String url : new String[]{null, "", "https://site.atlassian.net/browse/CF-1", "HTTP://localhost:8080"}) {
+            sanitizer.externalUrl(url);
+        }
+        for (String url : new String[]{"javascript:alert(1)", "example.com", "https://", "https://a b", "https://a/" + "b".repeat(5000)}) {
+            assertThrows(url, ApiException.class, () -> sanitizer.externalUrl(url));
+        }
+        sanitizer.searchTextForDelete(null);
+        sanitizer.searchTextForDelete("");
+        sanitizer.searchTextForDelete("a");
+        assertThrows(ApiException.class, () -> sanitizer.searchTextForDelete("  "));
+    }
+
+    @Test(timeout = 10_000L)
     public void testUserPic() throws Exception {
         String url = "https://upload.clearflask.com/pic.jpeg";
         Mockito.when(contentStoreMock.parseContentUrl(Mockito.anyString())).thenReturn(Optional.empty());

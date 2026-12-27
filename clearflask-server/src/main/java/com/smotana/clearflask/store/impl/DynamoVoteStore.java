@@ -132,6 +132,67 @@ public class DynamoVoteStore implements VoteStore {
     }
 
     @Override
+    public boolean voteMerge(String projectId, String userId, String fromTargetId, String toTargetId, VoteValue vote) {
+        HashMap<String, String> nameMap = Maps.newHashMap();
+        HashMap<String, Object> valueMap = Maps.newHashMap();
+        nameMap.put("#vote", "vote");
+        nameMap.put("#mergedFromPostIds", "mergedFromPostIds");
+        valueMap.put(":vote", vote.getValue());
+        valueMap.put(":mergedFromPostIds", ImmutableSet.of(fromTargetId));
+        String updateExpression = voteSchemaByUser.upsertExpression(new VoteModel(userId, projectId, toTargetId, vote.getValue()), nameMap, valueMap,
+                ImmutableSet.of("vote"), ", #vote = if_not_exists(#vote, :vote) ADD #mergedFromPostIds :mergedFromPostIds");
+        try {
+            return voteSchemaByUser.table().updateItem(new UpdateItemSpec()
+                            .withPrimaryKey(voteSchemaByUser.primaryKey(Map.of(
+                                    "userId", userId,
+                                    "projectId", projectId,
+                                    "targetId", toTargetId)))
+                            .withConditionExpression("attribute_not_exists(#vote) OR attribute_exists(#mergedFromPostIds)")
+                            .withUpdateExpression(updateExpression)
+                            .withNameMap(nameMap)
+                            .withValueMap(valueMap)
+                            .withReturnValues(ReturnValue.ALL_OLD))
+                    .getItem() == null;
+        } catch (ConditionalCheckFailedException ex) {
+            return false;
+        }
+    }
+
+    @Override
+    public VoteValue voteUnmerge(String projectId, String userId, String fromTargetId, String toTargetId) {
+        PrimaryKey voteKey = voteSchemaByUser.primaryKey(Map.of(
+                "userId", userId,
+                "projectId", projectId,
+                "targetId", toTargetId));
+        VoteModel vote = voteSchemaByUser.fromItem(voteSchemaByUser.table().getItem(new GetItemSpec()
+                .withConsistentRead(true)
+                .withPrimaryKey(voteKey)));
+        if (vote == null || !vote.getMergedFromPostIds().contains(fromTargetId)) {
+            return VoteValue.None;
+        }
+        Map<String, String> nameMap = Map.of("#mergedFromPostIds", "mergedFromPostIds");
+        if (vote.getMergedFromPostIds().size() > 1) {
+            voteSchemaByUser.table().updateItem(new UpdateItemSpec()
+                    .withPrimaryKey(voteKey)
+                    .withUpdateExpression("DELETE #mergedFromPostIds :mergedFromPostIds")
+                    .withNameMap(nameMap)
+                    .withValueMap(Map.of(":mergedFromPostIds", ImmutableSet.of(fromTargetId))));
+            return VoteValue.None;
+        }
+        try {
+            voteSchemaByUser.table().deleteItem(new DeleteItemSpec()
+                    .withPrimaryKey(voteKey)
+                    .withConditionExpression("#mergedFromPostIds = :mergedFromPostIds")
+                    .withNameMap(nameMap)
+                    .withValueMap(Map.of(":mergedFromPostIds", vote.getMergedFromPostIds())));
+        } catch (ConditionalCheckFailedException ex) {
+            // User just voted directly
+            return VoteValue.None;
+        }
+        return VoteValue.fromValue(vote.getVote());
+    }
+
+    @Override
     public ImmutableMap<String, VoteModel> voteSearch(String projectId, String userId, ImmutableSet<String> targetIds) {
         if (targetIds.isEmpty()) {
             return ImmutableMap.of();
@@ -249,18 +310,123 @@ public class DynamoVoteStore implements VoteStore {
         String updateExpression = expressSchemaByUser.upsertExpression(new ExpressModel(userId, projectId, targetId, ImmutableSet.of()), nameMap, valueMap,
                 ImmutableSet.of("expressions"), (isAdd ? " ADD " : " DELETE ") + " #expressions :expressions");
         log.trace("ExpressMulti expression: {}", updateExpression);
-        return Optional.ofNullable(expressSchemaByUser.fromItem(expressSchemaByUser.table().updateItem(new UpdateItemSpec()
-                                .withPrimaryKey(expressSchemaByUser.primaryKey(Map.of(
-                                        "userId", userId,
-                                        "projectId", projectId,
-                                        "targetId", targetId)))
-                                .withUpdateExpression(updateExpression)
-                                .withNameMap(nameMap)
-                                .withValueMap(valueMap)
-                                .withReturnValues(ReturnValue.ALL_OLD))
-                        .getItem()))
+        Optional<ExpressModel> expressPreviousOpt = Optional.ofNullable(expressSchemaByUser.fromItem(expressSchemaByUser.table().updateItem(new UpdateItemSpec()
+                        .withPrimaryKey(expressSchemaByUser.primaryKey(Map.of(
+                                "userId", userId,
+                                "projectId", projectId,
+                                "targetId", targetId)))
+                        .withUpdateExpression(updateExpression)
+                        .withNameMap(nameMap)
+                        .withValueMap(valueMap)
+                        .withReturnValues(ReturnValue.ALL_OLD))
+                .getItem()));
+
+        // From now on these are no longer controlled by a merge
+        ImmutableSet<String> mergedExpressions = expressPreviousOpt.stream()
+                .flatMap(expressPrevious -> expressions.stream()
+                        .flatMap(expression -> expressPrevious.getMergedExpressionsOf(expression).stream()))
+                .collect(ImmutableSet.toImmutableSet());
+        if (!mergedExpressions.isEmpty()) {
+            expressSchemaByUser.table().updateItem(new UpdateItemSpec()
+                    .withPrimaryKey(expressSchemaByUser.primaryKey(Map.of(
+                            "userId", userId,
+                            "projectId", projectId,
+                            "targetId", targetId)))
+                    .withUpdateExpression("DELETE #mergedExpressions :mergedExpressions")
+                    .withNameMap(Map.of("#mergedExpressions", "mergedExpressions"))
+                    .withValueMap(Map.of(":mergedExpressions", mergedExpressions)));
+        }
+
+        return expressPreviousOpt
                 .map(ExpressModel::getExpressions)
                 .orElse(ImmutableSet.of());
+    }
+
+    private Optional<ExpressModel> getExpressConsistent(String projectId, String userId, String targetId) {
+        return Optional.ofNullable(expressSchemaByUser.fromItem(expressSchemaByUser.table().getItem(new GetItemSpec()
+                .withConsistentRead(true)
+                .withPrimaryKey(expressSchemaByUser.primaryKey(Map.of(
+                        "userId", userId,
+                        "projectId", projectId,
+                        "targetId", targetId))))));
+    }
+
+    @Override
+    public ImmutableSet<String> expressMerge(String projectId, String userId, String fromTargetId, String toTargetId, ImmutableSet<String> expressions, int expressionsMax) {
+        Optional<ExpressModel> targetOpt = getExpressConsistent(projectId, userId, toTargetId);
+        ImmutableSet<String> targetExpressions = targetOpt.map(ExpressModel::getExpressions).orElse(ImmutableSet.of());
+        ImmutableSet<String> expressionsToAdd = Sets.difference(expressions, targetExpressions).stream()
+                .limit(Math.max(0, expressionsMax - targetExpressions.size()))
+                .collect(ImmutableSet.toImmutableSet());
+        // Includes those already there because of another merged post
+        ImmutableSet<String> mergedExpressions = expressions.stream()
+                .filter(expression -> expressionsToAdd.contains(expression)
+                        || targetOpt.filter(target -> !target.getMergedExpressionsOf(expression).isEmpty()).isPresent())
+                .map(expression -> ExpressModel.mergedExpression(fromTargetId, expression))
+                .collect(ImmutableSet.toImmutableSet());
+        if (mergedExpressions.isEmpty()) {
+            return ImmutableSet.of();
+        }
+        HashMap<String, String> nameMap = Maps.newHashMap();
+        HashMap<String, Object> valueMap = Maps.newHashMap();
+        nameMap.put("#mergedExpressions", "mergedExpressions");
+        valueMap.put(":mergedExpressions", mergedExpressions);
+        String addExpression = " ADD #mergedExpressions :mergedExpressions";
+        if (!expressionsToAdd.isEmpty()) {
+            nameMap.put("#expressions", "expressions");
+            valueMap.put(":expressions", expressionsToAdd);
+            addExpression += ", #expressions :expressions";
+        }
+        String updateExpression = expressSchemaByUser.upsertExpression(new ExpressModel(userId, projectId, toTargetId, ImmutableSet.of()), nameMap, valueMap,
+                ImmutableSet.of("expressions", "mergedExpressions"), addExpression);
+        expressSchemaByUser.table().updateItem(new UpdateItemSpec()
+                .withPrimaryKey(expressSchemaByUser.primaryKey(Map.of(
+                        "userId", userId,
+                        "projectId", projectId,
+                        "targetId", toTargetId)))
+                .withUpdateExpression(updateExpression)
+                .withNameMap(nameMap)
+                .withValueMap(valueMap));
+        return expressionsToAdd;
+    }
+
+    @Override
+    public ImmutableSet<String> expressUnmerge(String projectId, String userId, String fromTargetId, String toTargetId) {
+        Optional<ExpressModel> targetOpt = getExpressConsistent(projectId, userId, toTargetId);
+        if (targetOpt.isEmpty()) {
+            return ImmutableSet.of();
+        }
+        ExpressModel target = targetOpt.get();
+        ImmutableSet<String> mergedExpressions = target.getExpressions().stream()
+                .map(expression -> ExpressModel.mergedExpression(fromTargetId, expression))
+                .filter(target.getMergedExpressions()::contains)
+                .collect(ImmutableSet.toImmutableSet());
+        if (mergedExpressions.isEmpty()) {
+            return ImmutableSet.of();
+        }
+        ImmutableSet<String> expressionsToRemove = target.getExpressions().stream()
+                .filter(expression -> target.getMergedExpressionsOf(expression)
+                        .equals(ImmutableSet.of(ExpressModel.mergedExpression(fromTargetId, expression))))
+                .collect(ImmutableSet.toImmutableSet());
+        HashMap<String, String> nameMap = Maps.newHashMap();
+        HashMap<String, Object> valueMap = Maps.newHashMap();
+        nameMap.put("#mergedExpressions", "mergedExpressions");
+        valueMap.put(":mergedExpressions", mergedExpressions);
+        String updateExpression = "DELETE #mergedExpressions :mergedExpressions";
+        if (!expressionsToRemove.isEmpty()) {
+            nameMap.put("#expressions", "expressions");
+            valueMap.put(":expressions", expressionsToRemove);
+            updateExpression += ", #expressions :expressions";
+        }
+        expressSchemaByUser.table().updateItem(new UpdateItemSpec()
+                .withPrimaryKey(expressSchemaByUser.primaryKey(Map.of(
+                        "userId", userId,
+                        "projectId", projectId,
+                        "targetId", toTargetId)))
+                .withUpdateExpression(updateExpression)
+                .withNameMap(nameMap)
+                .withValueMap(valueMap));
+        return expressionsToRemove;
     }
 
     @Override
@@ -368,7 +534,7 @@ public class DynamoVoteStore implements VoteStore {
     }
 
     @Override
-    public long fundTransferBetweenTargets(String projectId, String userId, String fromTargetId, String toTargetId) {
+    public FundTransfer fundTransferBetweenTargets(String projectId, String userId, String fromTargetId, String toTargetId) {
         long transferAmount = Optional.ofNullable(fundSchemaByUser.fromItem(fundSchemaByUser.table().deleteItem(new DeleteItemSpec()
                                 .withPrimaryKey(fundSchemaByUser.primaryKey(Map.of(
                                         "userId", userId,
@@ -382,11 +548,10 @@ public class DynamoVoteStore implements VoteStore {
         // This is a critical time here where we have withdrawn funds from one target
         // but have not deposited to other one.
 
-        if (transferAmount != 0L) {
-            long fundAmountPrevious = fund(projectId, userId, toTargetId, transferAmount);
-        }
+        long targetAmountPrevious = transferAmount == 0L ? 0L
+                : fund(projectId, userId, toTargetId, transferAmount);
 
-        return transferAmount;
+        return new FundTransfer(transferAmount, targetAmountPrevious);
     }
 
     @Override

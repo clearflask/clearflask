@@ -82,6 +82,7 @@ import org.elasticsearch.client.indices.CreateIndexRequest;
 import org.elasticsearch.client.indices.GetIndexRequest;
 import org.elasticsearch.common.xcontent.XContentType;
 import org.elasticsearch.index.query.BoolQueryBuilder;
+import org.elasticsearch.index.query.MultiMatchQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.query.ZeroTermsQueryOption;
 import org.elasticsearch.search.SearchHit;
@@ -705,8 +706,12 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                 queryBuilder.must(QueryBuilders.termQuery("isMod", userSearchAdmin.getIsMod().booleanValue()));
             }
             if (!Strings.isNullOrEmpty(userSearchAdmin.getSearchText())) {
-                queryBuilder.must(QueryBuilders.multiMatchQuery(userSearchAdmin.getSearchText(), "name", "email")
-                        .fuzziness("AUTO").zeroTermsQuery(ZeroTermsQueryOption.ALL));
+                MultiMatchQueryBuilder searchTextQuery = QueryBuilders.multiMatchQuery(userSearchAdmin.getSearchText(), "name", "email");
+                // Accurate cursor is used when acting on all matching users
+                if (!useAccurateCursor) {
+                    searchTextQuery.fuzziness("AUTO").zeroTermsQuery(ZeroTermsQueryOption.ALL);
+                }
+                queryBuilder.must(searchTextQuery);
             }
             log.trace("User search query: {}", queryBuilder);
             ElasticUtil.SearchResponseWithCursor searchResponseWithCursor = elasticUtil.searchWithCursor(
@@ -778,17 +783,15 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                 conditions = conditions.and(JooqUser.USER.ISMOD.eq(userSearchAdmin.getIsMod()));
             }
             if (!Strings.isNullOrEmpty(userSearchAdmin.getSearchText())) {
-                conditions = conditions.and(JooqUser.USER.NAME.like("%" + userSearchAdmin.getSearchText() + "%")
-                        .or(JooqUser.USER.EMAIL.like("%" + userSearchAdmin.getSearchText() + "%")));
+                conditions = conditions.and(JooqUser.USER.NAME.contains(userSearchAdmin.getSearchText())
+                        .or(JooqUser.USER.EMAIL.contains(userSearchAdmin.getSearchText())));
             }
 
             List<String> userIds = mysql.get().select(JooqUser.USER.USERID)
                     .from(JooqUser.USER)
                     .where(conditions)
-                    .orderBy(useAccurateCursor
-                            // Offset-based paging skips rows unless ordering is unambiguous
-                            ? ImmutableList.<SortField<?>>builder().addAll(sortFields).add(JooqUser.USER.USERID.asc()).build()
-                            : sortFields)
+                    // Offset-based paging skips rows unless ordering is unambiguous
+                    .orderBy(ImmutableList.<SortField<?>>builder().addAll(sortFields).add(JooqUser.USER.USERID.asc()).build())
                     .offset(mysqlUtil.offset(cursorOpt))
                     .limit(mysqlUtil.pageSizeMax(configSearch, pageSizeOpt))
                     .fetch(JooqUser.USER.USERID);

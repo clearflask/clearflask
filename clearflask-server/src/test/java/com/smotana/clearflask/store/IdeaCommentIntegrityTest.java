@@ -13,6 +13,8 @@ import com.google.inject.util.Modules;
 import com.google.inject.AbstractModule;
 import com.kik.config.ice.ConfigSystem;
 import com.smotana.clearflask.api.model.CommentUpdate;
+import com.smotana.clearflask.api.model.IdeaSearchAdmin;
+import com.smotana.clearflask.api.model.IdeaUpdate;
 import com.smotana.clearflask.api.model.IdeaUpdateAdmin;
 import com.smotana.clearflask.api.model.IdeaVisibility;
 import com.smotana.clearflask.store.CommentStore.CommentModel;
@@ -34,7 +36,10 @@ import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.security.Sanitizer;
 import io.dataspray.singletable.SingleTable;
 import io.dataspray.singletable.TableSchema;
+import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.client.RestHighLevelClient;
+import org.elasticsearch.index.query.BoolQueryBuilder;
+import org.elasticsearch.index.query.MultiMatchQueryBuilder;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.conf.Settings;
@@ -44,6 +49,7 @@ import org.jooq.tools.jdbc.MockConnection;
 import org.jooq.tools.jdbc.MockResult;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
 
 import javax.ws.rs.core.Response;
 import java.time.Instant;
@@ -59,10 +65,14 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -80,6 +90,12 @@ public class IdeaCommentIntegrityTest extends AbstractTest {
     private VoteStore voteStore;
     @Inject
     private ProjectStore projectStore;
+    @Inject
+    private ElasticUtil elasticUtil;
+    @Inject
+    private Sanitizer sanitizer;
+    @Inject
+    private ContentStore contentStore;
     @Inject
     private UserStore userStore;
     @Inject
@@ -551,8 +567,8 @@ public class IdeaCommentIntegrityTest extends AbstractTest {
                 .tagIds(IntStream.range(0, 50).mapToObj(i -> "tag" + i).collect(ImmutableSet.toImmutableSet())).build();
         ideaStore.createIdea(idea).get();
         List<String> tagStatements = sqlStatements.stream().filter(sql -> sql.contains("idea_tags")).collect(Collectors.toList());
-        assertEquals(tagStatements.toString(), 1, tagStatements.size());
-        assertTrue(tagStatements.get(0), tagStatements.get(0).contains("'tag0'") && tagStatements.get(0).contains("'tag49'"));
+        assertEquals(tagStatements.toString(), 2, tagStatements.size());
+        tagStatements.forEach(sql -> assertTrue(sql, sql.contains("'tag0'") && sql.contains("'tag49'")));
         sqlStatements.clear();
         ImmutableList<String> repeatedTagIds = IntStream.range(0, 100).mapToObj(i -> "tag" + i % 2).collect(ImmutableList.toImmutableList());
         IdeaStore.IdeaAndIndexingFuture updated = ideaStore.updateIdea(projectId, idea.getIdeaId(),
@@ -567,7 +583,186 @@ public class IdeaCommentIntegrityTest extends AbstractTest {
         assertEquals(1, sqlStatements.stream().filter(sql -> sql.contains("idea_tags")).count());
         sqlStatements.clear();
         ideaStore.createIdea(idea.toBuilder().ideaId(IdUtil.randomId()).tagIds(ImmutableSet.of()).build()).get();
-        assertEquals(0, sqlStatements.stream().filter(sql -> sql.contains("idea_tags")).count());
+        assertEquals(0, sqlStatements.stream().filter(sql -> sql.startsWith("insert") && sql.contains("idea_tags")).count());
+    }
+
+    @Test(timeout = 30_000L)
+    public void reindexRemovesStaleTags() throws Exception {
+        IdeaModel idea = createIdea().toBuilder().tagIds(ImmutableSet.of("current")).build();
+        sqlStatements.clear();
+        ideaStore.createIdea(idea.toBuilder().ideaId(IdUtil.randomId()).build()).get();
+        assertTrue(sqlStatements.toString(), sqlStatements.stream().anyMatch(sql -> sql.startsWith("delete")
+                && sql.contains("idea_tags") && sql.contains("not in ('current')")));
+    }
+
+    @Test(timeout = 30_000L)
+    public void trendScoreIsMaintainedInIndex() throws Exception {
+        IdeaModel idea = MockModelUtil.getRandomIdea().toBuilder().projectId(projectId).trendScore(1d).build();
+        ideaStore.createIdea(idea).get();
+        String insert = sqlStatements.stream().filter(sql -> sql.startsWith("insert into `idea` ")).findFirst().get();
+        int updateIndex = insert.indexOf("on duplicate key update");
+        assertTrue(insert, insert.substring(0, updateIndex).contains("trendScore"));
+        assertTrue(insert, insert.substring(updateIndex).contains("title"));
+        assertFalse(insert, insert.substring(updateIndex).contains("trendScore"));
+
+        sqlStatements.clear();
+        ideaStore.voteIdea(projectId, idea.getIdeaId(), "user1", VoteValue.Upvote).getIndexingFuture().get();
+        ideaStore.expressIdeaSet(projectId, idea.getIdeaId(), "user1", e -> 1d, Optional.of("a")).getIndexingFuture().get();
+        ideaStore.expressIdeaAdd(projectId, idea.getIdeaId(), "user1", e -> 1d, "b").getIndexingFuture().get();
+        ideaStore.expressIdeaRemove(projectId, idea.getIdeaId(), "user1", e -> 1d, "b").getIndexingFuture().get();
+        ideaStore.fundIdea(projectId, idea.getIdeaId(), "user1", 1L, "vote", "summary").getIndexingFuture().get();
+        List<String> updates = sqlStatements.stream().filter(sql -> sql.contains("trendScore")).collect(Collectors.toList());
+        assertEquals(updates.toString(), 5, updates.size());
+        updates.forEach(sql -> assertTrue(sql, sql.matches("(?s).*xp_?[dD]ecay`?\\(\\s*`idea`\\.`trendScore`.*")));
+    }
+
+    @Test(timeout = 30_000L)
+    public void undoMergeKeepsSupportGivenDirectly() {
+        IdeaModel parent = createIdea();
+        IdeaModel first = createIdea();
+        IdeaModel second = createIdea();
+        ideaStore.voteIdea(projectId, parent.getIdeaId(), "direct", VoteValue.Upvote);
+        ideaStore.expressIdeaAdd(projectId, parent.getIdeaId(), "direct", e -> 1d, "a");
+        for (IdeaModel idea : ImmutableList.of(first, second)) {
+            ideaStore.voteIdea(projectId, idea.getIdeaId(), "direct", VoteValue.Downvote);
+            ideaStore.expressIdeaAdd(projectId, idea.getIdeaId(), "direct", e -> 1d, "a");
+            ideaStore.expressIdeaAdd(projectId, idea.getIdeaId(), "direct", e -> 1d, "b");
+            ideaStore.voteIdea(projectId, idea.getIdeaId(), "both", VoteValue.Upvote);
+            ideaStore.expressIdeaAdd(projectId, idea.getIdeaId(), "both", e -> 1d, "a");
+        }
+        ideaStore.voteIdea(projectId, first.getIdeaId(), "later", VoteValue.Upvote);
+        ideaStore.expressIdeaAdd(projectId, first.getIdeaId(), "later", e -> 1d, "a");
+
+        merge(first, parent, false);
+        IdeaModel merged = merge(second, parent, false);
+        assertEquals(Long.valueOf(3L), merged.getVoteValue());
+        assertEquals(Long.valueOf(3L), merged.getVotersCount());
+        assertEquals(ImmutableMap.of("a", 3L, "b", 1L), merged.getExpressions());
+        assertEquals(VoteValue.Upvote, voteValue("direct", parent));
+
+        // Confirmed on the parent after the merge
+        ideaStore.voteIdea(projectId, parent.getIdeaId(), "later", VoteValue.Downvote);
+        ideaStore.expressIdeaAdd(projectId, parent.getIdeaId(), "later", e -> 1d, "a");
+
+        // Still accounted for by the second post
+        merged = merge(first, parent, true);
+        assertEquals(VoteValue.Upvote, voteValue("both", parent));
+        assertEquals(Long.valueOf(1L), merged.getVoteValue());
+        assertEquals(ImmutableMap.of("a", 3L, "b", 1L), merged.getExpressions());
+
+        merged = merge(second, parent, true);
+        assertEquals(VoteValue.Upvote, voteValue("direct", parent));
+        assertEquals(VoteValue.Downvote, voteValue("later", parent));
+        assertEquals(VoteValue.None, voteValue("both", parent));
+        assertEquals(Long.valueOf(0L), merged.getVoteValue());
+        assertEquals(Long.valueOf(2L), merged.getVotersCount());
+        assertEquals(Long.valueOf(2L), merged.getExpressions().get("a"));
+        assertEquals(2d, merged.getExpressionsValue(), 0.001);
+        assertEquals(ImmutableSet.of("a"), voteStore.expressSearch(projectId, "direct", ImmutableSet.of(parent.getIdeaId()))
+                .get(parent.getIdeaId()).getExpressions());
+    }
+
+    @Test(timeout = 30_000L)
+    public void mergeKeepsFundCountersCorrect() {
+        IdeaModel idea = createIdea();
+        IdeaModel parent = createIdea();
+        long parentFunders = Optional.ofNullable(parent.getFundersCount()).orElse(0L);
+        for (String user : ImmutableList.of("user1", "user2")) {
+            ideaStore.fundIdea(projectId, idea.getIdeaId(), user, 10L, "vote", "summary");
+        }
+        ideaStore.fundIdea(projectId, parent.getIdeaId(), "user1", 5L, "vote", "summary");
+
+        IdeaStore.MergeResponse merged = ideaStore.mergeIdeas(projectId, idea.getIdeaId(), parent.getIdeaId(), false, (c, e) -> 1d);
+        assertEquals(Long.valueOf(parentFunders + 2), merged.getParentIdea().getFundersCount());
+        assertEquals(Long.valueOf(0L), merged.getIdea().getFunded());
+        assertEquals(Long.valueOf(0L), merged.getIdea().getFundersCount());
+
+        // Merged before counters were lowered
+        singleTable.parseTableSchema(IdeaModel.class).table().updateItem(new UpdateItemSpec()
+                .withPrimaryKey(ideaKey(idea.getIdeaId()))
+                .withUpdateExpression("SET funded = :funded, fundersCount = :fundersCount")
+                .withValueMap(Map.of(":funded", 20, ":fundersCount", 2)));
+        IdeaModel released = ideaStore.mergeIdeas(projectId, idea.getIdeaId(), parent.getIdeaId(), true, (c, e) -> 1d).getIdea();
+        assertEquals(Long.valueOf(0L), released.getFunded());
+        assertEquals(Long.valueOf(0L), released.getFundersCount());
+    }
+
+    @Test(timeout = 30_000L)
+    public void mergeRefundsIfParentCannotBeFunded() {
+        createUser("user1");
+        IdeaModel idea = MockModelUtil.getRandomIdea().toBuilder().projectId(projectId).categoryId("fundable").build();
+        IdeaModel parent = MockModelUtil.getRandomIdea().toBuilder().projectId(projectId).categoryId("other").build();
+        ideaStore.createIdea(idea);
+        ideaStore.createIdea(parent);
+        ProjectStore.Project project = mock(ProjectStore.Project.class);
+        when(project.isFundingAllowed(eq("fundable"), any())).thenReturn(true);
+        when(projectStore.getProject(projectId, true)).thenReturn(Optional.of(project));
+        ideaStore.fundIdea(projectId, idea.getIdeaId(), "user1", 10L, "vote", "summary");
+        ideaStore.fundIdea(projectId, idea.getIdeaId(), "missing-user", 5L, "vote", "summary");
+
+        IdeaStore.MergeResponse merged = ideaStore.mergeIdeas(projectId, idea.getIdeaId(), parent.getIdeaId(), false, (c, e) -> 1d);
+
+        assertEquals(10L, balance("user1"));
+        assertEquals(0L, fundAmount("user1", idea));
+        assertEquals(0L, fundAmount("user1", parent));
+        // Nobody to give it back to
+        assertEquals(5L, fundAmount("missing-user", parent));
+        assertEquals(Long.valueOf(5L), merged.getParentIdea().getFunded());
+        assertEquals(Long.valueOf(0L), merged.getIdea().getFunded());
+    }
+
+    private IdeaModel merge(IdeaModel idea, IdeaModel parent, boolean undo) {
+        return ideaStore.mergeIdeas(projectId, idea.getIdeaId(), parent.getIdeaId(), undo, (c, e) -> 1d).getParentIdea();
+    }
+
+    @Test(timeout = 30_000L)
+    public void statusChangeKeepsResponseAuthor() {
+        UserStore.UserModel alice = MockModelUtil.getRandomUser().toBuilder().name("Alice").pic("a").picUrl("alice.png").build();
+        UserStore.UserModel bob = MockModelUtil.getRandomUser().toBuilder().name("Bob").pic(null).picUrl(null).build();
+        IdeaModel idea = MockModelUtil.getRandomIdea().toBuilder().projectId(projectId).response(null).build();
+        ideaStore.createIdea(idea);
+        IdeaUpdateAdmin status = IdeaUpdateAdmin.builder().statusId("status").build();
+        assertEquals("Bob", ideaStore.updateIdea(projectId, idea.getIdeaId(), status, Optional.of(bob)).getIdea().getResponseAuthorName());
+
+        IdeaModel responded = ideaStore.updateIdea(projectId, idea.getIdeaId(), IdeaUpdateAdmin.builder().response("text").build(), Optional.of(alice)).getIdea();
+        assertEquals("Alice", responded.getResponseAuthorName());
+        assertEquals("alice.png", responded.getResponseAuthorPicUrl());
+        assertEquals(responded.toBuilder().statusId("status").build(),
+                ideaStore.updateIdea(projectId, idea.getIdeaId(), status, Optional.of(bob)).getIdea());
+
+        responded = ideaStore.updateIdea(projectId, idea.getIdeaId(), IdeaUpdateAdmin.builder().response("other").build(), Optional.of(bob)).getIdea();
+        assertEquals("Bob", responded.getResponseAuthorName());
+        assertEquals(null, responded.getResponseAuthorPic());
+        assertEquals(null, responded.getResponseAuthorPicUrl());
+    }
+
+    @Test(timeout = 30_000L)
+    public void externalUrlIsStored() {
+        IdeaModel idea = createIdea();
+        String url = "https://site.atlassian.net/browse/CF-1";
+        when(contentStore.getScheme()).thenReturn("https");
+        ideaStore.updateIdea(projectId, idea.getIdeaId(), IdeaUpdate.builder().externalUrl(url).build());
+        IdeaModel updated = ideaStore.getIdea(projectId, idea.getIdeaId()).get();
+        assertEquals(url, updated.toIdea(sanitizer).getExternalUrl());
+        assertEquals(url, updated.toIdeaAdmin(sanitizer).getExternalUrl());
+        assertEquals(null, ideaStore.updateIdea(projectId, idea.getIdeaId(), IdeaUpdateAdmin.builder().externalUrl("").build(), Optional.empty())
+                .getIdea().getExternalUrl());
+    }
+
+    @Test(timeout = 30_000L)
+    public void elasticSearchTextIsRequired() {
+        when(projectStore.getSearchEngineForProject(anyString())).thenReturn(SearchEngine.READWRITE_ELASTICSEARCH);
+        when(elasticUtil.getIndexName(anyString(), anyString())).thenReturn("index");
+        ArgumentCaptor<SearchRequest> request = ArgumentCaptor.forClass(SearchRequest.class);
+        when(elasticUtil.searchWithCursor(request.capture(), any(), any(), any(), anyBoolean(), any(), any(), any())).thenThrow(new IllegalStateException());
+        IdeaSearchAdmin search = IdeaSearchAdmin.builder().searchText("spam").filterCategoryIds(ImmutableList.of("category")).build();
+        for (boolean isBulk : new boolean[]{false, true}) {
+            assertThrows(IllegalStateException.class, () -> ideaStore.searchIdeas(projectId, search, isBulk, Optional.empty()));
+            BoolQueryBuilder query = (BoolQueryBuilder) request.getValue().source().query();
+            assertTrue(query.should().isEmpty());
+            assertEquals(1, query.must().size());
+            assertEquals(isBulk, ((MultiMatchQueryBuilder) query.must().get(0)).fuzziness() == null);
+        }
     }
 
     @Test(timeout = 30_000L)
