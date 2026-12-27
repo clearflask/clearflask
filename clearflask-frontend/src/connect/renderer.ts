@@ -13,7 +13,7 @@ import { htmlDataCreate } from '../common/util/htmlData';
 import { SsrRequestContext, StoresState, StoresStateSerializable } from '../common/windowIso';
 import { renderIndexSsr } from '../index-ssr';
 import connectConfig from './config';
-import { getHostname } from './requestUtil';
+import { getHostname, hostCacheControl } from './requestUtil';
 
 export interface RenderResult {
   faviconUrl?: string;
@@ -259,15 +259,17 @@ export default function render(): Handler {
       });
       html = html.replace(PH_I18N_INIT_STORE, () => htmlDataCreate('__SSR_I18N_INIT_STORE__', i18nStore));
 
+      const cacheControl = hostCacheControl(req.headers,
+        renderResult.maxAge !== undefined ? 'public, max-age=' + renderResult.maxAge : undefined);
       res.writeHead(staticRouterContext.statusCode || 200, {
         'Content-Type': 'text/html',
-        ...(renderResult.maxAge !== undefined && { 'Cache-Control': 'public, max-age=' + renderResult.maxAge }),
+        ...(cacheControl !== undefined && { 'Cache-Control': cacheControl }),
         ...(staticRouterContext.url && { Location: staticRouterContext.url }),
       });
       res.end(html);
     } catch (e) {
       console.error('Failed to get page', e);
-      res.header('Cache-Control', 'public, max-age=10');
+      res.header('Cache-Control', hostCacheControl(req.headers, 'public, max-age=10'));
       res.status(500);
       if (process.env.ENV === 'production') {
         // fallback to client-side rendering (still throwing 500)

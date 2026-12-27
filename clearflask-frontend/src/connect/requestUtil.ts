@@ -5,7 +5,7 @@ import connectConfig, { ConnectConfig } from './config';
 
 type HostConfig = Pick<ConnectConfig, 'parentDomain' | 'forceRedirectHttpToHttps' | 'trustForwardedHost'>;
 
-function isSelfHost(): boolean {
+export function isSelfHost(): boolean {
   return process.env.ENV === 'selfhost' || process.env.ENV === 'platform';
 }
 
@@ -35,6 +35,14 @@ export function getHostname(headers: IncomingHttpHeaders, config: HostConfig = c
   if (!trustForwardedHost) return hostname;
   const forwardedHost = headers['x-forwarded-host'];
   return parseHostname(String(forwardedHost || '').split(',')[0]) || hostname;
+}
+
+/**
+ * Cache-Control for a response that depends on the hostname. Shared caches store by Host and may pass the forwarded
+ * header through without keying on it, so a response chosen by that header must not be stored.
+ */
+export function hostCacheControl<T extends string | undefined>(headers: IncomingHttpHeaders, cacheControl: T, config: HostConfig = connectConfig, selfHost: boolean = isSelfHost()): T | string {
+  return getHostname(headers, config, selfHost) === parseHostname(headers.host) ? cacheControl : 'private, no-store';
 }
 
 /**

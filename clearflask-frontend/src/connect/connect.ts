@@ -24,8 +24,8 @@ import connectConfig from './config';
 import httpx from './httpx';
 import reactRenderer, {replaceParentDomain} from './renderer';
 import ServerConnect from './serverConnect';
-import {getBanClient, isBanned, isHostNotFound, isProbePath, isStrikeable, recordHostNotFound, recordStrike} from './banlist';
-import {getHostname, isMalformedUrl, isUnframeable} from './requestUtil';
+import requestGuard from './requestGuard';
+import {getHostname, hostCacheControl, isUnframeable} from './requestUtil';
 
 Sentry.init({
   dsn: "https://600460a790e34b3e884ebe25ed26944d@o934836.ingest.sentry.io/5884409",
@@ -236,43 +236,7 @@ function createApp(serverApi: ReturnType<typeof createApiProxy>) {
   const serverApp = express();
   const reactRender = reactRenderer();
 
-  serverApp.use((req, res, next) => {
-    const client = getBanClient(req.socket.remoteAddress, req.get('x-forwarded-for'), process.env.CLEARFLASK_TRUSTED_PROXY_COUNT);
-    if (client && isBanned(client.ip, client.forwardedFor)) {
-      res.status(429).set('Retry-After', '3600').send('Too Many Requests');
-      return;
-    }
-    const hostname = getHostname(req.headers);
-    const isSubdomain = !!hostname && hostname !== connectConfig.parentDomain.toLowerCase();
-    // Exempt /api/ and ACME challenges: they must keep working while a custom
-    // domain is being onboarded, before its project is reachable.
-    const isExemptPath = req.path.startsWith('/api/') || req.path.startsWith('/.well-known/');
-    if (!isExemptPath && isMalformedUrl(req.url)) {
-      res.status(400).send('Bad request');
-      return;
-    }
-    if (isSubdomain && !isExemptPath) {
-      const strikeable = isStrikeable(req.headers);
-      res.on('finish', () => {
-        if (res.statusCode !== 404) return;
-        if (client && strikeable) recordStrike(client.ip, hostname + req.path, client.forwardedFor);
-        // No project answers for this hostname, so it is safe to short-circuit
-        // the whole host, since every path 404s anyway. Only the renderer knows:
-        // a 404 status alone may just as well be a missing page.
-        if (res.locals.projectNotFound) recordHostNotFound(hostname);
-      });
-      if (isHostNotFound(hostname)) {
-        res.status(404).set('Cache-Control', 'public, max-age=60').send('Not found');
-        return;
-      }
-    }
-    if (!isExemptPath && isProbePath(req.path)) {
-      res.status(404).set('Cache-Control', 'public, max-age=3600').send('Not found');
-      return;
-    }
-    next();
-  });
-
+  serverApp.use(requestGuard());
   serverApp.use(securityHeaders);
   serverApp.use(cookieParser());
   serverApp.use(compression({
@@ -300,7 +264,7 @@ function createApp(serverApi: ReturnType<typeof createApiProxy>) {
   }
 
   serverApp.get('/robots.txt', async (req, res) => {
-    res.header('Cache-Control', 'public, max-age=0');
+    res.header('Cache-Control', hostCacheControl(req.headers, 'public, max-age=0'));
     var doIndex = true;
     const hostname = getHostname(req.headers);
     if (hostname !== connectConfig.parentDomain.toLowerCase()) {

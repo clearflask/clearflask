@@ -352,8 +352,8 @@ The `clearflask-connect` container supports: `CLEARFLASK_CONNECT_TOKEN`, `CLEARF
 
 Connect serves the project named by the `Host` header, so a reverse proxy should pass it through unchanged. If yours
 replaces it and sends the original in `X-Forwarded-Host`, set `CLEARFLASK_TRUST_FORWARDED_HOST=true`. When unset, the
-forwarded header is only used with the HTTPS redirect enabled and a `Host` outside of your `CLEARFLASK_DOMAIN`. If you
-serve custom domains through a CDN or another shared cache, set it to `false`.
+forwarded header is only used with the HTTPS redirect enabled and a `Host` outside of your `CLEARFLASK_DOMAIN`. Pages
+chosen by the forwarded header are sent as `no-store`. If no proxy of yours relies on it, set it to `false`.
 
 #### Email
 

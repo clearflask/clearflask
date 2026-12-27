@@ -3,7 +3,7 @@
  */
 // SPDX-FileCopyrightText: 2019-2026 Matus Faro <matus@smotana.com>
 // SPDX-License-Identifier: Apache-2.0
-import { getHostname, isMalformedUrl, isUnframeable } from './requestUtil';
+import { getHostname, hostCacheControl, isMalformedUrl, isUnframeable } from './requestUtil';
 
 const config = { parentDomain: 'example.com', forceRedirectHttpToHttps: true };
 
@@ -35,6 +35,19 @@ describe('getHostname', () => {
     expect(getHostname(headers, { ...config, trustForwardedHost: true }, false)).toBe('foo.example.com');
     expect(getHostname({ ...headers, host: 'connect' }, { ...config, trustForwardedHost: false }, true)).toBe('connect');
   });
+});
+
+test('hostCacheControl forbids storing a response chosen by the forwarded host', () => {
+  const custom = { host: 'feedback.customer.org', 'x-forwarded-host': 'other.example.com' };
+  expect(hostCacheControl(custom, 'public, max-age=60', config, true)).toBe('private, no-store');
+  expect(hostCacheControl(custom, undefined, config, true)).toBe('private, no-store');
+  expect(hostCacheControl(custom, 'public, max-age=60', { ...config, trustForwardedHost: true }, false)).toBe('private, no-store');
+  // Header absent, same as Host, or ignored
+  expect(hostCacheControl({ host: custom.host }, 'public, max-age=60', config, true)).toBe('public, max-age=60');
+  expect(hostCacheControl({ host: custom.host }, undefined, config, true)).toBe(undefined);
+  expect(hostCacheControl({ host: 'Feedback.Customer.org:443', 'x-forwarded-host': custom.host }, 'public, max-age=60', config, true)).toBe('public, max-age=60');
+  expect(hostCacheControl(custom, 'public, max-age=60', config, false)).toBe('public, max-age=60');
+  expect(hostCacheControl(custom, 'public, max-age=60', { ...config, trustForwardedHost: false }, true)).toBe('public, max-age=60');
 });
 
 test('isMalformedUrl', () => {
