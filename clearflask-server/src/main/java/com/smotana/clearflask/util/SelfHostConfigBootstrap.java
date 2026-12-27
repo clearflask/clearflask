@@ -233,7 +233,7 @@ public class SelfHostConfigBootstrap {
 
         String superAdminEmail = getenv.apply(ENV_SUPER_ADMIN_EMAIL);
         if (superAdminEmail != null && !superAdminEmail.isEmpty()) {
-            overrides.put(KEY_SUPER_ADMIN_REGEX, "^" + Pattern.quote(superAdminEmail) + "$");
+            overrides.put(KEY_SUPER_ADMIN_REGEX, "(?i)^" + Pattern.quote(superAdminEmail.trim()) + "$");
         }
 
         String extraProps = getenv.apply(ENV_EXTRA_PROPS);

@@ -22,6 +22,7 @@ import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.util.Map;
 import java.util.function.Function;
+import java.util.regex.Pattern;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
@@ -92,7 +93,7 @@ public class SelfHostConfigBootstrapTest {
     public void testEnvOverrides() throws Exception {
         run(false, ImmutableMap.<String, String>builder()
                 .put("CLEARFLASK_DOMAIN", "feedback.example.com")
-                .put("CLEARFLASK_SUPER_ADMIN_EMAIL", "boss@example.com")
+                .put("CLEARFLASK_SUPER_ADMIN_EMAIL", " Boss@example.com")
                 .put("CLEARFLASK_SMTP_HOST", "smtp.example.com")
                 .put("CLEARFLASK_SMTP_USER", "mailer")
                 .put("CLEARFLASK_CONNECT_TOKEN", "supersecret123")
@@ -105,8 +106,11 @@ public class SelfHostConfigBootstrapTest {
         String content = read();
         assertEquals("feedback.example.com", getProperty(content,
                 "com.smotana.clearflask.web.Application$Config.domain"));
-        assertEquals("^\\Qboss@example.com\\E$", getProperty(content,
-                "com.smotana.clearflask.web.security.SuperAdminPredicate$Config.superAdminEmailRegex"));
+        String superAdminRegex = getProperty(content,
+                "com.smotana.clearflask.web.security.SuperAdminPredicate$Config.superAdminEmailRegex");
+        assertEquals("(?i)^\\QBoss@example.com\\E$", superAdminRegex);
+        assertTrue(Pattern.compile(superAdminRegex).asPredicate().test("boss@Example.com"));
+        assertFalse(Pattern.compile(superAdminRegex).asPredicate().test("not-boss@example.com"));
         assertEquals("smtp.example.com", getProperty(content,
                 "com.smotana.clearflask.core.push.provider.EmailServiceImpl$Config.smtpHost"));
         // SMTP host implies switching useService from ses to smtp
