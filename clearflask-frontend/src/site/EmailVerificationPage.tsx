@@ -55,15 +55,16 @@ export default function EmailVerificationPage() {
     if (status === undefined) ServerAdmin.get().dispatchAdmin().then(d => d.accountBindAdmin({ accountBindAdmin: {} }));
   }, [status]);
 
+  const accountId = account?.accountId;
   useEffect(() => {
-    if (!account) return;
-    const key = `clearflask-verification-invitation-${account.accountId}`;
+    if (!accountId) return;
+    const key = `clearflask-verification-invitation-${accountId}`;
     const invitation = new URLSearchParams(location.search).get('invitation');
     try {
       if (invitation) window.sessionStorage.setItem(key, invitation);
       setReturnInvitation(invitation || window.sessionStorage.getItem(key) || '');
     } catch (_) { setReturnInvitation(invitation || ''); }
-  }, [account?.accountId, location.search]);
+  }, [accountId, location.search]);
   const invitationId = account?.pendingInvitationId || returnInvitation;
 
   const cooldown = Math.max(0, Math.ceil((account?.emailVerificationResendAfter || 0) - now / 1000));
