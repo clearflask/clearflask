@@ -67,6 +67,7 @@ const IMPORT_PATH = /^\/api\/v1\/project\/[^/;]+\/admin\/import\/post\/?$/;
 
 export interface ReceivedBody {
   stream: Readable;
+  length: number;
   // Let the API server finish even if the client leaves. It would anyway, with
   // what it has received so far, and it has to be known when it is done.
   isDetached: boolean;
@@ -262,7 +263,7 @@ export function createRequestBodyReceiver(overrides: Partial<RequestBodyLimits> 
         body.end();
         stream = body;
       }
-      forward({ stream, isDetached: isImport, release });
+      forward({ stream, length: received, isDetached: isImport, release });
     };
     const onEnd = () => {
       if (timer) clearTimeout(timer);

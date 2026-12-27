@@ -14,6 +14,17 @@ function removeHeaders(req: http.IncomingMessage) {
   delete req.headers.expect;
 }
 
+// Describe the body as it is actually sent. http-proxy announces an empty one
+// for a chunked DELETE or OPTIONS yet still sends it, and keeps the connection
+// open if the client asks for an upgrade, so that the API server would take the
+// body for another request.
+function setFraming(req: http.IncomingMessage, body?: ReceivedBody) {
+  delete req.headers['transfer-encoding'];
+  if (body) req.headers['content-length'] = String(body.length);
+  delete req.headers.upgrade;
+  if (/upgrade/i.test(req.headers.connection || '')) delete req.headers.connection;
+}
+
 export function createApiProxy(apiBasePath: string, limits?: Partial<RequestBodyLimits>) {
   const apiBasePathWs = apiBasePath.replace(/[a-z]+:\/\//i, 'ws://');
   const serverHttpp = httpp.createProxyServer({
@@ -32,6 +43,11 @@ export function createApiProxy(apiBasePath: string, limits?: Partial<RequestBody
       proxyReq.once('close', body.release);
       if (!body.isDetached) res.once('close', () => proxyReq.destroy());
     }
+  });
+
+  serverHttpp.on('proxyRes', (proxyRes, req, res) => {
+    // Already decided by hostname in connect.ts
+    if (res.hasHeader('Strict-Transport-Security')) delete proxyRes.headers['strict-transport-security'];
   });
 
   const onError = (err: Error, res: any) => {
@@ -58,6 +74,7 @@ export function createApiProxy(apiBasePath: string, limits?: Partial<RequestBody
       receiveBody(req, res, body => {
         // Usually called from an event handler, where nothing else would catch
         try {
+          setFraming(req, body);
           serverHttpp.web(req, res, { target: apiBasePath, buffer: body?.stream, body } as httpp.ServerOptions);
         } catch (e: any) {
           body?.release();
@@ -67,6 +84,9 @@ export function createApiProxy(apiBasePath: string, limits?: Partial<RequestBody
     },
     ws: (req: http.IncomingMessage, socket: Socket, head: Buffer) => {
       removeHeaders(req);
+      // Never has a body
+      delete req.headers['transfer-encoding'];
+      delete req.headers['content-length'];
       try {
         serverHttpp.ws(req, socket, head, { ws: true, target: apiBasePathWs });
       } catch (e: any) {
