@@ -6,6 +6,7 @@ import com.amazonaws.HttpMethod;
 import com.amazonaws.SdkClientException;
 import com.amazonaws.services.s3.AmazonS3;
 import com.amazonaws.services.s3.Headers;
+import com.amazonaws.services.s3.model.AmazonS3Exception;
 import com.amazonaws.services.s3.model.DeleteObjectsRequest;
 import com.amazonaws.services.s3.model.ObjectListing;
 import com.amazonaws.services.s3.model.ObjectMetadata;
@@ -63,6 +64,8 @@ public class S3ContentStore extends ManagedService implements ContentStore {
     private static final int DELETE_OBJECTS_MAX_SIZE = 1000;
     /** Kept next to the content, outside of {@link ContentLinks#KEY_PREFIX}, so links survive a restart without configuration. */
     private static final String SIGNING_KEY_OBJECT = ".url-signing-key";
+    private static final Duration SIGNING_KEY_RELOAD_PERIOD = Duration.ofMinutes(5);
+    private static final Duration SIGNING_KEY_RELOAD_PERIOD_MIN = Duration.ofSeconds(10);
 
     public interface Config {
         @DefaultValue("clearflask-upload.s3.amazonaws.com")
@@ -97,7 +100,12 @@ public class S3ContentStore extends ManagedService implements ContentStore {
     @Inject
     private AmazonS3 s3;
 
-    private byte[] signingKey;
+    @VisibleForTesting
+    byte[] signingKey;
+    /** Otherwise it is only known to this server */
+    private boolean isSigningKeyStored;
+    @VisibleForTesting
+    Instant signingKeyLoadedAt = Instant.MIN;
 
     @Override
     protected void serviceStart() throws Exception {
@@ -107,31 +115,76 @@ public class S3ContentStore extends ManagedService implements ContentStore {
     }
 
     /** Only for links to our proxy. Loaded on first use as Guice starts a different instance of this class than the one it injects. */
-    private synchronized byte[] getSigningKey() {
-        if (signingKey == null) {
-            signingKey = loadOrCreateSigningKey();
-        }
-        return signingKey;
+    private byte[] getSigningKey() {
+        return getSigningKey(SIGNING_KEY_RELOAD_PERIOD);
     }
 
-    private byte[] loadOrCreateSigningKey() {
-        byte[] key = ContentLinks.generateSigningKey();
-        try {
-            if (s3.doesObjectExist(config.bucketName(), SIGNING_KEY_OBJECT)) {
-                try (S3Object existingKeyObject = s3.getObject(config.bucketName(), SIGNING_KEY_OBJECT)) {
-                    byte[] existingKey = existingKeyObject.getObjectContent().readAllBytes();
-                    if (existingKey.length == ContentLinks.SIGNING_KEY_BYTES) {
-                        return existingKey;
-                    }
-                }
+    /**
+     * Loaded again from time to time, as another server may have stored a different key at the same time or storing it
+     * may have failed.
+     */
+    private byte[] getSigningKey(Duration maxAge) {
+        synchronized (this) {
+            if (signingKey == null) {
+                signingKey = ContentLinks.generateSigningKey();
+                reloadSigningKey();
+                return signingKey;
             }
-            ObjectMetadata metadata = new ObjectMetadata();
-            metadata.setContentLength(key.length);
-            s3.putObject(config.bucketName(), SIGNING_KEY_OBJECT, new ByteArrayInputStream(key), metadata);
-        } catch (IOException | SdkClientException ex) {
-            log.warn("Failed to persist content signing key, existing content links will stop working on restart", ex);
+            if (Instant.now().isBefore(signingKeyLoadedAt.plus(isSigningKeyStored ? maxAge : SIGNING_KEY_RELOAD_PERIOD_MIN))) {
+                return signingKey;
+            }
+            // Others keep using the current key in the meantime
+            signingKeyLoadedAt = Instant.now();
         }
-        return key;
+        return reloadSigningKey();
+    }
+
+    private byte[] reloadSigningKey() {
+        Optional<byte[]> storedKeyOpt = loadOrStoreSigningKey(signingKey);
+        synchronized (this) {
+            storedKeyOpt.ifPresent(storedKey -> {
+                signingKey = storedKey;
+                isSigningKeyStored = true;
+            });
+            signingKeyLoadedAt = Instant.now();
+            return signingKey;
+        }
+    }
+
+    /**
+     * @param key To be stored if there is none yet
+     */
+    private Optional<byte[]> loadOrStoreSigningKey(byte[] key) {
+        try {
+            Optional<byte[]> storedKeyOpt = loadSigningKey();
+            if (storedKeyOpt.isEmpty()) {
+                ObjectMetadata metadata = new ObjectMetadata();
+                metadata.setContentLength(key.length);
+                s3.putObject(config.bucketName(), SIGNING_KEY_OBJECT, new ByteArrayInputStream(key), metadata);
+                // Another server may have stored its own at the same time
+                storedKeyOpt = loadSigningKey();
+            }
+            if (storedKeyOpt.isPresent()) {
+                return storedKeyOpt;
+            }
+            log.warn("Failed to read back content signing key, will retry");
+        } catch (IOException | SdkClientException ex) {
+            log.warn("Failed to load or store content signing key, will retry", ex);
+        }
+        return Optional.empty();
+    }
+
+    private Optional<byte[]> loadSigningKey() throws IOException {
+        try (S3Object keyObject = s3.getObject(config.bucketName(), SIGNING_KEY_OBJECT)) {
+            return Optional.of(keyObject.getObjectContent().readAllBytes())
+                    .filter(key -> key.length == ContentLinks.SIGNING_KEY_BYTES);
+        } catch (AmazonS3Exception ex) {
+            // Without a permission to list the bucket, a missing object is reported as forbidden
+            if (ex.getStatusCode() == 404 || ex.getStatusCode() == 403) {
+                return Optional.empty();
+            }
+            throw ex;
+        }
     }
 
     @Override
@@ -179,7 +232,9 @@ public class S3ContentStore extends ManagedService implements ContentStore {
             }
         }
         // Not left to the upstream, LocalStack accepts any signature
-        if (!ContentLinks.isSignatureValid(getSigningKey(), projectId, userId, object, xAmzDate, xAmzExpires, xAmzSignature)) {
+        if (!ContentLinks.isSignatureValid(getSigningKey(), projectId, userId, object, xAmzDate, xAmzExpires, xAmzSignature)
+                // May have been signed by another server
+                && !ContentLinks.isSignatureValid(getSigningKey(SIGNING_KEY_RELOAD_PERIOD_MIN), projectId, userId, object, xAmzDate, xAmzExpires, xAmzSignature)) {
             throw new WebApplicationException(Response.Status.FORBIDDEN);
         }
         HttpClientBuilder clientBuilder = HttpClientBuilder.create();

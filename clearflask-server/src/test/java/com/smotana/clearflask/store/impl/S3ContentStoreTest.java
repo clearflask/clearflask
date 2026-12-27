@@ -3,6 +3,8 @@
 package com.smotana.clearflask.store.impl;
 
 import com.amazonaws.services.s3.AmazonS3;
+import com.amazonaws.services.s3.model.AmazonS3Exception;
+import com.amazonaws.services.s3.model.S3Object;
 import com.google.common.base.Splitter;
 import com.google.common.collect.ImmutableList;
 import com.google.inject.AbstractModule;
@@ -18,12 +20,15 @@ import org.junit.After;
 import org.junit.Test;
 
 import javax.ws.rs.WebApplicationException;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.URL;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -31,7 +36,12 @@ import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.junit.Assert.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @Slf4j
@@ -41,7 +51,11 @@ public class S3ContentStoreTest extends AbstractTest {
     private ContentStore store;
 
     private final List<String> upstreamRequests = new CopyOnWriteArrayList<>();
+    private final AmazonS3 s3 = mock(AmazonS3.class);
     private HttpServer upstream;
+    private volatile byte[] storedKey;
+    private volatile byte[] keyStoredByOther;
+    private volatile AmazonS3Exception storeFailure;
 
     @Override
     @SneakyThrows
@@ -59,7 +73,24 @@ public class S3ContentStoreTest extends AbstractTest {
         });
         upstream.start();
 
-        AmazonS3 s3 = mock(AmazonS3.class);
+        when(s3.getObject(anyString(), anyString())).thenAnswer(i -> {
+            if (storeFailure != null) {
+                throw storeFailure;
+            }
+            if (storedKey == null) {
+                throw s3Exception(404);
+            }
+            S3Object object = new S3Object();
+            object.setObjectContent(new ByteArrayInputStream(storedKey));
+            return object;
+        });
+        when(s3.putObject(anyString(), anyString(), any(InputStream.class), any())).thenAnswer(i -> {
+            storedKey = i.<InputStream>getArgument(2).readAllBytes();
+            if (keyStoredByOther != null) {
+                storedKey = keyStoredByOther;
+            }
+            return null;
+        });
         bind(AmazonS3.class).toInstance(s3);
         when(s3.generatePresignedUrl(any(), any(), any(), any())).thenReturn(new URL("http://upstream/?X-Amz-Signature=server"));
         install(Modules.override(
@@ -104,6 +135,63 @@ public class S3ContentStoreTest extends AbstractTest {
         }
         assertEquals(Optional.empty(), store.signUrl("my-project", url("%2E%2E")));
         assertEquals(Optional.empty(), store.signUrl("my-project", url("a%252Fb")));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testSigningKeyStoredByOtherServerWins() throws Exception {
+        keyStoredByOther = otherKey();
+        sign("my-user");
+        assertArrayEquals(keyStoredByOther, ((S3ContentStore) store).signingKey);
+        assertEquals(200, proxy(sign("my-user"), "my-project", "my-user", "profilepic.jpeg"));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testSigningKeyIsStoredOnceAvailable() throws Exception {
+        storeFailure = s3Exception(503);
+        String signed = sign("my-user");
+        sign("my-user");
+        verify(s3, times(1)).getObject(anyString(), anyString());
+        assertNull(storedKey);
+
+        storeFailure = null;
+        ((S3ContentStore) store).signingKeyLoadedAt = Instant.now().minusSeconds(11);
+        assertEquals(200, proxy(signed, "my-project", "my-user", "profilepic.jpeg"));
+        assertArrayEquals(((S3ContentStore) store).signingKey, storedKey);
+
+        // Not lost if the store is unavailable later
+        storeFailure = s3Exception(503);
+        ((S3ContentStore) store).signingKeyLoadedAt = Instant.EPOCH;
+        assertEquals(200, proxy(signed, "my-project", "my-user", "profilepic.jpeg"));
+        assertArrayEquals(((S3ContentStore) store).signingKey, storedKey);
+    }
+
+    @Test(timeout = 10_000L)
+    public void testLinkSignedByOtherServer() throws Exception {
+        sign("my-user");
+        byte[] previousKey = storedKey;
+        storedKey = otherKey();
+        S3ContentStore s3Store = (S3ContentStore) store;
+        String signedByOther = ContentLinks.signProxyUrl(storedKey, "http", "localhost", s3Store.parseContentUrl(url("my-user")).get(), Duration.ofHours(1));
+        clearInvocations(s3);
+        // Not loaded again for every invalid link
+        assertEquals(403, proxy(signedByOther, "my-project", "my-user", "profilepic.jpeg"));
+        verify(s3, never()).getObject(anyString(), anyString());
+        assertArrayEquals(previousKey, s3Store.signingKey);
+
+        s3Store.signingKeyLoadedAt = Instant.now().minusSeconds(11);
+        assertEquals(200, proxy(signedByOther, "my-project", "my-user", "profilepic.jpeg"));
+        assertEquals(200, proxy(sign("my-user"), "my-project", "my-user", "profilepic.jpeg"));
+        verify(s3, times(1)).getObject(anyString(), anyString());
+    }
+
+    private static byte[] otherKey() {
+        return ContentLinks.generateSigningKey();
+    }
+
+    private static AmazonS3Exception s3Exception(int statusCode) {
+        AmazonS3Exception ex = new AmazonS3Exception("expected");
+        ex.setStatusCode(statusCode);
+        return ex;
     }
 
     private String url(String userId) {
