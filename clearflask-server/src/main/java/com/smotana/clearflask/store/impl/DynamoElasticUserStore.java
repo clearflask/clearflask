@@ -8,6 +8,7 @@ import com.amazonaws.services.dynamodbv2.document.spec.*;
 import com.amazonaws.services.dynamodbv2.document.utils.NameMap;
 import com.amazonaws.services.dynamodbv2.document.utils.ValueMap;
 import com.amazonaws.services.dynamodbv2.model.*;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Charsets;
 import com.google.common.base.Strings;
 import com.google.common.collect.*;
@@ -45,9 +46,11 @@ import com.smotana.clearflask.store.mysql.MysqlUtil;
 import com.smotana.clearflask.store.mysql.model.tables.JooqUser;
 import com.smotana.clearflask.store.mysql.model.tables.records.JooqUserRecord;
 import com.smotana.clearflask.util.BloomFilters;
+import com.smotana.clearflask.util.BoundedCompressionCodecResolver;
 import com.smotana.clearflask.util.Extern;
 import com.smotana.clearflask.util.LogUtil;
 import com.smotana.clearflask.util.OAuthUtil;
+import com.smotana.clearflask.util.OAuthUtil.OAuthResult;
 import com.smotana.clearflask.util.OutboundUrlGuard;
 import com.smotana.clearflask.web.ApiException;
 import com.smotana.clearflask.web.Application;
@@ -88,10 +91,12 @@ import org.jooq.Query;
 import org.jooq.SortField;
 import org.jooq.impl.SQLDataType;
 
+import javax.annotation.Nullable;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.SecretKeySpec;
 import javax.ws.rs.core.Response;
 import java.io.IOException;
+import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
@@ -176,6 +181,11 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
     private static final String USER_INDEX = "user";
     private static final String TOKEN_NON_REVOCABLE_ISSUED_AT_CLAIM = "nria";
     private static final Duration SSO_TOKEN_REUSE_GRACE = Duration.ofMinutes(5);
+    /** Tokens are parsed before they are authenticated, legitimate ones are far below this. */
+    private static final int MAX_TOKEN_LENGTH = 16 * 1024;
+    /** The mailbox a token was sent to */
+    private static final String TOKEN_CLAIM_EMAIL = "eml";
+    private static final String OAUTH_GUID_PREFIX = "oauth:";
 
     private final HashFunction hashFunction = Hashing.murmur3_128(-223823442);
 
@@ -704,7 +714,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
 
     @Override
     public UserAndIndexingFuture updateUser(String projectId, String userId, UserUpdateAdmin updatesAdmin) {
-        return updateUser(projectId, userId, updatesAdmin, null, null, null);
+        return updateUser(projectId, userId, updatesAdmin, null, null, null, false);
     }
 
     @FunctionalInterface
@@ -714,6 +724,11 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
 
     @Override
     public UserAndIndexingFuture updateUser(String projectId, String userId, UserUpdate updates) {
+        return updateUser(projectId, userId, updates, false);
+    }
+
+    @Override
+    public UserAndIndexingFuture updateUser(String projectId, String userId, UserUpdate updates, boolean emailVerified) {
         return updateUser(projectId, userId, new UserUpdateAdmin(
                         updates.getName(),
                         updates.getEmail(),
@@ -728,7 +743,8 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                         updates.getPicUrl()),
                 updates.getIosPushToken(),
                 updates.getAndroidPushToken(),
-                updates.getBrowserPushToken());
+                updates.getBrowserPushToken(),
+                emailVerified);
     }
 
     private UserAndIndexingFuture updateUser(
@@ -737,7 +753,8 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
             UserUpdateAdmin updates,
             String iosPushToken,
             String androidPushToken,
-            String browserPushToken) {
+            String browserPushToken,
+            boolean emailVerified) {
         UserModel user = getUser(projectId, userId).get();
         if (!Strings.isNullOrEmpty(updates.getPassword()) && !Strings.isNullOrEmpty(user.getSsoGuid())) {
             throw new ApiException(Response.Status.BAD_REQUEST, "Cannot change password when using Single Sign-On");
@@ -799,9 +816,19 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                 setUpdates.add("#email = :email");
             }
             nameMap.put("#emailLastUpdated", "emailLastUpdated");
-            Instant emailLastUpdated = Instant.now();
-            valMap.put(":emailLastUpdated", userSchema.toAttrValue("emailLastUpdated", emailLastUpdated));
-            setUpdates.add("#emailLastUpdated = :emailLastUpdated");
+            Instant emailLastUpdated;
+            if (emailVerified) {
+                emailLastUpdated = null;
+                removeUpdates.add("#emailLastUpdated");
+                nameMap.put("#emailVerified", "emailVerified");
+                valMap.put(":emailVerified", userSchema.toAttrValue("emailVerified", true));
+                setUpdates.add("#emailVerified = :emailVerified");
+                userUpdatedBuilder.emailVerified(true);
+            } else {
+                emailLastUpdated = Instant.now();
+                valMap.put(":emailLastUpdated", userSchema.toAttrValue("emailLastUpdated", emailLastUpdated));
+                setUpdates.add("#emailLastUpdated = :emailLastUpdated");
+            }
             indexUpdates.put("email", updates.getEmail());
             mysqlUpdates.setEmail(updates.getEmail());
             updateIdentifier.apply(IdentifierType.EMAIL, user.getEmail(), updates.getEmail());
@@ -997,36 +1024,6 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                         .withValueMap(new ValueMap().withString(":password", passwordHash))
                         .withReturnValues(ReturnValue.ALL_NEW))
                 .getItem());
-    }
-
-    @Override
-    public UserModel claimVerifiedEmail(String projectId, String userId, String email) {
-        Optional<UserModel> userPreviousOpt = getUser(projectId, userId);
-        UserModel user = userSchema.fromItem(userSchema.table().updateItem(new UpdateItemSpec()
-                        .withPrimaryKey(userSchema.primaryKey(Map.of(
-                                "projectId", projectId,
-                                "userId", userId)))
-                        .withConditionExpression("attribute_exists(#partitionKey) AND #email = :email")
-                        .withUpdateExpression("SET #emailVerified = :emailVerified, #authTokenValidityStart = :authTokenValidityStart REMOVE #password, #emailLastUpdated, #iosPushToken, #androidPushToken, #browserPushToken")
-                        .withNameMap(new NameMap()
-                                .with("#iosPushToken", "iosPushToken")
-                                .with("#androidPushToken", "androidPushToken")
-                                .with("#browserPushToken", "browserPushToken")
-                                .with("#partitionKey", userSchema.partitionKeyName())
-                                .with("#email", "email")
-                                .with("#emailVerified", "emailVerified")
-                                .with("#authTokenValidityStart", "authTokenValidityStart")
-                                .with("#emailLastUpdated", "emailLastUpdated")
-                                .with("#password", "password"))
-                        .withValueMap(new ValueMap()
-                                .with(":email", userSchema.toDynamoValue("email", email))
-                                .with(":emailVerified", userSchema.toDynamoValue("emailVerified", true))
-                                .with(":authTokenValidityStart", userSchema.toDynamoValue("authTokenValidityStart", Instant.now())))
-                        .withReturnValues(ReturnValue.ALL_NEW))
-                .getItem());
-        userPreviousOpt.ifPresent(this::releasePushIdentifiers);
-        revokeSessions(projectId, userId, Optional.empty());
-        return user;
     }
 
     /** Otherwise the same device could not subscribe again */
@@ -1273,22 +1270,42 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
 
     @Override
     public String createToken(String projectId, String userId, Duration ttl) {
-        return createToken(projectId, userId, ttl, true);
+        return createToken(ImmutableMap.of(
+                "pid", projectId,
+                "uid", userId), ttl);
     }
 
     @Override
     public String createToken(String projectId, String userId, Duration ttl, boolean revocable) {
-        Instant now = Instant.now();
-        ImmutableMap.Builder<String, Object> claims = ImmutableMap.<String, Object>builder()
-                .put("pid", projectId)
-                .put("uid", userId);
-        if (!revocable) {
-            claims.put(TOKEN_NON_REVOCABLE_ISSUED_AT_CLAIM, now.toEpochMilli());
+        if (revocable) {
+            return createToken(projectId, userId, ttl);
         }
+        Instant now = Instant.now();
         return Jwts.builder()
-                .setIssuedAt(revocable ? new Date(now.toEpochMilli()) : null)
                 .setExpiration(new Date(now.plus(ttl).toEpochMilli()))
-                .addClaims(claims.build())
+                .addClaims(ImmutableMap.of(
+                        "pid", projectId,
+                        "uid", userId,
+                        TOKEN_NON_REVOCABLE_ISSUED_AT_CLAIM, now.toEpochMilli()))
+                .signWith(config.tokenSignerPrivKey(), MoreConfigValueConverters.TOKEN_ALGO)
+                .compressWith(new GzipCompressionCodec())
+                .compact();
+    }
+
+    @Override
+    public String createEmailToken(UserModel user, Duration ttl) {
+        return createToken(ImmutableMap.of(
+                "pid", user.getProjectId(),
+                "uid", user.getUserId(),
+                TOKEN_CLAIM_EMAIL, user.getEmail()), ttl);
+    }
+
+    private String createToken(ImmutableMap<String, Object> claims, Duration ttl) {
+        Instant now = Instant.now();
+        return Jwts.builder()
+                .setIssuedAt(new Date(now.toEpochMilli()))
+                .setExpiration(new Date(now.plus(ttl).toEpochMilli()))
+                .addClaims(claims)
                 .signWith(config.tokenSignerPrivKey(), MoreConfigValueConverters.TOKEN_ALGO)
                 .compressWith(new GzipCompressionCodec())
                 .compact();
@@ -1300,18 +1317,18 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
         if (Strings.isNullOrEmpty(token)) {
             return Optional.empty();
         }
+        if (token.length() > MAX_TOKEN_LENGTH) {
+            log.trace("Token is too long, length {}", token.length());
+            return Optional.empty();
+        }
 
         Claims claims;
         try {
             claims = Jwts.parser()
                     .setSigningKey(config.tokenSignerPrivKey())
+                    .setCompressionCodecResolver(new BoundedCompressionCodecResolver())
                     .parseClaimsJws(token)
                     .getBody();
-        } catch (UnsupportedJwtException | MalformedJwtException ex) {
-            // Malformed/unsupported tokens are expected on this public endpoint (stale or corrupted
-            // client-supplied tokens); log quietly without the token value or stack trace.
-            log.trace("Failed to parse token: {}", ex.getMessage());
-            return Optional.empty();
         } catch (SignatureException ex) {
             // A well-formed but wrongly-signed token is more interesting (possible tampering).
             log.warn("Token signature verification failed: {}", ex.getMessage());
@@ -1319,16 +1336,18 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
         } catch (ExpiredJwtException ex) {
             log.trace("Token is past expiration, length {}", token.length());
             return Optional.empty();
+        } catch (JwtException ex) {
+            // Malformed/unsupported tokens are expected on this public endpoint (stale or corrupted
+            // client-supplied tokens); log quietly without the token value or stack trace.
+            log.trace("Failed to parse token: {}", ex.getMessage());
+            return Optional.empty();
         }
 
         String projectId;
         String userId;
-        Optional<Instant> nonRevocableIssuedAtOpt;
         try {
             projectId = claims.get("pid", String.class);
             userId = claims.get("uid", String.class);
-            nonRevocableIssuedAtOpt = Optional.ofNullable(claims.get(TOKEN_NON_REVOCABLE_ISSUED_AT_CLAIM, Long.class))
-                    .map(Instant::ofEpochMilli);
         } catch (RequiredTypeException ex) {
             log.warn("Invalid type in token (length {})", token.length());
             return Optional.empty();
@@ -1356,15 +1375,22 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                     userOpt.get().getAuthTokenValidityStart(), projectId, userId);
             return Optional.empty();
         }
+
         // These let the previous owner of a changed email back in. That ends once someone proves they own the new one,
-        // see claimVerifiedEmail and createOrGet.
-        if (userOpt.get().getAuthTokenValidityStart() != null
+        // see confirmEmail and createOrGet.
+        Long nonRevocableIssuedAt = claims.get(TOKEN_NON_REVOCABLE_ISSUED_AT_CLAIM, Long.class);
+        if (nonRevocableIssuedAt != null
+                && userOpt.get().getAuthTokenValidityStart() != null
                 && userOpt.get().getEmailLastUpdated() == null
-                && nonRevocableIssuedAtOpt.isPresent()
-                && userOpt.get().getAuthTokenValidityStart().isAfter(nonRevocableIssuedAtOpt.get())) {
+                && userOpt.get().getAuthTokenValidityStart().toEpochMilli() > nonRevocableIssuedAt) {
             log.debug("Token is created prior to email being claimed {}, projectId {} userId {}",
                     userOpt.get().getAuthTokenValidityStart(), projectId, userId);
             return Optional.empty();
+        }
+
+        if (userOpt.get().getEmail() != null
+                && userOpt.get().getEmail().equals(claims.get(TOKEN_CLAIM_EMAIL))) {
+            return confirmEmail(userOpt.get(), userOpt.get().getEmail());
         }
 
         return userOpt;
@@ -1376,21 +1402,29 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
         if (Strings.isNullOrEmpty(token) || Strings.isNullOrEmpty(secretKey)) {
             return Optional.empty();
         }
+        if (token.length() > MAX_TOKEN_LENGTH) {
+            if (LogUtil.rateLimitAllowLog("ssoCreateOrGet-too-long")) {
+                log.warn("SSO token is too long (length {}), projectId {}", token.length(), projectId);
+            }
+            return Optional.empty();
+        }
 
         Claims claims;
         try {
             claims = Jwts.parser()
+                    .setCompressionCodecResolver(new BoundedCompressionCodecResolver())
                     .setSigningKey(new SecretKeySpec(secretKey.getBytes(Charsets.UTF_8), SignatureAlgorithm.HS256.getJcaName()))
                     .parseClaimsJws(token)
                     .getBody();
-        } catch (UnsupportedJwtException | MalformedJwtException | SignatureException ex) {
-            if (LogUtil.rateLimitAllowLog("ssoCreateOrGet-failed-parse")) {
-                log.warn("Failed to parse token (length {})", token.length(), ex);
-            }
-            return Optional.empty();
         } catch (ExpiredJwtException ex) {
             if (LogUtil.rateLimitAllowLog("ssoCreateOrGet-expired-token")) {
-                log.warn("Token is past expiration {}", token);
+                log.warn("Token is past expiration (length {}), projectId {}", token.length(), projectId);
+            }
+            return Optional.empty();
+        } catch (JwtException ex) {
+            if (LogUtil.rateLimitAllowLog("ssoCreateOrGet-failed-parse")) {
+                // The message may contain parts of the token
+                log.warn("Failed to parse token (length {}), projectId {}: {}", token.length(), projectId, ex.getClass().getSimpleName());
             }
             return Optional.empty();
         }
@@ -1420,12 +1454,11 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
 
         // The project vouches for its own users, so an email links to an existing user by default. Moderators can
         // see and change everything on the portal, linking to one needs an explicit claim that the email is verified.
-        AtomicBoolean isLinkedNow = new AtomicBoolean();
+        AtomicBoolean isAccessReset = new AtomicBoolean();
         Optional<UserModel> userModelOpt = createOrGet(projectId, guid, () -> emailOpt, () -> nameOpt, false,
-                existingUser -> {
-                    isLinkedNow.set(emailVerifiedOpt.orElse(existingUser.getIsMod() != Boolean.TRUE));
-                    return isLinkedNow.get();
-                });
+                existingUser -> emailVerifiedOpt.orElse(existingUser.getIsMod() != Boolean.TRUE),
+                emailVerifiedOpt.orElse(null),
+                Optional.of(isAccessReset));
         if (userModelOpt.isEmpty()) {
             if (LogUtil.rateLimitAllowLog("ssoCreateOrGet-email-link-refused")) {
                 log.warn("SSO token refused, email belongs to an existing user and is not verified, projectId {}", projectId);
@@ -1435,7 +1468,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
         UserModel userModel = userModelOpt.get();
 
         // Linking just now invalidated earlier tokens. The one that did it is good and the page may send it again.
-        if (!isLinkedNow.get()
+        if (!isAccessReset.get()
                 && userModel.getAuthTokenValidityStart() != null
                 && claims.getIssuedAt() != null
                 && userModel.getAuthTokenValidityStart().minus(SSO_TOKEN_REUSE_GRACE).isAfter(claims.getIssuedAt().toInstant())) {
@@ -1465,15 +1498,51 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                         oauthProvider.getClientId(),
                         clientSecret,
                         code)
-                .map(result -> createOrGet(
-                        projectId,
-                        result.getGuid(),
-                        result::getEmailOpt,
-                        result::getNameOpt,
-                        false,
-                        existingUser -> result.isEmailVerified())
-                        .orElseThrow(() -> new ApiException(Response.Status.CONFLICT,
-                                "User with your email already exists, please sign in using your email instead")));
+                .map(result -> oauthCreateOrGet(projectId, oauthProvider, result));
+    }
+
+    @VisibleForTesting
+    public UserModel oauthCreateOrGet(String projectId, NotificationMethodsOauth oauthProvider, OAuthResult result) {
+        // Ids are only unique within a provider. The host identifies it even after the provider is set up anew.
+        String guid = OAUTH_GUID_PREFIX + Strings.nullToEmpty(URI.create(oauthProvider.getUserProfileUrl().trim()).getHost()).toLowerCase()
+                + ":" + result.getGuid();
+        if (getUserByIdentifier(projectId, IdentifierType.GUID, guid).isEmpty()) {
+            // Users created before ids were kept apart by provider
+            Optional<UserModel> unscopedUserOpt = getUserByIdentifier(projectId, IdentifierType.GUID, result.getGuid())
+                    .filter(user -> isSameOauthUser(projectId, user, result));
+            if (unscopedUserOpt.isPresent()) {
+                guid = result.getGuid();
+            }
+        }
+        return createOrGet(
+                projectId,
+                guid,
+                result::getEmailOpt,
+                result::getNameOpt,
+                false,
+                existingUser -> result.isEmailVerified(),
+                result.isEmailVerified(),
+                Optional.of(new AtomicBoolean()))
+                .orElseThrow(() -> new ApiException(Response.Status.CONFLICT,
+                        "User with your email already exists, please sign in using your email instead"));
+    }
+
+    /**
+     * Whether a user stored under an id that does not tell its source is the one signing in. If the project has several
+     * sources, a different or missing email means that another source may happen to use the same id.
+     */
+    private boolean isSameOauthUser(String projectId, UserModel user, OAuthResult result) {
+        if (Strings.isNullOrEmpty(user.getEmail())
+                || user.getEmail().equalsIgnoreCase(result.getEmailOpt().orElse(null))) {
+            return true;
+        }
+        return projectStore.getProject(projectId, true)
+                .map(project -> project.getVersionedConfigAdmin().getConfig())
+                // SSO tokens are accepted as long as there is a key
+                .filter(config -> Strings.isNullOrEmpty(config.getSsoSecretKey()))
+                .map(config -> config.getUsers().getOnboarding().getNotificationMethods())
+                .filter(methods -> methods.getSso() == null && methods.getOauth().size() == 1)
+                .isPresent();
     }
 
     @Extern
@@ -1484,77 +1553,54 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
 
     @Override
     public UserModel createOrGet(String projectId, String guid, Supplier<Optional<String>> emailOptSupplier, Supplier<Optional<String>> nameOptSupplier, boolean isMod) {
-        return createOrGet(projectId, guid, emailOptSupplier, nameOptSupplier, isMod, existingUser -> true)
+        return createOrGet(projectId, guid, emailOptSupplier, nameOptSupplier, isMod, existingUser -> true, null, Optional.empty())
                 .orElseThrow();
     }
 
     /**
-     * @param canLinkByEmail Whether a user that exists under the same email, but not under this guid, may be taken over
-     *                       by it. Empty is returned if not.
+     * @param canLinkByEmail    Whether a user that exists under the same email, but not under this guid, may be taken
+     *                          over by it. Empty is returned if not.
+     * @param emailVerified     Whether the email is known to belong to the holder of this guid, null if the source does
+     *                          not say
+     * @param signInAccessReset Present if the holder of this guid is signing in. If that links to a user whose email was
+     *                          never proven, or is the first sign in of a guid attached without one, whoever had access
+     *                          to that user loses it. This is then set to true.
      */
-    private Optional<UserModel> createOrGet(String projectId, String guid, Supplier<Optional<String>> emailOptSupplier, Supplier<Optional<String>> nameOptSupplier, boolean isMod, Predicate<UserModel> canLinkByEmail) {
+    private Optional<UserModel> createOrGet(String projectId, String guid, Supplier<Optional<String>> emailOptSupplier, Supplier<Optional<String>> nameOptSupplier, boolean isMod, Predicate<UserModel> canLinkByEmail, @Nullable Boolean emailVerified, Optional<AtomicBoolean> signInAccessReset) {
         Optional<UserModel> userOpt = getUserByIdentifier(projectId, IdentifierType.GUID, guid);
         Optional<String> emailOpt = emailOptSupplier.get();
-        if (!userOpt.isPresent() && emailOpt.isPresent()) {
+        if (userOpt.isPresent()) {
+            // The guid may have been attached without a login to a user created by someone else
+            if (signInAccessReset.isPresent()
+                    && emailVerified != Boolean.FALSE
+                    && userOpt.get().getEmailVerified() == Boolean.FALSE
+                    && emailOpt.isPresent()
+                    && emailOpt.get().equals(userOpt.get().getEmail())) {
+                return Optional.of(linkGuid(userOpt.get(), guid, true, emailVerified, signInAccessReset));
+            }
+            return Optional.of(updateEmailVerified(userOpt.get(), emailOpt, emailVerified));
+        }
+        if (emailOpt.isPresent()) {
             userOpt = getUserByIdentifier(projectId, IdentifierType.EMAIL, emailOpt.get());
             if (userOpt.isPresent() && !canLinkByEmail.test(userOpt.get())) {
                 return Optional.empty();
             }
 
             // A user already exists that was created a different way other than SSO, OAuth, ...
-            // So let's associate that user with this GUID. Whoever created it may not own the email, so nothing they
-            // could sign in with may keep working for a user that is now vouched for.
+            // So let's associate that user with this GUID
             if (userOpt.isPresent()) {
-                Instant authTokenValidityStart = Instant.now();
-                try {
-                    TransactWriteItemsResult transactWriteItemsResult = dynamo.transactWriteItems(new TransactWriteItemsRequest().withTransactItems(
-                            new TransactWriteItem().withPut(new Put()
-                                    .withTableName(identifierToUserIdSchema.tableName())
-                                    .withItem(identifierToUserIdSchema.toAttrMap(new IdentifierUser(
-                                            IdentifierType.GUID.getType(),
-                                            IdentifierType.GUID.isHashed() ? hashIdentifier(guid) : guid,
-                                            projectId,
-                                            userOpt.get().getUserId())))
-                                    .withConditionExpression("attribute_not_exists(#partitionKey)")
-                                    .withExpressionAttributeNames(Map.of(
-                                            "#partitionKey", identifierToUserIdSchema.partitionKeyName()))),
-                            new TransactWriteItem().withUpdate(new Update()
-                                    .withTableName(userSchema.tableName())
-                                    .withKey(ItemUtils.toAttributeValueMap(userSchema.primaryKey(Map.of(
-                                            "userId", userOpt.get().getUserId(),
-                                            "projectId", projectId))))
-                                    .withUpdateExpression("SET #ssoGuid = :ssoGuid, #authTokenValidityStart = :authTokenValidityStart"
-                                            + " REMOVE #password, #emailLastUpdated, #iosPushToken, #androidPushToken, #browserPushToken")
-                                    .withConditionExpression("attribute_exists(#partitionKey)")
-                                    .withExpressionAttributeNames(Map.of(
-                                            "#partitionKey", userSchema.partitionKeyName(),
-                                            "#ssoGuid", "ssoGuid",
-                                            "#authTokenValidityStart", "authTokenValidityStart",
-                                            "#password", "password",
-                                            "#emailLastUpdated", "emailLastUpdated",
-                                            "#iosPushToken", "iosPushToken",
-                                            "#androidPushToken", "androidPushToken",
-                                            "#browserPushToken", "browserPushToken"))
-                                    .withExpressionAttributeValues(Map.of(
-                                            ":ssoGuid", userSchema.toAttrValue("ssoGuid", guid),
-                                            ":authTokenValidityStart", userSchema.toAttrValue("authTokenValidityStart", authTokenValidityStart))))));
-                } catch (TransactionCanceledException ex) {
-                    if (ex.getCancellationReasons().stream().map(CancellationReason::getCode).anyMatch("ConditionalCheckFailed"::equals)) {
-                        throw new ApiException(Response.Status.CONFLICT, "User with your email already exists", ex);
-                    }
-                    throw ex;
+                UserModel existingUser = userOpt.get();
+                // Without a login keep an existing guid that is unproven, the login that proves the email has to remove it
+                if (signInAccessReset.isEmpty()
+                        && !existingUser.hasProvenEmail()
+                        && !Strings.isNullOrEmpty(existingUser.getSsoGuid())) {
+                    return userOpt;
                 }
-                releasePushIdentifiers(userOpt.get());
-                revokeSessions(projectId, userOpt.get().getUserId(), Optional.empty());
-                userOpt = Optional.of(userOpt.get().toBuilder()
-                        .ssoGuid(guid)
-                        .authTokenValidityStart(authTokenValidityStart)
-                        .password(null)
-                        .emailLastUpdated(null)
-                        .iosPushToken(null)
-                        .androidPushToken(null)
-                        .browserPushToken(null)
-                        .build());
+                UserModel linkedUser = linkGuid(existingUser, guid, false, emailVerified, signInAccessReset);
+                if (isMod && linkedUser.getIsMod() != Boolean.TRUE) {
+                    linkedUser = updateUser(projectId, linkedUser.getUserId(), UserUpdateAdmin.builder().isMod(true).build()).getUser();
+                }
+                return Optional.of(linkedUser);
             }
         }
         if (!userOpt.isPresent()) {
@@ -1566,7 +1612,7 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                     isMod ? Boolean.TRUE : null,
                     nameOpt.orElse(null),
                     emailOpt.orElse(null),
-                    null,
+                    emailOpt.isPresent() ? emailVerified : null,
                     null,
                     null,
                     null,
@@ -1589,9 +1635,245 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
         return userOpt;
     }
 
+    /** @param isGuidOfUser Whether the guid already identifies this user, false if it is yet unknown */
+    private UserModel linkGuid(UserModel user, String guid, boolean isGuidOfUser, @Nullable Boolean emailVerified, Optional<AtomicBoolean> signInAccessReset) {
+        ImmutableList.Builder<TransactWriteItem> transactionsBuilder = ImmutableList.builder();
+        Map<String, String> nameMap = Maps.newHashMap(Map.of(
+                "#partitionKey", userSchema.partitionKeyName(),
+                "#email", "email",
+                "#ssoGuid", "ssoGuid"));
+        Map<String, AttributeValue> valMap = Maps.newHashMap(Map.of(
+                ":email", userSchema.toAttrValue("email", user.getEmail()),
+                ":ssoGuid", userSchema.toAttrValue("ssoGuid", guid)));
+        List<String> setUpdates = Lists.newArrayList("#ssoGuid = :ssoGuid");
+        List<String> removeUpdates = Lists.newArrayList();
+        // What is known about the email must not end up on another one changed meanwhile, and an identity linked meanwhile
+        // would not be revoked
+        String conditionExpression = "attribute_exists(#partitionKey) AND #email = :email AND " + ssoGuidUnchangedCondition(user, valMap);
+
+        boolean isUnproven = !user.hasProvenEmail();
+        boolean isAccessReset = signInAccessReset.isPresent() && isUnproven;
+        if (isGuidOfUser) {
+            // Parallel logins must not reset each other
+            nameMap.put("#emailVerified", "emailVerified");
+            valMap.put(":emailUnverified", userSchema.toAttrValue("emailVerified", false));
+            conditionExpression += " AND #emailVerified = :emailUnverified";
+        } else {
+            transactionsBuilder.add(new TransactWriteItem().withPut(new Put()
+                    .withTableName(identifierToUserIdSchema.tableName())
+                    .withItem(identifierToUserIdSchema.toAttrMap(new IdentifierUser(
+                            IdentifierType.GUID.getType(),
+                            IdentifierType.GUID.isHashed() ? hashIdentifier(guid) : guid,
+                            user.getProjectId(),
+                            user.getUserId())))
+                    .withConditionExpression("attribute_not_exists(#partitionKey)")
+                    .withExpressionAttributeNames(Map.of(
+                            "#partitionKey", identifierToUserIdSchema.partitionKeyName()))));
+        }
+
+        if (isUnproven) {
+            // Without a guid an unset flag means unverified, with one it means unknown. Make it explicit when attaching a
+            // guid without a login, so that the first login can tell.
+            Boolean emailVerifiedUpdated = emailVerified == null && signInAccessReset.isEmpty() ? Boolean.FALSE : emailVerified;
+            nameMap.put("#emailVerified", "emailVerified");
+            if (emailVerifiedUpdated == null) {
+                removeUpdates.add("#emailVerified");
+            } else {
+                valMap.put(":emailVerified", userSchema.toAttrValue("emailVerified", emailVerifiedUpdated));
+                setUpdates.add("#emailVerified = :emailVerified");
+            }
+            nameMap.put("#emailLastUpdated", "emailLastUpdated");
+            removeUpdates.add("#emailLastUpdated");
+        }
+        if (isAccessReset) {
+            resetUnprovenAccess(nameMap, valMap, setUpdates, removeUpdates);
+            transactionsBuilder.addAll(revokeUnprovenIdentity(user, Optional.of(guid)));
+            // Before linking, as linking happens only once and must not succeed if this fails
+            revokeSessions(user.getProjectId(), user.getUserId(), Optional.empty());
+        }
+
+        transactionsBuilder.add(new TransactWriteItem().withUpdate(new Update()
+                .withTableName(userSchema.tableName())
+                .withKey(ItemUtils.toAttributeValueMap(userSchema.primaryKey(Map.of(
+                        "userId", user.getUserId(),
+                        "projectId", user.getProjectId()))))
+                .withUpdateExpression("SET " + String.join(", ", setUpdates)
+                        + (removeUpdates.isEmpty() ? "" : " REMOVE " + String.join(", ", removeUpdates)))
+                .withConditionExpression(conditionExpression)
+                .withExpressionAttributeNames(nameMap)
+                .withExpressionAttributeValues(valMap)));
+        try {
+            dynamo.transactWriteItems(new TransactWriteItemsRequest().withTransactItems(transactionsBuilder.build()));
+        } catch (TransactionCanceledException ex) {
+            if (ex.getCancellationReasons().stream().map(CancellationReason::getCode).anyMatch("ConditionalCheckFailed"::equals)) {
+                if (isGuidOfUser) {
+                    log.debug("User changed during login, projectId {} userId {}", user.getProjectId(), user.getUserId());
+                    return getUser(user.getProjectId(), user.getUserId(), true)
+                            .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "User not found", ex));
+                }
+                throw new ApiException(Response.Status.CONFLICT, "User with your email already exists", ex);
+            }
+            throw ex;
+        }
+
+        if (isAccessReset) {
+            signInAccessReset.get().set(true);
+            releasePushIdentifiers(user);
+            // The password was still usable until now
+            revokeSessions(user.getProjectId(), user.getUserId(), Optional.empty());
+        }
+        return getUser(user.getProjectId(), user.getUserId(), true)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "User not found"));
+    }
+
+    /** Records what a login tells about the email, only if it is about the same email and nothing stronger is known. */
+    private UserModel updateEmailVerified(UserModel user, Optional<String> loginEmailOpt, @Nullable Boolean emailVerified) {
+        if (emailVerified == null
+                || user.hasProvenEmail()
+                || (emailVerified.equals(user.getEmailVerified()) && user.getEmailLastUpdated() == null)
+                || Strings.isNullOrEmpty(user.getEmail())
+                || !loginEmailOpt.equals(Optional.of(user.getEmail()))) {
+            return user;
+        }
+        try {
+            return userSchema.fromItem(userSchema.table().updateItem(new UpdateItemSpec()
+                            .withPrimaryKey(userSchema.primaryKey(user))
+                            .withConditionExpression("#email = :email")
+                            .withUpdateExpression("SET #emailVerified = :emailVerified REMOVE #emailLastUpdated")
+                            .withNameMap(new NameMap()
+                                    .with("#email", "email")
+                                    .with("#emailVerified", "emailVerified")
+                                    .with("#emailLastUpdated", "emailLastUpdated"))
+                            .withValueMap(new ValueMap()
+                                    .withString(":email", user.getEmail())
+                                    .withBoolean(":emailVerified", emailVerified))
+                            .withReturnValues(ReturnValue.ALL_NEW))
+                    .getItem());
+        } catch (ConditionalCheckFailedException ex) {
+            log.debug("User email changed during login, projectId {} userId {}", user.getProjectId(), user.getUserId());
+            return user;
+        }
+    }
+
     @Override
     public UserModel accountCreateOrGet(String projectId, AccountStore.Account account) {
-        return createOrGet(projectId, account.getAccountId(), Optional.of(account.getEmail()), Optional.of(account.getName()), true);
+        return createOrGet(projectId, account.getAccountId(), () -> Optional.of(account.getEmail()), () -> Optional.of(account.getName()), true,
+                existingUser -> true, account.getEmailVerified(), Optional.of(new AtomicBoolean()))
+                .orElseThrow();
+    }
+
+    @Override
+    public Optional<UserModel> confirmEmail(UserModel user, String email) {
+        if (!email.equals(user.getEmail())) {
+            return Optional.empty();
+        }
+        if (user.hasProvenEmail()) {
+            return Optional.of(user);
+        }
+        revokeSessions(user.getProjectId(), user.getUserId(), Optional.empty());
+        List<TransactWriteItem> revokeIdentity = revokeUnprovenIdentity(user, Optional.empty());
+        Map<String, String> nameMap = Maps.newHashMap(Map.of(
+                "#partitionKey", userSchema.partitionKeyName(),
+                "#email", "email",
+                "#ssoGuid", "ssoGuid",
+                "#emailVerified", "emailVerified",
+                "#emailLastUpdated", "emailLastUpdated"));
+        Map<String, AttributeValue> valMap = Maps.newHashMap(Map.of(
+                ":email", userSchema.toAttrValue("email", email),
+                ":emailVerified", userSchema.toAttrValue("emailVerified", true)));
+        List<String> setUpdates = Lists.newArrayList("#emailVerified = :emailVerified");
+        List<String> removeUpdates = Lists.newArrayList("#emailLastUpdated");
+        resetUnprovenAccess(nameMap, valMap, setUpdates, removeUpdates);
+        if (!revokeIdentity.isEmpty()) {
+            removeUpdates.add("#ssoGuid");
+        }
+        String ssoGuidUnchangedCondition = ssoGuidUnchangedCondition(user, valMap);
+        try {
+            dynamo.transactWriteItems(new TransactWriteItemsRequest().withTransactItems(ImmutableList.<TransactWriteItem>builder()
+                    .add(new TransactWriteItem().withUpdate(new Update()
+                            .withTableName(userSchema.tableName())
+                            .withKey(ItemUtils.toAttributeValueMap(userSchema.primaryKey(Map.of(
+                                    "projectId", user.getProjectId(),
+                                    "userId", user.getUserId()))))
+                            // The email may be changed at the same time
+                            .withConditionExpression("attribute_exists(#partitionKey) AND #email = :email AND " + ssoGuidUnchangedCondition)
+                            .withUpdateExpression("SET " + String.join(", ", setUpdates) + " REMOVE " + String.join(", ", removeUpdates))
+                            .withExpressionAttributeNames(nameMap)
+                            .withExpressionAttributeValues(valMap)))
+                    .addAll(revokeIdentity)
+                    .build()));
+        } catch (TransactionCanceledException ex) {
+            if (ex.getCancellationReasons().stream().map(CancellationReason::getCode).noneMatch("ConditionalCheckFailed"::equals)) {
+                throw ex;
+            }
+            log.debug("User changed while confirming email, projectId {} userId {}", user.getProjectId(), user.getUserId());
+            // It may have been confirmed by a parallel request
+            return getUser(user.getProjectId(), user.getUserId(), true)
+                    .filter(UserModel::hasProvenEmail)
+                    .filter(userCurrent -> email.equals(userCurrent.getEmail()));
+        }
+        releasePushIdentifiers(user);
+        // The password was still usable until now
+        revokeSessions(user.getProjectId(), user.getUserId(), Optional.empty());
+        return getUser(user.getProjectId(), user.getUserId(), true);
+    }
+
+    /** Whoever used the user before may not own the email, so nothing they could sign in with may keep working. */
+    private void resetUnprovenAccess(Map<String, String> nameMap, Map<String, AttributeValue> valMap, List<String> setUpdates, List<String> removeUpdates) {
+        nameMap.put("#authTokenValidityStart", "authTokenValidityStart");
+        valMap.put(":authTokenValidityStart", userSchema.toAttrValue("authTokenValidityStart", Instant.now()));
+        setUpdates.add("#authTokenValidityStart = :authTokenValidityStart");
+        for (String attribute : new String[]{"password", "iosPushToken", "androidPushToken", "browserPushToken"}) {
+            nameMap.put("#" + attribute, attribute);
+            removeUpdates.add("#" + attribute);
+        }
+    }
+
+    /** Expects #ssoGuid to be a defined name */
+    private String ssoGuidUnchangedCondition(UserModel user, Map<String, AttributeValue> valMap) {
+        if (user.getSsoGuid() == null) {
+            return "attribute_not_exists(#ssoGuid)";
+        }
+        valMap.put(":ssoGuidOld", userSchema.toAttrValue("ssoGuid", user.getSsoGuid()));
+        return "#ssoGuid = :ssoGuidOld";
+    }
+
+    /**
+     * Whoever holds the identity that created the user could otherwise sign in again. A legitimate one links again by
+     * email.
+     */
+    private List<TransactWriteItem> revokeUnprovenIdentity(UserModel user, Optional<String> guidToKeepOpt) {
+        String ssoGuid = user.getSsoGuid();
+        if (Strings.isNullOrEmpty(ssoGuid)
+                || guidToKeepOpt.filter(ssoGuid::equals).isPresent()
+                || isIdentityKept(user)) {
+            return ImmutableList.of();
+        }
+        return ImmutableList.of(new TransactWriteItem().withDelete(new Delete()
+                .withTableName(identifierToUserIdSchema.tableName())
+                .withKey(ItemUtils.toAttributeValueMap(identifierToUserIdSchema.primaryKey(Map.of(
+                        "identifierHash", IdentifierType.GUID.isHashed() ? hashIdentifier(ssoGuid) : ssoGuid,
+                        "type", IdentifierType.GUID.getType(),
+                        "projectId", user.getProjectId()))))
+                .withConditionExpression("attribute_not_exists(#partitionKey) OR #userId = :userId")
+                .withExpressionAttributeNames(Map.of(
+                        "#partitionKey", identifierToUserIdSchema.partitionKeyName(),
+                        "#userId", "userId"))
+                .withExpressionAttributeValues(Map.of(
+                        ":userId", identifierToUserIdSchema.toAttrValue("userId", user.getUserId())))));
+    }
+
+    /**
+     * Removing a teammate finds their user by account id. SSO cannot link to a moderator again unless the project vouches
+     * for the email.
+     */
+    private boolean isIdentityKept(UserModel user) {
+        return projectStore.getProject(user.getProjectId(), true)
+                .filter(project -> project.isAdmin(user.getSsoGuid())
+                        || (user.getIsMod() == Boolean.TRUE
+                        && !user.getSsoGuid().startsWith(OAUTH_GUID_PREFIX)
+                        && !Strings.isNullOrEmpty(project.getVersionedConfigAdmin().getConfig().getSsoSecretKey())))
+                .isPresent();
     }
 
     @Extern
@@ -1692,16 +1974,23 @@ public class DynamoElasticUserStore extends ManagedService implements UserStore 
                 .filter(session -> projectId.equals(session.getProjectId()))
                 .forEach(session -> {
                     UpdateItemSpec updateSpec = new UpdateItemSpec()
-                            .withPrimaryKey(sessionByIdSchema.primaryKey(Map.of("sessionId", session.getSessionId())));
+                            .withPrimaryKey(sessionByIdSchema.primaryKey(Map.of("sessionId", session.getSessionId())))
+                            // The index may still list a session that was just revoked
+                            .withConditionExpression("attribute_exists(#partitionKey)")
+                            .withNameMap(new NameMap()
+                                    .with("#partitionKey", sessionByIdSchema.partitionKeyName())
+                                    .with("#isMod", "isMod"));
                     if (isMod == Boolean.TRUE) {
                         updateSpec.withUpdateExpression("SET #isMod = :isMod")
-                                .withNameMap(new NameMap().with("#isMod", "isMod"))
                                 .withValueMap(new ValueMap().withBoolean(":isMod", true));
                     } else {
-                        updateSpec.withUpdateExpression("REMOVE #isMod")
-                                .withNameMap(new NameMap().with("#isMod", "isMod"));
+                        updateSpec.withUpdateExpression("REMOVE #isMod");
                     }
-                    sessionByIdSchema.table().updateItem(updateSpec);
+                    try {
+                        sessionByIdSchema.table().updateItem(updateSpec);
+                    } catch (ConditionalCheckFailedException ex) {
+                        log.trace("Session already revoked, projectId {} userId {}", projectId, userId);
+                    }
                 });
     }
 

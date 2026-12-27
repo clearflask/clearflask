@@ -239,7 +239,7 @@ components:
                   type: string
                   enum: [ None, Required ]
                 allowedDomains:
-                  x-clearflask-prop: { order: 1, name: 'Allowed Domains', description: 'Specify a list of allowed domains that must match before giving access to content. User will be forced to verify email prior to access.' }
+                  x-clearflask-prop: { order: 1, name: 'Allowed Domains', description: 'Specify a list of allowed domains that must match when signing up or logging in by email. User will be forced to verify email prior to access. Does not apply to Single Sign-On and OAuth.' }
                   type: array
                   items:
                     x-clearflask-prop: { order: 1, name: 'Domain', placeholder: 'example.com' }

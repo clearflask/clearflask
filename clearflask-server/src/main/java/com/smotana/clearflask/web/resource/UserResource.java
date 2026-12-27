@@ -28,6 +28,7 @@ import com.smotana.clearflask.api.model.HistogramSearchAdmin;
 import com.smotana.clearflask.api.model.Hits;
 import com.smotana.clearflask.api.model.NotificationMethods;
 import com.smotana.clearflask.api.model.SubscriptionListenerUser;
+import com.smotana.clearflask.api.model.TransactionType;
 import com.smotana.clearflask.api.model.User;
 import com.smotana.clearflask.api.model.UserAdmin;
 import com.smotana.clearflask.api.model.UserBind;
@@ -45,6 +46,8 @@ import com.smotana.clearflask.api.model.UserUpdateAdmin;
 import com.smotana.clearflask.billing.Billing;
 import com.smotana.clearflask.core.push.NotificationService;
 import com.smotana.clearflask.security.limiter.Limit;
+import com.smotana.clearflask.store.IdeaStore;
+import com.smotana.clearflask.store.IdeaStore.IdeaModel;
 import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.ProjectStore.Project;
 import com.smotana.clearflask.store.ProjectStore.WebhookListener.ResourceType;
@@ -79,6 +82,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
 
 @Slf4j
 @Singleton
@@ -109,6 +113,8 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
     private UserStore userStore;
     @Inject
     private VoteStore voteStore;
+    @Inject
+    private IdeaStore ideaStore;
     @Inject
     private ProjectStore projectStore;
     @Inject
@@ -143,6 +149,10 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         UserModel user = userOpt.get();
         if (user.getSsoGuid() != null) {
             log.info("Forgot password for sso user {}", user.getEmail());
+            return;
+        }
+
+        if (!isEmailLoginAllowed(projectOpt.get(), user)) {
             return;
         }
 
@@ -205,7 +215,8 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         // If email already exists, ask to login via email link
         if (!Strings.isNullOrEmpty(userCreate.getEmail())) {
             Optional<UserModel> existingUserOpt = userStore.getUserByIdentifier(projectId, UserStore.IdentifierType.EMAIL, userCreate.getEmail());
-            if (existingUserOpt.isPresent()) {
+            // Otherwise respond below as if the email was unknown
+            if (existingUserOpt.isPresent() && isEmailLoginAllowed(project, existingUserOpt.get())) {
                 // Otherwise the email sent moments ago is still valid
                 if (tokenVerifyStore.tryAcquireVerificationEmail("loginViaEmail", projectId, userCreate.getEmail())) {
                     TokenVerifyStore.Token token = tokenVerifyStore.createToken("loginViaEmail", projectId, emailTokenTarget);
@@ -253,8 +264,7 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             }
             Optional<List<String>> allowedDomainsOpt = Optional.ofNullable(emailSignup.getAllowedDomains());
             if (allowedDomainsOpt.isPresent() && !Strings.isNullOrEmpty(userCreate.getEmail())) {
-                String domain = userCreate.getEmail().substring(userCreate.getEmail().indexOf("@") + 1);
-                if (!allowedDomainsOpt.get().contains(domain)) {
+                if (!isEmailDomainAllowed(emailSignup, userCreate.getEmail())) {
                     throw new ApiException(
                             Response.Status.BAD_REQUEST,
                             "Allowed domains are " + String.join(", ", allowedDomainsOpt.get()));
@@ -418,7 +428,53 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
     @Override
     public void userDelete(String projectId, String userId) {
         assertUserIsSelf(userId);
+        // User needs to exist for this, delete last
+        withdrawIdeaSupport(projectId, userId);
         userStore.deleteUsers(projectId, ImmutableList.of(userId));
+    }
+
+    /**
+     * Take back votes, expressions and funds given to posts. Otherwise a person could sign up again and be counted twice.
+     */
+    private void withdrawIdeaSupport(String projectId, String userId) {
+        Optional<Project> projectOpt = projectStore.getProject(projectId, true);
+
+        Optional<String> cursorOpt = Optional.empty();
+        do {
+            VoteStore.ListResponse<VoteStore.VoteModel> votes = voteStore.voteListByUser(projectId, userId, cursorOpt);
+            votes.getItems().forEach(vote -> withdrawFromIdea(projectId, vote.getTargetId(), idea ->
+                    ideaStore.voteIdea(projectId, idea.getIdeaId(), userId, VoteStore.VoteValue.None)));
+            cursorOpt = votes.getCursorOpt();
+        } while (cursorOpt.isPresent());
+
+        do {
+            VoteStore.ListResponse<VoteStore.ExpressModel> expressions = voteStore.expressListByUser(projectId, userId, cursorOpt);
+            expressions.getItems().forEach(express -> withdrawFromIdea(projectId, express.getTargetId(), idea ->
+                    ideaStore.expressIdeaSet(projectId, idea.getIdeaId(), userId,
+                            expression -> projectOpt.map(project -> project.getCategoryExpressionWeight(idea.getCategoryId(), expression)).orElse(0d),
+                            Optional.empty())));
+            cursorOpt = expressions.getCursorOpt();
+        } while (cursorOpt.isPresent());
+
+        do {
+            VoteStore.ListResponse<VoteStore.FundModel> funds = voteStore.fundListByUser(projectId, userId, cursorOpt);
+            funds.getItems().stream()
+                    .filter(fund -> fund.getFundAmount() > 0L)
+                    .forEach(fund -> withdrawFromIdea(projectId, fund.getTargetId(), idea ->
+                            ideaStore.fundIdea(projectId, idea.getIdeaId(), userId, -fund.getFundAmount(),
+                                    TransactionType.VOTE.name().toLowerCase(), "Account deleted")));
+            cursorOpt = funds.getCursorOpt();
+        } while (cursorOpt.isPresent());
+    }
+
+    private void withdrawFromIdea(String projectId, String targetId, Consumer<IdeaModel> withdraw) {
+        try {
+            // Target may also be a comment, a category or a deleted post
+            ideaStore.getIdea(projectId, targetId).ifPresent(withdraw);
+        } catch (RuntimeException ex) {
+            // Do not prevent the user from being deleted
+            log.warn("Failed to withdraw support of deleted user, projectId {} targetId {}", projectId, targetId, ex);
+        }
     }
 
     @RolesAllowed({Role.PROJECT_ANON})
@@ -479,6 +535,13 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             throw new ApiException(Response.Status.UNAUTHORIZED, "Email or password incorrect");
         }
 
+        Project project = projectStore.getProject(projectId, true)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
+        if (!isEmailLoginAllowed(project, user)) {
+            log.info("Account login for user that is no longer allowed to login via email {}", user.getEmail());
+            throw new ApiException(Response.Status.UNAUTHORIZED, "Email or password incorrect");
+        }
+
         if (!Strings.isNullOrEmpty(userLogin.getPassword())) {
             if (Strings.isNullOrEmpty(user.getPassword())) {
                 log.info("Account password-login for user with no password for email {}", user.getEmail());
@@ -486,6 +549,9 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             } else if (!passwordUtil.verify(PasswordUtil.Type.USER, userLogin.getPassword(), user.getUserId(), user.getPassword())) {
                 log.info("Account login incorrect password for email {}", user.getEmail());
                 throw new ApiException(Response.Status.UNAUTHORIZED, "Email or password incorrect");
+            } else if (isEmailProofRequired(project, user)) {
+                log.info("Account password-login for user with unverified email {}", user.getEmail());
+                throw new ApiException(Response.Status.UNAUTHORIZED, "Verify your email by signing in with a code sent to it");
             }
             if (passwordUtil.needsRehash(user.getPassword())) {
                 // Upgrade legacy hashes now that we have the plaintext
@@ -499,22 +565,16 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
                 log.info("Account login incorrect token for email {}", user.getEmail());
                 throw new ApiException(Response.Status.UNAUTHORIZED, "Email or password incorrect");
             }
+            user = userStore.confirmEmail(user, userLogin.getEmail())
+                    .orElseThrow(() -> new ApiException(Response.Status.UNAUTHORIZED, "Email or password incorrect"));
             log.debug("Successful user login for email {} via token", userLogin.getEmail());
         } else {
             log.warn("Account login attempt without email or token for email {}", user.getEmail());
             throw new ApiException(Response.Status.BAD_REQUEST, "Password or token must be supplied");
         }
 
-        Project project = projectStore.getProject(projectId, true)
-                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
-        ProjectAccess.Admission admission = ProjectAccess.check(project, user);
-        if (admission == ProjectAccess.Admission.REFUSED) {
+        if (!ProjectAccess.isAdmitted(project, user)) {
             throw new ApiException(Response.Status.UNAUTHORIZED, "This project no longer allows you to sign in this way");
-        } else if (admission == ProjectAccess.Admission.EMAIL_UNVERIFIED) {
-            if (!Strings.isNullOrEmpty(userLogin.getPassword())) {
-                throw new ApiException(Response.Status.UNAUTHORIZED, "Verify your email by signing in with a code sent to it");
-            }
-            user = userStore.claimVerifiedEmail(projectId, user.getUserId(), user.getEmail());
         }
 
         UserSession session = userStore.createSession(
@@ -524,6 +584,40 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
         authCookie.setAuthCookie(request, response, USER_AUTH_COOKIE_NAME_PREFIX + projectId, session.getSessionId(), session.getTtlInEpochSec());
 
         return user.toUserMeWithBalance(project.getIntercomEmailToIdentityFun());
+    }
+
+    /**
+     * Whether an existing user may still sign in by email or password. Moderators always may: they are invited by email
+     * even if the portal itself does not offer it.
+     */
+    private boolean isEmailLoginAllowed(Project project, UserModel user) {
+        if (user.getIsMod() == Boolean.TRUE) {
+            return true;
+        }
+        EmailSignup emailSignup = getEmailSignup(project);
+        return emailSignup != null && isEmailDomainAllowed(emailSignup, user.getEmail());
+    }
+
+    /** The domain only means something if the user has access to the mailbox, a password does not show that. */
+    private boolean isEmailProofRequired(Project project, UserModel user) {
+        EmailSignup emailSignup = getEmailSignup(project);
+        return user.getIsMod() != Boolean.TRUE
+                && emailSignup != null
+                && !user.hasProvenEmail()
+                && (emailSignup.getAllowedDomains() != null
+                || ProjectAccess.check(project, user) == ProjectAccess.Admission.EMAIL_UNVERIFIED);
+    }
+
+    private EmailSignup getEmailSignup(Project project) {
+        return project.getVersionedConfigAdmin().getConfig().getUsers().getOnboarding().getNotificationMethods().getEmail();
+    }
+
+    private boolean isEmailDomainAllowed(EmailSignup emailSignup, String email) {
+        if (emailSignup.getAllowedDomains() == null) {
+            return true;
+        }
+        String domain = email.substring(email.lastIndexOf('@') + 1);
+        return emailSignup.getAllowedDomains().stream().anyMatch(domain::equalsIgnoreCase);
     }
 
     @PermitAll
@@ -565,6 +659,11 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             }
         }
 
+        boolean emailVerified = false;
+        if (userUpdate.getEmail() != null && !userUpdate.getEmail().equals(Strings.nullToEmpty(user.getEmail()))) {
+            emailVerified = verifyEmailUpdate(projectId, user, userUpdate);
+        }
+
         if (!Strings.isNullOrEmpty(userUpdate.getEmail())) {
             if (!Strings.isNullOrEmpty(user.getEmail())
                     && (user.getEmailLastUpdated() == null || user.getEmailLastUpdated().plus(config.sendOnEmailChangedEmailIfLastChangeGreaterThan()).isBefore(Instant.now()))) {
@@ -575,11 +674,47 @@ public class UserResource extends AbstractResource implements UserApi, UserAdmin
             }
         }
 
-        user = userStore.updateUser(projectId, userId, userUpdate).getUser();
+        user = userStore.updateUser(projectId, userId, userUpdate, emailVerified).getUser();
 
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
         return user.toUserMe(project.getIntercomEmailToIdentityFun());
+    }
+
+    /**
+     * If signing up needs a verified email, so does changing it. Otherwise the previous email could be used to sign up
+     * again while the user keeps its votes and credits.
+     *
+     * @return Whether the new email was verified
+     */
+    private boolean verifyEmailUpdate(String projectId, UserModel user, UserUpdate userUpdate) {
+        Project project = projectStore.getProject(projectId, true)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
+        EmailSignup emailSignup = getEmailSignup(project);
+        if (emailSignup == null
+                || (emailSignup.getVerification() != EmailSignup.VerificationEnum.REQUIRED && emailSignup.getAllowedDomains() == null)) {
+            return false;
+        }
+        String email = userUpdate.getEmail();
+        if (email.isEmpty()) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Email cannot be removed");
+        }
+        if (user.getIsMod() != Boolean.TRUE && !isEmailDomainAllowed(emailSignup, email)) {
+            throw new ApiException(Response.Status.BAD_REQUEST,
+                    "Allowed domains are " + String.join(", ", emailSignup.getAllowedDomains()));
+        }
+        if (Strings.isNullOrEmpty(userUpdate.getEmailVerification())) {
+            // Shares the limit with other emails anybody can request for an address they do not own
+            if (tokenVerifyStore.tryAcquireRecoveryEmail(email)) {
+                TokenVerifyStore.Token token = tokenVerifyStore.createToken("userUpdateEmailVerify", projectId, user.getUserId(), email);
+                notificationService.onEmailVerify(project.getVersionedConfigAdmin().getConfig(), email, token.getToken());
+            }
+            throw new ApiException(Response.Status.PRECONDITION_REQUIRED, "Enter the code we sent to your new email");
+        }
+        if (!tokenVerifyStore.useToken(userUpdate.getEmailVerification(), "userUpdateEmailVerify", projectId, user.getUserId(), email)) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Invalid code");
+        }
+        return true;
     }
 
     @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE, Role.PROJECT_MODERATOR_ACTIVE})

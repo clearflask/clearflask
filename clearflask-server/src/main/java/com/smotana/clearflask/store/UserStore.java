@@ -58,6 +58,9 @@ public interface UserStore {
 
     UserAndIndexingFuture updateUser(String projectId, String userId, UserUpdate updates);
 
+    /** @param emailVerified Whether the user has shown access to the mailbox of the updated email */
+    UserAndIndexingFuture updateUser(String projectId, String userId, UserUpdate updates, boolean emailVerified);
+
     /** Remembers that the user behind this guid was a moderator, see {@link UserModel#getFormerModGuid()}. */
     UserModel setFormerModGuid(String projectId, String userId, String guid);
 
@@ -65,12 +68,6 @@ public interface UserStore {
 
     /** Replaces the stored password hash without any other side effect; for upgrading the hash scheme after a successful login. */
     UserModel rehashPassword(String projectId, String userId, String passwordHash);
-
-    /**
-     * Records that the user proved ownership of their email. Whoever used the account before that did not, so their
-     * sessions, emailed links, push subscriptions and password stop working.
-     */
-    UserModel claimVerifiedEmail(String projectId, String userId, String email);
 
     UserModel userCommentVoteUpdateBloom(String projectId, String userId, String commentId);
 
@@ -85,6 +82,12 @@ public interface UserStore {
     String createToken(String projectId, String userId, Duration ttl);
 
     String createToken(String projectId, String userId, Duration ttl, boolean revocable);
+
+    /**
+     * Create a token that is only ever sent to the user's own mailbox in response to a sign in request. Signing in with
+     * it confirms the email, see {@link #confirmEmail}.
+     */
+    String createEmailToken(UserModel user, Duration ttl);
 
     Optional<UserModel> verifyToken(String token);
 
@@ -102,6 +105,14 @@ public interface UserStore {
      * Create or return existing user tied to an account
      */
     UserModel accountCreateOrGet(String projectId, AccountStore.Account account);
+
+    /**
+     * Call once a user has shown access to the mailbox. The first time, everything set up by somebody who never proved
+     * to own the email is revoked: sessions, links, password, push tokens and the SSO or OAuth identity.
+     *
+     * @param email The email that was proven. Empty is returned if it is no longer the user's email.
+     */
+    Optional<UserModel> confirmEmail(UserModel user, String email);
 
     /**
      * Create or return existing user.
@@ -311,6 +322,13 @@ public interface UserStore {
                     iosPushToken, androidPushToken, browserPushToken, created, pic, picUrl,
                     expressBloom, fundBloom, voteBloom, commentVoteBloom, isTracked, subscribedCategoryIds,
                     null);
+        }
+
+        /**
+         * Older records keep the verified flag after an email change, so it only counts if the email never changed since.
+         */
+        public boolean hasProvenEmail() {
+            return emailVerified == Boolean.TRUE && emailLastUpdated == null;
         }
 
         public String getNameOrEmailOrId() {

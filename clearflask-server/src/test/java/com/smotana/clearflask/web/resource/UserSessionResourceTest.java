@@ -46,10 +46,10 @@ public class UserSessionResourceTest {
     @Test
     public void unverifiedUserOfRestrictedProjectNeedsToLoginWithCode() throws Exception {
         UserResource resource = userResource("company.com");
-        when(userStore.claimVerifiedEmail("project", "user", EMAIL)).thenReturn(user.toBuilder().emailVerified(true).build());
+        when(userStore.confirmEmail(user, EMAIL)).thenReturn(Optional.of(user.toBuilder().emailVerified(true).build()));
 
         assertUnauthorized(resource, UserLogin.builder().email(EMAIL).password("password").build());
-        verify(userStore, never()).claimVerifiedEmail(any(), any(), any());
+        verify(userStore, never()).confirmEmail(any(), any());
 
         assertEquals(Boolean.TRUE, resource.userLogin("project", UserLogin.builder().email(EMAIL).token("123456").build()).getEmailVerified());
         verify(userStore).createSession(any(), anyLong(), anyBoolean());

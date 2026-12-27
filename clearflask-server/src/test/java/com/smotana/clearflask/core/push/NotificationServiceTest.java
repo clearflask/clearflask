@@ -376,7 +376,7 @@ public class NotificationServiceTest extends AbstractTest {
                 .browserPushToken("browserPushToken")
                 .build();
         when(this.mockUserStore.getUser(any(), any())).thenReturn(Optional.of(user));
-        when(this.mockUserStore.createToken(any(), any(), any())).thenReturn("myAuthToken");
+        when(this.mockUserStore.createEmailToken(any(), any())).thenReturn("myAuthToken");
 
         service.onForgotPassword(
                 versionedConfigAdmin.getConfig(),

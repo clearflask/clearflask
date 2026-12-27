@@ -75,9 +75,7 @@ public class ProjectAccess {
         }
         boolean verificationRequired = allowedDomains != null
                 || EmailSignup.VerificationEnum.REQUIRED.equals(emailSignup.getVerification());
-        // The verified flag used to survive an email change, so it only counts for an email that has not changed since
-        boolean isVerified = user.getEmailVerified() == Boolean.TRUE && user.getEmailLastUpdated() == null;
-        return verificationRequired && !isVerified
+        return verificationRequired && !user.hasProvenEmail()
                 ? Admission.EMAIL_UNVERIFIED : Admission.ADMITTED;
     }
 

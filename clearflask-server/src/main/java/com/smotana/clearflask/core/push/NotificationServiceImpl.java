@@ -392,7 +392,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             String link = "https://" + Project.getHostname(configAdmin, configApp) + "/account";
             checkState(!Strings.isNullOrEmpty(user.getEmail()));
 
-            String authToken = userStore.createToken(user.getProjectId(), user.getUserId(), config.autoLoginExpiry());
+            String authToken = userStore.createEmailToken(user, config.autoLoginExpiry());
 
             try {
                 emailService.send(onForgotPassword.email(configAdmin, user, link, authToken));
@@ -570,7 +570,7 @@ public class NotificationServiceImpl extends ManagedService implements Notificat
             String link = "https://" + Project.getHostname(configAdmin, configApp);
             checkState(!Strings.isNullOrEmpty(user.getEmail()));
 
-            String authToken = userStore.createToken(user.getProjectId(), user.getUserId(), config.autoLoginExpiry(), false);
+            String authToken = userStore.createEmailToken(user, config.autoLoginExpiry());
 
             try {
                 emailService.send(emailLogin.email(configAdmin, user.getEmail(), token, link, authToken));

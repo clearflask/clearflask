@@ -8,6 +8,7 @@ import com.google.inject.Inject;
 import com.google.inject.name.Names;
 import com.google.inject.util.Modules;
 import com.kik.config.ice.ConfigSystem;
+import com.smotana.clearflask.api.model.UserUpdateAdmin;
 import com.smotana.clearflask.store.AccountStore;
 import com.smotana.clearflask.store.ContentStore;
 import com.smotana.clearflask.store.ProjectStore;
@@ -145,11 +146,15 @@ public class PortalModeratorTest extends AbstractTest {
     }
 
     @Test(timeout = 20_000L)
-    public void existingRegularUserIsNotPromoted() {
+    public void existingRegularUserIsOnlyPromotedOnceLinked() {
         UserModel user = createRegularUser();
         AccountStore.Account account = account("account");
         resource.restorePortalModerator(projectId, account);
         assertFalse(isMod(user));
+        // Linking evicts whoever used the account before
+        store.accountCreateOrGet(projectId, account);
+        assertTrue(isMod(user));
+        store.updateUser(projectId, user.getUserId(), UserUpdateAdmin.builder().isMod(false).build());
         store.accountCreateOrGet(projectId, account);
         resource.restorePortalModerator(projectId, account);
         assertFalse(isMod(user));

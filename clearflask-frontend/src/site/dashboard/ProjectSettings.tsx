@@ -1299,6 +1299,9 @@ const ProjectSettingsUsersOnboardingInternal = (props: {
   const oauthNum = useSelector<ReduxState, number>(state => state.conf.conf?.users.onboarding.notificationMethods.oauth?.length || 0, shallowEqual);
   const website = useSelector<ReduxState, string | undefined>(state => state.conf.conf?.website, shallowEqual);
   const websiteWithoutProtocol = website?.replace(/^https?:\/\/(www\.)?/, '');
+  const ssoSecretKeyProp = props.editor.getProperty(['ssoSecretKey']) as ConfigEditor.StringProperty;
+  const [ssoSecretKey, setSsoSecretKey] = useState<string | undefined>(ssoSecretKeyProp.value);
+  useEffect(() => props.editor.subscribe(() => setSsoSecretKey((props.editor.getProperty(['ssoSecretKey']) as ConfigEditor.StringProperty).value)), [props.editor]);
   const allowedDomainsProp = props.editor.getProperty(['users', 'onboarding', 'notificationMethods', 'email', 'allowedDomains']) as ConfigEditor.ArrayProperty;
   const [allowedDomains, setAllowedDomains] = useDebounceProp<string[]>(
     !!email?.allowedDomains?.length
@@ -1391,6 +1394,15 @@ const ProjectSettingsUsersOnboardingInternal = (props: {
                 />
               )}
             />
+            <Collapse mountOnEnter in={!sso && !!ssoSecretKey}>
+              <Message
+                severity="warning"
+                message="Users can still sign in with a token signed by your Single Sign-On secret key. Remove the key if you no longer use it."
+                action={(
+                  <Button onClick={() => ssoSecretKeyProp.set(undefined)}>Remove key</Button>
+                )}
+              />
+            </Collapse>
             <FormControlLabel
               label={checkboxLabel('OAuth', visibility === Admin.OnboardingVisibilityEnum.Public
                 ? 'Authenticate from an external service such as Facebook, Google or GitHub'
@@ -1416,6 +1428,12 @@ const ProjectSettingsUsersOnboardingInternal = (props: {
                 />
               )}
             />
+            <Collapse mountOnEnter in={visibility === Admin.OnboardingVisibilityEnum.Private && !!oauthNum}>
+              <Message
+                severity="warning"
+                message="Anyone with an account at your OAuth provider can sign in and see your content. Allowed email domains do not apply. For a public provider such as Google or GitHub, limit who can sign in within the provider's settings."
+              />
+            </Collapse>
             <Collapse mountOnEnter in={visibility === Admin.OnboardingVisibilityEnum.Private}
                       classes={{ wrapperInner: classes.usersOnboardOptions }}>
               <Typography variant="caption" component="p">
