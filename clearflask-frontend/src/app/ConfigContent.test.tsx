@@ -3,6 +3,7 @@
 /* eslint-disable no-script-url */
 import React from 'react';
 import ReactDOM from 'react-dom';
+import { renderToString } from 'react-dom/server';
 import { act, Simulate } from 'react-dom/test-utils';
 import { MemoryRouter } from 'react-router-dom';
 import App from './App';
@@ -16,20 +17,20 @@ import IntercomWrapperCustomer from '../site/IntercomWrapperCustomer';
 import { Provider } from 'react-redux';
 import { SnackbarProvider } from 'notistack';
 import { Status } from '../api/server';
-import { isProd } from '../common/util/detectEnv';
+import { isProd, isSelfHostLike } from '../common/util/detectEnv';
 import windowIso from '../common/windowIso';
 const mockLiquid = jest.fn();
 jest.mock('react-liquid', () => ({ ReactLiquid: (props: any) => { mockLiquid(props.template); return props.render({ __html: '<b>template</b>' }); } }));
 jest.mock('dangerously-set-html-content', () => ({ __esModule: true, default: (props: any) => props.html }));
-jest.mock('../common/util/detectEnv', () => ({ ...jest.requireActual('../common/util/detectEnv'), isProd: jest.fn() }));
+jest.mock('../common/util/detectEnv', () => ({ ...jest.requireActual('../common/util/detectEnv'), isProd: jest.fn(), isSelfHostLike: jest.fn() }));
 
 let container: HTMLDivElement;
 const parentDomain = windowIso.parentDomain;
 beforeEach(() => {
   container = document.createElement('div'); document.body.appendChild(container);
-  (isProd as jest.Mock).mockReturnValue(true); mockLiquid.mockClear();
+  (isProd as jest.Mock).mockReturnValue(true); (isSelfHostLike as jest.Mock).mockReturnValue(false); mockLiquid.mockClear();
 });
-afterEach(() => { act(() => { ReactDOM.unmountComponentAtNode(container); }); container.remove(); windowIso.parentDomain = parentDomain; });
+afterEach(() => { act(() => { ReactDOM.unmountComponentAtNode(container); }); container.remove(); windowIso.parentDomain = parentDomain; windowIso.isSsr = false; });
 const render = (element: any) => act(() => { ReactDOM.render(<MemoryRouter>{element}</MemoryRouter>, container); });
 const storeOf = (state: any) => ({ getState: () => state, subscribe: () => () => { }, dispatch: jest.fn() } as any);
 const server = { getProjectId: () => 'project' } as any;
@@ -38,6 +39,37 @@ test('page description is sanitized', () => {
   render(<PageTitleDescription page={{ description: '<p>hello</p><img src="x" onerror="alert(1)">' } as any} />);
   expect(container.textContent).toBe('hello');
   expect(container.innerHTML).not.toContain('onerror');
+});
+
+describe('server-rendered page description', () => {
+  const page = <MemoryRouter><PageTitleDescription page={{ title: 'title', description: '<p>hello</p><img src="x" onerror="alert(1)">' } as any} /></MemoryRouter>;
+  const renderSsr = () => {
+    windowIso.isSsr = true as any;
+    try { return renderToString(page); } finally { windowIso.isSsr = false; }
+  };
+  test('is left to the browser on the parent domain', () => {
+    windowIso.parentDomain = window.location.hostname;
+    const html = renderSsr();
+    expect(html).toContain('title');
+    expect(html).not.toContain('hello');
+    expect(html).not.toContain('onerror');
+
+    const error = jest.spyOn(console, 'error');
+    container.innerHTML = html;
+    act(() => { ReactDOM.hydrate(page, container); });
+    expect(error.mock.calls.filter(([message]) => /did not match|Expected server HTML/.test(message))).toEqual([]);
+    error.mockRestore();
+    expect(container.querySelector('p')!.textContent).toBe('hello');
+    expect(container.innerHTML).not.toContain('onerror');
+  });
+  test('is kept on the portal', () => {
+    expect(renderSsr()).toContain('<p>hello</p>');
+  });
+  test('is kept on self-host', () => {
+    windowIso.parentDomain = window.location.hostname;
+    (isSelfHostLike as jest.Mock).mockReturnValue(true);
+    expect(renderSsr()).toContain('<p>hello</p>');
+  });
 });
 
 test('landing link only renders safe URLs', () => {

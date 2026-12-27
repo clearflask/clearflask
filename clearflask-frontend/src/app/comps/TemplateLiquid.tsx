@@ -7,7 +7,7 @@ import { ReactLiquid } from 'react-liquid';
 import { connect } from 'react-redux';
 import * as Client from '../../api/client';
 import { ReduxState, Status } from '../../api/server';
-import { isProd, isSelfHostLike } from '../../common/util/detectEnv';
+import { isSharedAccountOrigin } from '../../common/util/accountOrigin';
 import ErrorBoundary from '../../common/util/ErrorBoundary';
 import { getProjectLink } from '../../common/util/projectUtil';
 import windowIso from '../../common/windowIso';
@@ -26,12 +26,7 @@ import windowIso from '../../common/windowIso';
  * Self-host serves dashboard and portal from one origin by design, so it keeps executing.
  */
 export function templateScriptsAllowed(): boolean {
-  if (windowIso.isSsr) return false;
-  if (isSelfHostLike()) return true;
-  // Same parent-domain detection as Main.tsx so the dev server on localhost behaves like the dashboard
-  const isParentDomain = windowIso.location.hostname === windowIso.parentDomain
-    || (!isProd() && windowIso.location.hostname === 'localhost');
-  return !isParentDomain;
+  return !windowIso.isSsr && !isSharedAccountOrigin();
 }
 
 interface Props {
