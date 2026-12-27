@@ -55,6 +55,20 @@ public class AdminEmailAccountStoreTest extends AbstractTest {
         assertEquals(Boolean.TRUE, store.getAccount("owner", false).orElseThrow().getEmailVerified());
         assertEquals("owner", store.getAccountByEmail("OWNER@example.com").orElseThrow().getAccountId());
     }
+    @Test public void projectsAreLimited() throws Exception {
+        Application.Config configApp = mock(Application.Config.class);
+        when(configApp.defaultSearchEngine()).thenReturn(ProjectStore.SearchEngine.READWRITE_MYSQL);
+        inject(store, "configApp", configApp);
+        seed("owner", "owner@example.com", true);
+        try { store.addProject("owner", "none", Optional.of(0L)); fail(); }
+        catch (ApiException ex) { assertTrue(store.getAccount("owner", false).orElseThrow().getProjectIds().isEmpty()); }
+        store.addProject("owner", "first", Optional.of(1L));
+        store.addProject("owner", "first", Optional.of(1L));
+        try { store.addProject("owner", "second", Optional.of(1L)); fail(); }
+        catch (ApiException ex) { assertEquals(1, store.getAccount("owner", false).orElseThrow().getProjectIds().size()); }
+        store.addProject("owner", "second", Optional.empty());
+        assertEquals(2, store.getAccount("owner", false).orElseThrow().getProjectIds().size());
+    }
     @Test public void signupRequirementPersistsWithoutBeingInferredFromVerificationFlag() {
         AccountStore.Account account = seed("owner", "owner@example.com", false).toBuilder()
                 .emailVerificationRequiredAtSignup(false).build();

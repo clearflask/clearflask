@@ -260,7 +260,7 @@ public class AccountDeletionTest {
             }
         };
         when(accounts.getAccount("target", false)).thenReturn(Optional.of(account));
-        when(projectStore.acceptInvitation("invitation", "target")).thenReturn("shared");
+        when(projectStore.acceptInvitation("invitation", "target", Optional.empty())).thenReturn("shared");
         inject(resource, "accountStore", accounts);
         inject(resource, "projectStore", projectStore);
         inject(resource, "projectResource", projects);

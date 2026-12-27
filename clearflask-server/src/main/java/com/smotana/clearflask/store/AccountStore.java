@@ -75,6 +75,11 @@ public interface AccountStore {
 
     AccountAndIndexingFuture addProject(String accountId, String projectId);
 
+    /**
+     * Throws if the account already has the maximum number of projects.
+     */
+    AccountAndIndexingFuture addProject(String accountId, String projectId, Optional<Long> projectsMax);
+
     AccountAndIndexingFuture removeProject(String accountId, String projectId);
 
     Account addExternalProject(String accountId, String projectId);
