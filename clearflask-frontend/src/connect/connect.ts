@@ -21,6 +21,7 @@ import v8 from 'v8';
 import {CertGetOrCreateResponse} from "../api/connect";
 import {isSelfHostLike} from '../common/util/detectEnv';
 import {getI18n} from '../i18n-ssr';
+import {injectClientGlobals} from './clientGlobals';
 import connectConfig from './config';
 import httpx from './httpx';
 import reactRenderer, {replaceParentDomain} from './renderer';
@@ -97,7 +98,8 @@ function replaceAndSend(res, filePath) {
       if (err) {
         res.sendStatus(404);
       } else {
-        cacheReplaceAndSend[filePath] = replaceParentDomain(data);
+        const replaced = replaceParentDomain(data);
+        cacheReplaceAndSend[filePath] = filePath === 'index.html' ? injectClientGlobals(replaced) : replaced;
         res.send(cacheReplaceAndSend[filePath]);
       }
     });
