@@ -63,7 +63,9 @@ const Invoice = loadable(() => import(/* webpackChunkName: "invoice" */'./site/I
 const PostStatus = loadable(() => import(/* webpackChunkName: "postStatus" */'./app/PostStatus').then(importSuccess).catch(importFailed), {
   fallback: (<Loading />),
 });
-const EmailVerificationPage = loadable(() => import(/* webpackChunkName: "email-verification" */'./site/EmailVerificationPage'));
+const EmailVerificationPage = loadable(() => import(/* webpackChunkName: "email-verification" */'./site/EmailVerificationPage').then(importSuccess).catch(importFailed), {
+  fallback: (<Loading />),
+});
 const AccountEnterPage = loadable(() => import(/* webpackChunkName: "AccountEnterPage", webpackPreload: true */'./site/AccountEnterPage').then(importSuccess).catch(importFailed), {
   fallback: (<Loading />),
 });
@@ -146,11 +148,12 @@ class Main extends Component<Props> {
   render() {
     const Router = (windowIso.isSsr ? StaticRouter : BrowserRouter) as React.ElementType;
 
-    // Canonicalize www to the bare domain, preserving the path. This runs
+    // Canonicalize our own www to the bare domain, preserving the path. A project
+    // may legitimately use a custom domain starting with www. This runs
     // outside the Router below, so it cannot use react-router components; and
     // the target is a different origin, which react-router cannot navigate to
     // anyway. Drive the redirect through the SSR context / the browser directly.
-    if (windowIso.location.hostname.startsWith('www.')) {
+    if (windowIso.location.hostname === `www.${windowIso.parentDomain}`) {
       const target = windowIso.location.origin.replace('//www.', '//')
         + windowIso.location.pathname
         + windowIso.location.search;
@@ -171,7 +174,8 @@ class Main extends Component<Props> {
     const showProject = !showSite;
     const showDashboard = isParentDomain || isSelfHost;
 
-    if (showSite || showDashboard) {
+    // Portal pages ask for consent according to their project, see CookieConsenter
+    if (showSite) {
       trackingImplicitConsent();
     }
 
