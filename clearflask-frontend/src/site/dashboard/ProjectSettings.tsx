@@ -121,6 +121,7 @@ import Demo from '../landing/Demo';
 import OnboardingDemo from '../landing/OnboardingDemo';
 import PostSelection from './PostSelection';
 import { applySlackWorkspace, newSlackChannelLink } from './slackChannelLink';
+import { useSlackChannels } from './useSlackChannels';
 
 const propertyWidth = 250;
 
@@ -4384,12 +4385,11 @@ const SlackChannelLinksConfig = (props: {
   projectId: string;
   slack: Admin.Slack | undefined;
   oauthFlow: OAuthFlow;
+  connectionCount: number;
   hasUnsavedChanges: boolean;
   classes: any;
 }) => {
-  const [channels, setChannels] = useState<Array<Admin.SlackChannel> | undefined>();
-  const [loading, setLoading] = useState<boolean>(false);
-  const [error, setError] = useState<string | undefined>();
+  const { channels, loading, error } = useSlackChannels(props.projectId, props.connectionCount, props.hasUnsavedChanges);
   const [channelLinks, setChannelLinks] = useState<Admin.SlackChannelLink[]>(props.editor.getConfig().slack?.channelLinks || []);
 
   // Subscribe to config changes to update channelLinks reactively
@@ -4404,26 +4404,6 @@ const SlackChannelLinksConfig = (props: {
   const categories = React.useMemo(() => {
     return props.editor.getConfig().content.categories;
   }, [props.editor]);
-
-  // Fetch Slack channels when component mounts and again after publishing, a new connection is only usable from then on
-  useEffect(() => {
-    if (!props.slack) return;
-
-    setLoading(true);
-    setError(undefined);
-
-    ServerAdmin.get().dispatchAdmin()
-      .then(d => d.slackGetChannelsAdmin({ projectId: props.projectId }))
-      .then(result => {
-        setChannels(result.channels);
-        setLoading(false);
-      })
-      .catch(err => {
-        console.error('Failed to fetch Slack channels:', err);
-        setError(err.message || 'Failed to fetch Slack channels');
-        setLoading(false);
-      });
-  }, [props.slack, props.projectId, props.hasUnsavedChanges]);
 
   const isChannelLinked = (channelId: string) => {
     return channelLinks.some(link => link.channelId === channelId);
@@ -4662,6 +4642,7 @@ export const ProjectSettingsSlack = (props: {
     });
   }, [props.editor]);
 
+  const [slackConnectionCount, setSlackConnectionCount] = useState<number>(0);
   const getWorkspaceInfo = (code: string) => {
     // Clear OAuth parameters from URL immediately to prevent reuse
     const url = new URL(windowIso.location.href);
@@ -4675,9 +4656,11 @@ export const ProjectSettingsSlack = (props: {
         // Store workspace info in project config. The OAuth access token is
         // intentionally NOT received here — the backend persists it server-side
         // keyed by projectId so it never enters the browser context.
+        // Updated first so that channels shown because of this are only loaded once
+        setSlackConnectionCount(count => count + 1);
         applySlackWorkspace(props.editor, result);
 
-        // The editor changes the object in place. A copy re-renders the workspace name and loads the channels again
+        // The editor changes the object in place. A copy re-renders the workspace name
         setSlack({ ...props.editor.getConfig().slack! });
       })
       .catch(err => {
@@ -4727,6 +4710,7 @@ export const ProjectSettingsSlack = (props: {
                   projectId={props.project.projectId}
                   slack={slack}
                   oauthFlow={oauthFlow}
+                  connectionCount={slackConnectionCount}
                   hasUnsavedChanges={hasUnsavedChanges}
                   classes={classes}
                 />

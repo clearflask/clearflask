@@ -5,12 +5,18 @@ import React, { Component } from 'react';
 import ReCAPTCHA from 'react-google-recaptcha';
 import { Server, Unsubscribe } from '../../api/server';
 
+interface Challenge {
+  id: number;
+  sitekey: string;
+  resolve: (solution: string | undefined) => void;
+}
 interface State {
-  solved?: ((solution: string) => void);
-  sitekey?: string;
+  /** One for each request waiting, only the first is shown */
+  challenges: Challenge[];
 }
 export default class CaptchaChallenger extends Component<{}, State> {
-  state: State = {};
+  state: State = { challenges: [] };
+  nextId = 0;
   recaptchaRef: React.RefObject<ReCAPTCHA> = React.createRef();
   unsubscribe?: Unsubscribe;
 
@@ -22,21 +28,23 @@ export default class CaptchaChallenger extends Component<{}, State> {
         reject(`Unknown challenge: ${challenge}`);
         return;
       }
-      this.setState({
-        solved: resolve,
-        sitekey: challenge.challenge,
-      });
+      const id = this.nextId++;
+      this.setState(state => ({
+        challenges: [...state.challenges, { id, sitekey: challenge.challenge, resolve }],
+      }));
     }));
   }
 
   componentWillUnmount() {
     this.unsubscribe && this.unsubscribe();
+    this.state.challenges.forEach(challenge => challenge.resolve(undefined));
   }
 
   render() {
+    const challenge = this.state.challenges[0];
     return (
       <Dialog
-        open={!!this.state.solved}
+        open={!!challenge}
         scroll='body'
         PaperProps={{
           style: {
@@ -49,24 +57,31 @@ export default class CaptchaChallenger extends Component<{}, State> {
         <DialogTitle>Make sure you are human</DialogTitle>
         <DialogContent>
           <DialogContentText>Complete captcha challenge below to continue</DialogContentText>
-          {this.state.sitekey && (
+          {challenge && (
             <ReCAPTCHA
+              key={challenge.id}
               ref={this.recaptchaRef}
-              sitekey={this.state.sitekey}
+              sitekey={challenge.sitekey}
               onChange={result => this.recaptchaOnChange(result)}
             />
           )}
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => this.setState({ solved: undefined, sitekey: undefined })}>Cancel</Button>
+          <Button onClick={() => this.cancel()}>Cancel</Button>
         </DialogActions>
       </Dialog>
     );
   }
 
+  /** Requests fail as if there was no challenge, otherwise whoever sent them keeps waiting */
+  cancel() {
+    this.state.challenges.forEach(challenge => challenge.resolve(undefined));
+    this.setState({ challenges: [] });
+  }
+
   recaptchaOnChange(result: string | null) {
-    if (!this.state.solved) {
-      this.setState({ solved: undefined, sitekey: undefined });
+    const challenge = this.state.challenges[0];
+    if (!challenge) {
       return;
     }
 
@@ -75,12 +90,10 @@ export default class CaptchaChallenger extends Component<{}, State> {
       return;
     }
 
-    var solutionStr = JSON.stringify({
+    challenge.resolve(JSON.stringify({
       version: 'RECAPTCHA_V2',
       solution: result,
-    });
-
-    this.state.solved(solutionStr);
-    this.setState({ solved: undefined, sitekey: undefined });
+    }));
+    this.setState(state => ({ challenges: state.challenges.filter(c => c.id !== challenge.id) }));
   }
 }
