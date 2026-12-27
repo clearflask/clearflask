@@ -7,7 +7,9 @@ import com.google.common.base.Strings;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.text.Normalizer;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -39,13 +41,14 @@ class SlackMrkdwn {
                     + "|(?<!\\\\)`([^`\\n]+)`",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern HEADING_PATTERN = Pattern.compile("(?m)^(?:([^\\n]*[^\\s])\\n-{2,}|#{3,4} ([^\\n]+))$");
+    private static final Pattern BULLET_PATTERN = Pattern.compile("(?m)^((?:&gt; ?){0,50}[ \\t]*)\\* ");
     private static final Pattern UNDERLINE_PATTERN = Pattern.compile("(?<![\\p{L}\\p{N}+])\\+\\+(?!\\s)([^+\\n]*[^\\s+])\\+\\+(?![\\p{L}\\p{N}+])");
     private static final Pattern ESCAPED_PATTERN = Pattern.compile("\\\\([!-/:-@\\[-`{-~])");
     // Private use characters standing in for links, code and others while the rest of the text is converted
     private static final Pattern RESERVED_PATTERN = Pattern.compile("[\uE000-\uE1FF]");
     private static final char TOKEN_START = '\uE000';
     private static final char TOKEN_END = '\uE001';
-    private static final char BOLD = '\uE002';
+    private static final char REMOVED = '\uE002';
     private static final char ESCAPED_OFFSET = '\uE100';
     private static final Pattern TOKEN_PLACEHOLDER_PATTERN = Pattern.compile(TOKEN_START + "(\\d+)" + TOKEN_END);
     private static final Pattern ESCAPED_PLACEHOLDER_PATTERN = Pattern.compile("[\uE100-\uE1FF]");
@@ -148,18 +151,86 @@ class SlackMrkdwn {
         text = HEADING_PATTERN.matcher(text).replaceAll(match -> Matcher.quoteReplacement(
                 "**" + (match.group(1) != null ? match.group(1) : match.group(2)).replace("**", "").trim() + "**"));
         text = UNDERLINE_PATTERN.matcher(text).replaceAll("$1");
-        text = convertItalic(text)
-                // Convert bold: **text** → *text*, using a stand-in as it would look like italic
-                .replaceAll("\\*\\*([^*]+)\\*\\*", BOLD + "$1" + BOLD);
-        // Again for text that is both
-        return convertItalic(text)
-                .replace(BOLD, '*')
+        text = BULLET_PATTERN.matcher(text).replaceAll("$1\u2022 ");
+        return convertEmphasis(text)
                 // Convert strikethrough: ~~text~~ → ~text~
                 .replaceAll("~~([^~]+)~~", "~$1~");
     }
 
-    /** Convert italic: *text* → _text_ */
-    private static String convertItalic(String text) {
-        return text.replaceAll("(?<!\\*)\\*([^*]+)\\*(?!\\*)", "_$1_");
+    /**
+     * Convert italic: *text* → _text_ and bold: **text** → *text*
+     *
+     * @see <a href="https://spec.commonmark.org/0.31.2/#emphasis-and-strong-emphasis">Pairing of markers</a>
+     */
+    private static String convertEmphasis(String text) {
+        char[] result = text.toCharArray();
+        Deque<EmphasisRun> openers = new ArrayDeque<>();
+        int start = 0;
+        while (start < result.length) {
+            if (result[start] == '\n' && start + 1 < result.length && result[start + 1] == '\n') {
+                // Styles do not span paragraphs
+                openers.clear();
+            }
+            if (result[start] != '*') {
+                start++;
+                continue;
+            }
+            int end = start;
+            while (end < result.length && text.charAt(end) == '*') {
+                end++;
+            }
+            boolean canClose = start > 0 && !Character.isWhitespace(text.charAt(start - 1));
+            boolean canOpen = end < result.length && !Character.isWhitespace(text.charAt(end));
+            EmphasisRun run = new EmphasisRun(start, end, canOpen && canClose);
+            while (canClose && run.start < run.end) {
+                Optional<EmphasisRun> openerOpt = openers.stream().filter(run::isClosing).findFirst();
+                if (openerOpt.isEmpty()) {
+                    break;
+                }
+                EmphasisRun opener = openerOpt.get();
+                while (openers.peek() != opener) {
+                    openers.pop();
+                }
+                if (opener.end - opener.start >= 2 && run.end - run.start >= 2) {
+                    result[--opener.end] = REMOVED;
+                    opener.end--;
+                    result[run.start++] = REMOVED;
+                    run.start++;
+                } else {
+                    result[--opener.end] = '_';
+                    result[run.start++] = '_';
+                }
+                if (opener.start == opener.end) {
+                    openers.pop();
+                }
+            }
+            if (canOpen && run.start < run.end) {
+                openers.push(run);
+            }
+            start = end;
+        }
+        return new String(result).replace(String.valueOf(REMOVED), "");
+    }
+
+    /** Consecutive asterisks, of which those from start to end are not paired yet */
+    private static class EmphasisRun {
+        private final int length;
+        private final boolean canOpenAndClose;
+        private int start;
+        private int end;
+
+        private EmphasisRun(int start, int end, boolean canOpenAndClose) {
+            this.length = end - start;
+            this.canOpenAndClose = canOpenAndClose;
+            this.start = start;
+            this.end = end;
+        }
+
+        private boolean isClosing(EmphasisRun opener) {
+            // Tells apart the inner markers in *a**b**c*
+            return !(canOpenAndClose || opener.canOpenAndClose)
+                    || (length + opener.length) % 3 != 0
+                    || (length % 3 == 0 && opener.length % 3 == 0);
+        }
     }
 }
