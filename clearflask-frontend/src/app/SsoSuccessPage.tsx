@@ -5,6 +5,7 @@ import React, { Component } from 'react';
 import { connect } from 'react-redux';
 import * as Client from '../api/client';
 import { ReduxState, Status } from '../api/server';
+import { getOAuthStartId } from '../common/util/oauthUtil';
 import windowIso from '../common/windowIso';
 import ErrorPage from './ErrorPage';
 import LoadingPage from './LoadingPage';
@@ -24,6 +25,8 @@ class SsoSuccessPage extends Component<Props & ConnectProps & WithStyles<typeof 
       || this.props.userMeStatus === Status.PENDING
       || this.props.userMeStatus === undefined) {
       return <LoadingPage />;
+    } else if (!this.props.userMe && this.props.userMeStatus === Status.FULFILLED && !!getOAuthStartId()) {
+      return <LoadingPage />; // About to leave to the provider
     } else if (!this.props.userMe) {
       return (<ErrorPage msg='Failed to log in' variant='error' />);
     } else {

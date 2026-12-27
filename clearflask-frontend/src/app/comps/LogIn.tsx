@@ -10,6 +10,7 @@ import {
   DialogTitle,
   IconButton,
   InputAdornment,
+  Link as MuiLink,
   List,
   ListItem,
   ListItemIcon,
@@ -46,7 +47,7 @@ import WebNotification from '../../common/notification/webNotification';
 import SubmitButton from '../../common/SubmitButton';
 import { saltHashPassword } from '../../common/util/auth';
 import { detectEnv, Environment } from '../../common/util/detectEnv';
-import { OAuthFlow, Unsubscribe } from '../../common/util/oauthUtil';
+import { isFramed, OAuthFlow, Unsubscribe } from '../../common/util/oauthUtil';
 import { safeWebUrl } from '../../common/util/safeUrl';
 import windowIso from '../../common/windowIso';
 import DigitsInput from '../utils/DigitsInput';
@@ -569,6 +570,12 @@ class LogIn extends Component<Props & ConnectProps & WithStyles<typeof styles, t
               <DialogContentText>A popup was opened leading you to a sign-in page. After you complete sign-in, this
                 dialog will automatically close.</DialogContentText>
             )}
+            {this.state.awaitExternalBind !== 'recovery' && isFramed() && !windowIso.isSsr && (
+              <DialogContentText>If you completed sign-in and this dialog is still open, your browser does not allow
+                signing in to an embedded page.&nbsp;
+                <MuiLink href={windowIso.location.href} target='_blank' rel='noopener'>Open this page in its own
+                  tab</MuiLink></DialogContentText>
+            )}
           </DialogContent>
           <DialogActions>
             <Button onClick={() => this.setState({ awaitExternalBind: undefined })}>Cancel</Button>
@@ -730,6 +737,7 @@ class LogIn extends Component<Props & ConnectProps & WithStyles<typeof styles, t
   }
 
   listenForExternalBind() {
+    this.oauthListenerUnsubscribe?.();
     this.oauthListenerUnsubscribe = this.oauthFlow.listenForSuccess(() => {
       if (detectEnv() === Environment.DEVELOPMENT_FRONTEND) {
         this.props.server.dispatch().then(d => d.userCreate({
@@ -759,7 +767,10 @@ class LogIn extends Component<Props & ConnectProps & WithStyles<typeof styles, t
   }
 
   onClickOauthNotif(oauthConfig: Client.NotificationMethodsOauth) {
-    if (!this.oauthFlow.open(oauthConfig, 'window')) {
+    const isOpened = isFramed() && !this.props.demoSsoOauthRedirect
+      ? this.oauthFlow.openFromFrame(oauthConfig)
+      : this.oauthFlow.open(oauthConfig, 'window');
+    if (!isOpened) {
       this.onExternalBindMisconfigured();
       return;
     }

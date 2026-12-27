@@ -12,7 +12,7 @@ import MyLoadingBar from '../common/MyLoadingBar';
 import WebNotification, { Status as WebNotificationStatus } from '../common/notification/webNotification';
 import { isSelfHostLike, Environment, detectEnv } from '../common/util/detectEnv';
 import { IframeBroadcastPathname } from '../common/util/iframeUrlSync';
-import { OAuthFlow } from '../common/util/oauthUtil';
+import { getOAuthStartId, OAuthFlow } from '../common/util/oauthUtil';
 import { RedirectIso, RouteWithStatus } from '../common/util/routerUtil';
 import randomUuid from '../common/util/uuid';
 import { takeUrlToken } from '../common/util/urlSecrets';
@@ -159,8 +159,28 @@ class App extends Component<Props> {
       }
     }
 
+    const oauthStartId = getOAuthStartId();
+    const { conf, onboardBefore, browserPushPublicKey } = this.server.getStore().getState().conf;
     if (!!result?.user) {
       oauthFlow.broadcastSuccess();
+    } else if (!!oauthStartId) {
+      const provider = (conf?.users.onboarding || onboardBefore)?.notificationMethods.oauth
+        .find(o => o.oauthId === oauthStartId);
+      if (!provider || !oauthFlow.open(provider, 'self')) {
+        this.props.history.replace(this.props.location.pathname);
+      }
+    }
+
+    WebNotification.getInstance().setServerPublicKey(browserPushPublicKey);
+    if (!!result?.user?.browserPush) {
+      const newBrowserPushToken = await WebNotification.getInstance().renewIfKeyChanged();
+      if (newBrowserPushToken) {
+        await (await this.server.dispatch()).userUpdate({
+          projectId: this.server.getProjectId(),
+          userId: result.user.userId,
+          userUpdate: { browserPushToken: newBrowserPushToken },
+        });
+      }
     }
   }
 

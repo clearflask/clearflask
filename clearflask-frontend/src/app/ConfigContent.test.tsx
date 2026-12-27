@@ -16,9 +16,13 @@ import CustomerExternalTrackers from './utils/CustomerExternalTrackers';
 import IntercomWrapperCustomer from '../site/IntercomWrapperCustomer';
 import { Provider } from 'react-redux';
 import { SnackbarProvider } from 'notistack';
-import { Status } from '../api/server';
+import { errorSubscribers, Status } from '../api/server';
+import WebNotification from '../common/notification/webNotification';
 import { isProd, isSelfHostLike } from '../common/util/detectEnv';
+import { OAuthFlow } from '../common/util/oauthUtil';
 import windowIso from '../common/windowIso';
+import { ProjectForcedLanguageDetection } from '../i18n';
+import ServerErrorNotifier from './utils/ServerErrorNotifier';
 const mockLiquid = jest.fn();
 jest.mock('react-liquid', () => ({ ReactLiquid: (props: any) => { mockLiquid(props.template); return props.render({ __html: '<b>template</b>' }); } }));
 jest.mock('dangerously-set-html-content', () => ({ __esModule: true, default: (props: any) => props.html }));
@@ -141,6 +145,79 @@ describe('external login', () => {
     clickLogin({ sso: { redirectUrl: 'https://example.com/login?r=<return_uri>' } });
     expect(open.mock.calls[0][0]).toBe('https://example.com/login?r=http://localhost/sso');
   });
+  test('continues OAuth of an embedded portal in a popup and offers to leave the embedding page', () => {
+    const self = jest.spyOn(windowIso as any, 'self', 'get').mockReturnValue({});
+    try {
+      clickLogin({ oauth: [{ oauthId: 'o', buttonTitle: 'o', clientId: 'c', authorizeUrl: 'https://example.com/authorize' }] });
+      expect(open.mock.calls[0][0]).toBe('http://localhost/oauth?oauthStart=o');
+      expect(document.body.textContent).toContain('Open this page in its own tab');
+    } finally {
+      self.mockRestore();
+    }
+  });
+});
+
+describe('loading the portal', () => {
+  const load = async (path: string, userBindResult: any) => {
+    window.history.replaceState(null, '', path);
+    const dispatcher = { userBindSlug: jest.fn().mockResolvedValue(userBindResult), userUpdate: jest.fn() };
+    const app = {
+      props: { slug: 'slug', history: { replace: jest.fn() }, location: { pathname: '/oauth' } },
+      server: {
+        getProjectId: () => 'project',
+        dispatch: async () => dispatcher,
+        getStore: () => storeOf({ conf: {
+          status: Status.FULFILLED, browserPushPublicKey: 'key',
+          conf: { users: { onboarding: { notificationMethods: { oauth: [{ oauthId: 'o', clientId: 'c', authorizeUrl: 'https://example.com/authorize' }] } } } },
+        } }),
+      },
+    };
+    await App.prototype.initCsr.call(app as any);
+    window.history.replaceState(null, '', '/');
+    return { app, dispatcher };
+  };
+  test('popup of an embedded portal continues to the provider', async () => {
+    const open = jest.spyOn(OAuthFlow.prototype, 'open').mockReturnValue(true);
+    try {
+      expect((await load('/oauth?oauthStart=o', {})).app.props.history.replace).not.toHaveBeenCalled();
+      expect(open.mock.calls).toEqual([[expect.objectContaining({ oauthId: 'o' }), 'self']]);
+      open.mockClear();
+      expect((await load('/oauth?oauthStart=unknown', {})).app.props.history.replace).toHaveBeenCalledWith('/oauth');
+      await load('/oauth?oauthStart=o', { user: { userId: 'me' } });
+      await load('/oauth', {});
+      expect(open).not.toHaveBeenCalled();
+    } finally {
+      open.mockRestore();
+    }
+  });
+  test('renews notifications the server cannot send to', async () => {
+    const renew = jest.spyOn(WebNotification.prototype, 'renewIfKeyChanged').mockResolvedValue('new');
+    try {
+      expect((await load('/', { user: { userId: 'me' } })).dispatcher.userUpdate).not.toHaveBeenCalled();
+      expect((await load('/', { user: { userId: 'me', browserPush: true } })).dispatcher.userUpdate)
+        .toHaveBeenCalledWith({ projectId: 'project', userId: 'me', userUpdate: { browserPushToken: 'new' } });
+      expect(WebNotification.getInstance().serverPublicKey).toBe('key');
+    } finally {
+      renew.mockRestore();
+    }
+  });
+});
+
+test('DNS record to add stays until it is dismissed', () => {
+  jest.useFakeTimers();
+  try {
+    render(<SnackbarProvider><ServerErrorNotifier /></SnackbarProvider>);
+    const notify = (message: string) => act(() => { errorSubscribers['ServerErrorNotifier'](message, true); });
+    const dnsMessage = 'Custom domain was used before. To confirm you own it, add a TXT record in your DNS named _clearflask.feedback.example.com with value clearflask-verify=0123456789abcdef and try again';
+    notify('Failed');
+    notify(dnsMessage);
+    expect(document.body.textContent).toContain('Failed');
+    for (let i = 0; i < 5; i++) act(() => { jest.advanceTimersByTime(10000); });
+    expect(document.body.textContent).not.toContain('Failed');
+    expect(document.body.textContent).toContain(dnsMessage);
+  } finally {
+    jest.useRealTimers();
+  }
 });
 
 test.each([true, false])('third-party scripts of the project load only on the portal (preview: %s)', isInsideContainer => {
@@ -153,5 +230,5 @@ test.each([true, false])('third-party scripts of the project load only on the po
     pageChanged: jest.fn(),
     server: { getProjectId: () => 'project', getStore: () => storeOf({ conf: { status: Status.FULFILLED } }) },
   } as any);
-  [CookieConsenter, CustomerExternalTrackers, IntercomWrapperCustomer].forEach(type => expect(contains(tree, type)).toBe(!isInsideContainer));
+  [CookieConsenter, CustomerExternalTrackers, IntercomWrapperCustomer, ProjectForcedLanguageDetection].forEach(type => expect(contains(tree, type)).toBe(!isInsideContainer));
 });

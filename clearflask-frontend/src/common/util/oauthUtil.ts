@@ -8,10 +8,20 @@ import randomUuid from './uuid';
 const SUCCESS_LOCALSTORAGE_EVENT_KEY_PREFIX = 'login-success';
 export const OAUTH_CODE_PARAM_NAME = 'code';
 export const OAUTH_STATE_PARAM_NAME = 'state';
+const OAUTH_START_PARAM_NAME = 'oauthStart';
 const OAUTH_CSRF_SESSIONSTORAGE_KEY_PREFIX = 'oauth-state';
+
+/** Browsers do not share the storage of an embedded page with a popup of the same site */
+export const isFramed = (): boolean => !windowIso.isSsr && windowIso.self !== windowIso.top;
+
+/** Provider that a popup opened by an embedded page has to send the user to */
+export const getOAuthStartId = (): string | undefined => windowIso.isSsr ? undefined
+  : new URL(windowIso.location.href).searchParams.get(OAUTH_START_PARAM_NAME) || undefined;
 
 // OAuth config injected by server at runtime
 interface OAuthConfig {
+  githubAppClientId?: string;
+  githubAppName?: string;
   gitlabClientId?: string;
   jiraClientId?: string;
   slackClientId?: string;
@@ -20,8 +30,6 @@ interface OAuthConfig {
 declare global {
   interface Window {
     __OAUTH_CONFIG__?: OAuthConfig;
-  githubAppClientId?: string;
-  githubAppName?: string;
   }
 }
 
@@ -44,6 +52,10 @@ const getGitHubApp = (): { clientId?: string, name?: string } => {
 const getGitHubAppProvider = (): OAuthProvider => ({
   clientId: getGitHubApp().clientId || '',
   authorizeUrl: 'https://github.com/login/oauth/authorize',
+});
+export const isGitHubAppConfigured = (): boolean => {
+  const { clientId, name } = getGitHubApp();
+  return !!clientId && !!name;
 };
 
 // GitLab OAuth provider for gitlab.com
@@ -52,10 +64,6 @@ const getGitHubAppProvider = (): OAuthProvider => ({
 const GitLabProvider: OAuthProvider = {
   clientId: isProd()
     ? (getOAuthConfig().gitlabClientId || 'gitlab-client-id')
-});
-export const isGitHubAppConfigured = (): boolean => {
-  const { clientId, name } = getGitHubApp();
-  return !!clientId && !!name;
     : 'gitlab-client-id',
   authorizeUrl: 'https://gitlab.com/oauth/authorize',
   scope: 'api read_user',
@@ -217,6 +225,17 @@ export class OAuthFlow {
     return true;
   }
 
+  /**
+   * Continue in a popup, which starts the flow itself since it cannot see what an embedded page stored.
+   * Returns false if the provider is misconfigured and nothing was opened.
+   */
+  openFromFrame(provider: OAuthProvider & { oauthId: string }): boolean {
+    if (windowIso.isSsr) return false;
+    if (!safeWebUrl(`${provider.authorizeUrl}?`)) return false;
+    windowIso.open(`${windowIso.location.origin}${this.props.redirectPath}?${OAUTH_START_PARAM_NAME}=${encodeURIComponent(provider.oauthId)}`);
+    return true;
+  }
+
   setState(provider: OAuthProvider, extraData?: string): string {
     const oauthCsrfToken = randomUuid();
     const oauthState: OAuthState = {
@@ -227,7 +246,11 @@ export class OAuthFlow {
     };
     const oauthStateStr = encodeURIComponent(JSON.stringify(oauthState));
     // Use sessionStorage for CSRF tokens (more secure, per-tab isolation)
-    sessionStorage.setItem(`${OAUTH_CSRF_SESSIONSTORAGE_KEY_PREFIX}-${provider.clientId}`, oauthCsrfToken);
+    try {
+      sessionStorage.setItem(`${OAUTH_CSRF_SESSIONSTORAGE_KEY_PREFIX}-${provider.clientId}`, oauthCsrfToken);
+    } catch (e) {
+      console.log("Failed to store oauth state", e);
+    }
     return oauthStateStr;
   }
 
@@ -266,7 +289,12 @@ export class OAuthFlow {
     }
 
     const storageKey = `${OAUTH_CSRF_SESSIONSTORAGE_KEY_PREFIX}-${oauthState.cid}`;
-    const oauthCsrfExpected = sessionStorage.getItem(storageKey);
+    var oauthCsrfExpected: string | null = null;
+    try {
+      oauthCsrfExpected = sessionStorage.getItem(storageKey);
+    } catch (e) {
+      console.log("Failed to read oauth state", e);
+    }
     if (oauthCsrfExpected !== oauthState?.csrf) {
       console.log("CSRF mismatch", oauthCsrfExpected, oauthState?.csrf);
       return undefined;
@@ -292,17 +320,48 @@ export class OAuthFlow {
       onSuccess();
       unsubscribe?.();
     }
-    const unsubscribe = () => !windowIso.isSsr && windowIso.removeEventListener('storage', listener);
+    // An embedded page does not receive the above from its popup
+    const messageListener = (ev: MessageEvent) => {
+      if (windowIso.isSsr
+        || ev.origin !== windowIso.location.origin
+        || ev.data?.type !== SUCCESS_LOCALSTORAGE_EVENT_KEY_PREFIX
+        || ev.data?.accountType !== this.props.accountType) return;
+      onSuccess();
+      unsubscribe?.();
+    }
+    // Some providers cut the connection between the popup and its opener, check again once the user is back
+    const visibilityListener = () => {
+      if (!windowIso.isSsr && windowIso.document.visibilityState === 'visible') onSuccess();
+    }
+    const unsubscribe = () => {
+      if (windowIso.isSsr) return;
+      windowIso.removeEventListener('storage', listener);
+      windowIso.removeEventListener('message', messageListener);
+      windowIso.document.removeEventListener('visibilitychange', visibilityListener);
+    }
 
     windowIso.addEventListener('storage', listener);
+    if (isFramed()) {
+      windowIso.addEventListener('message', messageListener);
+      windowIso.document.addEventListener('visibilitychange', visibilityListener);
+    }
 
     return unsubscribe;
   }
 
   broadcastSuccess() {
+    if (windowIso.isSsr) return;
     // Broadcast success to all windows in the browser
-    localStorage.setItem(`${SUCCESS_LOCALSTORAGE_EVENT_KEY_PREFIX}-${this.props.accountType}-${windowIso.location.host}`, '1');
-    localStorage.removeItem(`${SUCCESS_LOCALSTORAGE_EVENT_KEY_PREFIX}-${this.props.accountType}-${windowIso.location.host}`);
+    try {
+      localStorage.setItem(`${SUCCESS_LOCALSTORAGE_EVENT_KEY_PREFIX}-${this.props.accountType}-${windowIso.location.host}`, '1');
+      localStorage.removeItem(`${SUCCESS_LOCALSTORAGE_EVENT_KEY_PREFIX}-${this.props.accountType}-${windowIso.location.host}`);
+    } catch (e) {
+      console.log("Failed to broadcast login", e);
+    }
+    windowIso.opener?.postMessage({
+      type: SUCCESS_LOCALSTORAGE_EVENT_KEY_PREFIX,
+      accountType: this.props.accountType,
+    }, windowIso.location.origin);
   }
 }
 
