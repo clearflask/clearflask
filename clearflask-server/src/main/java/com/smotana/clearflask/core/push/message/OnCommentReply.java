@@ -76,7 +76,7 @@ public class OnCommentReply {
                 "__sender__", senderName));
 
         link += "?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
-        String unsubscribeLink = "https://" + ProjectStore.Project.getHostname(configAdmin, configApp) + "/account?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
+        String unsubscribeLink = Application.getUrlScheme(configApp) + ProjectStore.Project.getHostname(configAdmin, configApp) + "/account?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
         String templateHtml = emailTemplates.render(emailTemplates.getNotificationTemplateHtml().replace("__CONTENT__", content), ImmutableMap.<String, String>builder()
                 .put("__title__", "<span style=\"font-weight: bold\">" + emailTemplates.escapeHtml(title) + "</span>")
                 .put("__reply__", "<span style=\"font-weight: bold\">" + emailTemplates.escapeHtml(reply) + "</span>")

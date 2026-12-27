@@ -58,7 +58,7 @@ public class OnEmailChanged {
 
         String authParam = authTokenOpt.map(authToken -> "?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken).orElse("");
         link += authParam;
-        String unsubscribeLink = "https://" + ProjectStore.Project.getHostname(configAdmin, configApp) + "/account" + authParam;
+        String unsubscribeLink = Application.getUrlScheme(configApp) + ProjectStore.Project.getHostname(configAdmin, configApp) + "/account" + authParam;
         String templateHtml = emailTemplates.render(emailTemplates.getNotificationTemplateHtml().replace("__CONTENT__", content), ImmutableMap.<String, String>builder()
                 .put("__project_name__", emailTemplates.escapeHtml(projectName))
                 .put("__BUTTON_TEXT__", "Account settings")

@@ -67,7 +67,7 @@ public class OnCreditChange {
         String origin = "Update from __project_name__, sent through ClearFlask.";
 
         link += "?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
-        String unsubscribeLink = "https://" + ProjectStore.Project.getHostname(configAdmin, configApp) + "/account?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
+        String unsubscribeLink = Application.getUrlScheme(configApp) + ProjectStore.Project.getHostname(configAdmin, configApp) + "/account?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
         String templateHtml = emailTemplates.render(emailTemplates.getNotificationTemplateHtml().replace("__CONTENT__", content + "<br><br>" + origin), ImmutableMap.<String, String>builder()
                 .putAll(values(configAdmin, transaction, true))
                 .put("__project_name__", emailTemplates.escapeHtml(projectName))

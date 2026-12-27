@@ -19,6 +19,7 @@ import java.io.IOException;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 @Slf4j
 @Singleton
@@ -32,6 +33,8 @@ public class EmailTemplates {
 
     private static final Pattern PLACEHOLDER_PATTERN = Pattern.compile("__[A-Za-z]+(?:_[A-Za-z]+)*__");
     private static final Pattern WWW_PATTERN = Pattern.compile("\\bwww\\.", Pattern.CASE_INSENSITIVE);
+    /** Control characters that separate words or lines */
+    private static final Pattern BREAK_PATTERN = Pattern.compile("[\\t\\n\\x0B\\f\\r\\x85]+");
     private static final int NAME_MAX_LENGTH = 50;
     private static final int NAME_MAX_INPUT_LENGTH = 1000;
 
@@ -109,8 +112,14 @@ public class EmailTemplates {
         return StringUtils.abbreviate(result.trim(), NAME_MAX_LENGTH);
     }
 
+    /** Result is a single line */
     public String sanitize(String input) {
-        return Strings.nullToEmpty(input).replaceAll(config.sanitizeRegex(), "");
+        return BREAK_PATTERN.matcher(Strings.nullToEmpty(input).trim()).replaceAll(" ").replaceAll(config.sanitizeRegex(), "");
+    }
+
+    /** Same as {@link #sanitize(String)} but keeps the lines, separated by \\n */
+    public String sanitizeMultiline(String input) {
+        return Strings.nullToEmpty(input).trim().lines().map(this::sanitize).collect(Collectors.joining("\n"));
     }
 
     /**

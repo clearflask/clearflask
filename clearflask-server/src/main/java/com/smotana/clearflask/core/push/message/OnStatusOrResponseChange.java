@@ -31,8 +31,9 @@ import static com.smotana.clearflask.core.push.NotificationServiceImpl.AUTH_TOKE
 public class OnStatusOrResponseChange {
 
     public enum SubscriptionAction {
-        FUNDED("voted on"),
-        VOTED("funded"),
+        AUTHORED("created"),
+        FUNDED("funded"),
+        VOTED("voted on"),
         EXPRESSED("reacted to");
 
         private final String actionString;
@@ -132,7 +133,7 @@ public class OnStatusOrResponseChange {
         }
 
         link += "?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
-        String unsubscribeLink = "https://" + ProjectStore.Project.getHostname(configAdmin, configApp) + "/account?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
+        String unsubscribeLink = Application.getUrlScheme(configApp) + ProjectStore.Project.getHostname(configAdmin, configApp) + "/account?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
         ImmutableMap<String, String> linkValues = ImmutableMap.of(
                 "__BUTTON_TEXT__", "VIEW POST",
                 "__BUTTON_URL__", link,

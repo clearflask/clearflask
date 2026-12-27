@@ -22,7 +22,7 @@ public class OnAdminEmailVerification {
     @Inject private EmailTemplates templates;
 
     public Email email(Account account, String compoundToken, String originOverride) {
-        String origin = Strings.isNullOrEmpty(originOverride) ? "https://" + app.domain() : originOverride;
+        String origin = Strings.isNullOrEmpty(originOverride) ? Application.getUrlScheme(app) + app.domain() : originOverride;
         URI uri = URI.create(origin);
         if (uri.getHost() == null || (!"https".equals(uri.getScheme()) && !"http".equals(uri.getScheme()))
                 || uri.getUserInfo() != null || uri.getQuery() != null || uri.getFragment() != null

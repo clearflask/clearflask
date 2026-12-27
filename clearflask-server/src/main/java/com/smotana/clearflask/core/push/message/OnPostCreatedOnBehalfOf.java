@@ -66,7 +66,7 @@ public class OnPostCreatedOnBehalfOf {
         String content = config.contentTemplate();
 
         link += "?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
-        String unsubscribeLink = "https://" + ProjectStore.Project.getHostname(configAdmin, configApp) + "/account?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
+        String unsubscribeLink = Application.getUrlScheme(configApp) + ProjectStore.Project.getHostname(configAdmin, configApp) + "/account?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
         String templateHtml = emailTemplates.render(emailTemplates.getNotificationTemplateHtml().replace("__CONTENT__", content), ImmutableMap.<String, String>builder()
                 .put("__project_name__", emailTemplates.escapeHtml(projectName))
                 .put("__title__", "<span style=\"font-weight: bold\">" + emailTemplates.escapeHtml(title) + "</span>")

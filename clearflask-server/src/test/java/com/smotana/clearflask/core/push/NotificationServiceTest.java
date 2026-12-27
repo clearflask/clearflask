@@ -5,6 +5,7 @@ package com.smotana.clearflask.core.push;
 import com.amazonaws.auth.AWSCredentialsProvider;
 import com.amazonaws.auth.AWSStaticCredentialsProvider;
 import com.amazonaws.auth.BasicAWSCredentials;
+import com.google.common.collect.ImmutableCollection;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -469,6 +470,8 @@ public class NotificationServiceTest extends AbstractTest {
         assertNotNull(push);
         assertFalse(push.getTitle(), push.getTitle().contains("__"));
         assertFalse(push.getBody(), push.getBody().contains("__"));
+        assertEquals("https://" + versionedConfigAdmin.getConfig().getSlug() + ".localhost:8080/account?authToken=myAuthToken", push.getUrl());
+        assertTrue(email.getContentText(), email.getContentText().contains(push.getUrl()));
         assertNotNull(inApp);
         assertFalse(inApp.getDescription(), inApp.getDescription().contains("__"));
     }
@@ -917,8 +920,92 @@ public class NotificationServiceTest extends AbstractTest {
         assertRecipients(null, true, false, ImmutableSet.of("author", "mod", "admin"));
     }
 
-    private void assertRecipients(IdeaVisibility visibility, boolean isStatusHidden, boolean statusChanged, ImmutableSet<String> expected) throws Exception {
-        // Run synchronously to be able to tell that a notification was not sent
+    @Test(timeout = 10_000L)
+    public void testStatusChangeRecipients() throws Exception {
+        runEventsSynchronously();
+        String projectId = "myProject";
+        ConfigAdmin config = ModelUtil.createEmptyConfig(projectId).getConfig();
+        Category category = config.getContent().getCategories().get(0);
+        IdeaModel idea = MockModelUtil.getRandomIdea().toBuilder()
+                .projectId(projectId)
+                .authorUserId("author")
+                .categoryId(category.getCategoryId())
+                .statusId(category.getWorkflow().getStatuses().get(0).getStatusId())
+                .visibility(null)
+                .fundersCount(0L).votersCount(0L)
+                .expressions(ImmutableMap.of())
+                .build();
+        when(this.mockUserStore.getUsers(any(), any())).thenAnswer(call -> call.<ImmutableCollection<String>>getArgument(1).stream()
+                .collect(ImmutableMap.toImmutableMap(id -> id, id -> recipient(projectId, id, null, null))));
+        when(this.mockUserStore.createToken(any(), any(), any())).thenReturn("myAuthToken");
+        when(this.mockVoteStore.voteListByTarget(any(), any(), any())).thenReturn(new VoteStore.ListResponse<>(ImmutableList.of(
+                VoteModel.builder().projectId(projectId).userId("author").targetId(idea.getIdeaId()).vote(1).build(),
+                VoteModel.builder().projectId(projectId).userId("voter").targetId(idea.getIdeaId()).vote(1).build()), Optional.empty()));
+        when(this.mockVoteStore.expressListByTarget(any(), any(), any())).thenReturn(new VoteStore.ListResponse<>(ImmutableList.of(
+                ExpressModel.builder().projectId(projectId).userId("voter").targetId(idea.getIdeaId()).expressions(ImmutableSet.of()).build(),
+                ExpressModel.builder().projectId(projectId).userId("reacted").targetId(idea.getIdeaId()).expressions(ImmutableSet.of()).build()), Optional.empty()));
+
+        // Author did not vote
+        service.onStatusOrResponseChanged(config, idea, true, false, Optional.empty());
+        assertTrue(mockEmailService.sent.peek().getContentText().contains("A post you created"));
+        assertSentTo(ImmutableSet.of("author"));
+
+        service.onStatusOrResponseChanged(config, idea, true, false, Optional.of(recipient(projectId, "author", null, null)));
+        assertSentTo(ImmutableSet.of());
+
+        // Each user is only notified once
+        service.onStatusOrResponseChanged(config, idea.toBuilder().votersCount(2L).expressions(ImmutableMap.of("x", 2L)).build(),
+                true, false, Optional.empty());
+        assertSentTo(ImmutableSet.of("author", "voter", "reacted"));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testPostCreatedSkipsAuthor() throws Exception {
+        runEventsSynchronously();
+        String projectId = "myProject";
+        VersionedConfigAdmin versionedConfigAdmin = ModelUtil.createEmptyConfig(projectId);
+        IdeaModel idea = MockModelUtil.getRandomIdea().toBuilder().projectId(projectId).visibility(null).build();
+        ProjectStore.Project project = mock(ProjectStore.Project.class);
+        when(project.getProjectId()).thenReturn(projectId);
+        when(project.getVersionedConfigAdmin()).thenReturn(versionedConfigAdmin);
+        when(project.getCategory(any())).thenReturn(Optional.of(versionedConfigAdmin.getConfig().getContent().getCategories().get(0).toBuilder()
+                .subscription(Subscription.builder().build()).build()));
+        when(this.mockUserStore.getUsers(any(), any())).thenAnswer(call -> call.<ImmutableCollection<String>>getArgument(1).stream()
+                .collect(ImmutableMap.toImmutableMap(id -> id, id -> recipient(projectId, id, null, null))));
+        when(this.mockUserStore.createToken(any(), any(), any())).thenReturn("myAuthToken");
+        when(this.mockVoteStore.voteListByTarget(any(), any(), any())).thenReturn(new VoteStore.ListResponse<>(ImmutableList.of(
+                VoteModel.builder().projectId(projectId).userId("author").targetId(idea.getCategoryId()).vote(1).build(),
+                VoteModel.builder().projectId(projectId).userId("subscriber").targetId(idea.getCategoryId()).vote(1).build()), Optional.empty()));
+
+        service.onPostCreated(project, idea, new NotifySubscribers("title", "body"), recipient(projectId, "author", null, null));
+        assertSentTo(ImmutableSet.of("subscriber"));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testStopFinishesStartedNotifications() throws Exception {
+        String projectId = "myProject";
+        ConfigAdmin config = ModelUtil.createEmptyConfig(projectId).getConfig();
+        TransactionModel transaction = MockModelUtil.getRandomTransaction().toBuilder()
+                .transactionType(TransactionType.INCOME.name()).projectId(projectId).targetId(null).build();
+        CountDownLatch started = new CountDownLatch(1);
+        when(this.mockUserStore.createToken(any(), any(), any())).thenAnswer(call -> {
+            started.countDown();
+            Thread.sleep(20);
+            return "myAuthToken";
+        });
+        for (int i = 0; i < 20; i++) {
+            service.onCreditChanged(config, recipient(projectId, "user" + i, null, null), transaction);
+        }
+        started.await();
+
+        ((NotificationServiceImpl) service).stopAsync().awaitTerminated();
+
+        assertEquals(20, mockEmailService.sent.size());
+        assertEquals(20, mockBrowserPushService.sent.size());
+        assertEquals(20, mockNotificationStore.sent.size());
+    }
+
+    private void runEventsSynchronously() throws Exception {
         for (String name : new String[]{"eventExecutor", "browserPushExecutor"}) {
             Field executorField = NotificationServiceImpl.class.getDeclaredField(name);
             executorField.setAccessible(true);
@@ -931,6 +1018,11 @@ public class NotificationServiceTest extends AbstractTest {
                 }
             });
         }
+    }
+
+    private void assertRecipients(IdeaVisibility visibility, boolean isStatusHidden, boolean statusChanged, ImmutableSet<String> expected) throws Exception {
+        // Run synchronously to be able to tell that a notification was not sent
+        runEventsSynchronously();
 
         String projectId = "myProject";
         VersionedConfigAdmin versionedConfigAdmin = ModelUtil.createEmptyConfig(projectId);
