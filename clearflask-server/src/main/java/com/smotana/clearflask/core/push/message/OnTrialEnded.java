@@ -76,7 +76,7 @@ public class OnTrialEnded {
                 ? config.contentTemplateBillingStartsText()
                 : config.contentTemplateTrialEndedText();
 
-        String nameSanitized = emailTemplates.sanitize(account.getName());
+        String nameSanitized = emailTemplates.nameForEmail(account.getName());
         String planName = planStore.prettifyPlanName(account.getPlanid());
         String buttonText = hasPaymentMethod
                 ? "Dashboard"

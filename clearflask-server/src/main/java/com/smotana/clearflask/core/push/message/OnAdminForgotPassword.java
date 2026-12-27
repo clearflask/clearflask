@@ -53,7 +53,7 @@ public class OnAdminForgotPassword {
         String contentHtml = config.contentHtml();
         String contentText = config.contentText();
 
-        String nameSanitized = emailTemplates.sanitize(account.getName());
+        String nameSanitized = emailTemplates.nameForEmail(account.getName());
         String fullLink = link + "?token=" + URLEncoder.encode(resetToken, StandardCharsets.UTF_8);
         String templateHtml = emailTemplates.render(emailTemplates.getNotificationNoUnsubTemplateHtml().replace("__CONTENT__", contentHtml), ImmutableMap.<String, String>builder()
                 .put("__NAME__", emailTemplates.escapeHtml(nameSanitized))

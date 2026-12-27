@@ -57,7 +57,7 @@ public class OnTrialEnding {
         String contentHtml = config.contentHtml();
         String contentText = config.contentText();
 
-        String nameSanitized = emailTemplates.sanitize(account.getName());
+        String nameSanitized = emailTemplates.nameForEmail(account.getName());
         String planName = planStore.prettifyPlanName(account.getPlanid());
         String trialEndStr = trialEnd.atZone(ZoneId.of(configApp.zoneId()))
                 .format(DateTimeFormatter.ofPattern("MMM d"));

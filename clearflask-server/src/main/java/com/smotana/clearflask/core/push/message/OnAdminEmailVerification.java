@@ -35,7 +35,7 @@ public class OnAdminEmailVerification {
                 + "<p>Sign in to the account that requested this email, then confirm verification. Verification links expire; request a new email if this link no longer works.</p>"
                 + "<p>If you did not create this account, ignore this email.</p>";
         String html = templates.render(templates.getNotificationNoUnsubTemplateHtml().replace("__CONTENT__", content), ImmutableMap.of(
-                "__NAME__", templates.sanitizeAndEscapeHtml(account.getName()),
+                "__NAME__", templates.escapeHtml(templates.nameForEmail(account.getName())),
                 "__BUTTON_TEXT__", "Verify email address",
                 "__BUTTON_URL__", templates.escapeHtml(link)));
         String text = "Verify your email address for your ClearFlask admin account.\n\n"

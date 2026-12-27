@@ -17,8 +17,10 @@ import com.smotana.clearflask.store.ProjectStore;
 import com.smotana.clearflask.store.UserStore.UserModel;
 import com.smotana.clearflask.store.VoteStore.TransactionModel;
 import com.smotana.clearflask.util.CreditViewUtil;
+import com.smotana.clearflask.util.ProjectUtil;
 import com.smotana.clearflask.web.Application;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang.StringUtils;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.smotana.clearflask.core.push.NotificationServiceImpl.AUTH_TOKEN_PARAM_NAME;
@@ -26,6 +28,8 @@ import static com.smotana.clearflask.core.push.NotificationServiceImpl.AUTH_TOKE
 @Slf4j
 @Singleton
 public class OnCreditChange {
+
+    private static final int SUMMARY_MAX_LENGTH = 200;
 
     public interface Config {
         @DefaultValue("You were __action_type__ __amount__'")
@@ -41,10 +45,12 @@ public class OnCreditChange {
     private Application.Config configApp;
     @Inject
     private EmailTemplates emailTemplates;
+    @Inject
+    private ProjectUtil projectUtil;
 
     private ImmutableMap<String, String> values(ConfigAdmin configAdmin, TransactionModel transaction, boolean forHtml) {
-        String amountFormatted = emailTemplates.sanitize(CreditViewUtil.creditView(transaction.getAmount(), configAdmin.getUsers().getCredits()));
-        String summarySanitized = emailTemplates.sanitize(transaction.getSummary());
+        String amountFormatted = emailTemplates.nameForEmail(CreditViewUtil.creditView(transaction.getAmount(), configAdmin.getUsers().getCredits()));
+        String summarySanitized = StringUtils.abbreviate(emailTemplates.sanitize(transaction.getSummary()), SUMMARY_MAX_LENGTH);
         return ImmutableMap.of(
                 "__action_type__", transaction.getAmount() >= 0 ? "credited" : "debited",
                 "__amount__", forHtml ? emailTemplates.escapeHtml(amountFormatted) : amountFormatted,
@@ -54,19 +60,24 @@ public class OnCreditChange {
     public Email email(ConfigAdmin configAdmin, UserModel user, TransactionModel transaction, String link, String authToken) {
         checkArgument(!Strings.isNullOrEmpty(user.getEmail()));
 
-        String subject = emailTemplates.render(config.subjectTemplate(), values(configAdmin, transaction, false));
+        // The amount format and summary are written by the project's admins, so the email itself has to say which project it comes from
+        String projectName = emailTemplates.nameForEmail(projectUtil.getProjectName(configAdmin));
+        String subject = "[" + projectName + "] " + emailTemplates.render(config.subjectTemplate(), values(configAdmin, transaction, false));
         String content = config.template();
+        String origin = "Update from __project_name__, sent through ClearFlask.";
 
         link += "?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
         String unsubscribeLink = "https://" + ProjectStore.Project.getHostname(configAdmin, configApp) + "/account?" + AUTH_TOKEN_PARAM_NAME + "=" + authToken;
-        String templateHtml = emailTemplates.render(emailTemplates.getNotificationTemplateHtml().replace("__CONTENT__", content), ImmutableMap.<String, String>builder()
+        String templateHtml = emailTemplates.render(emailTemplates.getNotificationTemplateHtml().replace("__CONTENT__", content + "<br><br>" + origin), ImmutableMap.<String, String>builder()
                 .putAll(values(configAdmin, transaction, true))
+                .put("__project_name__", emailTemplates.escapeHtml(projectName))
                 .put("__BUTTON_TEXT__", "VIEW BALANCE")
                 .put("__BUTTON_URL__", link)
                 .put("__UNSUBSCRIBE_URL__", unsubscribeLink)
                 .build());
-        String templateText = emailTemplates.render(emailTemplates.getNotificationTemplateText().replace("__CONTENT__", content), ImmutableMap.<String, String>builder()
+        String templateText = emailTemplates.render(emailTemplates.getNotificationTemplateText().replace("__CONTENT__", content + "\n\n" + origin), ImmutableMap.<String, String>builder()
                 .putAll(values(configAdmin, transaction, false))
+                .put("__project_name__", projectName)
                 .put("__BUTTON_TEXT__", "VIEW BALANCE")
                 .put("__BUTTON_URL__", link)
                 .put("__UNSUBSCRIBE_URL__", unsubscribeLink)
@@ -78,7 +89,8 @@ public class OnCreditChange {
                 templateHtml,
                 templateText,
                 configAdmin.getProjectId(),
-                "CREDIT_CHANGE"
+                "CREDIT_CHANGE",
+                projectName
         );
     }
 

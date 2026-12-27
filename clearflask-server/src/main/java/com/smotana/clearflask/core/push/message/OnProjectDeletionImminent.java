@@ -52,7 +52,7 @@ public class OnProjectDeletionImminent {
         String contentHtml = config.contentHtml();
         String contentText = config.contentText();
 
-        String nameSanitized = emailTemplates.sanitize(account.getName());
+        String nameSanitized = emailTemplates.nameForEmail(account.getName());
 
         String templateHtml = emailTemplates.render(emailTemplates.getNotificationNoUnsubLargeTemplateHtml().replace("__CONTENT__", contentHtml), ImmutableMap.<String, String>builder()
                 .put("__NAME__", emailTemplates.escapeHtml(nameSanitized))

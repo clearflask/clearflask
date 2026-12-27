@@ -94,7 +94,7 @@ public class EmailTemplates {
     }
 
     /**
-     * Prepares a name chosen by a customer, such as a project name, for an email sent from our own address: single
+     * Prepares a name chosen by a customer, such as a project or account name, for an email sent from our own address: single
      * line, short, and without the parts that make mail clients turn it into a link.
      */
     public String nameForEmail(String name) {

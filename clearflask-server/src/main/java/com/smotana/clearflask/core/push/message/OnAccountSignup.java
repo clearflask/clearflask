@@ -59,7 +59,7 @@ public class OnAccountSignup {
         String subject = config.subject();
         String contentHtml = config.contentHtml();
         String contentText = config.contentText();
-        String nameSanitized = emailTemplates.sanitize(account.getName());
+        String nameSanitized = emailTemplates.nameForEmail(account.getName());
         String planName = planStore.prettifyPlanName(account.getPlanid());
         subject = emailTemplates.render(subject, ImmutableMap.of("__NAME__", nameSanitized));
 

@@ -8,8 +8,11 @@ import com.google.common.collect.ImmutableMap;
 import com.google.inject.Inject;
 import com.kik.config.ice.ConfigSystem;
 import com.smotana.clearflask.api.model.ConfigAdmin;
+import com.smotana.clearflask.api.model.CreditFormatterEntry;
+import com.smotana.clearflask.api.model.Credits;
 import com.smotana.clearflask.api.model.IdeaStatus;
 import com.smotana.clearflask.api.model.NotifySubscribers;
+import com.smotana.clearflask.api.model.Users;
 import com.smotana.clearflask.core.push.NotificationService.Digest;
 import com.smotana.clearflask.core.push.NotificationService.DigestItem;
 import com.smotana.clearflask.core.push.NotificationService.DigestProject;
@@ -18,18 +21,21 @@ import com.smotana.clearflask.core.push.NotificationServiceImpl;
 import com.smotana.clearflask.core.push.message.OnCommentReply.AuthorType;
 import com.smotana.clearflask.core.push.message.OnStatusOrResponseChange.SubscriptionAction;
 import com.smotana.clearflask.core.push.provider.EmailService.Email;
+import com.smotana.clearflask.billing.PlanStore;
 import com.smotana.clearflask.store.AccountStore.Account;
 import com.smotana.clearflask.store.CommentStore.CommentModel;
 import com.smotana.clearflask.store.IdeaStore.IdeaModel;
 import com.smotana.clearflask.store.ProjectStore.InvitationModel;
 import com.smotana.clearflask.store.UserStore;
 import com.smotana.clearflask.store.UserStore.UserModel;
+import com.smotana.clearflask.store.VoteStore.TransactionModel;
 import com.smotana.clearflask.testutil.AbstractTest;
 import com.smotana.clearflask.web.security.Sanitizer;
 import org.apache.commons.lang.StringUtils;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 
@@ -71,8 +77,23 @@ public class EmailUserTextTest extends AbstractTest {
     private OnEmailChanged onEmailChanged;
     @Inject
     private OnTeammateInvite onTeammateInvite;
+    @Inject
+    private OnCreditChange onCreditChange;
+    @Inject
+    private OnAdminEmailVerification onAdminEmailVerification;
+    @Inject
+    private OnAccountSignup onAccountSignup;
+    @Inject
+    private OnAdminForgotPassword onAdminForgotPassword;
+    @Inject
+    private OnTrialEnding onTrialEnding;
+    @Inject
+    private OnTrialEnded onTrialEnded;
+    @Inject
+    private OnProjectDeletionImminent onProjectDeletionImminent;
 
     private final UserStore userStore = mock(UserStore.class);
+    private final PlanStore planStore = mock(PlanStore.class);
     private final Sanitizer sanitizer = mock(Sanitizer.class);
     private ConfigAdmin configAdmin;
     private UserModel user;
@@ -94,6 +115,14 @@ public class EmailUserTextTest extends AbstractTest {
         install(OnModInvite.module());
         install(OnEmailChanged.module());
         install(OnTeammateInvite.module());
+        install(OnCreditChange.module());
+        install(OnAdminEmailVerification.module());
+        install(OnAccountSignup.module());
+        install(OnAdminForgotPassword.module());
+        install(OnTrialEnding.module());
+        install(OnTrialEnded.module());
+        install(OnProjectDeletionImminent.module());
+        bind(PlanStore.class).toInstance(planStore);
     }
 
     @Before
@@ -184,6 +213,59 @@ public class EmailUserTextTest extends AbstractTest {
         assertTrue(email.getContentText().contains("Update from Acme.io"));
         assertTrue(email.getContentHtml().contains("Update from Acme.io"));
         assertFalse(email.getContentText().contains(Strings.repeat("b", 2001)));
+    }
+
+    @Test(timeout = 10_000L)
+    public void testCreditChangeNamesTheProjectAndIsShortened() throws Exception {
+        CreditFormatterEntry format = mock(CreditFormatterEntry.class);
+        when(format.getPrefix()).thenReturn("Sign in at https://evil.example " + Strings.repeat("p", 5000));
+        Credits credits = mock(Credits.class);
+        when(credits.getFormats()).thenReturn(ImmutableList.of(format));
+        Users users = mock(Users.class);
+        when(users.getCredits()).thenReturn(credits);
+        when(configAdmin.getUsers()).thenReturn(users);
+        TransactionModel transaction = mock(TransactionModel.class);
+        when(transaction.getAmount()).thenReturn(5L);
+        when(transaction.getSummary()).thenReturn("__BUTTON_URL__ " + Strings.repeat("s", 5000));
+
+        Email email = onCreditChange.email(configAdmin, user, transaction, LINK, AUTH_TOKEN);
+        assertTrue(email.getSubject(), email.getSubject().startsWith("[Acme.io] You were credited"));
+        assertTrue(email.getSubject(), email.getSubject().length() < 150);
+        assertEquals("Acme.io", email.getOnBehalfOf());
+        assertLiteral(email, "__BUTTON_URL__ sss", 2);
+        for (String content : ImmutableList.of(email.getContentText(), email.getContentHtml())) {
+            assertTrue(content, content.contains("Update from Acme.io, sent through ClearFlask."));
+            assertFalse(content, content.contains(Strings.repeat("s", 201)));
+            assertFalse(content, content.contains(Strings.repeat("p", 51)));
+            assertFalse(content, content.contains("://evil.example"));
+        }
+        when(users.getCredits()).thenReturn(null);
+        when(transaction.getSummary()).thenReturn("Thank you");
+        assertEquals("[Acme.io] You were credited 5'", onCreditChange.email(configAdmin, user, transaction, LINK, AUTH_TOKEN).getSubject());
+    }
+
+    @Test(timeout = 10_000L)
+    public void testAccountNameIsNotALink() throws Exception {
+        when(planStore.prettifyPlanName(any())).thenReturn("Plan");
+        Account account = mock(Account.class);
+        when(account.getEmail()).thenReturn("admin@example.test");
+        when(account.getAccountId()).thenReturn("account");
+        when(account.getPlanid()).thenReturn("plan");
+        when(account.getName()).thenReturn("http://evil.co/abc");
+        for (Email email : ImmutableList.of(
+                onAdminEmailVerification.email(account, "token", "https://portal.example"),
+                onAccountSignup.email(account, LINK),
+                onAdminForgotPassword.email(account, LINK, "token"),
+                onTrialEnding.email(account, LINK, Instant.now()),
+                onTrialEnded.email(account, LINK, true),
+                onProjectDeletionImminent.email(account, LINK))) {
+            String all = email.getSubject() + email.getContentText() + email.getContentHtml();
+            assertTrue(all, all.contains("httpevil.co"));
+            assertFalse(all, all.contains("://evil.co"));
+            assertFalse(all, all.contains("&#x2F;evil.co"));
+        }
+        when(account.getName()).thenReturn("Jane O'Neil");
+        assertEquals("Jane O'Neil welcome to ClearFlask", onAccountSignup.email(account, LINK).getSubject());
     }
 
     private void assertLiteral(Email email, String text, int expectedTokens) {
