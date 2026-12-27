@@ -16,7 +16,7 @@ const MAX_TRACKED_KEYS = 10000;
 const strikes = new Map<string, Map<string, number>>();
 const bans = new Map<string, number>();
 
-// Hosts whose root path rendered a 404: the hostname has no project behind it,
+// Hosts for which the backend has no project behind the hostname,
 // so every path 404s and there is no reason to spend a full SSR render on any
 // of them. Subdomain-enumeration scanners request the same garbage hostname
 // hundreds of times; this cache turns all but the first into a cheap 404.
@@ -151,16 +151,17 @@ export function getClientKey(remoteAddress: string | undefined, forwardedFor: st
   return ipv6Prefix64(ip) || ip.slice(0, 64);
 }
 
-// Only count a 404 against a visitor that went to the page themselves. A third
-// party site can load dead links in iframes or popups to get its visitors
-// banned; browsers label those requests and page scripts cannot change it.
+// Only count a 404 against a visitor that went to the page themselves. A page,
+// including a portal running its owner's scripts, can load dead links in iframes,
+// popups or its own tab to get its visitors banned from every host; browsers
+// label those requests and page scripts cannot change it.
 // Scanners rarely send these headers and are counted.
 export function isStrikeable(headers: { [name: string]: string | string[] | undefined }): boolean {
   if (!String(headers['accept'] || '').includes('text/html')) return false;
   const dest = headers['sec-fetch-dest'];
   if (dest !== undefined && dest !== 'document') return false;
   const site = headers['sec-fetch-site'];
-  return site === undefined || site === 'none' || site === 'same-origin';
+  return site === undefined || site === 'none';
 }
 
 export function isBanned(ip: string, forwardedFor?: string): boolean {

@@ -10,7 +10,7 @@ import { Server } from '../api/server';
 import WebNotification from '../common/notification/webNotification';
 import Promised from '../common/Promised';
 import { detectEnv, Environment } from '../common/util/detectEnv';
-import windowIso from '../common/windowIso';
+import windowIso, { getSsrRequestContext } from '../common/windowIso';
 
 export class PostStatusConfigDef {
   fontSize?: number | string;
@@ -88,15 +88,17 @@ class PostStatus extends Component<Props & RouteComponentProps & WithStyles<type
   }
 
   async fetchData(props: Props, serverPromise: Promise<Server>): Promise<[Client.VersionedConfig, Client.UserMeWithBalance | undefined, Client.IdeaWithVote]> {
+    const ssrRequestContext = getSsrRequestContext();
+    const slug = windowIso.location.hostname;
     const server = await serverPromise;
     const subscriptionResult = await WebNotification.getInstance().getPermission();
-    const dispatcher = await server.dispatch({ ssr: true, ssrStatusPassthrough: true });
+    const dispatcher = await server.dispatch({ ssr: true, ssrStatusPassthrough: true, ssrRequestContext });
     var configAndUserBind: Client.ConfigBindSlugResult | Client.ConfigAndUserBindSlugResult | undefined;
     if (windowIso.isSsr) {
-      configAndUserBind = await dispatcher.configBindSlug({ slug: windowIso.location.hostname });
+      configAndUserBind = await dispatcher.configBindSlug({ slug });
     } else {
       configAndUserBind = await dispatcher.configAndUserBindSlug({
-        slug: windowIso.location.hostname,
+        slug,
         userBind: {
           browserPushToken: (subscriptionResult !== undefined && subscriptionResult.type === 'success')
             ? subscriptionResult.token : undefined,

@@ -154,7 +154,7 @@ run('a made up forwarded address cannot ban the real client at that address', ()
 run('strikes: direct visits and clients without fetch metadata count', () => {
   assert.strictEqual(isStrikeable({ accept: 'text/html' }), true);
   assert.strictEqual(isStrikeable({ accept: 'text/html,*/*', 'sec-fetch-dest': 'document', 'sec-fetch-site': 'none' }), true);
-  assert.strictEqual(isStrikeable({ accept: 'text/html', 'sec-fetch-dest': 'document', 'sec-fetch-site': 'same-origin' }), true);
+  assert.strictEqual(isStrikeable({ accept: 'text/html', 'sec-fetch-dest': 'document', 'sec-fetch-site': 'none', 'sec-fetch-user': '?1' }), true);
 });
 
 run('strikes: pages loaded by another site do not count', () => {
@@ -165,6 +165,8 @@ run('strikes: pages loaded by another site do not count', () => {
   assert.strictEqual(isStrikeable({ accept: 'text/html', 'sec-fetch-dest': 'document', 'sec-fetch-site': 'cross-site' }), false);
   // Another customer's portal is same-site, not same-origin
   assert.strictEqual(isStrikeable({ accept: 'text/html', 'sec-fetch-dest': 'document', 'sec-fetch-site': 'same-site' }), false);
+  // A portal's own scripts can navigate its visitors
+  assert.strictEqual(isStrikeable({ accept: 'text/html', 'sec-fetch-dest': 'document', 'sec-fetch-site': 'same-origin' }), false);
 });
 
 run('made up forwarded addresses do not grow memory without bound or stop bans', () => {

@@ -27,6 +27,10 @@ export interface ConnectConfig {
   // Only if disableAutoFetchCertificate is true,
   // whether to still redirect and assume https
   forceRedirectHttpToHttps?: boolean;
+  // Whether to resolve the project from X-Forwarded-Host rather than Host.
+  // Leave blank to never do so, except on self-host with forceRedirectHttpToHttps
+  // when Host is not under parentDomain, i.e. replaced by a reverse proxy.
+  trustForwardedHost?: boolean;
   // OAuth client IDs for integrations
   gitlabClientId?: string;
   jiraClientId?: string;
@@ -108,6 +112,7 @@ if (process.env.ENV === 'production'
     maxRequestBodyMb: envNumber('CLEARFLASK_MAX_REQUEST_BODY_MB'),
     disableAutoFetchCertificate: envBoolean('CLEARFLASK_DISABLE_AUTO_FETCH_CERTIFICATE'),
     forceRedirectHttpToHttps: envBoolean('CLEARFLASK_FORCE_REDIRECT_HTTPS'),
+    trustForwardedHost: envBoolean('CLEARFLASK_TRUST_FORWARDED_HOST'),
   };
   Object.entries(envOverrides).forEach(([key, value]) => {
     if (value !== undefined) {

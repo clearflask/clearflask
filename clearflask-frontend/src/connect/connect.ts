@@ -25,7 +25,8 @@ import reactRenderer, {replaceParentDomain} from './renderer';
 import ServerConnect from './serverConnect';
 import {connectTokenHeader, createApiProxy} from './apiProxy';
 import {getRequestBodyLimits} from './requestBody';
-import {getBanClient, isBanned, isHostNotFound, isProbePath, isStrikeable, recordHostNotFound, recordStrike} from './banlist';
+import requestGuard from './requestGuard';
+import {getHostname, hostCacheControl, isUnframeable} from './requestUtil';
 
 Sentry.init({
   dsn: "https://600460a790e34b3e884ebe25ed26944d@o934836.ingest.sentry.io/5884409",
@@ -184,14 +185,6 @@ function addAcmeRoute(server) {
   );
 }
 
-// Paths on the parent domain that are never meant to be embedded. Project portals, /embed and /embed-status
-// must stay frameable: customers put them in iframes on their own sites.
-const UNFRAMEABLE_PATH = /^\/(dashboard|login|signup|invitation|coupon|forgot-password|reset-password|invoice)(\/|$)/;
-
-export function isUnframeable(hostname: string, path: string): boolean {
-  return hostname === connectConfig.parentDomain && UNFRAMEABLE_PATH.test(path);
-}
-
 /**
  * Baseline response headers. The Java side sets HSTS and nosniff on /api already; the pages Connect renders
  * had none, which left the dashboard and billing pages clickjackable and let browsers sniff content types.
@@ -203,7 +196,7 @@ function securityHeaders(req, res, next) {
   // flip between page loads and API calls. Browsers ignore HSTS over plain http, so http-only self-host
   // installs are unaffected.
   res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
-  if (isUnframeable(req.hostname, req.path)) {
+  if (isUnframeable(getHostname(req.headers), req.path)) {
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
     res.setHeader('Content-Security-Policy', "frame-ancestors 'self'");
   }
@@ -214,37 +207,7 @@ function createApp(serverApi: ReturnType<typeof createApiProxy>) {
   const serverApp = express();
   const reactRender = reactRenderer();
 
-  serverApp.use((req, res, next) => {
-    const client = getBanClient(req.socket.remoteAddress, req.get('x-forwarded-for'), process.env.CLEARFLASK_TRUSTED_PROXY_COUNT);
-    if (client && isBanned(client.ip, client.forwardedFor)) {
-      res.status(429).set('Retry-After', '3600').send('Too Many Requests');
-      return;
-    }
-    const isSubdomain = !!req.hostname && req.hostname !== connectConfig.parentDomain;
-    // Exempt /api/ and ACME challenges: they must keep working while a custom
-    // domain is being onboarded, before its project is reachable.
-    const isExemptPath = req.path.startsWith('/api/') || req.path.startsWith('/.well-known/');
-    if (isSubdomain && !isExemptPath) {
-      const strikeable = isStrikeable(req.headers);
-      res.on('finish', () => {
-        if (res.statusCode !== 404) return;
-        if (client && strikeable) recordStrike(client.ip, req.hostname + req.path, client.forwardedFor);
-        // A 404 on the root path means no project answers for this hostname —
-        // safe to short-circuit the whole host, since every path 404s anyway.
-        if (req.path === '/') recordHostNotFound(req.hostname);
-      });
-      if (isHostNotFound(req.hostname)) {
-        res.status(404).set('Cache-Control', 'public, max-age=60').send('Not found');
-        return;
-      }
-    }
-    if (!isExemptPath && isProbePath(req.path)) {
-      res.status(404).set('Cache-Control', 'public, max-age=3600').send('Not found');
-      return;
-    }
-    next();
-  });
-
+  serverApp.use(requestGuard());
   serverApp.use(securityHeaders);
   serverApp.use(cookieParser());
   serverApp.use(compression({
@@ -265,22 +228,25 @@ function createApp(serverApi: ReturnType<typeof createApiProxy>) {
   if (connectConfig.forceRedirectHttpToHttps) {
     serverApp.set('trust proxy', true);
     serverApp.use((req, res, next) => {
-      req.secure ? next() : res.redirect('https://' + req.headers.host + req.url);
+      if (req.secure) return next();
+      res.set('Cache-Control', 'no-store');
+      res.redirect('https://' + req.headers.host + req.url);
     });
   }
 
   serverApp.get('/robots.txt', async (req, res) => {
-    res.header('Cache-Control', 'public, max-age=0');
+    res.header('Cache-Control', hostCacheControl(req.headers, 'public, max-age=0'));
     var doIndex = true;
-    if (req.hostname !== connectConfig.parentDomain) {
+    const hostname = getHostname(req.headers);
+    if (hostname !== connectConfig.parentDomain.toLowerCase()) {
       try {
         doIndex = !!(await ServerConnect.get().dispatch().robotsConnect({
-          slug: req.hostname,
+          slug: hostname,
         }, undefined, {
           [connectTokenHeader]: connectConfig.connectToken,
         })).index;
       } catch (er) {
-        console.log('Failed to check robots connect for slug', req.hostname, er);
+        console.log('Failed to check robots connect for slug', hostname, er);
       }
     }
     res.sendFile(path.resolve(connectConfig.publicPath,
@@ -463,7 +429,7 @@ if (!connectConfig.disableAutoFetchCertificate) {
     const serverHttpListener = express();
     addHealthRoute(serverHttpListener, serverApi)
     addAcmeRoute(serverHttpListener);
-    serverHttpListener.use('*', serverApp);
+    serverHttpListener.use(serverApp);
 
     // Http
     const serverHttp = http.createServer(serverHttpListener);
