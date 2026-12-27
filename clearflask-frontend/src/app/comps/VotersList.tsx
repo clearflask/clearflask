@@ -189,7 +189,7 @@ class VotersList extends Component<Props & ConnectProps & WithTranslation<'app'>
           </Table>
         </div>
         {this.props.getNextVoters && (
-          <Button fullWidth className={this.props.classes.button} onClick={() => this.props.getNextVoters?.()}>
+          <Button fullWidth className={this.props.classes.button} disabled={this.props.status === Status.PENDING} onClick={() => this.props.getNextVoters?.()}>
             {this.props.t('show-more')}
           </Button>
         )}

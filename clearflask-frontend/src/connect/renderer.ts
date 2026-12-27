@@ -11,6 +11,7 @@ import path from 'path';
 import { resetServerContext } from 'react-beautiful-dnd';
 import { htmlDataCreate } from '../common/util/htmlData';
 import { SsrRequestContext, StoresState, StoresStateSerializable } from '../common/windowIso';
+import { setLangIsUserSelected } from '../i18n';
 import { renderIndexSsr } from '../index-ssr';
 import { getClientGlobalsScripts, injectClientGlobals } from './clientGlobals';
 import connectConfig from './config';
@@ -121,6 +122,7 @@ export default function render(): Handler {
 
       // From i18next-http-middleware
       const i18n = req.i18n as i18n;
+      if (req['isLangUserSelected']) setLangIsUserSelected(i18n);
 
       var renderResult: RenderResult | undefined;
       var isFinished = false;
@@ -240,6 +242,7 @@ export default function render(): Handler {
 
       // I18N initial language and in-memory store
       const lng = i18n.language;
+      html = html.replace(/(<html\b[^>]*\slang=")[^"]*/i, (_, prefix) => prefix + he.escape(lng));
       html = html.replace(PH_I18N_INIT_LNG, htmlDataCreate('__SSR_I18N_INIT_LNG__', lng));
       const i18nStore: Resource = { [lng]: {} };
       // reportNamespaces only exists once something rendered has actually asked

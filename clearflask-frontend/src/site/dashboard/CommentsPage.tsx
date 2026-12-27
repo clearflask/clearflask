@@ -170,12 +170,16 @@ class CommentsPage extends Component<Props & ConnectProps & WithStyles<typeof st
           searchText: text,
         },
       }))
-      .then(result => this.setState({
-        searchResult: cursor
-          ? [...(this.state.searchResult || []), ...result.results]
-          : result.results,
-        searchCursor: result.cursor,
-      }));
+      .then(result => {
+        // The same page may be requested more than once
+        if (cursor && cursor !== this.state.searchCursor) return;
+        this.setState({
+          searchResult: cursor
+            ? [...(this.state.searchResult || []), ...result.results]
+            : result.results,
+          searchCursor: result.cursor,
+        });
+      });
   }
 }
 

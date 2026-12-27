@@ -356,7 +356,9 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         billing.recordUsage(UsageType.POST, project.getAccountId(), projectId, author);
         jiraStore.cfPostCreatedAsync(project, ideaModel, author);
         return ideaModel.toIdeaWithVote(
-                IdeaVote.builder().vote(votingAllowed ? VoteOption.UPVOTE : null).build(),
+                // The author's vote is not the vote of whoever created the post on their behalf
+                IdeaVote.builder().vote(votingAllowed && loggedInUserId.filter(author.getUserId()::equals).isPresent()
+                        ? VoteOption.UPVOTE : null).build(),
                 sanitizer);
     }
 

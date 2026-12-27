@@ -15,6 +15,7 @@ jest.mock('../../common/AvatarDisplay', () => () => <div />);
 jest.mock('../../common/UserDisplay', () => ({ DisplayUserName: () => '' }));
 jest.mock('../../common/config/CreditView', () => () => <div />);
 jest.mock('../LoadingPage', () => () => <div />);
+jest.mock('../ErrorPage', () => props => <div>{props.msg}</div>);
 jest.mock('../utils/TimeAgoI18n', () => () => <div />);
 const mockPush = { isSubscribed: jest.fn(), unsubscribe: jest.fn() };
 jest.mock('../../common/notification/webNotification', () => ({
@@ -29,14 +30,16 @@ const me: any = { userId: 'me', name: 'Me', email: 'me@example.com', isMod: true
 const otherDefault = { userId: 'other', name: 'Other', email: 'other@example.com' };
 let other: any;
 let container: HTMLDivElement, isAdmin: boolean, userUpdate: jest.Mock, userUpdateAdmin: jest.Mock, userLogout: jest.Mock;
+const userDelete = jest.fn(async () => { }), userDeleteAdmin = jest.fn(async () => { }), userGetAdmin = jest.fn();
+let credits: any, categories: any[], notificationMethods: any;
 const flush = async () => { await act(async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); }); };
 const render = async (userId: string) => {
-  const state = { conf: { conf: { users: { onboarding: { notificationMethods: {} } }, content: { categories: [] } } }, users: { loggedIn: { user: me }, byId: {} }, credits: { myBalance: {} } };
+  const state = { conf: { conf: { users: { onboarding: { notificationMethods }, credits }, content: { categories } } }, users: { loggedIn: { user: me }, byId: {} }, credits: { myBalance: {} } };
   const server = {
     getProjectId: () => 'project',
     isModOrAdminLoggedIn: () => true,
-    dispatch: async () => ({ userUpdate, userLogout }),
-    dispatchAdmin: async () => ({ userUpdateAdmin, userGetAdmin: async () => other }),
+    dispatch: async () => ({ userUpdate, userLogout, userDelete }),
+    dispatchAdmin: async () => ({ userUpdateAdmin, userGetAdmin, userDeleteAdmin }),
   };
   act(() => {
     ReactDOM.render((
@@ -57,6 +60,9 @@ const saveInput = async (id: string, value: string) => {
 beforeEach(() => {
   isAdmin = false;
   other = otherDefault;
+  credits = undefined; categories = []; notificationMethods = {};
+  userDelete.mockClear(); userDeleteAdmin.mockClear();
+  userGetAdmin.mockReset(); userGetAdmin.mockImplementation(async () => other);
   delete me.browserPush;
   userLogout = jest.fn().mockResolvedValue(undefined);
   mockPush.isSubscribed = jest.fn().mockResolvedValue(false);
@@ -137,4 +143,52 @@ test('signing out works even if notifications cannot be stopped', async () => {
   mockPush.unsubscribe.mockRejectedValue(new Error('offline')); userUpdate.mockRejectedValue(new Error('offline'));
   await render('me'); await signOut();
   expect(userUpdate).toHaveBeenCalledTimes(1); expect(userLogout).toHaveBeenCalledTimes(1);
+});
+
+const findButton = (text: string, root: ParentNode = document) => Array.from(root.querySelectorAll('button')).filter(b => b.textContent === text).pop()!;
+test('notification settings of another user are shown to an admin as they are', async () => {
+  notificationMethods = { email: {} };
+  categories = [{ categoryId: 'sub', name: 'Sub', subscription: {} }, { categoryId: 'unsub', name: 'Unsub', subscription: {} }];
+  const text = (key: string) => Array.from(container.querySelectorAll('.MuiGrid-item')).map(e => e.textContent).filter(t => t === key).length;
+  other = { ...otherDefault, emailNotify: true, categorySubscriptions: ['sub'] };
+  await render('other');
+  expect([text('receiving'), text('subscribed'), text('not-subscribed')]).toEqual([1, 1, 1]);
+  other = { ...otherDefault, emailNotify: false, browserPush: true, categorySubscriptions: [] };
+  ReactDOM.unmountComponentAtNode(container);
+  await render('other');
+  expect([text('subscribed'), text('not-subscribed')]).toEqual([0, 2]);
+  // Browser notifications are on, email is not
+  expect([text('receiving'), text('not-receiving')]).toEqual([1, 1]);
+});
+test('credits are given once however often it is pressed', async () => {
+  credits = {};
+  let finish!: (user: any) => void;
+  userUpdateAdmin.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  await render('other');
+  act(() => { Simulate.click(container.querySelector('.MuiIconButton-root')!); });
+  const amount = Array.from(container.querySelectorAll('label')).find(l => l.textContent === 'Adjustment amount')!.parentElement!.querySelector('input')!;
+  act(() => { Simulate.change(amount, { target: { value: '5' } } as any); });
+  const save = findButton('Save', container);
+  act(() => { Simulate.click(save); Simulate.click(save); });
+  await flush();
+  act(() => { Simulate.click(save); });
+  await flush();
+  expect(userUpdateAdmin).toHaveBeenCalledTimes(1);
+  await act(async () => { finish({ ...other, balance: 5 }); });
+  expect(save.disabled).toBe(false);
+});
+test.each<[number, string]>([[404, 'User not found'], [500, 'Failed to load']])('user that cannot be loaded with %d', async (status, message) => {
+  userGetAdmin.mockRejectedValue({ status });
+  await render('other');
+  expect(container.textContent).toBe(message);
+  userGetAdmin.mockResolvedValue({ ...otherDefault, userId: 'third', name: 'Third' });
+  await render('third');
+  expect(container.textContent).not.toContain(message);
+});
+test.each<[string, number, number]>([['me', 1, 0], ['other', 0, 1]])('deleting %s', async (userId, own, admin) => {
+  await render(userId);
+  act(() => { Simulate.click(findButton('delete', container)); });
+  await act(async () => { Simulate.click(findButton('delete')); });
+  await flush();
+  expect([userDelete.mock.calls.length, userDeleteAdmin.mock.calls.length]).toEqual([own, admin]);
 });

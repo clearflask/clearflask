@@ -1,12 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Matus Faro <matus@matus.io>
 // SPDX-License-Identifier: Apache-2.0
 /* eslint-disable no-script-url */
+import i18next from 'i18next';
 import React from 'react';
 import ReactDOM from 'react-dom';
 import { renderToString } from 'react-dom/server';
 import { act, Simulate } from 'react-dom/test-utils';
+import { I18nextProvider } from 'react-i18next';
 import { MemoryRouter } from 'react-router-dom';
-import App from './App';
+import App, { AppRoot } from './App';
 import { LandingLink, PageTitleDescription } from './AppDynamicPage';
 import LogIn from './comps/LogIn';
 import TemplateLiquid from './comps/TemplateLiquid';
@@ -16,19 +18,26 @@ import CustomerExternalTrackers from './utils/CustomerExternalTrackers';
 import IntercomWrapperCustomer from '../site/IntercomWrapperCustomer';
 import { Provider } from 'react-redux';
 import { SnackbarProvider } from 'notistack';
-import { Status } from '../api/server';
-import { isProd, isSelfHostLike } from '../common/util/detectEnv';
+import { createStore } from 'redux';
+import * as Client from '../api/client';
+import { errorSubscribers, reducers, Status } from '../api/server';
+import WebNotification from '../common/notification/webNotification';
+import { detectEnv, Environment, isProd, isSelfHostLike } from '../common/util/detectEnv';
+import { OAuthFlow } from '../common/util/oauthUtil';
 import windowIso from '../common/windowIso';
+import { ProjectForcedLanguageDetection } from '../i18n';
+import PrivateProjectLogin from './utils/PrivateProjectLogin';
+import ServerErrorNotifier from './utils/ServerErrorNotifier';
 const mockLiquid = jest.fn();
 jest.mock('react-liquid', () => ({ ReactLiquid: (props: any) => { mockLiquid(props.template); return props.render({ __html: '<b>template</b>' }); } }));
 jest.mock('dangerously-set-html-content', () => ({ __esModule: true, default: (props: any) => props.html }));
-jest.mock('../common/util/detectEnv', () => ({ ...jest.requireActual('../common/util/detectEnv'), isProd: jest.fn(), isSelfHostLike: jest.fn() }));
+jest.mock('../common/util/detectEnv', () => ({ ...jest.requireActual('../common/util/detectEnv'), isProd: jest.fn(), isSelfHostLike: jest.fn(), detectEnv: jest.fn() }));
 
 let container: HTMLDivElement;
 const parentDomain = windowIso.parentDomain;
 beforeEach(() => {
   container = document.createElement('div'); document.body.appendChild(container);
-  (isProd as jest.Mock).mockReturnValue(true); (isSelfHostLike as jest.Mock).mockReturnValue(false); mockLiquid.mockClear();
+  (isProd as jest.Mock).mockReturnValue(true); (isSelfHostLike as jest.Mock).mockReturnValue(false); (detectEnv as jest.Mock).mockReturnValue(Environment.PRODUCTION); mockLiquid.mockClear();
 });
 afterEach(() => { act(() => { ReactDOM.unmountComponentAtNode(container); }); container.remove(); windowIso.parentDomain = parentDomain; windowIso.isSsr = false; });
 const render = (element: any) => act(() => { ReactDOM.render(<MemoryRouter>{element}</MemoryRouter>, container); });
@@ -141,6 +150,166 @@ describe('external login', () => {
     clickLogin({ sso: { redirectUrl: 'https://example.com/login?r=<return_uri>' } });
     expect(open.mock.calls[0][0]).toBe('https://example.com/login?r=http://localhost/sso');
   });
+  test('continues OAuth of an embedded portal in a popup and offers to leave the embedding page', () => {
+    const self = jest.spyOn(windowIso as any, 'self', 'get').mockReturnValue({});
+    try {
+      clickLogin({ oauth: [{ oauthId: 'o', buttonTitle: 'o', clientId: 'c', authorizeUrl: 'https://example.com/authorize' }] });
+      expect(open.mock.calls[0][0]).toBe('http://localhost/oauth?oauthStart=o');
+      expect(document.body.textContent).toContain('Open this page in its own tab');
+    } finally {
+      self.mockRestore();
+    }
+  });
+});
+
+describe('embedded private portal', () => {
+  const bindStatus = Client.configAndUserBindSlugActionStatus;
+  const setup = () => {
+    window.matchMedia = (query => ({ matches: true, media: query, addListener: () => { }, removeListener: () => { } })) as any;
+    jest.spyOn(windowIso as any, 'self', 'get').mockReturnValue({});
+    jest.spyOn(window, 'open').mockImplementation(() => null);
+    const store = createStore(reducers as any);
+    const bind = jest.fn().mockResolvedValue({});
+    const act_ = (type: string, payload?: any) => act(() => { store.dispatch({ type, payload, meta: { request: {} } } as any); });
+    act_(Client.configBindSlugActionStatus.Fulfilled, {
+      projectId: 'project', onboardBefore: {
+        visibility: Client.OnboardingVisibilityEnum.Private, accountFields: {},
+        notificationMethods: { oauth: [{ oauthId: 'o', buttonTitle: 'o', clientId: 'c', authorizeUrl: 'https://example.com/authorize' }] },
+      },
+    });
+    render(
+      <Provider store={store}>
+        <SnackbarProvider>
+          <PrivateProjectLogin slug='slug' server={{ ...server, dispatch: async () => ({ configAndUserBindSlug: bind }) }}><p>content</p></PrivateProjectLogin>
+        </SnackbarProvider>
+      </Provider>
+    );
+    return { bind, dispatch: act_ };
+  };
+  const text = () => document.body.textContent;
+  const click = (label: string) => act(() => {
+    Simulate.click(Array.from(document.querySelectorAll('button')).find(b => b.textContent === label)!);
+  });
+  const comeBack = () => act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+  afterEach(() => { jest.restoreAllMocks(); });
+
+  test('offers to sign in once it is known that nobody is, and keeps offering it', () => {
+    const { dispatch } = setup();
+    dispatch(bindStatus.Pending);
+    expect(text()).not.toContain('Project is private');
+    dispatch(bindStatus.Rejected, {});
+    expect(text()).toContain('Project is private');
+    dispatch(bindStatus.Pending);
+    expect(text()).toContain('Project is private');
+  });
+  test('checks for a sign-in only until it is cancelled', async () => {
+    const { bind, dispatch } = setup();
+    dispatch(bindStatus.Rejected, {});
+    click('Open');
+    await comeBack();
+    expect(bind).toHaveBeenCalledTimes(1);
+    click('Cancel');
+    await comeBack();
+    expect(bind).toHaveBeenCalledTimes(1);
+  });
+  test('checks for a sign-in only until someone is signed in, who stays if a check fails', async () => {
+    const { bind, dispatch } = setup();
+    dispatch(bindStatus.Rejected, {});
+    click('Open');
+    dispatch(bindStatus.Fulfilled, {
+      projectId: 'project', user: { userId: 'me' },
+      config: { version: '1', config: { projectId: 'project', name: 'name', users: { onboarding: { visibility: 'Private', notificationMethods: {} } } } },
+    });
+    expect(text()).toContain('content');
+    await comeBack();
+    expect(bind).not.toHaveBeenCalled();
+    dispatch(bindStatus.Pending);
+    dispatch(bindStatus.Rejected, {});
+    expect(text()).toContain('content');
+  });
+});
+
+test('text direction of the page follows the portal, but not a preview', () => {
+  const i18n = i18next.createInstance();
+  i18n.init({ lng: 'ar', resources: {}, initImmediate: false, react: { useSuspense: false } });
+  const renderRoot = (isInsideContainer: boolean) => render(<I18nextProvider i18n={i18n}><AppRoot isInsideContainer={isInsideContainer} /></I18nextProvider>);
+  renderRoot(true);
+  expect(container.querySelector('div')!.dir).toBe('rtl');
+  expect(document.documentElement.dir).toBe('');
+  renderRoot(false);
+  expect(document.documentElement.dir).toBe('rtl');
+  act(() => { i18n.changeLanguage('de'); });
+  expect(document.documentElement.dir).toBe('ltr');
+  act(() => { ReactDOM.unmountComponentAtNode(container); });
+  expect(document.documentElement.dir).toBe('');
+});
+
+describe('loading the portal', () => {
+  const load = async (path: string, userBindResult: any, isInsideContainer?: boolean, browserPushPublicKey: string | undefined = 'key') => {
+    window.history.replaceState(null, '', path);
+    const dispatcher = { userBindSlug: jest.fn().mockResolvedValue(userBindResult), userUpdate: jest.fn() };
+    const app = {
+      props: { slug: 'slug', isInsideContainer, history: { replace: jest.fn() }, location: { pathname: '/oauth' } },
+      server: {
+        getProjectId: () => 'project',
+        dispatch: async () => dispatcher,
+        getStore: () => storeOf({ conf: {
+          status: Status.FULFILLED, browserPushPublicKey,
+          conf: { users: { onboarding: { notificationMethods: { oauth: [{ oauthId: 'o', clientId: 'c', authorizeUrl: 'https://example.com/authorize' }] } } } },
+        } }),
+      },
+    };
+    await App.prototype.initCsr.call(app as any);
+    window.history.replaceState(null, '', '/');
+    return { app, dispatcher };
+  };
+  test('popup of an embedded portal continues to the provider', async () => {
+    const open = jest.spyOn(OAuthFlow.prototype, 'open').mockReturnValue(true);
+    try {
+      expect((await load('/oauth?oauthStart=o', {})).app.props.history.replace).not.toHaveBeenCalled();
+      expect(open.mock.calls).toEqual([[expect.objectContaining({ oauthId: 'o' }), 'self']]);
+      open.mockClear();
+      expect((await load('/oauth?oauthStart=unknown', {})).app.props.history.replace).toHaveBeenCalledWith('/oauth');
+      await load('/oauth?oauthStart=o', { user: { userId: 'me' } });
+      await load('/oauth', {});
+      expect(open).not.toHaveBeenCalled();
+    } finally {
+      open.mockRestore();
+    }
+  });
+  test('renews notifications the server cannot send to', async () => {
+    const renew = jest.spyOn(WebNotification.prototype, 'renewIfKeyChanged').mockResolvedValue('new');
+    try {
+      expect((await load('/', { user: { userId: 'me' } })).dispatcher.userUpdate).not.toHaveBeenCalled();
+      expect((await load('/', { user: { userId: 'me', browserPush: true } })).dispatcher.userUpdate)
+        .toHaveBeenCalledWith({ projectId: 'project', userId: 'me', userUpdate: { browserPushToken: 'new' } });
+      expect(WebNotification.getInstance().serverPublicKey).toBe('key');
+      renew.mockClear();
+      await load('/', { user: { userId: 'me', browserPush: true } }, true, 'other');
+      await load('/', { user: { userId: 'me', browserPush: true } }, false, '');
+      expect(renew).not.toHaveBeenCalled();
+      expect(WebNotification.getInstance().serverPublicKey).toBe('key');
+    } finally {
+      renew.mockRestore();
+    }
+  });
+});
+
+test('DNS record to add stays until it is dismissed', () => {
+  jest.useFakeTimers();
+  try {
+    render(<SnackbarProvider><ServerErrorNotifier /></SnackbarProvider>);
+    const notify = (message: string) => act(() => { errorSubscribers['ServerErrorNotifier'](message, true); });
+    const dnsMessage = 'Custom domain was used before. To confirm you own it, add a TXT record in your DNS named _clearflask.feedback.example.com with value clearflask-verify=0123456789abcdef and try again';
+    notify('Failed');
+    notify(dnsMessage);
+    expect(document.body.textContent).toContain('Failed');
+    for (let i = 0; i < 5; i++) act(() => { jest.advanceTimersByTime(10000); });
+    expect(document.body.textContent).not.toContain('Failed');
+    expect(document.body.textContent).toContain(dnsMessage);
+  } finally {
+    jest.useRealTimers();
+  }
 });
 
 test.each([true, false])('third-party scripts of the project load only on the portal (preview: %s)', isInsideContainer => {
@@ -153,5 +322,5 @@ test.each([true, false])('third-party scripts of the project load only on the po
     pageChanged: jest.fn(),
     server: { getProjectId: () => 'project', getStore: () => storeOf({ conf: { status: Status.FULFILLED } }) },
   } as any);
-  [CookieConsenter, CustomerExternalTrackers, IntercomWrapperCustomer].forEach(type => expect(contains(tree, type)).toBe(!isInsideContainer));
+  [CookieConsenter, CustomerExternalTrackers, IntercomWrapperCustomer, ProjectForcedLanguageDetection].forEach(type => expect(contains(tree, type)).toBe(!isInsideContainer));
 });

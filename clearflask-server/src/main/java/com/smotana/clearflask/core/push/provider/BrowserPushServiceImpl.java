@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.core.push.provider;
 
+import com.google.common.base.Strings;
 import com.google.gson.Gson;
 import com.google.gson.JsonSyntaxException;
 import com.google.inject.AbstractModule;
@@ -141,6 +142,11 @@ public class BrowserPushServiceImpl implements BrowserPushService {
         }
         checkState(Utils.verifyKeyPair(privateKey, publicKey), "Configuration mismatch, public/private keys do not match");
         pushService.setKeyPair(new KeyPair(publicKey, privateKey));
+    }
+
+    @Override
+    public Optional<String> getPublicKey() {
+        return config.enabled() ? Optional.ofNullable(Strings.emptyToNull(config.publicKey())) : Optional.empty();
     }
 
     @Override

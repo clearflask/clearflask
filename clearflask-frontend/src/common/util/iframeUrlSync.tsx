@@ -81,12 +81,14 @@ export const IframeBroadcastPathname = (props: {
 } & Omit<React.HTMLProps<HTMLIFrameElement>, 'src'>) => {
   const location = useLocation();
 
-  if (!windowIso.isSsr) {
+  if (!windowIso.isSsr && windowIso.top !== windowIso.self) {
+    // Whoever embeds a portal should not learn what its visitor can see, only our own site needs this
+    const { protocol, port } = windowIso.location;
     windowIso.top?.postMessage({
       type: 'pathname-changed',
       pathname: location.pathname,
       title: windowIso.document.title,
-    }, '*');
+    }, `${protocol}//${windowIso.parentDomain}${port ? `:${port}` : ''}`);
   }
 
   return null;

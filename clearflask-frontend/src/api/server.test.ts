@@ -74,6 +74,7 @@ test('refused moderator call only shows an error if there is no other call to us
   expect(await create(async () => 'created')).toBe('created');
   expect(onError).not.toHaveBeenCalled();
   expect(rebind).toHaveBeenCalledTimes(1);
+  expect(rebind).toHaveBeenCalledWith(server);
   await expect(create()).rejects.toEqual({ status: 403 });
   expect(onError).toHaveBeenCalledTimes(1);
   expect(rebind).toHaveBeenCalledTimes(2);
@@ -111,12 +112,9 @@ test('portal is bound again after a forbidden attempt', async () => {
   const bind = jest.fn().mockResolvedValue({});
   const portal: any = {
     getStore: () => ({ getState: () => ({ conf: { conf: { slug: 'slug' } } }) }),
-    dispatch: async () => ({ userBindSlug: bind }),
+    dispatch: async () => ({ configAndUserBindSlug: bind }),
   };
-  const unregister = ServerAdmin.get().registerPortalServer(portal);
-  ServerAdmin.get().onForbidenAttemptRebind();
+  ServerAdmin.get().onForbidenAttemptRebind(portal);
   for (let i = 0; i < 10; i++) await Promise.resolve();
   expect(bind).toHaveBeenCalledWith({ slug: 'slug', userBind: {} });
-  unregister();
-  expect(ServerAdmin.get().portalServers.size).toBe(0);
 });

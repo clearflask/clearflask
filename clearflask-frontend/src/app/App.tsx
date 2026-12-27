@@ -1,18 +1,18 @@
 // SPDX-FileCopyrightText: 2019-2022 Matus Faro <matus@smotana.com>
 // SPDX-License-Identifier: Apache-2.0
 import { History, Location } from 'history';
-import { Component } from 'react';
+import React, { Component, useEffect } from 'react';
+import { useTranslation } from 'react-i18next';
 import { Provider } from 'react-redux';
 import { match } from 'react-router';
 import { Route } from 'react-router-dom';
 import { Server, StateSettings, Status } from '../api/server';
-import ServerAdmin from '../api/serverAdmin';
 import ServerMock from '../api/serverMock';
 import MyLoadingBar from '../common/MyLoadingBar';
 import WebNotification, { Status as WebNotificationStatus } from '../common/notification/webNotification';
 import { isSelfHostLike, Environment, detectEnv } from '../common/util/detectEnv';
 import { IframeBroadcastPathname } from '../common/util/iframeUrlSync';
-import { OAuthFlow } from '../common/util/oauthUtil';
+import { getOAuthStartId, OAuthFlow } from '../common/util/oauthUtil';
 import { RedirectIso, RouteWithStatus } from '../common/util/routerUtil';
 import randomUuid from '../common/util/uuid';
 import { takeUrlToken } from '../common/util/urlSecrets';
@@ -57,10 +57,22 @@ interface Props {
   history: History;
   location: Location;
 }
+export const AppRoot = ({ isInsideContainer, ...props }: React.HTMLAttributes<HTMLDivElement> & { isInsideContainer?: boolean }) => {
+  const { i18n } = useTranslation();
+  const dir = i18n.dir();
+  // Menus and popovers are attached to the body
+  useEffect(() => {
+    if (isInsideContainer || windowIso.isSsr) return;
+    const root = windowIso.document.documentElement;
+    root.dir = dir;
+    return () => root.removeAttribute('dir');
+  }, [dir, isInsideContainer]);
+  return <div dir={dir} {...props} />;
+};
+
 class App extends Component<Props> {
   readonly uniqId = randomUuid();
   readonly server: Server;
-  unregisterServer?: () => void;
 
   constructor(props) {
     super(props);
@@ -91,14 +103,6 @@ class App extends Component<Props> {
       server = new Server(undefined, this.props.settings);
     }
     return server;
-  }
-
-  componentDidMount() {
-    this.unregisterServer = ServerAdmin.get().registerPortalServer(this.server);
-  }
-
-  componentWillUnmount() {
-    this.unregisterServer?.();
   }
 
   async initSsr() {
@@ -163,8 +167,30 @@ class App extends Component<Props> {
       }
     }
 
+    const oauthStartId = getOAuthStartId();
+    const { conf, onboardBefore, browserPushPublicKey } = this.server.getStore().getState().conf;
     if (!!result?.user) {
       oauthFlow.broadcastSuccess();
+    } else if (!!oauthStartId) {
+      const provider = (conf?.users.onboarding || onboardBefore)?.notificationMethods.oauth
+        .find(o => o.oauthId === oauthStartId);
+      if (!provider || !oauthFlow.open(provider, 'self')) {
+        this.props.history.replace(this.props.location.pathname);
+      }
+    }
+
+    // The dashboard has already set the key for its previews
+    if (this.props.isInsideContainer || !browserPushPublicKey) return;
+    WebNotification.getInstance().setServerPublicKey(browserPushPublicKey);
+    if (!!result?.user?.browserPush) {
+      const newBrowserPushToken = await WebNotification.getInstance().renewIfKeyChanged();
+      if (newBrowserPushToken) {
+        await (await this.server.dispatch()).userUpdate({
+          projectId: this.server.getProjectId(),
+          userId: result.user.userId,
+          userUpdate: { browserPushToken: newBrowserPushToken },
+        });
+      }
     }
   }
 
@@ -189,7 +215,8 @@ class App extends Component<Props> {
     return (
       <Provider store={this.server.getStore()}>
         {!this.props.isInsideContainer && (<SetAppFavicon />)}
-        <ProjectForcedLanguageDetection />
+        {/* An embedded preview shares the language with the dashboard */}
+        {!this.props.isInsideContainer && (<ProjectForcedLanguageDetection />)}
         <SentryIdentifyUser />
         <IframeBroadcastPathname />
         <AppThemeProvider
@@ -209,9 +236,10 @@ class App extends Component<Props> {
           <PushNotificationListener server={this.server} />
           <ServerErrorNotifier />
           <CaptchaChallenger />
-          <div
+          <AppRoot
             key={appRootId}
             id={appRootId}
+            isInsideContainer={this.props.isInsideContainer}
             style={{
               flexGrow: 1,
               display: 'flex',
@@ -294,7 +322,7 @@ class App extends Component<Props> {
                 )} />
               </AnimatedPageSwitch>
             </PrivateProjectLogin>
-          </div>
+          </AppRoot>
         </AppThemeProvider>
       </Provider>
     );

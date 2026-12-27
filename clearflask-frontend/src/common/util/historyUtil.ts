@@ -3,8 +3,8 @@
 import windowIso from '../windowIso';
 
 export function preserveEmbed(path: string): string {
-  if (!windowIso.location.pathname.match(/^\/?embed/)) {
+  if (!windowIso.location.pathname.match(/^\/?embed(\/|$)/)) {
     return path;
   }
-  return path.replace(/^(\/?embed)?/, '/embed');
+  return path.replace(/^(\/?embed(?=\/|$))?/, '/embed');
 }

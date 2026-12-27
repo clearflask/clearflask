@@ -5,6 +5,7 @@ package com.smotana.clearflask.web.resource;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.smotana.clearflask.api.model.VersionedConfigAdmin;
+import com.smotana.clearflask.core.push.provider.BrowserPushService;
 import com.smotana.clearflask.store.AccountStore;
 import com.smotana.clearflask.store.MockModelUtil;
 import com.smotana.clearflask.store.ProjectStore;
@@ -83,6 +84,7 @@ public class ProjectBindAllTest {
         inject(resource, "projectStore", projectStore);
         inject(resource, "userStore", userStore);
         inject(resource, "configUserResource", configUserResource);
+        inject(resource, "browserPushService", mock(BrowserPushService.class));
     }
 
     @Test

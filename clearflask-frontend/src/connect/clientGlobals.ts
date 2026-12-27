@@ -5,6 +5,8 @@ import connectConfig from './config';
 /** Scripts telling the browser which deployment it is on. Without them the client assumes the hosted service. */
 export const getClientGlobalsScripts = (): string => {
   const oauthConfig = {
+    githubAppClientId: connectConfig.githubAppClientId,
+    githubAppName: connectConfig.githubAppName,
     gitlabClientId: connectConfig.gitlabClientId,
     gitlabInstanceUrl: connectConfig.gitlabInstanceUrl || undefined,
     jiraClientId: connectConfig.jiraClientId,

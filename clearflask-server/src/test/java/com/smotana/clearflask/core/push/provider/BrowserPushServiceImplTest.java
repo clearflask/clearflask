@@ -22,6 +22,7 @@ import org.slf4j.LoggerFactory;
 import javax.ws.rs.core.Response;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.Optional;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -103,6 +104,21 @@ public class BrowserPushServiceImplTest {
         } catch (RuntimeException ex) {
             assertFalse(Throwables.getStackTraceAsString(ex).contains("secret"));
         }
+    }
+
+    @Test
+    public void publicKeyIsGivenOutOnlyIfEnabled() throws Exception {
+        BrowserPushServiceImpl.Config config = mock(BrowserPushServiceImpl.Config.class);
+        when(config.publicKey()).thenReturn("key");
+        BrowserPushServiceImpl service = new BrowserPushServiceImpl();
+        inject(service, "config", config);
+        assertEquals(Optional.empty(), service.getPublicKey());
+
+        when(config.enabled()).thenReturn(true);
+        assertEquals(Optional.of("key"), service.getPublicKey());
+
+        when(config.publicKey()).thenReturn("");
+        assertEquals(Optional.empty(), service.getPublicKey());
     }
 
     private static void inject(Object target, String name, Object value) throws Exception {

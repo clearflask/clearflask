@@ -4,6 +4,8 @@
   "forceRedirectHttpToHttps": false,
   "parentDomain": "localhost",
   "apiBasePath": "http://clearflask-server:8080",
+  "githubAppClientId": null,
+  "githubAppName": null,
   "gitlabClientId": null,
   "gitlabInstanceUrl": null,
   "jiraClientId": null,

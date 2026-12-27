@@ -103,7 +103,15 @@ export const getI18n = (
 ) => {
   prepare(i18n).use(
     initReactI18next
-  ).use(resourcesToBackend((language, namespace, callback) => {
+  ).use({
+    type: 'postProcessor',
+    name: 'untranslated',
+    // Text of the customer is translated only if it happens to be a known key. Otherwise it is shown as is, even if it
+    // looks like it has variables.
+    process: (value: string, key: string | string[], options: any): string =>
+      options.i18nResolved?.res === undefined && options.defaultValue === undefined
+        ? (Array.isArray(key) ? key[key.length - 1] : key) : value,
+  }).use(resourcesToBackend((language, namespace, callback) => {
     if (!supportedLanguagesSet.has(language)) {
       return callback({ name: 'unsupported', message: `Language ${language} not supported` }, null);
     }
@@ -125,6 +133,10 @@ export const getI18n = (
     missingKeyNoValueFallbackToKey: false,
     ns: ['app', 'site'],
     defaultNS: 'app',
+    nsSeparator: false,
+    keySeparator: false,
+    postProcess: 'untranslated',
+    postProcessPassResolved: true,
     ...opts,
     interpolation: {
       escapeValue: false, // not needed for react as it escapes by default
@@ -141,7 +153,7 @@ export const getI18n = (
   const changeLanguage = i18n.changeLanguage;
   i18n.changeLanguage = (lng?: string, callback?: Callback): Promise<TFunction> => {
     const result = changeLanguage(lng, callback);
-    setLangIsUserSelected();
+    setLangIsUserSelected(i18n);
     if (!!onChangeHook) onChangeHook(lng);
     return result;
   }
@@ -149,9 +161,9 @@ export const getI18n = (
   return i18n;
 };
 
-var langIsUserSelected = false;
-export const setLangIsUserSelected = (): void => { langIsUserSelected = true };
-export const getLangIsUserSelected = (): boolean => langIsUserSelected;
+// Kept on the instance, since the server has one for each request
+export const setLangIsUserSelected = (instance: typeof i18n): void => { instance['langIsUserSelected'] = true };
+export const getLangIsUserSelected = (instance: typeof i18n): boolean => !!instance['langIsUserSelected'];
 
 // For type-checking standalone strings without the use of t function
 export const T = <N extends Namespace>(key: TFuncKey<N>): string => key;
@@ -163,8 +175,9 @@ export const ProjectForcedLanguageDetection = () => {
   if (!!langDefault
     && supportedLanguagesSet.has(langDefault)
     && translation.i18n.language !== langDefault
-    && !getLangIsUserSelected()) {
-    translation.i18n.changeLanguage(langDefault);
+    && !getLangIsUserSelected(translation.i18n)) {
+    // Not the choice of the visitor, so it must not be remembered as one
+    Object.getPrototypeOf(translation.i18n).changeLanguage.call(translation.i18n, langDefault);
   }
 
   return null;

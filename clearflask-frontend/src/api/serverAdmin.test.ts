@@ -94,3 +94,30 @@ describe('account changes without an explicit sign out', () => {
     expect(reload).not.toHaveBeenCalled();
   });
 });
+
+test.each<[string, string, (project: any) => any]>([
+  ['loaded', Admin.configGetAllAndUserBindAllAdminActionStatus.Fulfilled, (project: any) => ({ byProjectId: { project } })],
+  ['created', Admin.projectCreateAdminActionStatus.Fulfilled, (project: any) => ({ projectId: 'project', ...project })],
+])('store of a %s project has the notification key of the server', (_, type, payload) => {
+  ServerAdmin.instance = undefined;
+  ServerAdmin.get().getStore().dispatch({
+    type, meta: { request: {} }, payload: payload({
+      config: { config: { projectId: 'project', slug: 'slug' }, version: '1' }, user: { userId: 'me' }, browserPushPublicKey: 'key',
+    }),
+  } as any);
+  expect(ServerAdmin.get().getOrCreateProject('project').server.getStore().getState().conf.browserPushPublicKey).toBe('key');
+});
+
+test('conversations are listed newest first', () => {
+  ServerAdmin.instance = undefined;
+  ServerAdmin.get().getStore().dispatch({
+    type: Admin.convoListAdminActionStatus.Fulfilled,
+    meta: { action: Admin.Action.convoListAdmin, request: { projectId: 'project' } },
+    payload: { results: [
+      { convoId: 'old', title: '', created: new Date(1) },
+      { convoId: 'new', title: '', created: new Date(3) },
+      { convoId: 'middle', title: '', created: new Date(2) },
+    ] },
+  } as any);
+  expect(convos()['project'].convoList?.convos?.map(c => c.convoId)).toEqual(['new', 'middle', 'old']);
+});

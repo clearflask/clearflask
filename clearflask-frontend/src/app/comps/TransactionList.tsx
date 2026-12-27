@@ -6,7 +6,7 @@ import { Component } from 'react';
 import { connect } from 'react-redux';
 import { Link } from 'react-router-dom';
 import * as Client from '../../api/client';
-import { ReduxState, Server, getSearchKey } from '../../api/server';
+import { ReduxState, Server, Status, getSearchKey } from '../../api/server';
 import { Orientation, contentScrollApplyStyles } from '../../common/ContentScroll';
 import CreditView from '../../common/config/CreditView';
 import { preserveEmbed } from '../../common/util/historyUtil';
@@ -39,6 +39,7 @@ interface ConnectProps {
   transactions?: Client.Transaction[];
   balance?: number;
   getNextTransactions?: () => void;
+  isLoading?: boolean;
 }
 
 class TransactionList extends Component<Props & ConnectProps & WithStyles<typeof styles, true>> {
@@ -47,6 +48,11 @@ class TransactionList extends Component<Props & ConnectProps & WithStyles<typeof
     super(props);
 
     props.callOnMount?.();
+  }
+
+  componentDidUpdate(prevProps: ConnectProps) {
+    // Dropped when the balance changes
+    if (!prevProps.callOnMount) this.props.callOnMount?.();
   }
 
   render() {
@@ -107,7 +113,7 @@ class TransactionList extends Component<Props & ConnectProps & WithStyles<typeof
           </Table>
         </div>
         {this.props.getNextTransactions && (
-          <Button style={{ margin: 'auto', display: 'block' }} onClick={() => this.props.getNextTransactions && this.props.getNextTransactions()}>
+          <Button style={{ margin: 'auto', display: 'block' }} disabled={this.props.isLoading} onClick={() => this.props.getNextTransactions && this.props.getNextTransactions()}>
             Show more
           </Button>
         )}
@@ -152,6 +158,7 @@ export default connect<ConnectProps, {}, Props, ReduxState>((state, ownProps) =>
     balance: state.credits.myBalance.balance,
     credits: state.conf.conf?.users.credits,
     getNextTransactions: getNextTransactions,
+    isLoading: state.credits.transactionSearch.status === Status.PENDING,
   };
   return connectProps;
 }, null, null, { forwardRef: true })(withStyles(styles, { withTheme: true })(TransactionList));

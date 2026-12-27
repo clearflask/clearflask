@@ -6,6 +6,7 @@ import reduxPromiseMiddleware from 'redux-promise-middleware';
 import thunk from 'redux-thunk';
 import * as ConfigEditor from '../common/config/configEditor';
 import { AllTourActions, reducerTour, ReduxStateTour, stateTourDefault } from '../common/tour';
+import WebNotification from '../common/notification/webNotification';
 import Cache from '../common/util/cache';
 import debounce from '../common/util/debounce';
 import { detectEnv, Environment } from '../common/util/detectEnv';
@@ -40,7 +41,6 @@ export default class ServerAdmin {
 
   readonly projects: { [projectId: string]: Project } = {};
   readonly signedInProjects = new WeakSet<Project>();
-  readonly portalServers: Set<Server> = new Set();
   isReloading: boolean = false;
   // Account whose data is held in memory, kept while signed out
   lastAccountId?: string;
@@ -116,12 +116,6 @@ export default class ServerAdmin {
     return Object.values(this.projects).map(p => p.server);
   }
 
-  /** Portals are not a project of an account, but their user may also lose access */
-  registerPortalServer(server: Server): () => void {
-    this.portalServers.add(server);
-    return () => { this.portalServers.delete(server); };
-  }
-
   dispatchAdmin(props: DispatchProps = {}): Promise<Admin.Dispatcher> {
     return Server.__dispatch(props, this.dispatcherAdmin, this.dispatchDebounceCache);
   }
@@ -137,6 +131,7 @@ export default class ServerAdmin {
       if (!bind) throw new Error('Cannot find project by ID: ' + projectId);
       const versionedConfigAdmin: Admin.VersionedConfigAdmin = bind.config;
       const loggedInUser: Client.UserMeWithBalance = bind.user;
+      WebNotification.getInstance().setServerPublicKey(bind.browserPushPublicKey);
       const server = new Server(
         projectId,
         { suppressSetTitle: true });
@@ -194,6 +189,7 @@ export default class ServerAdmin {
           projectId,
           config: versionedConfigAdmin,
           user: loggedInUser,
+          browserPushPublicKey: bind.browserPushPublicKey,
         },
       };
       project.server.getStore().dispatch(action);
@@ -274,7 +270,7 @@ export default class ServerAdmin {
     return !!state.account.account.account?.accountId;
   }
 
-  _onForbidenAttemptRebindDebounced = debounce(async () => {
+  _onForbidenAttemptRebindDebounced = debounce(async (server?: Server) => {
     if (this.store.getState().account.account.account) {
       const dispatcherAdmin = await this.dispatchAdmin();
       const result = await dispatcherAdmin.accountBindAdmin({ accountBindAdmin: {} });
@@ -285,24 +281,18 @@ export default class ServerAdmin {
         }
       }
     } else {
-      for (const server of this.getServers()) {
-        const slug = server.getStore().getState().conf.conf?.slug;
+      // A portal has its own server which is not among the projects of a dashboard
+      for (const s of new Set([...this.getServers(), ...(server ? [server] : [])])) {
+        const slug = s.getStore().getState().conf.conf?.slug;
         if (slug) {
-          await (await server.dispatch()).configAndUserBindSlug({ slug, userBind: {} });
-        }
-      }
-      for (const server of this.portalServers) {
-        const slug = server.getStore().getState().conf.conf?.slug;
-        if (slug) {
-          // Loading the config again would close the page along with any unsaved text
-          await (await server.dispatch()).userBindSlug({ slug, userBind: {} });
+          await (await s.dispatch()).configAndUserBindSlug({ slug, userBind: {} });
         }
       }
     }
   }, 10000, true);
 
-  onForbidenAttemptRebind() {
-    this._onForbidenAttemptRebindDebounced();
+  onForbidenAttemptRebind(server?: Server) {
+    this._onForbidenAttemptRebindDebounced(server);
   }
 }
 
@@ -553,6 +543,7 @@ function reducerConfigs(state: StateConfigs = stateConfigsDefault, action: AllAc
               config: action.payload.config,
               user: action.payload.user,
               isExternal: false,
+              browserPushPublicKey: action.payload.browserPushPublicKey,
             },
           },
         },
@@ -750,7 +741,8 @@ function reducerLlm(state: StateLlm = stateLlmDefault, action: AllActionsAdmin):
             ...state.byProjectId[action.meta.request.projectId],
             convoList: {
               status: Status.FULFILLED,
-              convos: action.payload.results.sort((l, r) => l.created.valueOf() - r.created.valueOf()),
+              // Newest first, same as where new ones are added
+              convos: action.payload.results.sort((l, r) => r.created.valueOf() - l.created.valueOf()),
             },
           },
         },

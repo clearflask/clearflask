@@ -4,7 +4,7 @@ import i18n from 'i18next';
 import BrowserLanguageDetector from 'i18next-browser-languagedetector';
 import Cookies from './common/util/cookies';
 import { htmlDataRetrieve } from './common/util/htmlData';
-import { getI18n as getI18nGeneric, LANGUAGE_SELECTION_COOKIE_NAME, setLangIsUserSelected, supportedLanguages } from './i18n';
+import { getI18n as getI18nGeneric, LANGUAGE_SELECTION_COOKIE_NAME, setLangIsUserSelected, supportedLanguages, supportedLanguagesSet } from './i18n';
 
 var instance: typeof i18n | undefined;
 export const getI18n = () => {
@@ -12,14 +12,7 @@ export const getI18n = () => {
     var languageDetector = new BrowserLanguageDetector();
     languageDetector.addDetector({
       name: 'detection-via-cookie',
-      lookup: (options) => {
-        const userSelectedLanguage = getUserSelection();
-        if (!!userSelectedLanguage) {
-          setLangIsUserSelected();
-          return userSelectedLanguage;
-        }
-        return undefined;
-      },
+      lookup: (options) => getUserSelection(),
       cacheUserLanguage: function (lng, options) {
         // Don't store it
       }
@@ -40,6 +33,15 @@ export const getI18n = () => {
       },
       lng => rememberUserSelection(lng),
     );
+    // The detector above is not asked if the server already chose the language
+    const userSelection = getUserSelection();
+    if (!!userSelection && supportedLanguagesSet.has(userSelection)) setLangIsUserSelected(instance);
+
+    const setDocumentLanguage = (lng?: string) => {
+      if (!!lng && !isContributeOnlyCode(lng)) document.documentElement.lang = lng;
+    };
+    setDocumentLanguage(instance.language);
+    instance.on('languageChanged', setDocumentLanguage);
   }
   return instance;
 };

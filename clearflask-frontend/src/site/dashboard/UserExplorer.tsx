@@ -372,6 +372,8 @@ class UserExplorer extends Component<Props & WithMediaQuery & ConnectProps & Wit
         },
       }))
       .then(result => {
+        // The same page may be requested more than once
+        if (cursor && cursor !== this.state.searchCursor) return;
         this.setState({
           searchResult: cursor
             ? [...(this.state.searchResult || []), ...result.results]

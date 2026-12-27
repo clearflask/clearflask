@@ -78,15 +78,40 @@ export class Server {
       apiOverride = ServerMock.get();
     }
     this.dispatcherClient = new Client.Dispatcher(
-      msg => Server._dispatch(msg, this.store),
+      msg => this.dispatchMessage(msg),
       new Client.Api(new Client.Configuration(apiConf), apiOverride));
     const adminStore = ServerAdmin.get().getStore();
     this.dispatcherAdmin = new Admin.Dispatcher(
-      msg => Server._dispatch(msg, this.store, adminStore),
+      msg => this.dispatchMessage(msg, adminStore),
       new Admin.Api(new Admin.Configuration(apiConf), apiOverride));
+
+    if (!windowIso.isSsr) {
+      var { users: { viewerUserId }, ideas: { bySearch } } = this.store.getState();
+      this.store.subscribe(() => {
+        const state = this.store.getState();
+        if (state.users.viewerUserId === viewerUserId && state.ideas.bySearch === bySearch) return;
+        // Content that was dropped has to be requested again, even if it was requested just now
+        if (state.users.viewerUserId !== viewerUserId
+          || Object.keys(bySearch).some(searchKey => !state.ideas.bySearch[searchKey])) {
+          this.dispatchDebounceCache.clear();
+        }
+        viewerUserId = state.users.viewerUserId;
+        bySearch = state.ideas.bySearch;
+      });
+    }
   }
 
-  static async _dispatch(msg: any, store: Store<any, any>, storeOther?: Store<any, any>): Promise<any> {
+  dispatchMessage(msg: any, storeOther?: Store<any, any>): Promise<any> {
+    const state = this.store.getState();
+    msg.meta = {
+      ...msg.meta,
+      viewerUserId: state.users.viewerUserId,
+      ...getPreviousVoteMeta(state, msg.meta),
+    };
+    return Server._dispatch(msg, this.store, storeOther, this);
+  }
+
+  static async _dispatch(msg: any, store: Store<any, any>, storeOther?: Store<any, any>, server?: Server): Promise<any> {
     try {
       var result = await store.dispatch(msg);
       if (storeOther) await storeOther.dispatch(msg);
@@ -95,7 +120,7 @@ export class Server {
         console.trace('Dispatch error: ', msg, response);
       }
       if (response && response.status === 403 && msg?.meta?.suppressForbiddenError) {
-        ServerAdmin.get().onForbidenAttemptRebind();
+        ServerAdmin.get().onForbidenAttemptRebind(server);
         throw response;
       }
       try {
@@ -128,7 +153,7 @@ export class Server {
         } else if (response.status && response.status === 403) {
           errorMsg = `Action not allowed`;
           isUserFacing = true;
-          ServerAdmin.get().onForbidenAttemptRebind();
+          ServerAdmin.get().onForbidenAttemptRebind(server);
         } else if (response.status && response.status >= 100 && response.status < 300) {
           errorMsg = `${response.status} failed ${action}`;
         } else if (response.status && response.status >= 300 && response.status < 600) {
@@ -465,6 +490,7 @@ export interface StateConf {
   conf?: Client.Config;
   onboardBefore?: Client.Onboarding;
   ver?: string;
+  browserPushPublicKey?: string;
   rejectionMessage?: string;
 }
 
@@ -474,6 +500,8 @@ function reducerConf(state: StateConf = stateConfDefault, action: AllActions): S
   switch (action.type) {
     case Client.configBindSlugActionStatus.Pending:
     case Client.configAndUserBindSlugActionStatus.Pending:
+      // Binding again must not take down the page or its login, with whatever was typed in it
+      if (state.conf || state.onboardBefore) return state;
       return {
         status: Status.PENDING,
         rejectionMessage: undefined,
@@ -488,6 +516,7 @@ function reducerConf(state: StateConf = stateConfDefault, action: AllActions): S
         rejectionMessage: undefined,
         conf: versionedConfigAdmin.config,
         ver: versionedConfigAdmin.version,
+        browserPushPublicKey: state.browserPushPublicKey,
       };
     case Client.configBindSlugActionStatus.Fulfilled:
     case Client.configAndUserBindSlugActionStatus.Fulfilled:
@@ -497,9 +526,11 @@ function reducerConf(state: StateConf = stateConfDefault, action: AllActions): S
         conf: action.payload.config?.config,
         onboardBefore: action.payload.onboardBefore,
         ver: action.payload.config?.version,
+        browserPushPublicKey: action.payload.browserPushPublicKey,
       };
     case Client.configBindSlugActionStatus.Rejected:
     case Client.configAndUserBindSlugActionStatus.Rejected:
+      if (state.conf || state.onboardBefore) return state;
       return {
         status: Status.REJECTED,
         rejectionMessage: action.payload.userFacingMessage,
@@ -540,10 +571,42 @@ export interface StateIdeas {
       ideaIds?: string[],
       cursor?: string,
       filterStatusIds?: string[],
+      invertStatus?: boolean,
     }
   };
   maxFundAmountSeen: number;
 }
+
+type StateIdeasSearch = StateIdeas['bySearch'][string];
+
+/** Drops searches whose results may now include a post with the given status */
+const invalidateSearchesByStatus = (
+  bySearch: StateIdeas['bySearch'],
+  statusId: string | undefined,
+  ignoreKeys?: Set<string>,
+): StateIdeas['bySearch'] => {
+  const canInclude = (search: StateIdeasSearch): boolean => !search.filterStatusIds?.length
+    || (statusId !== undefined && search.filterStatusIds.includes(statusId)) !== !!search.invertStatus;
+  const kept = Object.entries(bySearch).filter(([searchKey, search]) => !!ignoreKeys?.has?.(searchKey) || !canInclude(search));
+  return kept.length === Object.keys(bySearch).length ? bySearch : Object.fromEntries(kept);
+};
+
+const removeFromSearches = (
+  bySearch: StateIdeas['bySearch'],
+  ideaId: string,
+  ignoreKeys?: Set<string>,
+): StateIdeas['bySearch'] => !Object.values(bySearch).some(search => search.ideaIds?.includes(ideaId)) ? bySearch
+    : Object.fromEntries(Object.entries(bySearch).map(([searchKey, search]) => [
+      searchKey,
+      ignoreKeys?.has?.(searchKey) || !search.ideaIds?.includes(ideaId) ? search : {
+        ...search,
+        ideaIds: search.ideaIds.filter(id => id !== ideaId),
+      },
+    ]));
+
+/** A page requested more than once, or requested for a list that was loaded anew in the meantime */
+const isOutdatedPage = (requestCursor: string | undefined, currentCursor: string | undefined): boolean =>
+  requestCursor !== undefined && requestCursor !== currentCursor;
 
 const stateIdeasDefault = {
   byId: {},
@@ -584,15 +647,6 @@ function reducerIdeas(state: StateIdeas = stateIdeasDefault, action: AllActions)
       };
     case Admin.ideaCreateAdminActionStatus.Fulfilled:
     case Client.ideaCreateActionStatus.Fulfilled:
-      var bySearchFilteredForCreate = new Set<string>();
-      const createdIdeaStatus = action.payload.statusId;
-      Object.entries(state.bySearch).forEach(([searchKey, search]) => {
-        if (action.meta[ignoreSearchKeys]?.has?.(searchKey)) return;
-        if ((createdIdeaStatus === undefined && !search.filterStatusIds?.length)
-          || (createdIdeaStatus !== undefined && search.filterStatusIds?.includes(createdIdeaStatus))) {
-          bySearchFilteredForCreate.add(searchKey);
-        }
-      });
       return {
         ...state,
         byId: {
@@ -602,31 +656,16 @@ function reducerIdeas(state: StateIdeas = stateIdeasDefault, action: AllActions)
             status: Status.FULFILLED,
           },
         },
-        bySearch: !bySearchFilteredForCreate.size ? state.bySearch : Object.keys(state.bySearch)
-          .filter(key => !bySearchFilteredForCreate.has(key))
-          .reduce((obj, key) => ({ ...obj, [key]: state.bySearch[key] }), {}),
+        bySearch: invalidateSearchesByStatus(state.bySearch, action.payload.statusId, action.meta[ignoreSearchKeys]),
         maxFundAmountSeen: Math.max(action.payload.funded || 0, state.maxFundAmountSeen),
       };
     case Client.ideaDeleteActionStatus.Fulfilled:
     case Admin.ideaDeleteAdminActionStatus.Fulfilled:
       const { [action.meta.request.ideaId]: removedIdea, ...byIdWithoutDeleted } = state.byId;
-      var bySearchFilteredForDelete = {};
-      Object.entries(state.bySearch).forEach(([searchKey, search]) => {
-        if (action.meta[ignoreSearchKeys]?.has?.(searchKey)) return;
-        if (search.ideaIds?.includes(action.meta.request.ideaId)) {
-          bySearchFilteredForDelete[searchKey] = {
-            ...search,
-            ideaIds: search.ideaIds.filter(ideaId => ideaId !== action.meta.request.ideaId),
-          };
-        }
-      });
       return {
         ...state,
         byId: byIdWithoutDeleted,
-        bySearch: Object.keys(bySearchFilteredForDelete).length > 0 ? {
-          ...state.bySearch,
-          ...bySearchFilteredForDelete,
-        } : state.bySearch,
+        bySearch: removeFromSearches(state.bySearch, action.meta.request.ideaId, action.meta[ignoreSearchKeys]),
       };
     case Admin.ideaUpdateAdminActionStatus.Fulfilled:
     case Client.ideaUpdateActionStatus.Fulfilled:
@@ -665,8 +704,16 @@ function reducerIdeas(state: StateIdeas = stateIdeasDefault, action: AllActions)
     case Admin.ideaUnMergeAdminActionStatus.Fulfilled:
     case Admin.ideaLinkAdminActionStatus.Fulfilled:
     case Admin.ideaUnLinkAdminActionStatus.Fulfilled:
+      var bySearchAfterConnect = state.bySearch;
+      if (action.type === Client.ideaMergeActionStatus.Fulfilled || action.type === Admin.ideaMergeAdminActionStatus.Fulfilled) {
+        // Searches do not include merged posts
+        bySearchAfterConnect = removeFromSearches(state.bySearch, action.payload.idea.ideaId);
+      } else if (action.type === Admin.ideaUnMergeAdminActionStatus.Fulfilled) {
+        bySearchAfterConnect = invalidateSearchesByStatus(state.bySearch, action.payload.idea.statusId);
+      }
       return {
         ...state,
+        bySearch: bySearchAfterConnect,
         byId: {
           ...state.byId,
           [action.payload.idea.ideaId]: {
@@ -811,6 +858,10 @@ function reducerIdeas(state: StateIdeas = stateIdeasDefault, action: AllActions)
       var filterStatusIds = action.type === Admin.ideaSearchAdminActionStatus.Fulfilled
         ? action.meta.request.ideaSearchAdmin.filterStatusIds
         : action.meta.request.ideaSearch.filterStatusIds;
+      var invertStatus = action.type === Admin.ideaSearchAdminActionStatus.Fulfilled
+        ? action.meta.request.ideaSearchAdmin.invertStatus
+        : action.meta.request.ideaSearch.invertStatus;
+      if (isOutdatedPage(action.meta.request.cursor, state.bySearch[searchKey]?.cursor)) return state;
       return {
         ...state,
         byId: {
@@ -832,11 +883,12 @@ function reducerIdeas(state: StateIdeas = stateIdeasDefault, action: AllActions)
               ? [ // Append results to existing idea ids
                 ...(state.bySearch[searchKey].ideaIds || []),
                 ...(action.payload.results as Client.Idea[]).map(idea => idea.ideaId),
-              ] : ( // Replace results if cursor doesn't match
+              ] : ( // Replace results of the first page
                 (action.payload.results as Client.Idea[]).map(idea => idea.ideaId)
               ),
             cursor: action.payload.cursor,
             filterStatusIds,
+            invertStatus,
           },
         },
         maxFundAmountSeen: Math.max(
@@ -879,18 +931,17 @@ function reducerIdeas(state: StateIdeas = stateIdeasDefault, action: AllActions)
       const idea = state.byId[action.meta.request.ideaId];
       if (!idea || !idea.idea) return state;
       state.byId[action.meta.request.ideaId] = idea;
-      const previousVote: Client.IdeaVote = action.meta['previousVote'] || {};
-      if (previousVote === undefined) throw Error('voteUpdate expecting previousVote in extra meta, set to null if not present');
+      const previousVote: Partial<Client.IdeaVote> = getPreviousVote(action);
       if (action.meta.request.ideaVoteUpdate.fundDiff !== undefined) {
-        const fundDiff = isPending ? action.meta.request.ideaVoteUpdate.fundDiff : -action.meta.request.ideaVoteUpdate.fundDiff;
+        const fundDiff = action.meta.request.ideaVoteUpdate.fundDiff;
         if (fundDiff !== 0) {
-          idea.idea.funded = (idea.idea.funded || 0) + fundDiff;
+          idea.idea.funded = (idea.idea.funded || 0) + (isPending ? fundDiff : -fundDiff);
         }
         const previousFundersCount = (previousVote.fundAmount || 0) > 0 ? 1 : 0;
         const fundersCount = (previousVote.fundAmount || 0) + fundDiff > 0 ? 1 : 0;
         const fundersCountDiff = isPending ? fundersCount - previousFundersCount : previousFundersCount - fundersCount;
         if (fundersCountDiff) {
-          idea.idea.fundersCount = fundersCountDiff;
+          idea.idea.fundersCount = (idea.idea.fundersCount || 0) + fundersCountDiff;
         }
       }
       if (action.meta.request.ideaVoteUpdate.vote !== undefined) {
@@ -907,7 +958,9 @@ function reducerIdeas(state: StateIdeas = stateIdeasDefault, action: AllActions)
         var removeExpressions: string[] = [];
         switch (action.meta.request.ideaVoteUpdate.expressions.action) {
           case Client.IdeaVoteUpdateExpressionsActionEnum.Set:
-            expression && addExpressions.push(expression);
+            if (expression && !(previousVote.expression || []).includes(expression)) {
+              addExpressions.push(expression);
+            }
             removeExpressions = (previousVote.expression || []).filter(e => e !== expression);
             break;
           case Client.IdeaVoteUpdateExpressionsActionEnum.Unset:
@@ -924,14 +977,13 @@ function reducerIdeas(state: StateIdeas = stateIdeasDefault, action: AllActions)
             }
             break;
         }
-        (isPending ? addExpressions : removeExpressions).forEach(e => idea.idea!.expressions = {
-          ...idea.idea!.expressions,
-          e: (idea.idea!.expressions && idea.idea!.expressions[e] || 0) + 1,
+        const expressions = { ...idea.idea.expressions };
+        (isPending ? addExpressions : removeExpressions).forEach(e => expressions[e] = (expressions[e] || 0) + 1);
+        (isPending ? removeExpressions : addExpressions).forEach(e => {
+          expressions[e] = (expressions[e] || 0) - 1;
+          if (expressions[e] <= 0) delete expressions[e];
         });
-        (isPending ? addExpressions : removeExpressions).forEach(e => idea.idea!.expressions = {
-          ...idea.idea!.expressions,
-          e: (idea.idea!.expressions && idea.idea!.expressions[e] || 0) - 1,
-        });
+        idea.idea.expressions = expressions;
       }
       return {
         ...state,
@@ -1114,6 +1166,7 @@ function reducerDrafts(state: StateDrafts = stateDraftsDefault, action: AllActio
       };
     case Admin.ideaDraftSearchAdminActionStatus.Fulfilled:
       searchKey = getSearchKey(action.meta.request.ideaDraftSearch);
+      if (isOutdatedPage(action.meta.request.cursor, state.bySearch[searchKey]?.cursor)) return state;
       return {
         ...state,
         byId: {
@@ -1135,7 +1188,7 @@ function reducerDrafts(state: StateDrafts = stateDraftsDefault, action: AllActio
               ? [ // Append results to existing draft ids
                 ...(state.bySearch[searchKey].draftIds || []),
                 ...action.payload.results.map(idea => idea.draftId),
-              ] : ( // Replace results if cursor doesn't match
+              ] : ( // Replace results of the first page
                 action.payload.results.map(draft => draft.draftId)
               ),
             cursor: action.payload.cursor,
@@ -1334,6 +1387,7 @@ function reducerComments(state: StateComments = stateCommentsDefault, action: Al
       };
     case Client.commentSearchActionStatus.Fulfilled:
       searchKey = getSearchKey(action.meta.request.commentSearch);
+      if (isOutdatedPage(action.meta.request.cursor, state.bySearch[searchKey]?.cursor)) return state;
       return {
         ...state,
         byId: {
@@ -1355,7 +1409,7 @@ function reducerComments(state: StateComments = stateCommentsDefault, action: Al
               ? [ // Append results to existing comment ids
                 ...(state.bySearch[searchKey].commentIds || []),
                 ...action.payload.results.map(comment => comment.commentId),
-              ] : ( // Replace results if cursor doesn't match
+              ] : ( // Replace results of the first page
                 action.payload.results.map(comment => comment.commentId)
               ),
             cursor: action.payload.cursor,
@@ -1388,6 +1442,7 @@ function reducerComments(state: StateComments = stateCommentsDefault, action: Al
       };
     case Admin.commentSearchAdminActionStatus.Fulfilled:
       searchKey = getSearchKey(action.meta.request.commentSearchAdmin);
+      if (isOutdatedPage(action.meta.request.cursor, state.bySearchAdmin[searchKey]?.cursor)) return state;
       return {
         ...state,
         byId: {
@@ -1409,7 +1464,7 @@ function reducerComments(state: StateComments = stateCommentsDefault, action: Al
               ? [ // Append results to existing comment ids
                 ...(state.bySearchAdmin[searchKey].commentIds || []),
                 ...action.payload.results.map(comment => comment.commentId),
-              ] : ( // Replace results if cursor doesn't match
+              ] : ( // Replace results of the first page
                 action.payload.results.map(comment => comment.commentId)
               ),
             cursor: action.payload.cursor,
@@ -1450,6 +1505,8 @@ export interface StateUsers {
     status?: Status;
     user?: Client.UserMe,
   };
+  /** User the content in this store was loaded for. Unlike loggedIn, it is kept if the session ends without signing out. */
+  viewerUserId?: string;
 }
 
 const stateUsersDefault = {
@@ -1487,6 +1544,7 @@ function reducerUsers(state: StateUsers = stateUsersDefault, action: AllActions)
       };
     case Admin.userSearchAdminActionStatus.Fulfilled:
       searchKey = getSearchKey(action.meta.request.userSearchAdmin);
+      if (isOutdatedPage(action.meta.request.cursor, state.bySearch[searchKey]?.cursor)) return state;
       return {
         ...state,
         byId: {
@@ -1508,7 +1566,7 @@ function reducerUsers(state: StateUsers = stateUsersDefault, action: AllActions)
               ? [ // Append results to existing user ids
                 ...(state.bySearch[searchKey].userIds || []),
                 ...(action.payload.results.map(user => user.userId)),
-              ] : ( // Replace results if cursor doesn't match
+              ] : ( // Replace results of the first page
                 action.payload.results.map(user => user.userId)
               ),
             cursor: action.payload.cursor,
@@ -1538,11 +1596,22 @@ function reducerUsers(state: StateUsers = stateUsersDefault, action: AllActions)
         byId: {
           ...state.byId,
           [action.meta.request.userId]: {
+            ...state.byId[action.meta.request.userId],
             status: Status.PENDING,
           },
         },
       };
     case Admin.userUpdateAdminActionStatus.Rejected:
+      return {
+        ...state,
+        byId: {
+          ...state.byId,
+          [action.meta.request.userId]: {
+            ...state.byId[action.meta.request.userId],
+            status: Status.REJECTED,
+          },
+        },
+      };
     case Client.userGetActionStatus.Rejected:
     case Admin.userGetAdminActionStatus.Rejected:
       return {
@@ -1576,6 +1645,18 @@ function reducerUsers(state: StateUsers = stateUsersDefault, action: AllActions)
           },
         } : {}),
       };
+    case Admin.userCreateAdminActionStatus.Fulfilled:
+      return {
+        ...state,
+        byId: {
+          ...state.byId,
+          [action.payload.userId]: {
+            user: action.payload,
+            status: Status.FULFILLED,
+          },
+        },
+        bySearch: {},
+      };
     case Client.userBindActionStatus.Pending:
     case Client.userBindSlugActionStatus.Pending:
     case Client.configAndUserBindSlugActionStatus.Pending:
@@ -1591,8 +1672,11 @@ function reducerUsers(state: StateUsers = stateUsersDefault, action: AllActions)
     case Client.configAndUserBindSlugActionStatus.Rejected:
       return {
         ...state,
-        loggedIn: {
+        // Only an answer without a user means that the session ended
+        loggedIn: state.loggedIn.user ? {
           ...state.loggedIn,
+          status: Status.FULFILLED,
+        } : {
           status: Status.REJECTED,
         },
       };
@@ -1620,6 +1704,7 @@ function reducerUsers(state: StateUsers = stateUsersDefault, action: AllActions)
           user: action.payload.user,
           status: Status.FULFILLED,
         },
+        viewerUserId: action.payload.user.userId,
       };
     case Client.userCreateActionStatus.Fulfilled:
     case Client.userLoginActionStatus.Fulfilled:
@@ -1641,6 +1726,7 @@ function reducerUsers(state: StateUsers = stateUsersDefault, action: AllActions)
           user,
           status: Status.FULFILLED,
         },
+        viewerUserId: user.userId,
       };
     case Admin.userDeleteAdminActionStatus.Fulfilled:
       const { [action.meta.request.userId]: removedUser, ...byIdWithoutDeleted } = state.byId;
@@ -1656,11 +1742,32 @@ function reducerUsers(state: StateUsers = stateUsersDefault, action: AllActions)
         ...state,
         byId: byIdWithoutLoggedOut,
         loggedIn: {},
+        viewerUserId: undefined,
       };
     default:
       return state;
   }
 }
+
+/** Votes are shown before the server accepts them, which needs to be undone if it does not */
+const getPreviousVoteMeta = (state: ReduxState, meta?: any): { previousVote?: Partial<Client.IdeaVote> } => {
+  switch (meta?.action) {
+    case Client.Action.ideaVoteUpdate:
+      const ideaId = meta.request.ideaId;
+      return {
+        previousVote: {
+          vote: state.votes.votesByIdeaId[ideaId],
+          expression: state.votes.expressionByIdeaId[ideaId],
+          fundAmount: state.votes.fundAmountByIdeaId[ideaId],
+        },
+      };
+    case Client.Action.commentVoteUpdate:
+      return { previousVote: { vote: state.commentVotes.votesByCommentId[meta.request.commentId] } };
+    default:
+      return {};
+  }
+};
+const getPreviousVote = (action: { meta: any }): Partial<Client.IdeaVote> => action.meta.previousVote || {};
 
 export interface StateVotes {
   statusByIdeaId: { [ideaId: string]: Status };
@@ -1781,24 +1888,13 @@ function reducerVotes(state: StateVotes = stateVotesDefault, action: AllActions)
         ...(action.meta.request.ideaVoteUpdate.vote ? {
           votesByIdeaId: {
             ...state.votesByIdeaId,
-            [action.meta.request.ideaId]: Client.VoteOption.None,
+            [action.meta.request.ideaId]: getPreviousVote(action).vote || Client.VoteOption.None,
           },
         } : {}),
         ...(action.meta.request.ideaVoteUpdate.expressions ? {
           expressionByIdeaId: {
             ...state.expressionByIdeaId,
-            [action.meta.request.ideaId]:
-            action.meta.request.ideaVoteUpdate.expressions.action === Client.IdeaVoteUpdateExpressionsActionEnum.Set
-            && []
-            || action.meta.request.ideaVoteUpdate.expressions.action === Client.IdeaVoteUpdateExpressionsActionEnum.Unset
-            && [...(action.meta.request.ideaVoteUpdate.expressions.expression ? [action.meta.request.ideaVoteUpdate.expressions.expression] : [])]
-            || action.meta.request.ideaVoteUpdate.expressions.action === Client.IdeaVoteUpdateExpressionsActionEnum.Add
-            && (state.expressionByIdeaId[action.meta.request.ideaId] || []).filter(e => e !== action.meta.request.ideaVoteUpdate.expressions!.expression)
-            || action.meta.request.ideaVoteUpdate.expressions.action === Client.IdeaVoteUpdateExpressionsActionEnum.Remove
-            && [...new Set<string>([
-              action.meta.request.ideaVoteUpdate.expressions.expression!,
-              ...(state.expressionByIdeaId[action.meta.request.ideaId] || [])])]
-            || [],
+            [action.meta.request.ideaId]: getPreviousVote(action).expression || [],
           },
         } : {}),
         ...(action.meta.request.ideaVoteUpdate.fundDiff ? {
@@ -1899,6 +1995,7 @@ function reducerVotes(state: StateVotes = stateVotesDefault, action: AllActions)
         },
       };
     case Admin.ideaVotersGetAdminActionStatus.Fulfilled:
+      if (isOutdatedPage(action.meta.request.cursor, state.votersSearchByIdeaId[action.meta.request.ideaId]?.cursor)) return state;
       return {
         ...state,
         votersSearchByIdeaId: {
@@ -2014,7 +2111,7 @@ function reducerCommentVotes(state: StateCommentVotes = stateCommentVotesDefault
         ...(action.meta.request.commentVoteUpdate.vote ? {
           votesByCommentId: {
             ...state.votesByCommentId,
-            [action.meta.request.commentId]: Client.VoteOption.None,
+            [action.meta.request.commentId]: getPreviousVote(action).vote || Client.VoteOption.None,
           },
         } : {}),
       };
@@ -2117,6 +2214,7 @@ function reducerCredits(state: StateCredits = stateCreditsDefault, action: AllAc
         },
       };
     case Client.transactionSearchActionStatus.Fulfilled:
+      if (isOutdatedPage(action.meta.request.cursor, state.transactionSearch.cursor)) return state;
       return {
         ...state,
         transactionSearch: {
@@ -2180,7 +2278,8 @@ function reducerCredits(state: StateCredits = stateCreditsDefault, action: AllAc
         myBalance: {}, // Clear on logout
       };
     case Admin.userUpdateAdminActionStatus.Fulfilled:
-      if (action.meta.action['isMe']) {
+      if (action.meta.request.userUpdateAdmin.transactionCreate
+        && action.meta.request.userId === action.meta['viewerUserId']) {
         return {
           ...state,
           transactionSearch: {}, // Clear instead of merging
@@ -2227,6 +2326,7 @@ function reducerNotifications(state: StateNotifications = stateNotificationsDefa
         },
       };
     case Client.notificationSearchActionStatus.Fulfilled:
+      if (isOutdatedPage(action.meta.request.cursor, state.notificationSearch.cursor)) return state;
       return {
         ...state,
         notificationSearch: {
@@ -2344,7 +2444,56 @@ export interface ReduxState {
   teammates: StateTeammates;
 }
 
-export const reducers = combineReducers({
+const viewerStateDefault = {
+  drafts: stateDraftsDefault,
+  ideas: stateIdeasDefault,
+  comments: stateCommentsDefault,
+  users: stateUsersDefault,
+  votes: stateVotesDefault,
+  commentVotes: stateCommentVotesDefault,
+  credits: stateCreditsDefault,
+  notifications: stateNotificationsDefault,
+  teammates: stateTeammatesDefault,
+};
+
+/** Whether another person uses this page from now on. Signing in without anyone signed in before is not a change. */
+const isViewerChanged = (viewerUserId: string | undefined, action: AllActions): boolean => {
+  if (!viewerUserId) return false;
+  switch (action.type) {
+    case Client.userLogoutActionStatus.Fulfilled:
+    case Client.userDeleteActionStatus.Fulfilled:
+      return true;
+    case Client.userLoginActionStatus.Fulfilled:
+      return action.payload.userId !== viewerUserId;
+    case Client.userCreateActionStatus.Fulfilled:
+    case Client.userBindActionStatus.Fulfilled:
+    case Client.userBindSlugActionStatus.Fulfilled:
+    case Client.configAndUserBindSlugActionStatus.Fulfilled:
+      return !!action.payload.user && action.payload.user.userId !== viewerUserId;
+    default:
+      return false;
+  }
+};
+
+/** Whether it belongs to a request made for whoever used this page before. */
+const isOfPreviousViewer = (viewerUserId: string | undefined, action: AllActions): boolean => {
+  switch (action.type) {
+    case Admin.projectCreateAdminActionStatus.Fulfilled:
+    case Admin.configGetAdminActionStatus.Fulfilled:
+      return false;
+    default:
+      const requestedByUserId = action['meta']?.viewerUserId;
+      return !!requestedByUserId && requestedByUserId !== viewerUserId;
+  }
+};
+
+export const reducers = (state: any, action: AllActions): any => {
+  const viewerUserId = (state as ReduxState | undefined)?.users.viewerUserId;
+  if (isOfPreviousViewer(viewerUserId, action)) return state;
+  return reducersCombined(isViewerChanged(viewerUserId, action) ? { ...state, ...viewerStateDefault } : state, action);
+};
+
+const reducersCombined = combineReducers({
   projectId: reducerProjectId,
   settings: reducerSettings,
   conf: reducerConf,

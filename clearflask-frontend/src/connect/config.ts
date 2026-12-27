@@ -32,6 +32,8 @@ export interface ConnectConfig {
   // when Host is not under parentDomain, i.e. replaced by a reverse proxy.
   trustForwardedHost?: boolean;
   // OAuth client IDs for integrations
+  githubAppClientId?: string;
+  githubAppName?: string; // As in https://github.com/apps/<githubAppName>
   gitlabClientId?: string;
   // Only for self-hosted GitLab, same as oauthInstanceUrl in the server config
   gitlabInstanceUrl?: string;

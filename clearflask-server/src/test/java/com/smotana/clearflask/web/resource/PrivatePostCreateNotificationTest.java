@@ -7,7 +7,9 @@ import com.google.common.util.concurrent.Futures;
 import com.smotana.clearflask.api.model.IdeaCreateAdmin;
 import com.smotana.clearflask.api.model.IdeaStatus;
 import com.smotana.clearflask.api.model.IdeaVisibility;
+import com.smotana.clearflask.api.model.IdeaWithVote;
 import com.smotana.clearflask.api.model.NotifySubscribers;
+import com.smotana.clearflask.api.model.VoteOption;
 import com.smotana.clearflask.billing.Billing;
 import com.smotana.clearflask.core.push.NotificationService;
 import com.smotana.clearflask.web.util.WebhookService;
@@ -26,6 +28,7 @@ import java.lang.reflect.Field;
 import java.util.Optional;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -44,6 +47,7 @@ public class PrivatePostCreateNotificationTest {
 
     private NotificationService notificationService;
     private UserStore.UserModel author;
+    private ProjectStore.Project project;
     private IdeaResource resource;
 
     @Before
@@ -52,8 +56,10 @@ public class PrivatePostCreateNotificationTest {
         IdeaStore ideaStore = mock(IdeaStore.class);
         when(ideaStore.genIdeaId(anyString())).thenReturn("post");
         when(ideaStore.createIdea(any(IdeaStore.IdeaModel.class))).thenReturn(Futures.immediateFuture(null));
+        when(ideaStore.createIdeaAndUpvote(any())).thenAnswer(i ->
+                new IdeaStore.IdeaAndIndexingFuture(i.getArgument(0), Futures.immediateFuture(null)));
         ProjectStore projectStore = mock(ProjectStore.class);
-        ProjectStore.Project project = mock(ProjectStore.Project.class, RETURNS_DEEP_STUBS);
+        project = mock(ProjectStore.Project.class, RETURNS_DEEP_STUBS);
         when(project.getCategory("category")).thenReturn(Optional.of(
                 ModelUtil.createEmptyConfig(PROJECT_ID).getConfig().getContent().getCategories().get(0)));
         when(project.getStatus("category", "status")).thenReturn(Optional.of(mock(IdeaStatus.class)));
@@ -99,8 +105,26 @@ public class PrivatePostCreateNotificationTest {
         verify(notificationService).onPostCreatedOnBehalfOf(any(), any(), any());
     }
 
-    private void create(IdeaVisibility visibility) {
-        assertEquals("post", resource.ideaCreateAdmin(PROJECT_ID, IdeaCreateAdmin.builder()
+    @Test
+    public void voteIsReturnedOnlyToTheAuthor() {
+        when(project.isVotingAllowed(any(), any(), any())).thenReturn(true);
+        assertNull(create(null).getVote().getVote());
+        logIn("other");
+        assertNull(create(null).getVote().getVote());
+        logIn(AUTHOR_ID);
+        assertEquals(VoteOption.UPVOTE, create(null).getVote().getVote());
+    }
+
+    private void logIn(String userId) {
+        UserStore.UserSession session = mock(UserStore.UserSession.class);
+        when(session.getUserId()).thenReturn(userId);
+        ExtendedSecurityContext.ExtendedPrincipal principal = mock(ExtendedSecurityContext.ExtendedPrincipal.class);
+        when(principal.getAuthenticatedUserSessionOpt()).thenReturn(Optional.of(session));
+        when(resource.securityContext.getUserPrincipal()).thenReturn(principal);
+    }
+
+    private IdeaWithVote create(IdeaVisibility visibility) {
+        IdeaWithVote idea = resource.ideaCreateAdmin(PROJECT_ID, IdeaCreateAdmin.builder()
                 .authorUserId(AUTHOR_ID)
                 .title("Confidential")
                 .categoryId("category")
@@ -108,7 +132,9 @@ public class PrivatePostCreateNotificationTest {
                 .tagIds(ImmutableList.of())
                 .visibility(visibility)
                 .notifySubscribers(new NotifySubscribers("New post", "Confidential"))
-                .build(), null).getIdeaId());
+                .build(), null);
+        assertEquals("post", idea.getIdeaId());
+        return idea;
     }
 
     private void inject(String name, Object value) throws Exception {
