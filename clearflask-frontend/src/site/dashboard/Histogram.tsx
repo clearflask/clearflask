@@ -49,6 +49,31 @@ interface State {
   results?: Admin.HistogramResponse;
   error?: string;
 }
+/** Fill missing data with zeroes. The server counts by UTC days. */
+export const fillHistogramDays = (
+  points: Admin.HistogramResponsePoints[],
+  xAxis?: Props['xAxis'],
+): Array<{ x: number, y: number }> => {
+  const data: Array<{ x: number, y: number }> = [];
+  const startDate: Date | undefined = xAxis?.min || points[0]?.ts;
+  if (!startDate) return data;
+  const endDate: Date = xAxis?.max || points[points.length - 1]!.ts;
+  var pointsIndex = 0;
+  for (var currDate = moment.utc(startDate); !currDate.isAfter(endDate, 'day'); currDate.add(1, 'days')) {
+    while (points[pointsIndex] && moment.utc(points[pointsIndex].ts).isBefore(currDate, 'day')) pointsIndex++;
+    var cnt = 0;
+    const currPoint = points[pointsIndex];
+    if (currPoint && currDate.isSame(currPoint.ts, 'day')) {
+      cnt = currPoint.cnt;
+      pointsIndex++;
+    }
+    data.push({
+      x: currDate.valueOf(),
+      y: cnt,
+    });
+  }
+  return data;
+};
 class Histogram extends Component<Props & WithStyles<typeof styles, true>, State> {
   state: State = {};
 
@@ -64,25 +89,7 @@ class Histogram extends Component<Props & WithStyles<typeof styles, true>, State
   render() {
     var chart;
     if (!!this.state.results) {
-      // Fill missing data with zeroes
-      const data: Array<{ x: number, y: number }> = [];
-      const startDate: Date | undefined = this.props.xAxis?.min || this.state.results.points[0]?.ts;
-      if (startDate) {
-        var pointsIndex = 0;
-        const endDate: Date = this.props.xAxis?.max || this.state.results.points[this.state.results.points.length - 1]!.ts;
-        for (var currDate = moment(startDate); currDate.diff(endDate, 'days') <= 0; currDate.add(1, 'days')) {
-          var cnt = 0;
-          const currPoint = this.state.results.points[pointsIndex];
-          if (currPoint && currDate.isSame(currPoint.ts, 'day')) {
-            cnt = currPoint.cnt;
-            pointsIndex++;
-          }
-          data.push({
-            x: currDate.valueOf(),
-            y: cnt,
-          })
-        }
-      }
+      const data = fillHistogramDays(this.state.results.points, this.props.xAxis);
 
       chart = (
         <ReactApexChart

@@ -79,6 +79,7 @@ interface OauthExtraData {
     invitationId?: string;
     couponId?: string;
     redirectTo?: string;
+    cfReturnUrl?: string;
 }
 
 const styles = (theme: Theme) => createStyles({
@@ -215,7 +216,7 @@ interface State {
 }
 
 class AccountEnterPage extends Component<Props & WithTranslation<'site'> & RouteComponentProps<{}, StaticContext, LocationState | undefined> & ConnectProps & WithStyles<typeof styles, true>, State> {
-    readonly cfReturnUrl?: string;
+    cfReturnUrl?: string;
     readonly oauthFlow = new OAuthFlow({accountType: 'admin', redirectPath: '/login'});
 
     constructor(props) {
@@ -249,6 +250,9 @@ class AccountEnterPage extends Component<Props & WithTranslation<'site'> & Route
                     invitationId = oauthExtraData?.invitationId;
                     basePlanId = oauthExtraData?.selectedPlanId;
                     redirectTo = oauthExtraData?.redirectTo;
+                    if (oauthExtraData?.cfReturnUrl && isOwnReturnUrl(oauthExtraData.cfReturnUrl)) {
+                        this.cfReturnUrl = oauthExtraData.cfReturnUrl;
+                    }
                 } catch (e) {
                 }
             }
@@ -551,6 +555,7 @@ class AccountEnterPage extends Component<Props & WithTranslation<'site'> & Route
 
         const expired = !this.props.invitationId || this.props.invitationStatus === Status.REJECTED || (this.props.invitationStatus === Status.FULFILLED && !this.props.invitation);
         const accepted = this.props.invitation?.isAcceptedByYou;
+        const isForOtherAccount = isLoggedIn && !!this.props.invitation?.isForOtherAccount;
         return (
             <EnterTemplate
                 title={!!this.props.invitation ? (accepted ? (
@@ -588,10 +593,28 @@ class AccountEnterPage extends Component<Props & WithTranslation<'site'> & Route
                         ) : (
                             <Loading/>
                         ))}
+                        {isLoggedIn && !accepted && (
+                            <p>Signed in as <span className={this.props.classes.bold}>{this.props.account?.email}</span>.</p>
+                        )}
+                        {isForOtherAccount && (
+                            <Alert className={this.props.classes.alert} severity='warning'>
+                                This invitation was sent to a different email address. Sign in with the invited email address to accept it.
+                            </Alert>
+                        )}
                         {submitButton}
+                        {isLoggedIn && !accepted && (
+                            <>
+                                <Button fullWidth disabled={this.state.isSubmitting} onClick={() => this.onUseAnotherAccount()}>
+                                    Use another account
+                                </Button>
+                                <Button fullWidth component={Link} to='/dashboard'>
+                                    Go to dashboard
+                                </Button>
+                            </>
+                        )}
                     </>
                 )}
-                submitTitle={expired ? undefined : (!isLoggedIn ? this.props.t('sign-up') : (!accepted ? this.props.t('accept') : this.props.t('open')))}
+                submitTitle={(expired || isForOtherAccount) ? undefined : (!isLoggedIn ? this.props.t('sign-up') : (!accepted ? this.props.t('accept') : this.props.t('open')))}
                 submitDisabled={!this.props.invitation}
                 isSubmitting={this.state.isSubmitting}
                 onSubmit={async () => {
@@ -607,6 +630,9 @@ class AccountEnterPage extends Component<Props & WithTranslation<'site'> & Route
                         try {
                             const dispatcher = await ServerAdmin.get().dispatchAdmin();
                             const current = await dispatcher.accountBindAdmin({ accountBindAdmin: {} });
+                            // May have been loaded before signing in
+                            const invitation = await dispatcher.accountViewInvitationAdmin({ invitationId: this.props.invitationId });
+                            if (invitation.isForOtherAccount) return;
                             if (!current.account?.emailVerified) {
                                 try { await dispatcher.accountResendVerificationAdmin(); } catch (_) { /* The verification page offers delivery retry. */ }
                                 this.props.history.push(`/verify-email?invitation=${encodeURIComponent(this.props.invitationId!)}`);
@@ -637,6 +663,20 @@ class AccountEnterPage extends Component<Props & WithTranslation<'site'> & Route
                 layout={this.props.type}
             />
         );
+    }
+
+    async onUseAnotherAccount() {
+        this.setState({isSubmitting: true});
+        try {
+            await (await ServerAdmin.get().dispatchAdmin()).accountLogoutAdmin();
+            this.props.history.push('/login', {
+                [ADMIN_ENTER_INVITATION_ID]: this.props.invitationId,
+                [ADMIN_LOGIN_REDIRECT_TO]: `/invitation/${this.props.invitationId}`,
+            });
+            ServerAdmin.get().reloadForAccountChange();
+        } finally {
+            this.setState({isSubmitting: false});
+        }
     }
 
     renderCoupon(isLoggedIn: boolean) {
@@ -757,6 +797,7 @@ class AccountEnterPage extends Component<Props & WithTranslation<'site'> & Route
             invitationId: this.props.location.state?.[ADMIN_ENTER_INVITATION_ID],
             couponId: this.props.location.state?.[ADMIN_ENTER_COUPON_ID],
             redirectTo: this.props.location.state?.[ADMIN_LOGIN_REDIRECT_TO],
+            cfReturnUrl: this.cfReturnUrl,
         };
         this.oauthFlow.openForAccount(type, 'self', JSON.stringify(extraData));
     }

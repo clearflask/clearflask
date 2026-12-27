@@ -27,9 +27,11 @@ export async function renderChangelog(this: Dashboard, context: DashboardPageCon
   }
   const activeProject = context.activeProject;
 
-  const changelogPostSearch = this.state.changelogPostSearch || {
+  // Also used by a debounced handler that outlives this render, so it must only depend on current state
+  const getChangelogPostSearch = (): Admin.IdeaSearchAdmin => this.state.changelogPostSearch || {
     sortBy: Admin.IdeaSearchAdminSortByEnum.New,
   };
+  const changelogPostSearch = getChangelogPostSearch();
   if (this.state.changelog) changelogPostSearch.filterCategoryIds = [this.state.changelog.categoryAndIndex.category.categoryId];
 
   const changelogFilters = (layoutState: LayoutState) => (
@@ -66,7 +68,7 @@ export async function renderChangelog(this: Dashboard, context: DashboardPageCon
           searchText={changelogPostSearch.searchText || ''}
           onSearchChanged={searchText => this.setState({
             changelogPostSearch: {
-              ...this.state.changelogPostSearch,
+              ...getChangelogPostSearch(),
               searchText,
             }
           })}

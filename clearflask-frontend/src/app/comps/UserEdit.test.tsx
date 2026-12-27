@@ -33,7 +33,7 @@ let container: HTMLDivElement, isAdmin: boolean, userUpdate: jest.Mock, userUpda
 const userDelete = jest.fn(async () => { }), userDeleteAdmin = jest.fn(async () => { }), userGetAdmin = jest.fn();
 let credits: any, categories: any[], notificationMethods: any;
 const flush = async () => { await act(async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); }); };
-const render = async (userId: string) => {
+const render = async (userId?: string) => {
   const state = { conf: { conf: { users: { onboarding: { notificationMethods }, credits }, content: { categories } } }, users: { loggedIn: { user: me }, byId: {} }, credits: { myBalance: {} } };
   const server = {
     getProjectId: () => 'project',
@@ -191,4 +191,10 @@ test.each<[string, number, number]>([['me', 1, 0], ['other', 0, 1]])('deleting %
   await act(async () => { Simulate.click(findButton('delete')); });
   await flush();
   expect([userDelete.mock.calls.length, userDeleteAdmin.mock.calls.length]).toEqual([own, admin]);
+});
+test('only admins are offered to create a user', async () => {
+  await render(); expect(container.textContent).not.toContain('create-user');
+  isAdmin = true;
+  ReactDOM.unmountComponentAtNode(container);
+  await render(); expect(container.textContent).toContain('create-user');
 });

@@ -27,6 +27,7 @@ import { safeLinkUrl } from '../../common/util/safeUrl';
 import { truncateWithElipsis } from '../../common/util/stringUtil';
 import { translateName } from '../../common/util/translateName';
 import ErrorPage from '../ErrorPage';
+import { isUserCreateAllowed } from '../../common/util/userCreateUtil';
 import LoadingPage from '../LoadingPage';
 import TimeAgoI18n from '../utils/TimeAgoI18n';
 import { PanelTitle } from './Panel';
@@ -180,8 +181,8 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
 
     var content;
     if (!userId) {
-      // Create form
-      if (!isModOrAdminLoggedIn) return null;
+      const canCreateUsers = isUserCreateAllowed(this.props.server);
+      if (!canCreateUsers) return null;
       content = (
         <div key='create-form' className={this.props.classes.section}>
           <PanelTitle text={this.props.t('create-user')} />
@@ -204,7 +205,7 @@ class UserEdit extends Component<Props & ConnectProps & WithTranslation<'app'> &
                 visibility:
                   !this.state.displayName ? 'hidden' : undefined
               }} onClick={async () => {
-                if (!this.state.displayName || !isModOrAdminLoggedIn || this.isSubmitting) {
+                if (!this.state.displayName || !canCreateUsers || this.isSubmitting) {
                   return;
                 }
                 this.isSubmitting = true;

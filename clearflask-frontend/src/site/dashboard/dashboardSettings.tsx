@@ -365,6 +365,12 @@ export async function renderSettings(this: Dashboard, context: DashboardPageCont
                   await this.publishChanges(activeProject);
                   this.setState({ settingsPreviewChanges: undefined });
                   next();
+                } catch (err) {
+                  if (err?.['status'] !== 412 && err?.['status'] !== 409) throw err;
+                  // Other conflicts are possible, such as a domain that is taken
+                  const latest = await (await ServerAdmin.get().dispatchAdmin()).configGetAdmin({ projectId: activeProject.projectId });
+                  if (latest.version === activeProject.configVersion) throw err;
+                  this.setState({ saveConflictConfig: latest });
                 } finally {
                   this.setState({ saveIsSubmitting: false });
                 }
@@ -391,13 +397,14 @@ export async function renderSettings(this: Dashboard, context: DashboardPageCont
               onClick={async () => {
                 this.setState({ saveIsSubmitting: true });
                 try {
-                  const oldVersionedConfigAdmin = ServerAdmin.get().getStore().getState().configs.configs.byProjectId?.[activeProject.projectId]?.config;
+                  // Someone else may have published since, continuing from an old version could never be published
+                  const oldVersionedConfigAdmin = await ServerAdmin.get().dispatchAdmin()
+                    .then(d => d.configGetAdmin({ projectId: activeProject.projectId }))
+                    .catch(() => undefined)
+                    || ServerAdmin.get().getStore().getState().configs.configs.byProjectId?.[activeProject.projectId]?.config;
                   if (oldVersionedConfigAdmin) {
-                    activeProject.resetUnsavedChanges(oldVersionedConfigAdmin);
-                    this.setState(prevState => ({
-                      saveDiscardDialogOpen: false,
-                      settingsDiscardCount: (prevState.settingsDiscardCount || 0) + 1,
-                    }));
+                    this.resetChanges(activeProject, oldVersionedConfigAdmin);
+                    this.setState({ saveDiscardDialogOpen: false, saveConflictConfig: undefined });
                   }
                 } finally {
                   this.setState({ saveIsSubmitting: false });
@@ -405,6 +412,26 @@ export async function renderSettings(this: Dashboard, context: DashboardPageCont
               }}>
               {this.props.t('discard')}
             </SubmitButton>
+          </DialogActions>
+        </Dialog>
+        <Dialog
+          open={this.state.saveConflictConfig?.config.projectId === activeProject.projectId}
+          onClose={() => this.setState({ saveConflictConfig: undefined })}
+        >
+          <DialogTitle>Someone else changed these settings</DialogTitle>
+          <DialogContent>
+            <DialogContentText>Your changes cannot be published on top of theirs. Load the latest version and make your changes again. Your unpublished changes will be discarded.</DialogContentText>
+          </DialogContent>
+          <DialogActions>
+            <Button onClick={() => this.setState({ saveConflictConfig: undefined })}
+            >{this.props.t('cancel')}</Button>
+            <Button
+              style={{ color: this.props.theme.palette.error.main }}
+              onClick={() => {
+                this.state.saveConflictConfig && this.resetChanges(activeProject, this.state.saveConflictConfig);
+                this.setState({ saveConflictConfig: undefined });
+              }}
+            >Load the latest version</Button>
           </DialogActions>
         </Dialog>
       </div>

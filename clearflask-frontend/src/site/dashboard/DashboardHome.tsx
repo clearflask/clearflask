@@ -164,14 +164,15 @@ class DashboardHome extends Component<Props & ConnectProps & WithTranslation<'si
     const chartWidth = 100;
     const chartHeight = 50;
     const chartXAxis = {
-      min: moment().subtract(7, 'd').toDate(),
+      min: moment.utc().subtract(7, 'd').toDate(),
       max: new Date(),
     };
 
     // Workflow previews
     const workflows = this.props.config?.content.categories
-      .filter(category => !!category.workflow.statuses.length)
-      .map((category, index) => ({
+      .map((category, index) => ({ category, index }))
+      .filter(({ category }) => !!category.workflow.statuses.length)
+      .map(({ category, index }) => ({
         categoryId: category.categoryId,
         categoryIndex: index,
         name: category.name,
@@ -199,7 +200,7 @@ class DashboardHome extends Component<Props & ConnectProps & WithTranslation<'si
                   projectId: this.props.server.getProjectId(),
                   ideaHistogramSearchAdmin: {
                     interval: Admin.HistogramInterval.DAY,
-                    filterCreatedStart: moment().subtract(7, 'd').toDate(),
+                    filterCreatedStart: moment.utc().subtract(7, 'd').toDate(),
                     filterCategoryIds: [this.props.feedback!.categoryAndIndex.category.categoryId],
                   },
                 })}
@@ -226,7 +227,7 @@ class DashboardHome extends Component<Props & ConnectProps & WithTranslation<'si
                     filterCategoryIds: [this.props.roadmap!.categoryAndIndex.category.categoryId],
                     filterStatusIds: [this.props.roadmap!.statusIdCompleted!],
                     interval: Admin.HistogramInterval.DAY,
-                    filterCreatedStart: moment().subtract(7, 'd').toDate(),
+                    filterCreatedStart: moment.utc().subtract(7, 'd').toDate(),
                   },
                 })}
               />
@@ -246,7 +247,7 @@ class DashboardHome extends Component<Props & ConnectProps & WithTranslation<'si
                 projectId: this.props.server.getProjectId(),
                 histogramSearchAdmin: {
                   interval: Admin.HistogramInterval.DAY,
-                  filterCreatedStart: moment().subtract(7, 'd').toDate(),
+                  filterCreatedStart: moment.utc().subtract(7, 'd').toDate(),
                 },
               })}
             />
@@ -263,7 +264,7 @@ class DashboardHome extends Component<Props & ConnectProps & WithTranslation<'si
                 projectId: this.props.server.getProjectId(),
                 histogramSearchAdmin: {
                   interval: Admin.HistogramInterval.DAY,
-                  filterCreatedStart: moment().subtract(7, 'd').toDate(),
+                  filterCreatedStart: moment.utc().subtract(7, 'd').toDate(),
                 },
               })}
             />

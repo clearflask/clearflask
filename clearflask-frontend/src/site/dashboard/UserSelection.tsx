@@ -9,6 +9,7 @@ import { ReduxState, Server, Status } from '../../api/server';
 import SelectionPicker, { Label } from '../../app/comps/SelectionPicker';
 import UserWithAvatarDisplay from '../../common/UserWithAvatarDisplay';
 import debounce, { SearchTypeDebounceTime } from '../../common/util/debounce';
+import { isUserCreateAllowed } from '../../common/util/userCreateUtil';
 
 const styles = (theme: Theme) => createStyles({
   createFormField: {
@@ -27,6 +28,7 @@ interface Props {
   initialUserId?: string;
   onChange?: (userLabel?: Label) => void;
   suppressInitialOnChange?: boolean;
+  /** Only offered to project admins, moderators are not allowed to create users */
   allowCreate?: boolean;
   allowClear?: boolean;
   label?: string;
@@ -106,6 +108,7 @@ class UserSelection extends Component<Props & ConnectProps & WithStyles<typeof s
       options.push(this.props.loggedInUserLabel);
     }
 
+    const allowCreate = this.props.allowCreate && isUserCreateAllowed(this.props.server);
     const isSearching = this.state.searching !== undefined;
     !isSearching && this.state.options?.forEach(option => {
       if (!seenUserIds.has(option.value)) {
@@ -122,7 +125,7 @@ class UserSelection extends Component<Props & ConnectProps & WithStyles<typeof s
         helperText={this.props.helperText}
         errorMsg={!selectedUserLabel && this.props.errorMsg || undefined}
         value={selectedUserLabel ? [selectedUserLabel] : []}
-        formatHeader={inputValue => !inputValue && `Type to search${this.props.allowCreate ? '/create' : ''}`}
+        formatHeader={inputValue => !inputValue && `Type to search${allowCreate ? '/create' : ''}`}
         options={options}
         loading={isSearching}
         disableClearable={!this.props.allowClear}
@@ -157,8 +160,8 @@ class UserSelection extends Component<Props & ConnectProps & WithStyles<typeof s
           })
           this.props.onChange && this.props.onChange(selectedLabel);
         }}
-        formatCreateLabel={(this.props.allowCreate && !isSearching) ? inputValue => `Add user '${inputValue}'` : undefined}
-        onValueCreate={(this.props.allowCreate && !isSearching) ? name => {
+        formatCreateLabel={(allowCreate && !isSearching) ? inputValue => `Add user '${inputValue}'` : undefined}
+        onValueCreate={(allowCreate && !isSearching) ? name => {
           this.props.server.dispatchAdmin()
             .then(d => d.userCreateAdmin({
               projectId: this.props.server.getProjectId(),

@@ -99,6 +99,7 @@ export async function renderRoadmap(this: Dashboard, context: DashboardPageConte
       search: {
         filterCategoryIds: [this.state.roadmap.categoryAndIndex.category.categoryId],
         filterStatusIds: [status.statusId],
+        sortBy: Admin.IdeaSearchSortByEnum.DragAndDrop,
       },
     }, breakStackWithName, tourAnchor);
   }
@@ -316,9 +317,12 @@ export async function renderRoadmap(this: Dashboard, context: DashboardPageConte
   });
 
   const roadmapSection = renderRoadmapSection();
-  const backlogSection = renderStatusSection(this.state.roadmap.statusIdBacklog);
-  const closedSection = renderStatusSection(this.state.roadmap.statusIdClosed);
-  const completedSection = renderStatusSection(this.state.roadmap.statusIdCompleted, closedSection?.name);
+  // A status may already be a column of the roadmap, droppable and draggable ids must be unique
+  const renderUnseenStatusSection = (statusId?: string, breakStackWithName?: string) => !!statusId && seenStatusIds.has(statusId)
+    ? undefined : renderStatusSection(statusId, breakStackWithName);
+  const backlogSection = renderUnseenStatusSection(this.state.roadmap.statusIdBacklog);
+  const closedSection = renderUnseenStatusSection(this.state.roadmap.statusIdClosed);
+  const completedSection = renderUnseenStatusSection(this.state.roadmap.statusIdCompleted, closedSection?.name);
   const missingStatusSections = this.state.roadmap.categoryAndIndex.category.workflow.statuses
     .filter(status => !seenStatusIds.has(status.statusId))
     .map(status => renderStatusSection(status))

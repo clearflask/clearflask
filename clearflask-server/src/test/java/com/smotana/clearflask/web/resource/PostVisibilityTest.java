@@ -49,6 +49,7 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -58,6 +59,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.atMost;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.never;
@@ -201,9 +203,12 @@ public class PostVisibilityTest {
         IdeaResource resource = init(new IdeaResource());
         NotificationService notificationService = mock(NotificationService.class);
         inject(resource, "notificationService", notificationService);
+        List<Object> integrations = new ArrayList<>();
         for (Class<?> service : ImmutableList.of(GitHubStore.class, GitLabStore.class, JiraStore.class, WebhookService.class)) {
             String name = service.getSimpleName();
-            inject(resource, Character.toLowerCase(name.charAt(0)) + name.substring(1), mock(service));
+            Object integration = mock(service);
+            integrations.add(integration);
+            inject(resource, Character.toLowerCase(name.charAt(0)) + name.substring(1), integration);
         }
         SlackStore slackStore = mock(SlackStore.class);
         inject(resource, "slackStore", slackStore);
@@ -214,12 +219,14 @@ public class PostVisibilityTest {
 
         resource.ideaUpdateAdmin(PROJECT_ID, "hidden", IdeaUpdateAdmin.builder().statusId(HIDDEN_STATUS_ID).build());
         verifyNoInteractions(notificationService);
+        verifyNoInteractions(integrations.toArray());
         resource.ideaUpdateAdmin(PROJECT_ID, "hidden", IdeaUpdateAdmin.builder().statusId(HIDDEN_STATUS_ID).response("response").build());
         verify(notificationService).onStatusOrResponseChanged(any(), any(), eq(false), eq(true), any());
         verify(slackStore, never()).cfPostStatusChangedAsync(any(), any(), anyBoolean());
         resource.ideaUpdateAdmin(PROJECT_ID, "hidden", IdeaUpdateAdmin.builder().statusId(VISIBLE_STATUS_ID).build());
         verify(notificationService).onStatusOrResponseChanged(any(), any(), eq(true), eq(false), any());
         verify(slackStore).cfPostStatusChangedAsync(any(), any(), eq(false));
+        integrations.forEach(integration -> assertFalse(mockingDetails(integration).getInvocations().isEmpty()));
         resource.ideaUpdateAdmin(PROJECT_ID, "hidden", IdeaUpdateAdmin.builder().statusId(VISIBLE_STATUS_ID).suppressNotifications(true).build());
         verify(slackStore).cfPostStatusChangedAsync(any(), any(), eq(true));
     }

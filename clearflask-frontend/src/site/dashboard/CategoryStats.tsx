@@ -44,7 +44,7 @@ class CategoryStats extends Component<Props & ConnectProps & WithStyles<typeof s
     const chartWidth = 100;
     const chartHeight = 70;
     const chartXAxis = {
-      min: moment().subtract(7, 'd').toDate(),
+      min: moment.utc().subtract(7, 'd').toDate(),
       max: new Date(),
     };
 

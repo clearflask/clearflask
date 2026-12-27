@@ -24,6 +24,14 @@ export const setConsentToCookie = function (value: boolean) {
 
 var isConsented: boolean | undefined = getConsentFromCookie();
 const doTrackingBacklog: Array<() => void> = [];
+const consentSubscribers: Set<() => void> = new Set();
+
+const setIsConsented = (value: boolean) => {
+  if (isConsented === value) return;
+  isConsented = value;
+  // Implicit consent is given while rendering, when no other component may be updated
+  Promise.resolve().then(() => consentSubscribers.forEach(subscriber => subscriber()));
+}
 
 const isTracking = (): boolean => {
   return isProd() && !windowIso.isSsr;
@@ -52,7 +60,7 @@ export function trackingImplicitConsent() {
 
 // Call when user accepted through a third-party banner, which remembers the choice itself
 export function trackingExternalConsent() {
-  isConsented = true;
+  setIsConsented(true);
 
   if (!isTracking()) return;
 
@@ -65,7 +73,12 @@ export function trackingExternalConsent() {
 // Call when user explicitly rejected cookie consent
 export function trackingReject() {
   setConsentToCookie(false);
-  isConsented = false;
+  setIsConsented(false);
+}
+
+export function trackingSubscribeConsent(subscriber: () => void): () => void {
+  consentSubscribers.add(subscriber);
+  return () => { consentSubscribers.delete(subscriber); };
 }
 
 export function trackingIsConsented(): boolean | undefined {

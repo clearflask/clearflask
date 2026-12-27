@@ -273,13 +273,14 @@ export const dashboardOnDragEnd = async (
                         projectId: activeProject.projectId,
                         ideaId: srcPost.ideaId,
                         ideaUpdateAdmin: {
-                            statusId: dstDroppable.statusId,
+                            statusId: srcPost.statusId === dstDroppable.statusId ? undefined : dstDroppable.statusId,
                             order: dstSearchKey ? indexToOrder(activeProject, dstSearchKey, dstIndex) : undefined,
                         },
                     }, {[ignoreSearchKeys]: new Set([srcSearchKey, dstSearchKey])});
                 } catch (e) {
-                    !!srcSearchKey && addToSearch(activeProject, srcSearchKey, srcIndex, srcPost.ideaId);
+                    // Remove first, the source and destination may be the same list
                     !!dstSearchKey && removeFromSearch(activeProject, dstSearchKey, srcPost.ideaId);
+                    !!srcSearchKey && addToSearch(activeProject, srcSearchKey, srcIndex, srcPost.ideaId);
                     throw e;
                 }
                 await onHandled?.(dstDroppable, srcPost);
@@ -301,7 +302,7 @@ export const dashboardOnDragEnd = async (
                         dstIndex);
                 } catch (e) {
                     !!dstSearchKey && removeFromSearch(activeProject, dstSearchKey, taskId);
-                    !!srcSearchKey && !!srcIndex && addToSearch(activeProject, srcSearchKey, srcIndex, srcPost.ideaId);
+                    !!srcSearchKey && addToSearch(activeProject, srcSearchKey, srcIndex, srcPost.ideaId);
                     throw e;
                 }
                 await onHandled?.(dstDroppable, srcPost);
