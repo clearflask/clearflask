@@ -1094,7 +1094,7 @@ class Post extends Component<Props & ConnectProps & WithTranslation<'app'> & Wit
                     buttonVariant='post'
                     Icon={VisitIcon}
                     to={postLink}
-                    onClick={e => !windowIso.isSsr && windowIso.open(postLink, '_blank')}
+                    onClick={e => !windowIso.isSsr && windowIso.open(postLink, '_blank', 'noopener')}
                 />
             </>
         );

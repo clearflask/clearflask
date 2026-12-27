@@ -1,11 +1,13 @@
 // SPDX-FileCopyrightText: 2019-2022 Matus Faro <matus@smotana.com>
 // SPDX-License-Identifier: Apache-2.0
+import { isEqual } from 'lodash';
 import { loadingBarMiddleware } from 'react-redux-loading-bar';
 import { applyMiddleware, combineReducers, compose, createStore, Store, StoreEnhancer } from 'redux';
 import reduxPromiseMiddleware from 'redux-promise-middleware';
 import thunk from 'redux-thunk';
 import * as ConfigEditor from '../common/config/configEditor';
 import { AllTourActions, reducerTour, ReduxStateTour, stateTourDefault } from '../common/tour';
+import { applyChanges } from '../common/util/applyChanges';
 import Cache from '../common/util/cache';
 import debounce from '../common/util/debounce';
 import { detectEnv, Environment } from '../common/util/detectEnv';
@@ -30,7 +32,10 @@ export interface Project {
 
   subscribeToUnsavedChanges: (subscriber: () => void) => () => void;
 
-  resetUnsavedChanges(newConfig: Admin.VersionedConfigAdmin);
+  /**
+   * @param publishedConfig If newConfig is the result of publishing, the config that was sent. Changes made since are kept.
+   */
+  resetUnsavedChanges(newConfig: Admin.VersionedConfigAdmin, publishedConfig?: Admin.ConfigAdmin);
 }
 
 export type AllActionsAdmin = Admin.Actions | AllTourActions | billingClearAction | accountChangedAction | llmSetMessageAction;
@@ -166,10 +171,14 @@ export default class ServerAdmin {
             if (subscriberIndex !== -1) subscribers.splice(subscriberIndex, 1);
           };
         },
-        resetUnsavedChanges: (newConfig) => {
+        resetUnsavedChanges: (newConfig, publishedConfig) => {
+          const currentConfig = project.editor.getConfig();
+          const changedSincePublish = !!publishedConfig && !isEqual(currentConfig, publishedConfig);
           project.configVersion = newConfig.version;
-          project.editor.setConfig(newConfig.config);
-          hasUnsavedChanges = false;
+          project.editor.setConfig(changedSincePublish
+            ? applyChanges(publishedConfig, currentConfig, newConfig.config)
+            : newConfig.config);
+          hasUnsavedChanges = changedSincePublish;
           subscribers.forEach(subscriber => subscriber());
         },
       };
@@ -494,6 +503,7 @@ function reducerConfigs(state: StateConfigs = stateConfigsDefault, action: AllAc
           byProjectId: action.payload.byProjectId,
         },
       };
+    case Admin.configGetAdminActionStatus.Fulfilled:
     case Admin.configSetAdminActionStatus.Fulfilled:
       if (!state.configs.byProjectId?.[action.payload.config.projectId]) return state;
       return {

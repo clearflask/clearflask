@@ -24,6 +24,7 @@ import { Elements } from '@stripe/react-stripe-js';
 import { Stripe } from '@stripe/stripe-js';
 import { loadStripe } from '@stripe/stripe-js/pure';
 import { Alert } from '@material-ui/lab';
+import { cloneDeep } from 'lodash';
 import { VariantType, withSnackbar, WithSnackbarProps } from 'notistack';
 import { Component } from 'react';
 import { DragDropContext, SensorAPI } from 'react-beautiful-dnd';
@@ -325,6 +326,8 @@ interface State {
   previewShowOnPage?: string;
   saveIsSubmitting?: boolean;
   saveDiscardDialogOpen?: boolean;
+  /** Latest version, if publishing failed because someone else published in the meantime */
+  saveConflictConfig?: AdminClient.VersionedConfigAdmin;
   dragDropSensorApi?: SensorAPI;
   // Below is state for individual pages
   // It's not very nice to be here in one place, but it does allow for state
@@ -433,7 +436,18 @@ export class Dashboard extends Component<Props & ConnectProps & WithTranslation<
         pathname: '/login',
         state: { [ADMIN_LOGIN_REDIRECT_TO]: this.props.location.pathname },
       }} />);
-    } else if (this.props.configsStatus !== Status.FULFILLED || !this.props.bindByProjectId || !this.props.account) {
+    } else if (!this.props.configsStatus || !this.props.bindByProjectId || !this.props.account) {
+      // Once loaded, a refresh keeps the page mounted to not lose what is being typed
+      if (this.props.accountStatus === Status.REJECTED || this.props.configsStatus === Status.REJECTED) {
+        return (
+          <ErrorPage msg={(
+            <>
+              Failed to load.
+              <Button color='inherit' onClick={() => this.bind()}>Try again</Button>
+            </>
+          )} />
+        );
+      }
       return (<LoadingPage />);
     }
     const activePath = this.props.match.params['path'] || '';
@@ -847,6 +861,8 @@ export class Dashboard extends Component<Props & ConnectProps & WithTranslation<
                         // link that lands the account holder on the portal as their moderator user. The tab is
                         // opened synchronously so popup blockers do not eat it while the link is fetched.
                         const portalWindow = windowIso.open('', '_blank');
+                        // The portal runs scripts of its project, do not let them reach back to this tab
+                        if (portalWindow) portalWindow.opener = null;
                         ServerAdmin.get().dispatchAdmin()
                           .then(d => d.projectPortalLoginLinkAdmin({ projectId: activeProject!.projectId }))
                           .then(result => result.url, () => projectLink)
@@ -854,7 +870,7 @@ export class Dashboard extends Component<Props & ConnectProps & WithTranslation<
                             if (portalWindow) {
                               portalWindow.location.href = url;
                             } else {
-                              windowIso.open(url, '_blank');
+                              windowIso.open(url, '_blank', 'noopener');
                             }
                           });
                       }
@@ -994,12 +1010,13 @@ export class Dashboard extends Component<Props & ConnectProps & WithTranslation<
 
   async publishChanges(currentProject: AdminProject): Promise<AdminClient.VersionedConfigAdmin> {
     const d = await ServerAdmin.get().dispatchAdmin();
+    const configAdmin = cloneDeep(currentProject.editor.getConfig());
     const versionedConfigAdmin = await d.configSetAdmin({
       projectId: currentProject.projectId,
       versionLast: currentProject.configVersion,
-      configAdmin: currentProject.editor.getConfig(),
+      configAdmin,
     });
-    currentProject.resetUnsavedChanges(versionedConfigAdmin);
+    currentProject.resetUnsavedChanges(versionedConfigAdmin, configAdmin);
     return versionedConfigAdmin;
   }
 

@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Matus Faro <matus@matus.io>
 // SPDX-License-Identifier: Apache-2.0
 import * as Admin from './admin';
+import * as Client from './client';
+import { Server, Status } from './server';
 import ServerAdmin from './serverAdmin';
 
 const convos = () => ServerAdmin.get().getStore().getState().llm.byProjectId;
@@ -69,4 +71,52 @@ describe('account changes without an explicit sign out', () => {
     expect(isEmpty()).toBe(false);
     expect(reload).not.toHaveBeenCalled();
   });
+});
+
+describe('unsaved changes', () => {
+  const config = (name: string, slug: string) => ({ projectId: 'project', name, slug } as any);
+  const createProject = () => {
+    ServerAdmin.instance = undefined;
+    ServerAdmin.get().getStore().dispatch({
+      type: Admin.configGetAllAndUserBindAllAdminActionStatus.Fulfilled,
+      payload: { byProjectId: { project: { config: { version: 'v1', config: config('name', 'slug') }, user: { userId: 'me' } } } },
+    } as any);
+    return ServerAdmin.get().getOrCreateProject('project');
+  };
+
+  test('changes made while publishing are kept', () => {
+    const project = createProject();
+    project.editor.setConfig(config('published', 'slug'));
+    const published = config('published', 'slug');
+    project.editor.setConfig(config('edited', 'slug'));
+    project.resetUnsavedChanges({ version: 'v2', config: config('published', 'normalized') }, published);
+    expect(project.configVersion).toBe('v2');
+    expect(project.editor.getConfig()).toEqual(config('edited', 'normalized'));
+    expect(project.hasUnsavedChanges()).toBe(true);
+  });
+  test('publishing without further changes leaves nothing unsaved', () => {
+    const project = createProject();
+    project.editor.setConfig(config('published', 'slug'));
+    project.resetUnsavedChanges({ version: 'v2', config: config('published', 'normalized') }, config('published', 'slug'));
+    expect(project.editor.getConfig()).toEqual(config('published', 'normalized'));
+    expect(project.hasUnsavedChanges()).toBe(false);
+  });
+  test('fetching a config updates the stored version', () => {
+    createProject();
+    ServerAdmin.get().getStore().dispatch({ type: Admin.configGetAdminActionStatus.Fulfilled, payload: { version: 'v3', config: config('other', 'slug') } } as any);
+    expect(ServerAdmin.get().getStore().getState().configs.configs.byProjectId?.project.config.version).toBe('v3');
+  });
+});
+
+test.each([
+  Client.configAndUserBindSlugActionStatus.Pending,
+  Client.configAndUserBindSlugActionStatus.Rejected,
+])('%s of a refresh keeps the loaded portal config', type => {
+  const store = new Server('project', undefined, {} as any).getStore();
+  const dispatch = (type: string, payload?: any) => store.dispatch({ type, payload, meta: { request: {} } } as any);
+  dispatch(Client.configAndUserBindSlugActionStatus.Pending);
+  expect(store.getState().conf.status).toBe(Status.PENDING);
+  dispatch(Client.configAndUserBindSlugActionStatus.Fulfilled, { projectId: 'project', config: { version: 'v1', config: { name: 'name' } } });
+  dispatch(type, {});
+  expect(store.getState().conf).toMatchObject({ status: Status.FULFILLED, conf: { name: 'name' } });
 });

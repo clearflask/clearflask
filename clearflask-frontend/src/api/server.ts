@@ -427,6 +427,8 @@ function reducerConf(state: StateConf = stateConfDefault, action: AllActions): S
   switch (action.type) {
     case Client.configBindSlugActionStatus.Pending:
     case Client.configAndUserBindSlugActionStatus.Pending:
+      // A refresh keeps the page mounted to not lose what is being typed
+      if (state.conf) return state;
       return {
         status: Status.PENDING,
         rejectionMessage: undefined,
@@ -453,6 +455,7 @@ function reducerConf(state: StateConf = stateConfDefault, action: AllActions): S
       };
     case Client.configBindSlugActionStatus.Rejected:
     case Client.configAndUserBindSlugActionStatus.Rejected:
+      if (state.conf) return state;
       return {
         status: Status.REJECTED,
         rejectionMessage: action.payload.userFacingMessage,

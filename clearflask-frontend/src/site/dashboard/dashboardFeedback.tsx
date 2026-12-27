@@ -84,12 +84,14 @@ export async function renderFeedback(this: Dashboard, context: DashboardPageCont
     }
   };
 
-  const feedbackPostSearch = this.state.feedbackPostSearch || {
+  // Also used by a debounced handler that outlives this render, so it must only depend on current state
+  const getFeedbackPostSearch = (): Admin.IdeaSearchAdmin => this.state.feedbackPostSearch || {
     sortBy: Admin.IdeaSearchAdminSortByEnum.New,
     ...(this.state.feedback?.categoryAndIndex.category.workflow.entryStatus ? {
       filterStatusIds: [this.state.feedback.categoryAndIndex.category.workflow.entryStatus],
     } : {}),
   };
+  const feedbackPostSearch = getFeedbackPostSearch();
   if (this.state.feedback) feedbackPostSearch.filterCategoryIds = [this.state.feedback.categoryAndIndex.category.categoryId];
   if (this.similarPostWasClicked && this.similarPostWasClicked.similarPostId !== this.state.feedbackPreview?.['id']) {
     this.similarPostWasClicked = undefined;
@@ -293,7 +295,7 @@ export async function renderFeedback(this: Dashboard, context: DashboardPageCont
         searchText={feedbackPostSearch.searchText || ''}
         onSearchChanged={searchText => this.setState({
           feedbackPostSearch: {
-            ...this.state.feedbackPostSearch,
+            ...getFeedbackPostSearch(),
             searchText,
           }
         })}
