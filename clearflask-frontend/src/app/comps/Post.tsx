@@ -2004,6 +2004,7 @@ class Post extends Component<Props & ConnectProps & WithTranslation<'app'> & Wit
         if (this.props.server.isModOrAdminLoggedIn()) return 'mod';
         if (this.props.loggedInUser
             && this.props.idea?.authorUserId === this.props.loggedInUser.userId
+            && this.props.category?.workflow.statuses.find(s => s.statusId === this.props.idea?.statusId)?.disableIdeaEdits !== true
         ) return 'author';
         return false;
     }

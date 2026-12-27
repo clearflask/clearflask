@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.smotana.clearflask.web.resource;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Charsets;
 import com.google.common.base.Strings;
 import com.google.common.collect.*;
@@ -52,6 +53,9 @@ import java.util.stream.Stream;
 @Path(Application.RESOURCE_VERSION)
 public class CommentResource extends AbstractResource implements CommentAdminApi, CommentApi {
 
+    @VisibleForTesting
+    static final int COMMENT_DEPTH_MAX = 50;
+
     @Inject
     private OutboundUrlGuard outboundUrlGuard;
     @Inject
@@ -94,8 +98,12 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
         ConfigAdmin configAdmin = project.getVersionedConfigAdmin().getConfig();
         IdeaStore.IdeaModel idea = assertIdeaVisible(ideaStore.getIdea(projectId, ideaIdOrMergedIdeaId)
                 .orElseThrow(() -> new BadRequestException("Cannot create comment, containing idea doesn't exist")));
+        assertCommentingAllowed(project, idea);
         if (!ideaIdOrMergedIdeaId.equals(ideaId)) {
-            ideaStore.getIdea(projectId, ideaId).ifPresent(this::assertIdeaVisible);
+            ideaStore.getIdea(projectId, ideaId).ifPresent(parentIdea -> {
+                assertIdeaVisible(parentIdea);
+                assertCommentingAllowed(project, parentIdea);
+            });
         }
         Optional<CommentModel> parentCommentOpt = Optional.ofNullable(Strings.emptyToNull(create.getParentCommentId()))
                 .map(parentCommentId -> commentStore.getComment(projectId, ideaIdOrMergedIdeaId, parentCommentId)
@@ -105,6 +113,7 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
                         .add(parentComment.getCommentId())
                         .build())
                 .orElse(ImmutableList.of());
+        assertCommentDepthAllowed(parentCommentIds);
         CommentModel commentModel = commentStore.createCommentAndUpvote(new CommentModel(
                         projectId,
                         ideaIdOrMergedIdeaId,
@@ -137,6 +146,28 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
         return commentModel.toCommentWithVote(VoteOption.UPVOTE, sanitizer);
     }
 
+    private void assertCommentingAllowed(Project project, IdeaStore.IdeaModel idea) {
+        if (isProjectModOrAdmin()) {
+            return;
+        }
+        boolean isDisabledByCategory = project.getCategory(idea.getCategoryId())
+                .map(category -> category.getSupport().getComment() == Boolean.FALSE)
+                .orElse(false);
+        boolean isDisabledByStatus = Optional.ofNullable(idea.getStatusId())
+                .flatMap(statusId -> project.getStatus(idea.getCategoryId(), statusId))
+                .map(IdeaStatus::getDisableComments)
+                .orElse(false);
+        if (isDisabledByCategory || isDisabledByStatus) {
+            throw new ApiException(Response.Status.FORBIDDEN, "Comments are not allowed");
+        }
+    }
+
+    private void assertCommentDepthAllowed(ImmutableList<String> parentCommentIds) {
+        if (parentCommentIds.size() > COMMENT_DEPTH_MAX) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Too many nested replies");
+        }
+    }
+
     @RolesAllowed({Role.PROJECT_ADMIN_ACTIVE, Role.PROJECT_MODERATOR_ACTIVE})
     @Limit(requiredPermits = 10, challengeAfter = 50)
     @Override
@@ -165,6 +196,7 @@ public class CommentResource extends AbstractResource implements CommentAdminApi
                         .add(parentComment.getCommentId())
                         .build())
                 .orElse(ImmutableList.of());
+        assertCommentDepthAllowed(parentCommentIds);
         CommentModel commentModel = commentStore.createCommentAndUpvote(new CommentModel(
                         projectId,
                         ideaIdOrMergedIdeaId,

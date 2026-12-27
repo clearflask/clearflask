@@ -8,7 +8,10 @@ import com.google.common.collect.ImmutableCollection;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Sets;
 import com.google.common.hash.Funnels;
+import com.google.common.primitives.Ints;
 import com.google.inject.AbstractModule;
 import com.google.inject.Module;
 import com.google.inject.multibindings.Multibinder;
@@ -49,6 +52,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -93,6 +97,12 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         sanitizer.content(ideaCreate.getDescription());
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
+        Category category = project.getCategory(ideaCreate.getCategoryId())
+                .orElseThrow(() -> new ApiException(Response.Status.BAD_REQUEST, "Cannot find this category"));
+        if (category.getUserCreatable() != Boolean.TRUE && !isProjectModOrAdmin()) {
+            throw new ApiException(Response.Status.FORBIDDEN, "Cannot create posts in this category");
+        }
+        assertTagsExist(category, ideaCreate.getTagIds());
         project.areTagsAllowedByUser(ideaCreate.getTagIds(), ideaCreate.getCategoryId());
 
         UserModel user = getExtendedPrincipal()
@@ -159,6 +169,15 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
                 sanitizer);
     }
 
+    private void assertTagsExist(Category category, Collection<String> tagIds) {
+        ImmutableSet<String> existingTagIds = category.getTagging().getTags().stream()
+                .map(Tag::getTagId)
+                .collect(ImmutableSet.toImmutableSet());
+        if (!existingTagIds.containsAll(tagIds)) {
+            throw new ApiException(Response.Status.BAD_REQUEST, "Cannot find this tag");
+        }
+    }
+
     @RolesAllowed({Role.PROJECT_ADMIN})
     @Limit(requiredPermits = 1)
     @Override
@@ -188,6 +207,8 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
 
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
+        assertTagsExist(project.getCategory(ideaCreateAdmin.getCategoryId())
+                .orElseThrow(() -> new ApiException(Response.Status.BAD_REQUEST, "Cannot find this category")), ideaCreateAdmin.getTagIds());
         UserModel author = userStore.getUser(projectId, ideaCreateAdmin.getAuthorUserId())
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "User not found"));
         String ideaId = ideaStore.genIdeaId(ideaCreateAdmin.getTitle());
@@ -491,8 +512,17 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
         sanitizer.content(ideaUpdate.getDescription());
 
         // Filter out private posts for non-admin users before allowing update
-        assertIdeaVisible(ideaStore.getIdea(projectId, ideaId)
+        IdeaModel idea = assertIdeaVisible(ideaStore.getIdea(projectId, ideaId)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Idea not found")));
+        Project project = projectStore.getProject(projectId, true)
+                .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
+        boolean isEditingDisabled = Optional.ofNullable(idea.getStatusId())
+                .flatMap(statusId -> project.getStatus(idea.getCategoryId(), statusId))
+                .map(IdeaStatus::getDisableIdeaEdits)
+                .orElse(false);
+        if (isEditingDisabled && !isProjectModOrAdmin()) {
+            throw new ApiException(Response.Status.FORBIDDEN, "Editing is not allowed");
+        }
 
         return ideaStore.updateIdea(projectId, ideaId, ideaUpdate)
                 .getIdea()
@@ -521,6 +551,18 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
 
         Project project = projectStore.getProject(projectId, true)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Project does not exist or was deleted by owner"));
+        if (ideaUpdateAdmin.getTagIds() != null && !ideaUpdateAdmin.getTagIds().isEmpty()) {
+            IdeaModel ideaPrevious = ideaStore.getIdea(projectId, ideaId)
+                    .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Idea not found"));
+            // Post may still have tags that were since deleted from the project
+            ImmutableList<String> tagIdsAdded = ideaUpdateAdmin.getTagIds().stream()
+                    .filter(tagId -> !ideaPrevious.getTagIds().contains(tagId))
+                    .collect(ImmutableList.toImmutableList());
+            if (!tagIdsAdded.isEmpty()) {
+                assertTagsExist(project.getCategory(ideaPrevious.getCategoryId())
+                        .orElseThrow(() -> new ApiException(Response.Status.BAD_REQUEST, "Cannot find this category")), tagIdsAdded);
+            }
+        }
         ConfigAdmin configAdmin = project.getVersionedConfigAdmin().getConfig();
         Optional<UserModel> authorUserOpt = Optional.ofNullable(Strings.emptyToNull(ideaUpdateAdmin.getResponseAuthorUserId()))
                 .or(() -> getExtendedPrincipal()
@@ -619,19 +661,25 @@ public class IdeaResource extends AbstractResource implements IdeaApi, IdeaAdmin
     public void ideaDeleteBulkAdmin(String projectId, IdeaSearchAdmin ideaSearchAdmin) {
         sanitizer.searchText(ideaSearchAdmin.getSearchText());
 
-        SearchResponse searchResponse = null;
+        // Limit is the maximum number of posts to delete. Without a limit, all matching posts are deleted.
+        long limit = ideaSearchAdmin.getLimit() == null ? Long.MAX_VALUE : Math.max(0L, ideaSearchAdmin.getLimit());
+        IdeaSearchAdmin pageSearch = ideaSearchAdmin.toBuilder()
+                .sortBy(ideaSearchAdmin.getSortBy() == IdeaSearchAdmin.SortByEnum.RANDOM ? null : ideaSearchAdmin.getSortBy())
+                .limit((long) DefaultDynamoDbProvider.DYNAMO_WRITE_BATCH_MAX_SIZE)
+                .build();
+        // Find all matches before deleting, deleting between pages shifts offset-based cursors
+        Set<String> ideaIds = Sets.newLinkedHashSet();
+        Optional<String> cursorOpt = Optional.empty();
+        boolean hasProgress;
         do {
-            searchResponse = ideaStore.searchIdeas(
-                    projectId,
-                    // TODO handle the limit somehow better here
-                    ideaSearchAdmin.toBuilder().limit(Math.min(
-                            ideaSearchAdmin.getLimit(),
-                            DefaultDynamoDbProvider.DYNAMO_WRITE_BATCH_MAX_SIZE)).build(),
-                    true,
-                    searchResponse == null ? Optional.empty() : searchResponse.getCursorOpt());
-            ideaStore.deleteIdeas(projectId, searchResponse.getIdeaIds());
-            searchResponse.getIdeaIds().forEach(ideaId -> commentStore.deleteCommentsForIdea(projectId, ideaId));
-        } while (!searchResponse.getCursorOpt().isPresent());
+            SearchResponse searchResponse = ideaStore.searchIdeas(projectId, pageSearch, true, cursorOpt);
+            hasProgress = ideaIds.addAll(searchResponse.getIdeaIds());
+            cursorOpt = searchResponse.getCursorOpt();
+        } while (cursorOpt.isPresent() && hasProgress && ideaIds.size() < limit);
+        Iterables.partition(Iterables.limit(ideaIds, Ints.saturatedCast(limit)), DefaultDynamoDbProvider.DYNAMO_WRITE_BATCH_MAX_SIZE).forEach(ideaIdsBatch -> {
+            ideaStore.deleteIdeas(projectId, ImmutableList.copyOf(ideaIdsBatch));
+            ideaIdsBatch.forEach(ideaId -> commentStore.deleteCommentsForIdea(projectId, ideaId));
+        });
         String accountId = getExtendedPrincipal()
                 .flatMap(ExtendedSecurityContext.ExtendedPrincipal::getAuthenticatedAccountIdOpt)
                 .get();
