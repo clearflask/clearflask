@@ -96,7 +96,14 @@ public interface IdeaStore {
 
     void exportAllForProject(String projectId, Consumer<IdeaModel> consumer);
 
-    IdeaAndIndexingFuture updateIdea(String projectId, String ideaId, IdeaUpdate ideaUpdate);
+    default IdeaAndIndexingFuture updateIdea(String projectId, String ideaId, IdeaUpdate ideaUpdate) {
+        return updateIdeaByAuthor(projectId, ideaId, ideaUpdate, Optional.empty());
+    }
+
+    /**
+     * @param authorIsModOpt If present, whether the author, who is making the update, is currently a moderator
+     */
+    IdeaAndIndexingFuture updateIdeaByAuthor(String projectId, String ideaId, IdeaUpdate ideaUpdate, Optional<Boolean> authorIsModOpt);
 
     IdeaAndIndexingFuture updateIdea(String projectId, String ideaId, IdeaUpdateAdmin ideaUpdateAdmin, Optional<UserModel> responseAuthor);
 

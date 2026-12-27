@@ -1798,18 +1798,23 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
     }
 
     @Override
-    public IdeaAndIndexingFuture updateIdea(String projectId, String ideaId, IdeaUpdate ideaUpdate) {
+    public IdeaAndIndexingFuture updateIdeaByAuthor(String projectId, String ideaId, IdeaUpdate ideaUpdate, Optional<Boolean> authorIsModOpt) {
         return updateIdea(projectId, ideaId,
                 IdeaUpdateAdmin.builder()
                         .title(ideaUpdate.getTitle())
                         .description(ideaUpdate.getDescription())
                         .externalUrl(ideaUpdate.getExternalUrl())
                         .build(),
-                Optional.empty());
+                Optional.empty(),
+                authorIsModOpt);
     }
 
     @Override
     public IdeaAndIndexingFuture updateIdea(String projectId, String ideaId, IdeaUpdateAdmin ideaUpdateAdmin, Optional<UserModel> responseAuthor) {
+        return updateIdea(projectId, ideaId, ideaUpdateAdmin, responseAuthor, Optional.empty());
+    }
+
+    private IdeaAndIndexingFuture updateIdea(String projectId, String ideaId, IdeaUpdateAdmin ideaUpdateAdmin, Optional<UserModel> responseAuthor, Optional<Boolean> authorIsModOpt) {
         UpdateItemSpec updateItemSpec = new UpdateItemSpec()
                 .withPrimaryKey(ideaSchema.primaryKey(Map.of(
                         "projectId", projectId,
@@ -1821,6 +1826,16 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         JooqIdeaRecord indexUpdatesMysql = JooqIdea.IDEA.newRecord();
         List<Query> indexQueriesMysql = Lists.newArrayList();
 
+        if (authorIsModOpt.isPresent()) {
+            updateItemSpec.addAttributeUpdate(new AttributeUpdate("authorIsMod")
+                    .put(ideaSchema.toDynamoValue("authorIsMod", authorIsModOpt.get())));
+            if (searchEngine.isWriteElastic()) {
+                indexUpdatesElastic.put("authorIsMod", authorIsModOpt.get());
+            }
+            if (searchEngine.isWriteMysql()) {
+                indexUpdatesMysql.setAuthorismod(authorIsModOpt.get());
+            }
+        }
         if (ideaUpdateAdmin.getCoverImg() != null) {
             updateItemSpec.addAttributeUpdate(new AttributeUpdate("coverImg")
                     .put(ideaSchema.toDynamoValue("coverImg", ideaUpdateAdmin.getCoverImg())));
@@ -2408,6 +2423,15 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
             }
             // Whoever takes the fund record gives the refund, deletion of the post may have done so already
             refundFund(projectId, ideaId, userId, refundSummary(Optional.empty()));
+        }, () -> {
+            try {
+                voteStore.fund(projectId, userId, ideaId, -fundDiff, transactionType, summary);
+            } catch (ConditionalCheckFailedException ex) {
+                // Merge has already moved it to the parent, where the user can take it back
+                return;
+            }
+            // Already taken from the user, caller will not get to give it to the post
+            userStore.updateUserBalance(projectId, userId, fundDiff, Optional.empty());
         });
 
         Map<String, Object> indexUpdatesElastic = Maps.newHashMap();
@@ -2423,15 +2447,6 @@ public class DynamoElasticIdeaStore extends ManagedService implements IdeaStore 
         }
         if (searchEngine.isWriteMysql()) {
             indexUpdatesMysql.setFunded(idea.getFunded());
-        }, () -> {
-            try {
-                voteStore.fund(projectId, userId, ideaId, -fundDiff, transactionType, summary);
-            } catch (ConditionalCheckFailedException ex) {
-                // Merge has already moved it to the parent, where the user can take it back
-                return;
-            }
-            // Already taken from the user, caller will not get to give it to the post
-            userStore.updateUserBalance(projectId, userId, fundDiff, Optional.empty());
         }
         if (!hasFundedBefore && resultingFundAmount != 0L) {
             if (searchEngine.isWriteElastic()) {

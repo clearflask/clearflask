@@ -62,12 +62,28 @@ public interface CommentStore {
 
     SearchCommentsResponse searchComments(String projectId, CommentSearchAdmin commentSearchAdmin, boolean useAccurateCursor, Optional<String> cursorOpt);
 
-    ImmutableSet<CommentModel> getCommentsForPost(String projectId, String ideaId, ImmutableSet<String> mergedPostIds, Optional<String> parentCommentIdOpt, ImmutableSet<String> excludeChildrenCommentIds);
+    default ImmutableSet<CommentModel> getCommentsForPost(String projectId, String ideaId, ImmutableSet<String> mergedPostIds, Optional<String> parentCommentIdOpt, ImmutableSet<String> excludeChildrenCommentIds) {
+        return getCommentsForPost(projectId, ideaId, mergedPostIds, parentCommentIdOpt, excludeChildrenCommentIds, Optional.empty());
+    }
+
+    /**
+     * @param excludeChildrenCommentIds Comments to leave out, along with all replies to them
+     * @param createdUntilOpt           If present, comments created later are left out
+     */
+    ImmutableSet<CommentModel> getCommentsForPost(String projectId, String ideaId, ImmutableSet<String> mergedPostIds, Optional<String> parentCommentIdOpt, ImmutableSet<String> excludeChildrenCommentIds, Optional<Instant> createdUntilOpt);
 
     void exportAllForProject(String projectId, Consumer<CommentModel> consumer);
 
-    /** Throws not found if the comment doesn't exist or is deleted. */
-    CommentAndIndexingFuture<Void> updateComment(String projectId, String ideaId, String commentId, Instant updated, CommentUpdate commentUpdate);
+    default CommentAndIndexingFuture<Void> updateComment(String projectId, String ideaId, String commentId, Instant updated, CommentUpdate commentUpdate) {
+        return updateComment(projectId, ideaId, commentId, updated, commentUpdate, Optional.empty());
+    }
+
+    /**
+     * Throws not found if the comment doesn't exist or is deleted.
+     *
+     * @param authorIsModOpt If present, whether the author, who is making the update, is currently a moderator
+     */
+    CommentAndIndexingFuture<Void> updateComment(String projectId, String ideaId, String commentId, Instant updated, CommentUpdate commentUpdate, Optional<Boolean> authorIsModOpt);
 
     /** Returns empty if the comment doesn't exist or is deleted. */
     Optional<CommentAndIndexingFuture<Void>> updateCommentIfNotDeleted(String projectId, String ideaId, String commentId, Instant updated, CommentUpdate commentUpdate);
@@ -164,7 +180,7 @@ public interface CommentStore {
         int downvotes;
 
         public boolean isDeleted() {
-            return getContent() == null;
+            return getAuthorUserId() == null || getContent() == null;
         }
 
         public String getAuthorName() {
@@ -191,9 +207,9 @@ public interface CommentStore {
                     getChildCommentCount(),
                     getAuthorUserId(),
                     getAuthorName(),
-                    getAuthorIsMod(),
-                    Sanitizer.isPicValid(getAuthorPic()) ? getAuthorPic() : null,
-                    sanitizer.signPicUrl(getProjectId(), getAuthorPicUrl()),
+                    isDeleted() ? null : getAuthorIsMod(),
+                    isDeleted() || !Sanitizer.isPicValid(getAuthorPic()) ? null : getAuthorPic(),
+                    isDeleted() ? null : sanitizer.signPicUrl(getProjectId(), getAuthorPicUrl()),
                     getCreated(),
                     getEdited(),
                     null,
@@ -216,9 +232,9 @@ public interface CommentStore {
                     getChildCommentCount(),
                     getAuthorUserId(),
                     getAuthorName(),
-                    getAuthorIsMod(),
-                    Sanitizer.isPicValid(getAuthorPic()) ? getAuthorPic() : null,
-                    sanitizer.signPicUrl(getProjectId(), getAuthorPicUrl()),
+                    isDeleted() ? null : getAuthorIsMod(),
+                    isDeleted() || !Sanitizer.isPicValid(getAuthorPic()) ? null : getAuthorPic(),
+                    isDeleted() ? null : sanitizer.signPicUrl(getProjectId(), getAuthorPicUrl()),
                     getCreated(),
                     getEdited(),
                     null,

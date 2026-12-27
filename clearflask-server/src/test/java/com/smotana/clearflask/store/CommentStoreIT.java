@@ -195,6 +195,9 @@ public class CommentStoreIT extends AbstractIT {
         comment = comment.toBuilder()
                 .authorUserId(null)
                 .authorName(null)
+                .authorIsMod(null)
+                .authorPic(null)
+                .authorPicUrl(null)
                 .content(null)
                 .edited(commentActual.get().getEdited())
                 .build();
