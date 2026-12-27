@@ -144,6 +144,25 @@ public class StripeBillingFlowTest {
 
         assertThrows(ApiException.class, () -> router.changePlan("acct", "pro-lifetime", Optional.empty()));
         assertAccount("cloud-monthly2", ACTIVE);
+
+        stripe.failOn = null;
+        router.changePlan("acct", "pro-lifetime", Optional.empty());
+        assertAccount("pro-lifetime", ACTIVE);
+    }
+
+    @Test(timeout = 30_000L)
+    public void lifetimePlanSurvivesStaleSnapshot() throws Exception {
+        addAccount("cloud-monthly2", ACTIVE, "cus_1");
+        JsonObject sub = stripe.addSubscription("sub_1", "cus_1", "acct", "cloud-monthly2", "active", 1);
+        openBillingPage();
+
+        // Same change made by another server, this one still has the subscription cached
+        sub.addProperty("status", "canceled");
+        addAccount("pro-lifetime", ACTIVE, "cus_1");
+        openBillingPage();
+        assertAccount("pro-lifetime", ACTIVE);
+        openBillingPage();
+        assertAccount("pro-lifetime", ACTIVE);
     }
 
     @Test(timeout = 30_000L)

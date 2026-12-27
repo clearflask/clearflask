@@ -27,8 +27,8 @@ jest.mock('../../common/tour', () => ({
 }));
 jest.mock('../../common/StripeCreditCard', () => () => null);
 jest.mock('../PricingPlan', () => () => null);
-jest.mock('./BillingChangePlanDialog', () => ({ onSubmit }) => (
-  <button onClick={() => onSubmit('cloud-monthly2')}>Submit plan</button>
+jest.mock('./BillingChangePlanDialog', () => ({ open, onSubmit }) => (
+  <button data-open={open} onClick={() => onSubmit('cloud-monthly2')}>Submit plan</button>
 ));
 jest.mock('./ProjectSettings', () => ({
   ProjectSettingsBase: ({ children }) => <div>{children}</div>,
@@ -101,6 +101,14 @@ test('resubscribing with a remaining subscription opens the portal', async () =>
   expect(dispatcher.accountBillingPortalSessionAdmin).toHaveBeenCalledTimes(1);
 });
 
+test.each(['sponsor-monthly', 'flat-yearly'])('resubscribing from %s without a fixed price opens the plan picker', async basePlanId => {
+  render(Admin.SubscriptionStatus.Cancelled, { plan: { basePlanId, title: 'Custom', perks: [] } });
+  expect(button('Submit plan')!.dataset.open).toBe('false');
+  await click('Resubscribe');
+  expect(button('Submit plan')!.dataset.open).toBe('true');
+  expect(dispatcher.accountBillingCheckoutSessionAdmin).not.toHaveBeenCalled();
+});
+
 test('active customer is not offered to resubscribe', () => {
   render(Admin.SubscriptionStatus.Active);
   expect(button('Resubscribe')).toBeUndefined();
@@ -114,6 +122,10 @@ test('plan change that requires checkout continues there', async () => {
 
 test('teammates can only be purchased with Stripe billing', () => {
   render(Admin.SubscriptionStatus.Active, { teammateMax: 1, isStripeBilled: false });
+  expect(button('Add Teammate')).toBeUndefined();
+  expect(button('Contact support to add teammates')).toBeDefined();
+  // Moved to a lifetime plan, only the Stripe customer is left
+  render(Admin.SubscriptionStatus.Active, { teammateMax: 1, plan: { basePlanId: 'lifetime2-lifetime', title: 'Lifetime', perks: [] } });
   expect(button('Add Teammate')).toBeUndefined();
   expect(button('Contact support to add teammates')).toBeDefined();
   render(Admin.SubscriptionStatus.Active, { teammateMax: 1 });

@@ -418,8 +418,7 @@ public class StripeBilling extends ManagedService implements Billing {
             newSub.cancel(SubscriptionCancelParams.builder()
                             .setInvoiceNow(true)
                             .setProrate(true)
-                            .build(),
-                    idempotency(a.getAccountId(), "duplicateCancel:" + newSubId));
+                            .build());
             invalidateSubCache(a.getAccountId());
             log.error("ACTION REQUIRED: Account {} bought subscription {} while subscription {} is already running; cancelled the new one, check if a refund is due",
                     a.getAccountId(), newSubId, other.getId());
@@ -588,8 +587,7 @@ public class StripeBilling extends ManagedService implements Billing {
                     sub.cancel(SubscriptionCancelParams.builder()
                                     .setInvoiceNow(false)
                                     .setProrate(false)
-                                    .build(),
-                            idempotency(accountId, "resetCancel:" + sub.getId()));
+                                    .build());
                     log.info("Stripe: cancelled subscription {} for account {} (reset path)",
                             sub.getId(), accountId);
                 } catch (StripeException ex) {
@@ -616,8 +614,8 @@ public class StripeBilling extends ManagedService implements Billing {
      * {@code customer.subscription.deleted} webhook (and subsequent reconciles) map this to
      * {@code BLOCKED} via {@link StripeStatusMapper}.
      *
-     * <p>Best-effort: catches StripeException + logs. Safe to retry — idempotency keys are
-     * derived from sub.id; Stripe deduplicates.
+     * <p>Best-effort: catches StripeException + logs. Safe to retry, both steps have the
+     * same outcome when repeated.
      *
      * <p>Order matters: (1) metadata update → (2) cancel. If the cancel fails mid-flight,
      * the metadata is already set, and the next daily escalation run will retry the cancel
@@ -648,8 +646,7 @@ public class StripeBilling extends ManagedService implements Billing {
                 sub.cancel(SubscriptionCancelParams.builder()
                                 .setInvoiceNow(false)
                                 .setProrate(false)
-                                .build(),
-                        idempotency(a.getAccountId(), "overdueCancel:" + sub.getId()));
+                                .build());
                 invalidateSubCache(a.getAccountId());
                 log.info("Stripe: overdue-cancelled subscription {} for account {}",
                         sub.getId(), a.getAccountId());
@@ -813,14 +810,18 @@ public class StripeBilling extends ManagedService implements Billing {
         AccountStore.Account a = accountStore.getAccount(accountId, false)
                 .orElseThrow(() -> new ApiException(Response.Status.NOT_FOUND, "Account not found"));
         try {
-            Optional<Subscription> subOpt = findActiveSubscription(a);
-            if (subOpt.isEmpty()) {
+            Subscription stripeSub = loadSubSnapshot(a).sub;
+            if (stripeSub != null && isPlanDrift(stripeSub, a)) {
+                // The snapshot may predate a cancellation, possibly made by another server. Moving to a plan
+                // not billed via Stripe cancels first and sets the plan after, so what Stripe returns now is
+                // at least as recent as the plan read above.
+                stripeSub = fetchSubSnapshot(a).sub;
+            }
+            if (stripeSub == null) {
                 return false;
             }
-            Subscription stripeSub = subOpt.get();
-            String planFromStripe = stripeSub.getMetadata() == null ? null
-                    : stripeSub.getMetadata().get(META_CLEARFLASK_PLAN_ID);
-            if (!Strings.isNullOrEmpty(planFromStripe) && !planFromStripe.equals(a.getPlanid())) {
+            if (isPlanDrift(stripeSub, a)) {
+                String planFromStripe = stripeSub.getMetadata().get(META_CLEARFLASK_PLAN_ID);
                 log.info("Stripe sync: planid drift {} -> {} for account {} (subscription {})",
                         a.getPlanid(), planFromStripe, accountId, stripeSub.getId());
                 accountStore.setPlan(accountId, planFromStripe, Optional.empty());
@@ -829,6 +830,12 @@ public class StripeBilling extends ManagedService implements Billing {
         } catch (StripeException ex) {
             throw stripeError("syncPlan", accountId, ex);
         }
+    }
+
+    private static boolean isPlanDrift(Subscription stripeSub, AccountStore.Account a) {
+        String planFromStripe = stripeSub.getMetadata() == null ? null
+                : stripeSub.getMetadata().get(META_CLEARFLASK_PLAN_ID);
+        return !Strings.isNullOrEmpty(planFromStripe) && !planFromStripe.equals(a.getPlanid());
     }
 
     @Override
@@ -1246,6 +1253,11 @@ public class StripeBilling extends ManagedService implements Billing {
         if (cached != null) {
             return cached;
         }
+        return fetchSubSnapshot(a);
+    }
+
+    /** Always asks Stripe and replaces the cached snapshot. */
+    private SubSnapshot fetchSubSnapshot(AccountStore.Account a) throws StripeException {
         SubscriptionListParams params = SubscriptionListParams.builder()
                 .setCustomer(a.getStripeCustomerId())
                 .setStatus(SubscriptionListParams.Status.ALL)

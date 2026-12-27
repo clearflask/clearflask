@@ -18,12 +18,14 @@ import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Collectors;
 
 /**
- * The few Stripe endpoints that billing uses, including replay of requests that repeat an idempotency key.
+ * The few Stripe endpoints that billing uses, including replay of responses, also failed ones, to requests that repeat an
+ * idempotency key.
  */
 public class FakeStripe implements AutoCloseable {
 
@@ -39,6 +41,7 @@ public class FakeStripe implements AutoCloseable {
     public final Map<String, JsonObject> sessions = new LinkedHashMap<>();
     private final Map<String, JsonObject> customers = new LinkedHashMap<>();
     private final Map<String, String> replays = new ConcurrentHashMap<>();
+    private final Set<String> failedKeys = ConcurrentHashMap.newKeySet();
     private final HttpServer server;
     private final String prevApiBase = Stripe.getApiBase();
     private final String prevApiKey = Stripe.apiKey;
@@ -109,8 +112,11 @@ public class FakeStripe implements AutoCloseable {
         String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
         Map<String, String> params = parse("GET".equals(method) ? exchange.getRequestURI().getRawQuery() : body);
         String key = exchange.getRequestHeaders().getFirst("Idempotency-Key");
-        if (failOn != null && (method + " " + path).startsWith(failOn)) {
-            respond(exchange, 400, "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"failed by test\"}}");
+        if (failOn != null && (method + " " + path).startsWith(failOn) || key != null && failedKeys.contains(key)) {
+            if (key != null) {
+                failedKeys.add(key);
+            }
+            respond(exchange, 500, "{\"error\":{\"type\":\"api_error\",\"message\":\"failed by test\"}}");
             return;
         }
         String response = key == null ? null : replays.get(key);

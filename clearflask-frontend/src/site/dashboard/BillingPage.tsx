@@ -353,8 +353,10 @@ class BillingPage extends Component<Props & ConnectProps & WithStyles<typeof sty
       .length > 0;
     var cardState: 'active' | 'warn' | 'error' = 'active';
     var showAddExtraTeammate = !!this.props.accountBilling?.teammateMax;
-    // Without a subscription there is nothing to add the charge to
-    const canPurchaseTeammate = isSelfhost || !!this.props.accountBilling?.isStripeBilled;
+    // Without a subscription there is nothing to add the charge to. An account that moved to a lifetime plan
+    // keeps its Stripe customer but not the subscription.
+    const canPurchaseTeammate = isSelfhost || (!!this.props.accountBilling?.isStripeBilled
+      && isStripeBilledPlan(this.props.accountBilling.plan.basePlanId));
     var paymentTitle, paymentDesc, showContactSupport, showSetPayment, setPaymentTitle, setPaymentAction,
       showCancelSubscription, showResumePlan, showResubscribe, resumePlanDesc, planTitle, planDesc, showPlanChange,
       endOfTermChangeToPlanTitle, endOfTermChangeToPlanDesc, switchPlanTitle;
