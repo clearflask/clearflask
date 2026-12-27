@@ -33,13 +33,16 @@ export interface Project {
   resetUnsavedChanges(newConfig: Admin.VersionedConfigAdmin);
 }
 
-export type AllActionsAdmin = Admin.Actions | AllTourActions | billingClearAction | llmSetMessageAction;
+export type AllActionsAdmin = Admin.Actions | AllTourActions | billingClearAction | accountChangedAction | llmSetMessageAction;
 
 export default class ServerAdmin {
   static instance: ServerAdmin | undefined;
 
   readonly projects: { [projectId: string]: Project } = {};
   isReloading: boolean = false;
+  // Account whose data is held in memory, kept while signed out
+  lastAccountId?: string;
+  signedInAccountId?: string;
   readonly dispatcherAdmin: Admin.Dispatcher;
   readonly dispatchDebounceCache = new Cache(1000);
   readonly store: Store<ReduxStateAdmin, AllActionsAdmin>;
@@ -70,6 +73,8 @@ export default class ServerAdmin {
       const preloadedState = (htmlDataRetrieve('__SSR_STORE_INITIAL_STATE__') as StoresStateSerializable | undefined)?.serverAdminStore
         || ServerAdmin._initialState();
       this.store = createStore(reducersAdmin, preloadedState, storeMiddleware);
+      this.onAccountStateChange();
+      this.store.subscribe(() => this.onAccountStateChange());
     }
   }
 
@@ -134,7 +139,7 @@ export default class ServerAdmin {
         }
       });
       !windowIso.isSsr && windowIso.addEventListener('beforeunload', e => {
-        if (!hasUnsavedChanges || this.isReloading) return undefined;
+        if (!hasUnsavedChanges || this.isReloading || this.projects[projectId] !== project) return undefined;
         const confirmationMessage = 'If you leave before publishing, your changes will be lost.';
         //Gecko + IE
         if ((e || windowIso['event'])) {
@@ -212,6 +217,26 @@ export default class ServerAdmin {
     if (!windowIso.isSsr) windowIso.location.reload();
   }
 
+  /**
+   * The account can also change without an explicit sign out: the session expires, or another
+   * tab signs in. Signing back in to the same account keeps its unsaved changes.
+   */
+  onAccountStateChange(): void {
+    const accountId = this.store.getState().account.account.account?.accountId;
+    const signedInAccountId = this.signedInAccountId;
+    this.signedInAccountId = accountId;
+    if (!accountId) return;
+    const lastAccountId = this.lastAccountId;
+    this.lastAccountId = accountId;
+    if (!lastAccountId || lastAccountId === accountId) return;
+
+    Object.keys(this.projects).forEach(projectId => this.removeProject(projectId));
+    this.store.dispatch({ type: 'accountChanged' });
+    // Pages of the previous account are still open. After a sign in form there are none, and
+    // reloading would interrupt its redirect.
+    if (signedInAccountId) this.reloadForAccountChange();
+  }
+
   isSuperAdminLoggedIn(): boolean {
     const state = this.store.getState();
     return !!state.account.isSuperAdmin || !!state.account.account.account?.isSuperAdmin;
@@ -246,6 +271,10 @@ export default class ServerAdmin {
 
 interface billingClearAction {
   type: 'billingClear';
+}
+
+interface accountChangedAction {
+  type: 'accountChanged';
 }
 
 export interface StateAccount {
@@ -357,6 +386,12 @@ function reducerAccount(state: StateAccount = stateAccountDefault, action: AllAc
       return {
         ...stateAccountDefault,
         isSuperAdmin: state.isSuperAdmin,
+      };
+    case 'accountChanged':
+      return {
+        ...state,
+        isSuperAdmin: !!state.account.account?.isSuperAdmin,
+        billing: {},
       };
     case 'billingClear':
       return {
@@ -502,6 +537,7 @@ function reducerConfigs(state: StateConfigs = stateConfigsDefault, action: AllAc
     case Admin.accountLogoutAdminActionStatus.Fulfilled:
     case Admin.accountDeleteAdminActionStatus.Fulfilled:
     case Admin.accountLoginAsSuperAdminActionStatus.Fulfilled:
+    case 'accountChanged':
       return stateConfigsDefault;
     default:
       return state;
@@ -624,6 +660,7 @@ function reducerInvitations(state: StateInvitations = stateInvitationsDefault, a
     case Admin.accountLogoutAdminActionStatus.Fulfilled:
     case Admin.accountDeleteAdminActionStatus.Fulfilled:
     case Admin.accountLoginAsSuperAdminActionStatus.Fulfilled:
+    case 'accountChanged':
       return stateInvitationsDefault;
     default:
       return state;
@@ -885,6 +922,7 @@ function reducerLlm(state: StateLlm = stateLlmDefault, action: AllActionsAdmin):
     case Admin.accountLogoutAdminActionStatus.Fulfilled:
     case Admin.accountDeleteAdminActionStatus.Fulfilled:
     case Admin.accountLoginAsSuperAdminActionStatus.Fulfilled:
+    case 'accountChanged':
       return stateLlmDefault;
     default:
       return state;
