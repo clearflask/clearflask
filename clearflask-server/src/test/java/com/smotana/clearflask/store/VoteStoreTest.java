@@ -22,6 +22,8 @@ import com.smotana.clearflask.util.DefaultServerSecret;
 import com.smotana.clearflask.util.IdUtil;
 import com.smotana.clearflask.util.ServerSecretTest;
 import com.smotana.clearflask.web.ApiException;
+import io.dataspray.singletable.SingleTable;
+import io.dataspray.singletable.TableSchema;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.Test;
 
@@ -36,6 +38,8 @@ public class VoteStoreTest extends AbstractTest {
 
     @Inject
     private VoteStore store;
+    @Inject
+    private SingleTable singleTable;
 
     @Override
     protected void configure() {
@@ -321,5 +325,35 @@ public class VoteStoreTest extends AbstractTest {
         } while (cursor.isPresent());
         assertFalse(expectedTransactionIterator.hasPrevious());
         assertEquals(expectedTransactions.size() + 1, pages);
+    }
+
+    @Test(timeout = 10_000L)
+    public void testBalanceAdjustIsAllOrNothing() throws Exception {
+        String projectId = IdUtil.randomId();
+        TableSchema<UserStore.UserModel> userSchema = singleTable.parseTableSchema(UserStore.UserModel.class);
+        assertStatus(Response.Status.NOT_FOUND, () -> store.balanceAdjust(projectId, "user", 5L, "summary", Optional.of("key")));
+        userSchema.table().putItem(userSchema.toItem(MockModelUtil.getRandomUser().toBuilder()
+                .projectId(projectId).userId("user").balance(10L).build()));
+
+        assertEquals(5L, store.balanceAdjust(projectId, "user", 5L, "summary", Optional.of("key")).getAmount());
+        assertStatus(Response.Status.CONFLICT, () -> store.balanceAdjust(projectId, "user", 5L, "summary", Optional.of("key")));
+        assertStatus(Response.Status.BAD_REQUEST, () -> store.balanceAdjust(projectId, "user", -16L, "summary", Optional.empty()));
+        store.balanceAdjust(projectId, "user", -15L, "summary", Optional.empty());
+
+        assertEquals(0L, userSchema.fromItem(userSchema.table().getItem(userSchema.primaryKey(Map.of(
+                "projectId", projectId, "userId", "user")))).getBalance());
+        List<Long> amounts = Lists.newArrayList();
+        Optional<String> cursorOpt = Optional.empty();
+        do {
+            ListResponse<TransactionModel> page = store.transactionList(projectId, "user", cursorOpt);
+            page.getItems().forEach(transaction -> amounts.add(transaction.getAmount()));
+            cursorOpt = page.getCursorOpt();
+        } while (cursorOpt.isPresent());
+        Collections.sort(amounts);
+        assertEquals(ImmutableList.of(-15L, 5L), amounts);
+    }
+
+    private static void assertStatus(Response.Status status, Runnable call) {
+        assertEquals(status, assertThrows(ApiException.class, call::run).getStatus());
     }
 }
