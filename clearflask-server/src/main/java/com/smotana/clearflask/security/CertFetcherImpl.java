@@ -230,19 +230,27 @@ public class CertFetcherImpl extends ManagedService implements CertFetcher {
             if (configApp.domain().equals(domain)
                     || domain.endsWith("." + configApp.domain())) {
                 String subdomain = domain.substring(0, Math.max(0, domain.length() - configApp.domain().length() - 1));
-                if (subdomain.contains(".")) {
-                    // The wildcard covers a single label only
-                    return Optional.empty();
-                }
+                // The wildcard covers a single label only
+                boolean isMultiLabel = subdomain.contains(".");
                 String wildDomain = "*." + configApp.domain();
-                if (env.isSelfHostLike() && !hasUnexpiredCert(wildDomain)) {
+                if (env.isSelfHostLike() && (isMultiLabel || !hasUnexpiredCert(wildDomain))) {
                     // A wildcard needs a DNS challenge, which only our own DNS provider is supported for
-                    if (!configApp.domain().contains(".")
-                            || (!subdomain.isEmpty() && projectStore.getProjectBySlug(subdomain, true).isEmpty())) {
+                    if (!configApp.domain().contains(".")) {
                         return Optional.empty();
+                    }
+                    if (!subdomain.isEmpty()) {
+                        Optional<Project> projectOpt = projectStore.getProjectBySlug(domain, true)
+                                // Also found by the first label alone, which would allow any number of hosts per project
+                                .filter(project -> !isMultiLabel || project.getHostnameFromDomain().filter(domain::equalsIgnoreCase).isPresent());
+                        if (projectOpt.isEmpty()) {
+                            return Optional.empty();
+                        }
+                        configVersion = Strings.nullToEmpty(projectOpt.get().getVersion());
                     }
                     domainToRequest = domain;
                     isCustomDomain = true;
+                } else if (isMultiLabel) {
+                    return Optional.empty();
                 } else {
                     domainToRequest = wildDomain;
                     isCustomDomain = false;

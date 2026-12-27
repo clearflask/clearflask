@@ -59,6 +59,8 @@ test('getCertName', () => {
   for (const name of ['foo.x.example.com', 'foo.x.example.com.', 'foo.x.example.com..', '.', '', 'a.'.repeat(200)]) {
     expect(getCertName(name, 'example.com')).toBeUndefined();
   }
+  expect(getCertName('Foo.x.example.com.', 'example.com', true)).toBe('foo.x.example.com');
+  expect(getCertName('.', 'example.com', true)).toBeUndefined();
 });
 
 test('getHstsPolicy covers subdomains of our own domain only', () => {

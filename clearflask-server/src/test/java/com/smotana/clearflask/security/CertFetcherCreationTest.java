@@ -113,17 +113,28 @@ public class CertFetcherCreationTest {
         when(config.customDomainExpectedCnameTarget()).thenReturn("sni.clearflask.com");
         inject("env", Environment.PRODUCTION_SELF_HOST);
         blocked = new CountDownLatch(0);
-        when(projectStore.getProjectBySlug(eq("missing"), anyBoolean())).thenReturn(Optional.empty());
-        for (String domain : new String[]{"clearflask.test", "feedback.clearflask.test", "roadmap.example.com"}) {
+        when(projectStore.getProjectBySlug(anyString(), anyBoolean())).thenReturn(Optional.empty());
+        // Projects are found by their full hostname, which may be a custom domain under the installation's own
+        for (String host : new String[]{"feedback.clearflask.test", "roadmap.example.com", "feedback.eu.clearflask.test", "feedback.any.clearflask.test"}) {
+            when(projectStore.getProjectBySlug(eq(host), anyBoolean())).thenReturn(Optional.of(project));
+        }
+        when(project.getHostnameFromDomain()).thenReturn(Optional.of("feedback.eu.clearflask.test"));
+        List<String> expected = List.of("clearflask.test", "feedback.clearflask.test", "roadmap.example.com", "feedback.eu.clearflask.test");
+        for (String domain : expected) {
             assertTrue(domain, fetcher.getOrCreateCertAndKeypair(domain).isPresent());
         }
-        assertFalse(fetcher.getOrCreateCertAndKeypair("missing.clearflask.test").isPresent());
-        assertEquals(List.of("clearflask.test", "feedback.clearflask.test", "roadmap.example.com"), created);
+        for (String domain : new String[]{"missing.clearflask.test", "feedback.any.clearflask.test", "missing.eu.clearflask.test"}) {
+            assertFalse(domain, fetcher.getOrCreateCertAndKeypair(domain).isPresent());
+        }
+        assertEquals(expected, created);
 
         // Installations with their own wildcard keep using it
         when(certStore.getCert(eq("*.clearflask.test"), anyBoolean())).thenReturn(Optional.of(cert("*.clearflask.test", Duration.ofDays(90))));
         assertTrue(fetcher.getOrCreateCertAndKeypair("missing.clearflask.test").isPresent());
-        assertEquals(3, created.size());
+        assertEquals(expected, created);
+        // It covers a single label only
+        assertTrue(fetcher.getOrCreateCertAndKeypair("feedback.eu.clearflask.test").isPresent());
+        assertEquals("feedback.eu.clearflask.test", created.get(created.size() - 1));
     }
 
     @Test(timeout = 20_000L)
