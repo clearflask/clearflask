@@ -296,7 +296,13 @@ class BillingPage extends Component<Props & ConnectProps & WithStyles<typeof sty
         return;
       }
       this.setState({ isSubmitting: false });
-    } catch (e) {
+    } catch (e: any) {
+      if (e?.status === 409) {
+        // There still is a subscription, it has to be recovered in the Customer Portal
+        await this.openStripePortal();
+        this.setState({ isSubmitting: false });
+        return;
+      }
       console.warn('Stripe Checkout session creation failed (add-card flow)', e);
       this.setState({ isSubmitting: false });
     }
@@ -347,8 +353,10 @@ class BillingPage extends Component<Props & ConnectProps & WithStyles<typeof sty
       .length > 0;
     var cardState: 'active' | 'warn' | 'error' = 'active';
     var showAddExtraTeammate = !!this.props.accountBilling?.teammateMax;
+    // Without a subscription there is nothing to add the charge to
+    const canPurchaseTeammate = isSelfhost || !!this.props.accountBilling?.isStripeBilled;
     var paymentTitle, paymentDesc, showContactSupport, showSetPayment, setPaymentTitle, setPaymentAction,
-      showCancelSubscription, showResumePlan, resumePlanDesc, planTitle, planDesc, showPlanChange,
+      showCancelSubscription, showResumePlan, showResubscribe, resumePlanDesc, planTitle, planDesc, showPlanChange,
       endOfTermChangeToPlanTitle, endOfTermChangeToPlanDesc, switchPlanTitle;
     switch (this.props.account.subscriptionStatus) {
       case Admin.SubscriptionStatus.Active:
@@ -515,6 +523,10 @@ class BillingPage extends Component<Props & ConnectProps & WithStyles<typeof sty
           paymentTitle = 'Payments are blocked';
           paymentDesc = 'Contact support to reinstate your account.';
           showContactSupport = true;
+          if (this.props.accountBilling?.isStripeBilled) {
+            paymentDesc = 'Resubscribe or contact support to reinstate your account.';
+            showResubscribe = true;
+          }
           cardState = 'error';
           planTitle = 'Your plan is inactive';
           planDesc = `You have limited access to your ${this.props.accountBilling.plan.title} plan due to a payment issue. Please resolve all issues to continue using our service.`;
@@ -526,7 +538,11 @@ class BillingPage extends Component<Props & ConnectProps & WithStyles<typeof sty
         cardState = 'error';
         showSetPayment = true;
         setPaymentTitle = 'Update payment method';
-        if (this.props.accountBilling?.payment) {
+        if (this.props.accountBilling?.isStripeBilled) {
+          // The subscription has ended, it can only be replaced by a new one
+          paymentDesc = 'Resubscribe to continue using our service.';
+          showResubscribe = true;
+        } else if (this.props.accountBilling?.payment) {
           showResumePlan = true;
           resumePlanDesc = 'Your subscription will no longer be cancelled. You will be automatically billed for our service starting now.';
         }
@@ -819,7 +835,15 @@ class BillingPage extends Component<Props & ConnectProps & WithStyles<typeof sty
                 </Button>
               </div>
             )}
-            {showAddExtraTeammate && (
+            {showAddExtraTeammate && !canPurchaseTeammate && (
+              <div className={this.props.classes.sectionButtons}>
+                <Button
+                  component={Link}
+                  to="/contact/support"
+                >Contact support to add teammates</Button>
+              </div>
+            )}
+            {showAddExtraTeammate && canPurchaseTeammate && (
               <div className={this.props.classes.sectionButtons}>
                 <Button
                   disabled={this.state.isSubmitting || this.state.showAddExtraTeammate}
@@ -1257,7 +1281,7 @@ class BillingPage extends Component<Props & ConnectProps & WithStyles<typeof sty
                     // to write planid eagerly because Checkout hasn't happened yet. Redirect to
                     // Stripe Checkout with the target plan; on completion, the session's metadata
                     // syncs planid via the subscription.created webhook + finalizeCheckoutSession.
-                    if (err?.response?.status === 409) {
+                    if (err?.status === 409) {
                       try {
                         const session = await d.accountBillingCheckoutSessionAdmin({ planId: basePlanId });
                         if (session?.url) {
@@ -1393,6 +1417,15 @@ class BillingPage extends Component<Props & ConnectProps & WithStyles<typeof sty
                   onClick={() => this.setState({ showResumePlan: true })}
                 >
                   Resume payments
+                </SubmitButton>
+              )}
+              {showResubscribe && (
+                <SubmitButton
+                  isSubmitting={this.state.isSubmitting}
+                  color="primary"
+                  onClick={() => this.startCheckoutForCurrentPlan()}
+                >
+                  Resubscribe
                 </SubmitButton>
               )}
             </div>

@@ -1,0 +1,121 @@
+// SPDX-FileCopyrightText: 2026 Matus Faro <matus@smotana.com>
+// SPDX-License-Identifier: Apache-2.0
+import React from 'react';
+import ReactDOM from 'react-dom';
+import { act, Simulate } from 'react-dom/test-utils';
+import { Provider } from 'react-redux';
+import { MemoryRouter } from 'react-router';
+import { createStore } from 'redux';
+import * as Admin from '../../api/admin';
+import { Status } from '../../api/server';
+import ServerAdmin from '../../api/serverAdmin';
+import BillingPage from './BillingPage';
+
+jest.mock('../../api/server', () => ({
+  __esModule: true,
+  Status: { PENDING: 'pending', FULFILLED: 'fulfilled', REJECTED: 'rejected' },
+}));
+jest.mock('../../api/serverAdmin', () => ({ __esModule: true, default: { get: jest.fn() } }));
+jest.mock('../../app/LoadingPage', () => () => null);
+jest.mock('../../app/utils/Loader', () => ({ children }) => <div>{children}</div>);
+jest.mock('../../app/utils/TimeAgoI18n', () => () => null);
+jest.mock('../../common/ClearFlaskTourProvider', () => ({ tourSetGuideState: jest.fn() }));
+jest.mock('../../common/config/settings/UpgradeWrapper', () => ({ PostsMaxCount: {}, TeammatePlanId: 'teammate-unlimited' }));
+jest.mock('../../common/tour', () => ({
+  TourAnchor: ({ children }) => typeof children === 'function' ? children(() => undefined, false, undefined) : children,
+  TourDefinitionGuideState: {},
+}));
+jest.mock('../../common/StripeCreditCard', () => () => null);
+jest.mock('../PricingPlan', () => () => null);
+jest.mock('./BillingChangePlanDialog', () => ({ onSubmit }) => (
+  <button onClick={() => onSubmit('cloud-monthly2')}>Submit plan</button>
+));
+jest.mock('./ProjectSettings', () => ({
+  ProjectSettingsBase: ({ children }) => <div>{children}</div>,
+  Section: ({ content, preview }) => <div>{preview}{content}</div>,
+}));
+
+let container: HTMLDivElement;
+let dispatcher: any;
+const flush = async () => { await act(async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); }); };
+const button = (label: string): HTMLElement | undefined => Array.from(document.querySelectorAll<HTMLElement>('button, a'))
+  .find(element => element.textContent?.trim() === label);
+const click = async (label: string) => {
+  act(() => { Simulate.click(button(label)!); });
+  await flush();
+};
+
+const render = (subscriptionStatus: Admin.SubscriptionStatus, billing: object = {}) => {
+  const state = {
+    account: {
+      account: { status: Status.FULFILLED, account: { accountId: 'account', subscriptionStatus } },
+      billing: {
+        status: Status.FULFILLED,
+        billing: {
+          plan: { basePlanId: 'cloud-monthly2', title: 'Cloud', perks: [] },
+          availablePlans: [], invoices: { results: [] }, accountReceivable: 0, accountPayable: 0,
+          isStripeBilled: true, ...billing,
+        },
+      },
+    },
+  };
+  act(() => {
+    ReactDOM.render(
+      <Provider store={createStore(() => state)}>
+        <MemoryRouter><BillingPage stripePromise={Promise.resolve(null)} /></MemoryRouter>
+      </Provider>, container);
+  });
+};
+
+beforeEach(() => {
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  dispatcher = {
+    accountUpdateAdmin: jest.fn().mockRejectedValue({ status: 409 }),
+    accountBillingAdmin: jest.fn().mockResolvedValue({}),
+    accountBillingCheckoutSessionAdmin: jest.fn().mockResolvedValue({}),
+    accountBillingPortalSessionAdmin: jest.fn().mockResolvedValue({}),
+  };
+  (ServerAdmin.get as jest.Mock).mockReturnValue({
+    dispatchAdmin: () => Promise.resolve(dispatcher),
+    isSuperAdminLoggedIn: () => false,
+  });
+});
+afterEach(() => {
+  act(() => { ReactDOM.unmountComponentAtNode(container); });
+  container.remove();
+});
+
+test.each([Admin.SubscriptionStatus.Cancelled, Admin.SubscriptionStatus.Blocked])('%s Stripe customer can resubscribe', async status => {
+  render(status, { payment: { brand: 'visa', last4: '4242', expiryMonth: 1, expiryYear: 2030 } });
+  expect(button('Resume payments')).toBeUndefined();
+  await click('Resubscribe');
+  expect(dispatcher.accountBillingCheckoutSessionAdmin).toHaveBeenCalledWith({ planId: '' });
+  expect(dispatcher.accountBillingPortalSessionAdmin).not.toHaveBeenCalled();
+});
+
+test('resubscribing with a remaining subscription opens the portal', async () => {
+  dispatcher.accountBillingCheckoutSessionAdmin.mockRejectedValue({ status: 409 });
+  render(Admin.SubscriptionStatus.Blocked);
+  await click('Resubscribe');
+  expect(dispatcher.accountBillingPortalSessionAdmin).toHaveBeenCalledTimes(1);
+});
+
+test('active customer is not offered to resubscribe', () => {
+  render(Admin.SubscriptionStatus.Active);
+  expect(button('Resubscribe')).toBeUndefined();
+});
+
+test('plan change that requires checkout continues there', async () => {
+  render(Admin.SubscriptionStatus.Active);
+  await click('Submit plan');
+  expect(dispatcher.accountBillingCheckoutSessionAdmin).toHaveBeenCalledWith({ planId: 'cloud-monthly2' });
+});
+
+test('teammates can only be purchased with Stripe billing', () => {
+  render(Admin.SubscriptionStatus.Active, { teammateMax: 1, isStripeBilled: false });
+  expect(button('Add Teammate')).toBeUndefined();
+  expect(button('Contact support to add teammates')).toBeDefined();
+  render(Admin.SubscriptionStatus.Active, { teammateMax: 1 });
+  expect(button('Add Teammate')).toBeDefined();
+});
