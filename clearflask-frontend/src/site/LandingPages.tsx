@@ -1879,7 +1879,7 @@ export function LandingCustomizeHero(props: { isHero?: boolean }) {
       alignItems={props.isHero ? 'flex-start' : 'center'}
       {...(props.isHero ? {} : {
         buttonTitle: 'Learn more',
-        buttonLink: '/product/customize',
+        buttonLink: '/product/demo',
       })}
     />
   );
@@ -2511,7 +2511,7 @@ export function LandingPublicRoadmap() {
           demoDisablePostOpen: true,
         }}
         buttonTitle="See more customizations"
-        buttonLink="/product/customize"
+        buttonLink="/product/demo"
       />
     </>
   );
@@ -2903,7 +2903,7 @@ export function LandingIdeaManagement() {
           title="Make it your own"
           description="our tool can be customized to your needs whether you are collecting students' opinions, employee suggestion box, or product feedback."
           buttonTitle="See more customizations"
-          buttonLink="/product/customize"
+          buttonLink="/product/demo"
         />
       </HorizontalPanels>
       <Block
