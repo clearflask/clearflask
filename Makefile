@@ -135,6 +135,7 @@ deploy-singlehost-%: get-project-version
 		ls -tp /home/ec2-user | grep '^clearflask-server-' | tail -n +6 | xargs -I {} rm -- {}"
 	scp ./clearflask-frontend/target/clearflask-frontend-$(PROJECT_VERSION)-connect.tar.gz $*:/home/ec2-user/clearflask-frontend-0.1-connect.tar.gz
 	ssh $* "sudo bash -s -- /home/ec2-user/clearflask-frontend-0.1-connect.tar.gz /srv/clearflask-connect" < tools/install-connect.sh
+	ssh $* "sudo bash -s" < tools/install-tomcat-watchdog.sh
 	./tools/check-deployed-commit.sh record $*
 
 deploy-connect-singlehost:
